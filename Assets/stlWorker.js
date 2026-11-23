@@ -15,7 +15,16 @@ self.onmessage = function (e) {
       : Date.now();
     const t0 = now();
 
-    const result = StlLoader.parse(buffer, fileName);
+    const hasDetector = typeof MeshFeatureDetector !== 'undefined' && typeof MeshFeatureDetector.detectFeatures === 'function';
+    const detectorReturnsTopology = Boolean(hasDetector && MeshFeatureDetector.returnsTopology);
+
+    // Avoid duplicate vertex-welding pass:
+    // - If MeshFeatureDetector emits topology directly, skip StlLoader's topology pass.
+    // - Otherwise request welded topology once from StlLoader and pass it to MeshFeatureDetector.
+    const result = StlLoader.parse(buffer, fileName, {
+      skipTopology: detectorReturnsTopology,
+      includeWelded: hasDetector && !detectorReturnsTopology
+    });
     result.loadId = loadId;
 
     const transferSet = new Set();
@@ -26,21 +35,38 @@ self.onmessage = function (e) {
     };
 
     if (result && Array.isArray(result.meshes)) {
-      const hasDetector = typeof MeshFeatureDetector !== 'undefined' && typeof MeshFeatureDetector.detectFeatures === 'function';
+      let allWatertight = result.meshes.length > 0;
+      let allManifold = true;
+
       for (let i = 0; i < result.meshes.length; i++) {
         const m = result.meshes[i];
+        const weldedTopo = m._weldedTopology || null;
         if (hasDetector) {
-          const features = MeshFeatureDetector.detectFeatures(m);
+          const features = (weldedTopo && typeof MeshFeatureDetector.detectFeaturesFromWelded === 'function')
+            ? MeshFeatureDetector.detectFeaturesFromWelded(m, weldedTopo)
+            : MeshFeatureDetector.detectFeatures(m, weldedTopo);
           if (features) {
             m.edgeFeatures = features.edgeFeatures || [];
             m.brepFaces = features.brepFaces || [];
             m.edgeIndices = features.edgeIndices || null;
+            if (features.topology && typeof features.topology.isWatertight === 'boolean') {
+              m.isWatertight = features.topology.isWatertight;
+              m.isManifold = Boolean(features.topology.isManifold);
+            }
           }
           m._featuresDetected = true;
         }
+        // Remove transient welded topology cache prior to structured clone
+        if (m._weldedTopology) {
+          delete m._weldedTopology;
+        }
+
+        if (!m.isWatertight) allWatertight = false;
+        if (!m.isManifold) allManifold = false;
 
         addTransferable(m.position);
         addTransferable(m.normal);
+        addTransferable(m.vertexColors);
         addTransferable(m.index);
         addTransferable(m.edgeIndices);
 
@@ -57,6 +83,11 @@ self.onmessage = function (e) {
             if (bf) addTransferable(bf.triangles);
           }
         }
+      }
+
+      if (detectorReturnsTopology) {
+        result.isWatertight = allWatertight;
+        result.isManifold = allManifold;
       }
     }
 

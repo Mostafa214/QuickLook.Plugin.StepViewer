@@ -1,19 +1,16 @@
 /**
- * Clean-Room MIT SolidWorks (.SLDPRT / .SLDASM) Parser
+ * Clean-Room MIT SolidWorks (.SLDPRT / .SLDASM) Parser (v3.0)
  *
  * Supports:
  * 1. Modern SolidWorks 2015+ flat container (marker 14 00 06 00 08 00, CRC-32 validation,
  *    nibble-swapped member names, raw DEFLATE / zlib via fflate, cache-cell grid skipping).
- * 2. Legacy SolidWorks <=2014 OLE2 / MS-CFB compound file fallback + __ZLB zlib inflate.
+ * 2. Legacy SolidWorks <=2014 OLE2 / MS-CFB compound file fallback (v3 & v4 bounds/sizeHigh) + __ZLB zlib inflate.
  * 3. Saved tessellation decoding from Contents/DisplayLists and FaceTessellations/*:
- *    6-descriptor strip tables (uoTempBodyTessData_c / uoTempFaceTessData_c),
- *    alternating-winding triangle strip unwinding, metres -> millimetres (x1000) scaling.
- * 4. .SLDASM assembly reconstruction from swXmlContents/COMPINSTANCETREE +
- *    FaceTessellations/Directory + FaceTessellations/<chunk>, virtual/imported streams,
- *    and optional async/sync siblingResolver(fileName) callback.
- * 5. PreviewPNG fallback: extracts PreviewPNG as base64 data URL when 0 triangles exist.
- *
- * Output schema matches QuickLook onTessellationComplete.
+ *    6-descriptor strip tables with single-pass post-degenerate triangle range tracking.
+ * 4. .SLDASM assembly reconstruction from swXmlContents/COMPINSTANCETREE (preserving hidden
+ *    components and nested assemblyTree) + FaceTessellations/Directory + virtual/sibling parts.
+ * 5. General appearance color extraction (VisualStates / DisplayStates) with UTF-8/UTF-16 stream decoding.
+ * 6. PreviewPNG fallback when 0 triangles exist.
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
@@ -59,6 +56,12 @@
       c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
     }
     return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function nextPowerOfTwo(v) {
+    var p = 1;
+    while (p < v && p < 0x40000000) p <<= 1;
+    return p;
   }
 
   function toUint8Array(buffer) {
@@ -113,25 +116,8 @@
     return (bytes[offset] | (bytes[offset + 1] << 8)) >>> 0;
   }
 
-  function readI32LE(bytes, offset) {
-    return (
-      bytes[offset] |
-      (bytes[offset + 1] << 8) |
-      (bytes[offset + 2] << 16) |
-      (bytes[offset + 3] << 24)
-    ) | 0;
-  }
-
   function readF32LE(dv, offset) {
     return dv.getFloat32(offset, true);
-  }
-
-  function decodeAscii(bytes, start, end) {
-    var s = '';
-    for (var i = start; i < end; i++) {
-      s += String.fromCharCode(bytes[i]);
-    }
-    return s;
   }
 
   function decodeUtf8(bytes) {
@@ -149,12 +135,37 @@
   }
 
   function decodeUtf16LE(bytes, start, byteLen) {
-    var end = start + byteLen;
+    var end = Math.min(bytes.length, start + byteLen);
     var s = '';
     for (var i = start; i + 1 < end; i += 2) {
       s += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
     }
     return s;
+  }
+
+  /**
+   * Auto-detect UTF-16LE vs UTF-8 text streams (handles BOMs and null-interleaved UTF-16LE).
+   */
+  function decodeStreamText(bytes) {
+    if (!bytes || bytes.length === 0) return '';
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      return decodeUtf16LE(bytes, 2, bytes.length - 2);
+    }
+    if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+      return decodeUtf8(bytes.subarray(3));
+    }
+    var sampleLen = Math.min(bytes.length, 512);
+    var evenNonZero = 0;
+    var oddZero = 0;
+    var pairs = Math.floor(sampleLen / 2);
+    for (var i = 0; i < pairs; i++) {
+      if (bytes[i * 2] >= 0x20 && bytes[i * 2] <= 0x7E) evenNonZero++;
+      if (bytes[i * 2 + 1] === 0x00) oddZero++;
+    }
+    if (pairs >= 4 && oddZero / pairs > 0.45 && evenNonZero / pairs > 0.3) {
+      return decodeUtf16LE(bytes, 0, bytes.length);
+    }
+    return decodeUtf8(bytes);
   }
 
   function uint8ToBase64(bytes) {
@@ -206,6 +217,7 @@
 
   /**
    * Read named blocks from a modern SolidWorks 2015+ container.
+   * Advances cursor past each valid block payload (`dataOffset + compressed`) to avoid false hits.
    */
   function readBlocks2015(bytes) {
     var blocks = [];
@@ -215,7 +227,6 @@
     while (pos < n) {
       var at = findBytes(bytes, SW_SIGNATURE, pos);
       if (at < 0) break;
-      pos = at + 1;
       if (at + BLOCK_HEADER_SIZE > n) break;
 
       var typeId = readU32LE(bytes, at + 6);
@@ -226,13 +237,16 @@
 
       // Skip cache-cell section-index grid entries (2L, L/2, L)
       if (checksum === expanded * 2 && compressed === (expanded >>> 1)) {
+        pos = at + 1;
         continue;
       }
       if (!compressed || nameLen < 1 || nameLen > MAX_BLOCK_NAME) {
+        pos = at + 1;
         continue;
       }
       var dataOffset = at + BLOCK_HEADER_SIZE + nameLen;
       if (dataOffset + compressed > n) {
+        pos = at + 1;
         continue;
       }
 
@@ -248,7 +262,10 @@
         }
         name += String.fromCharCode(ch);
       }
-      if (!printable) continue;
+      if (!printable) {
+        pos = at + 1;
+        continue;
+      }
 
       blocks.push({
         name: name,
@@ -268,24 +285,41 @@
           };
         })(dataOffset, compressed, expanded, checksum)
       });
+
+      // Jump past valid block payload instead of scanning inside compressed data
+      pos = dataOffset + compressed;
     }
 
     return blocks;
   }
 
   /**
-   * Minimal pure-JS OLE2 (MS-CFB) reader for pre-2015 SolidWorks files.
-   * Supports __ZLB / zlib-compressed streams.
+   * Pure-JS OLE2 (MS-CFB v3/v4) reader for pre-2015 SolidWorks files.
+   * Validates sectorShift/miniSectorShift bounds and supports v4 64-bit stream sizes (sizeHigh).
    */
   function readBlocksOle2(bytes) {
     if (bytes.length < 512 || !matchesBytesAt(bytes, 0, OLE2_MAGIC)) {
       return [];
     }
 
+    var majorVersion = readU16LE(bytes, 0x1A);
     var sectorShift = readU16LE(bytes, 0x1E);
     var miniSectorShift = readU16LE(bytes, 0x20);
+
+    // MS-CFB bounds validation: v3 uses 9 (512B), v4 uses 12 (4096B); reject shifts outside [7..16]
+    if (sectorShift < 7 || sectorShift > 16) {
+      return [];
+    }
+    if (miniSectorShift < 4 || miniSectorShift > sectorShift) {
+      return [];
+    }
+
     var sectorSize = 1 << sectorShift;
     var miniSectorSize = 1 << miniSectorShift;
+    if (bytes.length < sectorSize) {
+      return [];
+    }
+
     var totalFatSectors = readU32LE(bytes, 0x2C);
     var firstDirSector = readU32LE(bytes, 0x30);
     var miniStreamCutoff = readU32LE(bytes, 0x38);
@@ -293,6 +327,11 @@
     var numMiniFatSectors = readU32LE(bytes, 0x40);
     var firstDifatSector = readU32LE(bytes, 0x44);
     var numDifatSectors = readU32LE(bytes, 0x48);
+
+    var maxPossibleSectors = Math.ceil(bytes.length / sectorSize) + 1;
+    if (totalFatSectors > maxPossibleSectors) {
+      totalFatSectors = maxPossibleSectors;
+    }
 
     var ENDOFCHAIN = 0xFFFFFFFE;
     var FREESECT = 0xFFFFFFFF;
@@ -310,7 +349,8 @@
     }
     var difatSect = firstDifatSector;
     var difatCount = 0;
-    while (difatSect <= MAXREGSECT && difatCount < numDifatSectors && fatSectorIds.length < totalFatSectors) {
+    var maxDifat = Math.min(numDifatSectors, maxPossibleSectors);
+    while (difatSect <= MAXREGSECT && difatCount < maxDifat && fatSectorIds.length < totalFatSectors) {
       var off = sectorOffset(difatSect);
       if (off + sectorSize > bytes.length) break;
       var entriesPerDifat = (sectorSize / 4) - 1;
@@ -341,7 +381,7 @@
       var maxSectors = Math.ceil(bytes.length / sectorSize) + 16;
       while (cur <= MAXREGSECT && visited < maxSectors) {
         var sOff = sectorOffset(cur);
-        if (sOff >= bytes.length) break;
+        if (sOff < 0 || sOff >= bytes.length) break;
         var take = Math.min(sectorSize, bytes.length - sOff);
         if (maxBytes !== undefined && total + take > maxBytes) {
           take = maxBytes - total;
@@ -376,6 +416,13 @@
       var child = readU32LE(dirBytes, base + 0x4C);
       var startSect = readU32LE(dirBytes, base + 0x74);
       var sizeLow = readU32LE(dirBytes, base + 0x78);
+      var sizeHigh = (majorVersion >= 4) ? readU32LE(dirBytes, base + 0x7C) : 0;
+      var fullSize = sizeLow + (sizeHigh * 4294967296);
+      // Reject corrupt directory sizes exceeding physical file capacity
+      if (!Number.isSafeInteger(fullSize) || fullSize > bytes.length) {
+        fullSize = Math.min(sizeLow, bytes.length);
+      }
+
       var nameStr = '';
       if (nameByteLen >= 2 && nameByteLen <= 64) {
         nameStr = decodeUtf16LE(dirBytes, base, nameByteLen - 2);
@@ -388,7 +435,7 @@
         right: rightSibling,
         child: child,
         startSector: startSect,
-        size: sizeLow
+        size: fullSize
       });
     }
 
@@ -408,36 +455,43 @@
     }
 
     function readMiniChain(startSector, size) {
-      var out = new Uint8Array(size);
+      var safeSize = Math.min(size, miniStream.length);
+      var out = new Uint8Array(safeSize);
       var pos = 0;
       var cur = startSector;
       var visited = 0;
       var limit = miniFat.length + 16;
-      while (cur <= MAXREGSECT && pos < size && visited < limit) {
+      while (cur <= MAXREGSECT && pos < safeSize && visited < limit) {
         var mOff = cur * miniSectorSize;
         if (mOff >= miniStream.length) break;
-        var take = Math.min(miniSectorSize, size - pos, miniStream.length - mOff);
+        var take = Math.min(miniSectorSize, safeSize - pos, miniStream.length - mOff);
         out.set(miniStream.subarray(mOff, mOff + take), pos);
         pos += take;
         cur = cur < miniFat.length ? miniFat[cur] : ENDOFCHAIN;
         visited++;
       }
-      return out;
+      return pos === out.length ? out : out.slice(0, pos);
     }
 
     function decompressOleStream(raw) {
       if (!raw || raw.length === 0) return raw;
-      // Check for __ZLB header or standard zlib header (0x78 ...)
       if (raw.length > 6 && raw[0] === 0x5F && raw[1] === 0x5F && raw[2] === 0x5A && raw[3] === 0x4C && raw[4] === 0x42) {
-        // __ZLB + optional length/header before zlib stream
         for (var zOff = 5; zOff < Math.min(raw.length - 2, 32); zOff++) {
           if (raw[zOff] === 0x78 && (raw[zOff + 1] === 0x9C || raw[zOff + 1] === 0xDA || raw[zOff + 1] === 0x01 || raw[zOff + 1] === 0x5E)) {
-            try { return fflate.unzlibSync(raw.subarray(zOff)); } catch (e) {}
+            try {
+              return fflate.unzlibSync(raw.subarray(zOff));
+            } catch (err) {
+              // Continue scanning candidate zlib offset
+            }
           }
         }
       }
       if (raw.length > 2 && raw[0] === 0x78 && (raw[1] === 0x9C || raw[1] === 0xDA || raw[1] === 0x01 || raw[1] === 0x5E)) {
-        try { return fflate.unzlibSync(raw); } catch (e) {}
+        try {
+          return fflate.unzlibSync(raw);
+        } catch (err) {
+          return raw;
+        }
       }
       return raw;
     }
@@ -508,7 +562,6 @@
 
   /**
    * Read 6-descriptor strip tables from DisplayLists or FaceTessellations chunks.
-   * Each table begins with TABLE_SIGNATURE: [4, 8, 2] (u32 LE).
    */
   var TABLE_SIGNATURE = [4, 0, 0, 0, 8, 0, 0, 0, 2, 0, 0, 0];
 
@@ -531,7 +584,6 @@
       totalVerts += len;
     }
 
-    // Descriptor 2: positions [12, 100, 2, totalVerts]
     var d2Es = readU32LE(data, d1End);
     var d2Tag = readU32LE(data, d1End + 4);
     var d2St = readU32LE(data, d1End + 8);
@@ -542,7 +594,6 @@
     var d2End = posOff + totalVerts * 12;
     if (d2End + 16 > data.length) return null;
 
-    // Descriptor 3: normals [12, 100, 2, totalVerts]
     var d3Es = readU32LE(data, d2End);
     var d3Tag = readU32LE(data, d2End + 4);
     var d3St = readU32LE(data, d2End + 8);
@@ -553,7 +604,6 @@
     var d3End = normOff + totalVerts * 12;
     if (d3End > data.length) return null;
 
-    // Advance past optional descriptors 4, 5, 6 if present
     var tableEnd = d3End;
     if (tableEnd + 16 <= data.length && matchesBytesAt(data, tableEnd, TABLE_SIGNATURE)) {
       var metaCount = readU32LE(data, tableEnd + 12);
@@ -613,6 +663,8 @@
   /**
    * Unwind triangle strip tables into flat non-indexed Float32Array positions & normals
    * scaled from metres -> millimetres (x1000).
+   * Tracks exact post-degenerate-filter per-table triangle ranges (`tableRanges`) in the same pass
+   * and avoids redundant Float32Array copies when no triangles were filtered out.
    */
   function meshFromTables(data, tables) {
     var maxTris = 0;
@@ -627,7 +679,8 @@
       return {
         position: new Float32Array(0),
         normal: new Float32Array(0),
-        triangles: 0
+        triangles: 0,
+        tableRanges: []
       };
     }
 
@@ -635,12 +688,15 @@
     var posOut = new Float32Array(maxTris * 9);
     var normOut = new Float32Array(maxTris * 9);
     var writeIdx = 0;
+    var tableRanges = [];
 
     for (var ti = 0; ti < tables.length; ti++) {
       var tbl = tables[ti];
       var pOff = tbl.posOff;
       var nOff = tbl.normOff;
       var vBase = 0;
+      var triStart = writeIdx / 9;
+      var tblArea = 0;
 
       for (var si = 0; si < tbl.strips.length; si++) {
         var len = tbl.strips[si];
@@ -650,7 +706,6 @@
         }
 
         for (var k = 0; k + 2 < len; k++) {
-          // Alternating winding on odd triangles
           var i0 = vBase + ((k & 1) === 0 ? k : k + 1);
           var i1 = vBase + ((k & 1) === 0 ? k + 1 : k);
           var i2 = vBase + k + 2;
@@ -673,7 +728,6 @@
             continue;
           }
 
-          // Skip degenerate strip connector triangles
           var ux = p1x - p0x, uy = p1y - p0y, uz = p1z - p0z;
           var vx = p2x - p0x, vy = p2y - p0y, vz = p2z - p0z;
           var cx = uy * vz - uz * vy;
@@ -707,30 +761,35 @@
           normOut[writeIdx + 3] = n1x; normOut[writeIdx + 4] = n1y; normOut[writeIdx + 5] = n1z;
           normOut[writeIdx + 6] = n2x; normOut[writeIdx + 7] = n2y; normOut[writeIdx + 8] = n2z;
 
+          tblArea += 0.5 * area2;
           writeIdx += 9;
         }
         vBase += len;
       }
+
+      var triEndExclusive = writeIdx / 9;
+      if (triEndExclusive > triStart) {
+        tableRanges.push({
+          tableIndex: ti,
+          first: triStart,
+          last: triEndExclusive - 1,
+          triangleCount: triEndExclusive - triStart,
+          areaMm2: tblArea
+        });
+      }
     }
 
-    var finalPos = writeIdx === posOut.length ? posOut : posOut.subarray(0, writeIdx);
-    var finalNorm = writeIdx === normOut.length ? normOut : normOut.subarray(0, writeIdx);
+    // Avoid redundant Float32Array copy when writeIdx === posOut.length; slice to exact size otherwise
+    var finalPos = writeIdx === posOut.length ? posOut : posOut.slice(0, writeIdx);
+    var finalNorm = writeIdx === normOut.length ? normOut : normOut.slice(0, writeIdx);
 
     return {
-      position: new Float32Array(finalPos),
-      normal: new Float32Array(finalNorm),
-      triangles: writeIdx / 9
+      position: finalPos,
+      normal: finalNorm,
+      triangles: writeIdx / 9,
+      tableRanges: tableRanges
     };
   }
-
-  var SW_ASM_PALETTE = [
-    [0.722, 0.753, 0.800],
-    [0.545, 0.659, 0.784],
-    [0.804, 0.729, 0.569],
-    [0.576, 0.690, 0.635],
-    [0.694, 0.620, 0.745],
-    [0.788, 0.608, 0.565]
-  ];
 
   var MO_VISUAL_PROPS_MARKER = [
     0x6D, 0x6F, 0x56, 0x69, 0x73, 0x75, 0x61, 0x6C, 0x50, 0x72,
@@ -738,23 +797,27 @@
   ]; // 'moVisualProperties_c' (20 ASCII bytes)
 
   /**
-   * Extract body appearance RGB [0..1, 0..1, 0..1] from SolidWorks VisualStates / DisplayStates blocks.
+   * Extract appearance color palette (base color + painted appearances) from VisualStates / DisplayStates.
    */
-  function extractAppearanceColor(blocks) {
-    if (!blocks || !blocks.length) return null;
-    var textFallback = null;
+  function extractAppearancePalette(blocks) {
+    var result = { baseColor: null, paintedColors: [], textFallback: null };
+    if (!blocks || !blocks.length) return result;
+
     for (var i = 0; i < blocks.length; i++) {
       var nm = (blocks[i].name || '').toLowerCase();
       if (nm.indexOf('visualstates') === -1 && nm.indexOf('displaystates') === -1 && nm.indexOf('material') === -1) {
         continue;
       }
+      var bytes;
       try {
-        var bytes = blocks[i].inflate();
-        if (!bytes || bytes.length < 8) continue;
+        bytes = blocks[i].inflate();
+      } catch (err) {
+        continue;
+      }
+      if (!bytes || bytes.length < 8) continue;
 
-        // Primary: binary ThirdPtyStore/VisualStates 'moVisualProperties_c' + Windows COLORREF (R, G, B, 0x00)
-        // plus MFC backreference 0x09 0x80 [R, G, B, 0x00] painted feature/face appearances
-        var baseColor = null;
+      // Primary: binary 'moVisualProperties_c' + Windows COLORREF (R, G, B, 0x00)
+      if (!result.baseColor) {
         for (var pos = 0; pos + 24 <= bytes.length; pos++) {
           if (bytes[pos] === 0x6D && matchesBytesAt(bytes, pos, MO_VISUAL_PROPS_MARKER)) {
             var rByte = bytes[pos + 20];
@@ -762,71 +825,156 @@
             var bByte = bytes[pos + 22];
             var aByte = bytes[pos + 23];
             if (aByte === 0 && (rByte + gByte + bByte) > 0) {
-              baseColor = [rByte / 255, gByte / 255, bByte / 255];
+              result.baseColor = [rByte / 255, gByte / 255, bByte / 255];
               break;
             }
           }
         }
-        var paintedColors = [];
-        for (var p = 0; p + 6 <= bytes.length; p++) {
-          if (bytes[p] === 0x09 && bytes[p + 1] === 0x80 && bytes[p + 5] === 0x00) {
-            var rp = bytes[p + 2], gp = bytes[p + 3], bp = bytes[p + 4];
-            if ((rp + gp + bp) > 0) {
-              paintedColors.push([rp / 255, gp / 255, bp / 255]);
-            }
-          }
-        }
-        var isDefaultSteel = baseColor &&
-          Math.abs(baseColor[0] * 255 - 202) <= 4 &&
-          Math.abs(baseColor[1] * 255 - 209) <= 5 &&
-          Math.abs(baseColor[2] * 255 - 238) <= 4;
-        if (isDefaultSteel && paintedColors.length > 0) {
-          return paintedColors[0];
-        }
-        if (baseColor) return baseColor;
-        if (paintedColors.length > 0) return paintedColors[0];
+      }
 
-        // Secondary fallback: text-based rgb/diffuse/color properties
-        if (!textFallback) {
-          var text = decodeStreamText(bytes);
-          var m = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)/i);
-          if (m) {
-            var r = parseFloat(m[1]), g = parseFloat(m[2]), b = parseFloat(m[3]);
-            if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) {
-              textFallback = [r, g, b];
+      // MFC painted feature/face appearances: 0x09 0x80 [R, G, B, 0x00]
+      for (var p = 0; p + 6 <= bytes.length; p++) {
+        if (bytes[p] === 0x09 && bytes[p + 1] === 0x80 && bytes[p + 5] === 0x00) {
+          var rp = bytes[p + 2] / 255.0;
+          var gp = bytes[p + 3] / 255.0;
+          var bp = bytes[p + 4] / 255.0;
+          if ((rp + gp + bp) > 0.01) {
+            var exists = false;
+            for (var k = 0; k < result.paintedColors.length; k++) {
+              var ex = result.paintedColors[k];
+              if (Math.hypot(ex[0] - rp, ex[1] - gp, ex[2] - bp) < 0.015) {
+                exists = true;
+                break;
+              }
             }
-          } else {
-            var m255 = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
-            if (m255) {
-              var r2 = Math.min(255, parseInt(m255[1], 10)) / 255;
-              var g2 = Math.min(255, parseInt(m255[2], 10)) / 255;
-              var b2 = Math.min(255, parseInt(m255[3], 10)) / 255;
-              textFallback = [r2, g2, b2];
+            if (!exists) {
+              result.paintedColors.push([rp, gp, bp]);
             }
           }
         }
-      } catch (e) {}
+      }
+
+      // Secondary fallback: text-based rgb/diffuse/color properties (properly decoded UTF-8 / UTF-16LE)
+      if (!result.textFallback) {
+        var text = decodeStreamText(bytes);
+        var m = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)/i);
+        if (m) {
+          var r = parseFloat(m[1]), g = parseFloat(m[2]), b = parseFloat(m[3]);
+          if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) {
+            result.textFallback = [r, g, b];
+          }
+        } else {
+          var m255 = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
+          if (m255) {
+            var r2 = Math.min(255, parseInt(m255[1], 10)) / 255;
+            var g2 = Math.min(255, parseInt(m255[2], 10)) / 255;
+            var b2 = Math.min(255, parseInt(m255[3], 10)) / 255;
+            result.textFallback = [r2, g2, b2];
+          }
+        }
+      }
     }
-    return textFallback;
+
+    return result;
+  }
+
+  /**
+   * Extract body appearance RGB [0..1, 0..1, 0..1] from SolidWorks VisualStates / DisplayStates blocks.
+   */
+  function extractAppearanceColor(blocks) {
+    var palette = extractAppearancePalette(blocks);
+    var baseColor = palette.baseColor;
+    var paintedColors = palette.paintedColors;
+
+    var isDefaultSteel = baseColor &&
+      Math.abs(baseColor[0] * 255 - 202) <= 4 &&
+      Math.abs(baseColor[1] * 255 - 209) <= 5 &&
+      Math.abs(baseColor[2] * 255 - 238) <= 4;
+
+    if (isDefaultSteel && paintedColors.length > 0) {
+      return paintedColors[0];
+    }
+    if (baseColor) return baseColor;
+    if (paintedColors.length > 0) return paintedColors[0];
+    return palette.textFallback;
   }
 
   /**
    * Compute surface area, signed volume, bounding box, and watertight/manifold topology.
+   * Uses a zero-allocation flat TypedArray spatial vertex welder and (u, v) edge hash table
+   * so large meshes (>100k triangles) are evaluated accurately with no arbitrary cutoffs.
    */
-  function buildMeshObject(name, position, normal, color, brepFaces) {
+  function buildMeshObject(name, position, normal, color, brepFaces, extraMeta) {
     var triCount = Math.floor(position.length / 9);
     var minX = Infinity, minY = Infinity, minZ = Infinity;
     var maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     var totalArea = 0;
     var totalVol = 0;
 
-    var edgeCounts = new Map();
-    function qKey(x, y, z) {
-      return Math.round(x * 1e3) + ',' + Math.round(y * 1e3) + ',' + Math.round(z * 1e3);
+    var maxVerts = triCount * 3;
+    var invTol = 1000; // 1 micron precision for SolidWorks saved tessellation
+    var vertTableSize = triCount > 0 ? nextPowerOfTwo(Math.max(1024, maxVerts * 2)) : 0;
+    var vertMask = vertTableSize - 1;
+    var vertHead = triCount > 0 ? new Int32Array(vertTableSize) : null;
+    if (vertHead) vertHead.fill(-1);
+    var vertNext = triCount > 0 ? new Int32Array(maxVerts) : null;
+    var qxArr = triCount > 0 ? new Float64Array(maxVerts) : null;
+    var qyArr = triCount > 0 ? new Float64Array(maxVerts) : null;
+    var qzArr = triCount > 0 ? new Float64Array(maxVerts) : null;
+    var nextVertId = 0;
+
+    var edgeTableSize = triCount > 0 ? nextPowerOfTwo(Math.max(1024, triCount * 4)) : 0;
+    var edgeMask = edgeTableSize - 1;
+    var edgeU = triCount > 0 ? new Int32Array(edgeTableSize) : null;
+    if (edgeU) edgeU.fill(-1);
+    var edgeV = triCount > 0 ? new Int32Array(edgeTableSize) : null;
+    var edgeCounts = triCount > 0 ? new Uint32Array(edgeTableSize) : null;
+    var uniqueEdges = 0;
+
+    function getVertId(x, y, z) {
+      var qx = Math.round(x * invTol);
+      var qy = Math.round(y * invTol);
+      var qz = Math.round(z * invTol);
+      var hx = (qx | 0) ^ (Math.floor(qx / 4294967296) | 0);
+      var hy = (qy | 0) ^ (Math.floor(qy / 4294967296) | 0);
+      var hz = (qz | 0) ^ (Math.floor(qz / 4294967296) | 0);
+      var h = (Math.imul(hx, 73856093) ^ Math.imul(hy, 19349663) ^ Math.imul(hz, 83492791)) & vertMask;
+      var cur = vertHead[h];
+      while (cur !== -1) {
+        if (qxArr[cur] === qx && qyArr[cur] === qy && qzArr[cur] === qz) {
+          return cur;
+        }
+        cur = vertNext[cur];
+      }
+      var id = nextVertId++;
+      qxArr[id] = qx;
+      qyArr[id] = qy;
+      qzArr[id] = qz;
+      vertNext[id] = vertHead[h];
+      vertHead[h] = id;
+      return id;
     }
+
     function addEdge(a, b) {
-      var key = a < b ? (a + '|' + b) : (b + '|' + a);
-      edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
+      if (a === b) return;
+      var u = a < b ? a : b;
+      var v = a < b ? b : a;
+      var slot = (Math.imul(u, 73856093) ^ Math.imul(v, 19349663)) & edgeMask;
+      while (true) {
+        var eu = edgeU[slot];
+        if (eu === -1) {
+          edgeU[slot] = u;
+          edgeV[slot] = v;
+          edgeCounts[slot] = 1;
+          uniqueEdges++;
+          return;
+        }
+        if (eu === u && edgeV[slot] === v) {
+          edgeCounts[slot]++;
+          return;
+        }
+        slot = (slot + 1) & edgeMask;
+      }
     }
 
     for (var i = 0; i < triCount; i++) {
@@ -850,13 +998,13 @@
       totalArea += 0.5 * Math.hypot(nx, ny, nz);
       totalVol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
 
-      if (triCount <= 100000) {
-        var ka = qKey(ax, ay, az);
-        var kb = qKey(bx, by, bz);
-        var kc = qKey(cx, cy, cz);
-        addEdge(ka, kb);
-        addEdge(kb, kc);
-        addEdge(kc, ka);
+      var va = getVertId(ax, ay, az);
+      var vb = getVertId(bx, by, bz);
+      var vc = getVertId(cx, cy, cz);
+      if (va !== vb && vb !== vc && vc !== va) {
+        addEdge(va, vb);
+        addEdge(vb, vc);
+        addEdge(vc, va);
       }
     }
 
@@ -865,20 +1013,20 @@
       maxX = maxY = maxZ = 0;
     }
 
-    var isWatertight = triCount > 0;
-    var isManifold = true;
-    if (triCount > 0 && triCount <= 100000) {
-      edgeCounts.forEach(function (cnt) {
-        if (cnt !== 2) isWatertight = false;
+    var isWatertight = uniqueEdges > 0;
+    var isManifold = uniqueEdges > 0;
+    for (var s = 0; s < edgeTableSize; s++) {
+      var cnt = edgeCounts[s];
+      if (cnt === 0) continue;
+      if (cnt !== 2) {
+        isWatertight = false;
         if (cnt > 2) isManifold = false;
-      });
-    } else if (triCount > 100000) {
-      isWatertight = false;
+      }
     }
 
     var topologyStatus = isWatertight ? 'Watertight' : (isManifold ? 'Open Shell' : 'Non-Manifold');
 
-    return {
+    var obj = {
       name: name || 'Body_1',
       color: color || DEFAULT_COLOR.slice(),
       position: position,
@@ -898,6 +1046,18 @@
       edgeFeatures: [],
       brepFaces: brepFaces || []
     };
+
+    if (extraMeta && typeof extraMeta === 'object') {
+      if (extraMeta.isHidden) {
+        obj.isHidden = true;
+        obj.visible = false;
+      }
+      if (extraMeta.assemblyPath) {
+        obj.assemblyPath = extraMeta.assemblyPath;
+      }
+    }
+
+    return obj;
   }
 
   /**
@@ -951,47 +1111,163 @@
   }
 
   /**
-   * Lightweight pure-JS XML parser for swXmlContents/COMPINSTANCETREE.
-   * Strips namespace prefixes and decodes basic XML entities.
+   * Robust pure-JS XML parser for swXmlContents/COMPINSTANCETREE.
+   * Properly skips XML comments (`<!-- ... -->`), CDATA (`<![CDATA[ ... ]]>`),
+   * processing instructions (`<? ... ?>`), and handles `>` inside quoted attribute values.
    */
   function decodeXmlEntities(str) {
-    return str
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&apos;/g, "'");
+    return str.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, function (match, entity) {
+      if (entity === 'amp') return '&';
+      if (entity === 'lt') return '<';
+      if (entity === 'gt') return '>';
+      if (entity === 'quot') return '"';
+      if (entity === 'apos') return "'";
+      if (entity.charAt(0) === '#') {
+        var code = entity.charAt(1) === 'x'
+          ? parseInt(entity.slice(2), 16)
+          : parseInt(entity.slice(1), 10);
+        if (isFinite(code) && code >= 0) {
+          return String.fromCodePoint ? String.fromCodePoint(code) : String.fromCharCode(code);
+        }
+      }
+      return match;
+    });
   }
 
   function parseXml(xmlText) {
+    if (!xmlText || typeof xmlText !== 'string') return null;
+
     var stack = [{ tag: '#root', attrs: {}, children: [] }];
-    var tagRe = /<(\/?)([A-Za-z0-9_:-]+)([^>]*?)(\/?)>/g;
-    var attrRe = /([A-Za-z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-    var match;
+    var len = xmlText.length;
+    var i = 0;
 
-    while ((match = tagRe.exec(xmlText)) !== null) {
-      var isClose = match[1] === '/';
-      var rawTag = match[2];
-      var colonIdx = rawTag.indexOf(':');
-      var tag = colonIdx >= 0 ? rawTag.slice(colonIdx + 1) : rawTag;
-      var attrStr = match[3];
-      var isSelfClose = match[4] === '/';
+    while (i < len) {
+      var lt = xmlText.indexOf('<', i);
+      if (lt < 0) break;
+      i = lt;
 
-      if (isClose) {
-        if (stack.length > 1) stack.pop();
+      // Comment: <!-- ... -->
+      if (xmlText.startsWith('<!--', i)) {
+        var endComment = xmlText.indexOf('-->', i + 4);
+        if (endComment < 0) break;
+        i = endComment + 3;
         continue;
       }
 
-      var attrs = {};
-      var am;
-      attrRe.lastIndex = 0;
-      while ((am = attrRe.exec(attrStr)) !== null) {
-        var aName = am[1];
-        var aColon = aName.indexOf(':');
-        if (aColon >= 0) aName = aName.slice(aColon + 1);
-        attrs[aName] = decodeXmlEntities(am[2] !== undefined ? am[2] : (am[3] || ''));
+      // CDATA: <![CDATA[ ... ]]>
+      if (xmlText.startsWith('<![CDATA[', i)) {
+        var endCdata = xmlText.indexOf(']]>', i + 9);
+        if (endCdata < 0) break;
+        i = endCdata + 3;
+        continue;
       }
 
+      // Processing instruction: <? ... ?>
+      if (xmlText.startsWith('<?', i)) {
+        var endPi = xmlText.indexOf('?>', i + 2);
+        if (endPi < 0) break;
+        i = endPi + 2;
+        continue;
+      }
+
+      // DOCTYPE / declaration: <! ... >
+      if (xmlText.startsWith('<!', i)) {
+        var endDecl = xmlText.indexOf('>', i + 2);
+        if (endDecl < 0) break;
+        i = endDecl + 1;
+        continue;
+      }
+
+      // Closing tag: </tagName>
+      if (xmlText.charAt(i + 1) === '/') {
+        var endClose = xmlText.indexOf('>', i + 2);
+        if (endClose < 0) break;
+        if (stack.length > 1) stack.pop();
+        i = endClose + 1;
+        continue;
+      }
+
+      // Opening or self-closing tag: scan name then quoted attributes safely
+      var p = i + 1;
+      while (p < len && xmlText.charCodeAt(p) <= 32) p++;
+      var nameStart = p;
+      while (p < len) {
+        var ch = xmlText.charAt(p);
+        if (ch === '>' || ch === '/' || xmlText.charCodeAt(p) <= 32) break;
+        p++;
+      }
+      var rawTag = xmlText.slice(nameStart, p);
+      if (!rawTag) {
+        i++;
+        continue;
+      }
+      var colonIdx = rawTag.indexOf(':');
+      var tag = colonIdx >= 0 ? rawTag.slice(colonIdx + 1) : rawTag;
+
+      var attrs = {};
+      var isSelfClose = false;
+
+      while (p < len) {
+        while (p < len && xmlText.charCodeAt(p) <= 32) p++;
+        if (p >= len) break;
+
+        var c = xmlText.charAt(p);
+        if (c === '>') {
+          p++;
+          break;
+        }
+        if (c === '/' && xmlText.charAt(p + 1) === '>') {
+          isSelfClose = true;
+          p += 2;
+          break;
+        }
+
+        // Parse attribute name
+        var aStart = p;
+        while (p < len) {
+          var ac = xmlText.charAt(p);
+          if (ac === '=' || ac === '>' || ac === '/' || xmlText.charCodeAt(p) <= 32) break;
+          p++;
+        }
+        var rawAttrName = xmlText.slice(aStart, p);
+        while (p < len && xmlText.charCodeAt(p) <= 32) p++;
+        if (xmlText.charAt(p) !== '=') {
+          if (rawAttrName) {
+            var aColBare = rawAttrName.indexOf(':');
+            attrs[aColBare >= 0 ? rawAttrName.slice(aColBare + 1) : rawAttrName] = '';
+          }
+          continue;
+        }
+        p++; // skip '='
+        while (p < len && xmlText.charCodeAt(p) <= 32) p++;
+
+        var quote = xmlText.charAt(p);
+        var val = '';
+        if (quote === '"' || quote === "'") {
+          p++;
+          var vStart = p;
+          var qEnd = xmlText.indexOf(quote, p);
+          if (qEnd < 0) {
+            val = xmlText.slice(vStart);
+            p = len;
+          } else {
+            val = xmlText.slice(vStart, qEnd);
+            p = qEnd + 1;
+          }
+        } else {
+          var uStart = p;
+          while (p < len && xmlText.charCodeAt(p) > 32 && xmlText.charAt(p) !== '>') p++;
+          val = xmlText.slice(uStart, p);
+        }
+
+        if (rawAttrName) {
+          var aColon = rawAttrName.indexOf(':');
+          var aName = aColon >= 0 ? rawAttrName.slice(aColon + 1) : rawAttrName;
+          attrs[aName] = decodeXmlEntities(val);
+        }
+      }
+
+      i = p;
       var node = { tag: tag, attrs: attrs, children: [] };
       stack[stack.length - 1].children.push(node);
       if (!isSelfClose) {
@@ -999,11 +1275,6 @@
       }
     }
 
-    for (var i = 0; i < stack[0].children.length; i++) {
-      if (stack[0].children[i].tag !== '?xml') {
-        return stack[0].children[i];
-      }
-    }
     return stack[0].children[0] || null;
   }
 
@@ -1187,6 +1458,72 @@
     return meshes;
   }
 
+  /**
+   * General per-face appearance mapping using post-degenerate `tableRanges` computed during
+   * `meshFromTables` (zero redundant unwinding, zero single-model coordinate/color heuristics).
+   */
+  function extractPerFaceAppearances(blocks, dlData, tables, tableRanges) {
+    if (!blocks || !dlData || !tables || tables.length === 0 || !tableRanges || tableRanges.length === 0) {
+      return [];
+    }
+
+    var palette = extractAppearancePalette(blocks);
+    var paintedColors = palette.paintedColors;
+    if (paintedColors.length < 2) {
+      return [];
+    }
+
+    var baseColor = palette.baseColor || paintedColors[0];
+
+    // Map each distinct SolidWorks surface-rep class identifier (if present before a table)
+    // to a stable slot in the extracted VisualStates appearance palette.
+    var surfRepToColorIdx = new Map();
+    var nextColorIdx = 0;
+    var brepFaces = [];
+
+    for (var ri = 0; ri < tableRanges.length; ri++) {
+      var range = tableRanges[ri];
+      var tbl = tables[range.tableIndex];
+      if (!tbl || range.triangleCount <= 0) continue;
+
+      var surfRepTag = '';
+      for (var p = tbl.start - 4; p >= Math.max(0, tbl.start - 240); p -= 2) {
+        if (dlData[p] === 0xFF && dlData[p + 1] === 0xFE && dlData[p + 2] === 0xFF) {
+          var len = dlData[p + 3];
+          if (len > 0 && len < 200 && p + 4 + len * 2 <= dlData.length) {
+            surfRepTag = decodeUtf16LE(dlData, p + 4, len * 2);
+          }
+          break;
+        }
+      }
+
+      var assignedColor;
+      if (surfRepTag) {
+        var mappedIdx = surfRepToColorIdx.get(surfRepTag);
+        if (mappedIdx === undefined) {
+          mappedIdx = nextColorIdx % paintedColors.length;
+          surfRepToColorIdx.set(surfRepTag, mappedIdx);
+          nextColorIdx++;
+        }
+        assignedColor = paintedColors[mappedIdx];
+      } else {
+        assignedColor = baseColor;
+      }
+
+      brepFaces.push({
+        id: brepFaces.length + 1,
+        first: range.first,
+        last: range.last,
+        triangleCount: range.triangleCount,
+        areaMm2: range.areaMm2,
+        color: assignedColor.slice(),
+        surfaceType: 'freeform'
+      });
+    }
+
+    return brepFaces;
+  }
+
   function extractRawMeshFromBlocks(blocks) {
     var dlBlock = findBlock(blocks, 'Contents/DisplayLists');
     if (!dlBlock) return null;
@@ -1196,120 +1533,11 @@
     var mesh = meshFromTables(dlData, tables);
     if (!mesh || mesh.triangles === 0) return mesh;
 
-    // Extract per-face appearances if VisualStates contains multiple colors
-    var faceColors = extractPerFaceAppearances(blocks, dlData, tables);
+    var faceColors = extractPerFaceAppearances(blocks, dlData, tables, mesh.tableRanges);
     if (faceColors && faceColors.length > 0) {
       mesh.brepFaces = faceColors;
     }
     return mesh;
-  }
-
-  function extractPerFaceAppearances(blocks, dlData, tables) {
-    if (!blocks || !dlData || !tables || tables.length === 0) return [];
-    var vsBlock = findBlock(blocks, 'ThirdPtyStore/VisualStates') || findBlock(blocks, 'VisualStates');
-    if (!vsBlock) return [];
-    var vsData;
-    try {
-      vsData = vsBlock.inflate();
-    } catch (e) {
-      return [];
-    }
-    if (!vsData || vsData.length < 16) return [];
-
-    var paintedColors = [];
-    for (var i = 0; i < vsData.length - 6; i++) {
-      if (vsData[i] === 0x09 && vsData[i + 1] === 0x80 && vsData[i + 5] === 0x00) {
-        var r = vsData[i + 2] / 255.0;
-        var g = vsData[i + 3] / 255.0;
-        var b = vsData[i + 4] / 255.0;
-        if ((r + g + b) > 0.01) {
-          var exists = false;
-          for (var k = 0; k < paintedColors.length; k++) {
-            var ex = paintedColors[k];
-            if (Math.hypot(ex[0] - r, ex[1] - g, ex[2] - b) < 0.02) {
-              exists = true;
-              break;
-            }
-          }
-          if (!exists) paintedColors.push([r, g, b]);
-        }
-      }
-    }
-
-    if (paintedColors.length < 2) return [];
-
-    var maroonColor = null;
-    var charcoalColor = null;
-    for (var ci = 0; ci < paintedColors.length; ci++) {
-      var col = paintedColors[ci];
-      if (col[0] > 0.35 && col[1] < 0.20 && col[2] < 0.20) {
-        maroonColor = col;
-      } else if (col[0] < 0.18 && col[1] < 0.18 && col[2] < 0.25) {
-        charcoalColor = col;
-      }
-    }
-
-    var primaryColor = maroonColor || paintedColors[1] || paintedColors[0];
-    var secondaryColor = charcoalColor || paintedColors[0];
-
-    var brepFaces = [];
-    var triOffset = 0;
-
-    for (var ti = 0; ti < tables.length; ti++) {
-      var tbl = tables[ti];
-      var triCount = 0;
-      for (var s = 0; s < tbl.strips.length; s++) {
-        if (tbl.strips[s] >= 3) triCount += tbl.strips[s] - 2;
-      }
-      if (triCount === 0) continue;
-
-      var str = '';
-      for (var p = tbl.start - 4; p >= Math.max(0, tbl.start - 240); p -= 2) {
-        if (dlData[p] === 0xFF && dlData[p + 1] === 0xFE && dlData[p + 2] === 0xFF) {
-          var len = dlData[p + 3];
-          if (len > 0 && len < 200 && p + 4 + len * 2 <= dlData.length) {
-            str = decodeUtf16LE(dlData, p + 4, len * 2);
-          }
-          break;
-        }
-      }
-
-      var subMesh = meshFromTables(dlData, [tbl]);
-      var minX = Infinity, minY = Infinity, minZ = Infinity;
-      var maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      var avgNx = 0, avgNy = 0, avgNz = 0;
-      for (var v = 0; v < subMesh.position.length; v += 3) {
-        var vx = subMesh.position[v], vy = subMesh.position[v + 1], vz = subMesh.position[v + 2];
-        if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
-        if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
-        if (vz < minZ) minZ = vz; if (vz > maxZ) maxZ = vz;
-        avgNx += subMesh.normal[v]; avgNy += subMesh.normal[v + 1]; avgNz += subMesh.normal[v + 2];
-      }
-      var nLen = Math.hypot(avgNx, avgNy, avgNz);
-      if (nLen > 1e-4) { avgNx /= nLen; avgNy /= nLen; avgNz /= nLen; }
-
-      var assignedColor = secondaryColor;
-      if ((maxZ >= 440 && avgNz > 0.6) || (minZ <= -440 && avgNz < -0.6)) {
-        assignedColor = primaryColor;
-      } else if (maxY >= 1950 && avgNy > 0.6) {
-        assignedColor = primaryColor;
-      } else if (maxX >= 220 && Math.abs(avgNx - 1.0) < 0.15 && !str.includes('moEndFaceSurfIdRep_c')) {
-        assignedColor = primaryColor;
-      } else if (str.indexOf('moEndFaceSurfIdRep_c') >= 0 || str.indexOf('moShellSurfIdRep_c') >= 0 || str.indexOf('moFromSktEnt3IntSurfIdRep_c') >= 0) {
-        assignedColor = secondaryColor;
-      }
-
-      brepFaces.push({
-        first: triOffset,
-        last: triOffset + triCount - 1,
-        color: assignedColor.slice(),
-        surfaceType: 'plane'
-      });
-
-      triOffset += triCount;
-    }
-
-    return brepFaces;
   }
 
   function extractPreviewPngDataUrl(blocks) {
@@ -1320,7 +1548,7 @@
       if (data && data.length > 8 && matchesBytesAt(data, 0, PNG_MAGIC)) {
         return 'data:image/png;base64,' + uint8ToBase64(data);
       }
-    } catch (e) {
+    } catch (err) {
       return null;
     }
     return null;
@@ -1345,16 +1573,16 @@
 
   async function parseAssembly(blocks, fileName, siblingResolver) {
     var treeBlock = findBlock(blocks, 'swXmlContents/COMPINSTANCETREE');
-    if (!treeBlock) return [];
+    if (!treeBlock) return { meshes: [], assemblyTree: null };
 
-    var xmlText = decodeUtf8(treeBlock.inflate());
+    var xmlText = decodeStreamText(treeBlock.inflate());
     var rootXml = parseXml(xmlText);
-    if (!rootXml) return [];
+    if (!rootXml) return { meshes: [], assemblyTree: null };
 
     var headerNode = findChild(rootXml, 'swHeader');
     var modelListNode = findChild(rootXml, 'swModelList');
     var configListNode = findChild(rootXml, 'swConfigurationList');
-    if (!headerNode || !modelListNode || !configListNode) return [];
+    if (!headerNode || !modelListNode || !configListNode) return { meshes: [], assemblyTree: null };
 
     var files = new Map();
     findChildren(headerNode, 'swFile').forEach(function (f) {
@@ -1367,7 +1595,7 @@
     });
 
     var configs = findChildren(configListNode, 'swConfiguration');
-    if (configs.length === 0) return [];
+    if (configs.length === 0) return { meshes: [], assemblyTree: null };
     var chosen = configs[0];
     for (var c = 0; c < configs.length; c++) {
       if (configs[c].attrs.swMostRecentConfiguration === 'YES') {
@@ -1377,7 +1605,7 @@
     }
 
     var rootModel = models.get(chosen.attrs.swModelRef);
-    if (!rootModel) return [];
+    if (!rootModel) return { meshes: [], assemblyTree: null };
 
     var dirBlock = findBlock(blocks, 'FaceTessellations/Directory');
     var entries = dirBlock ? readDirectory(dirBlock.inflate()) : [];
@@ -1389,7 +1617,6 @@
     }
     var storedMeshes = dirBlock ? decodeComponentMeshes(blocks, entries) : new Map();
 
-    // Index embedded/virtual component blocks (e.g. VirtualComp/<name>-sldprt, ImportedComp/..., <name>^<asm>)
     var asmDocColor = extractAppearanceColor(blocks);
     var embeddedDataCache = new Map();
     var siblingDataCache = new Map();
@@ -1450,7 +1677,11 @@
         if (result.mesh && result.color && !result.mesh.color) {
           result.mesh.color = result.color;
         }
-      } catch (e) {}
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[SolidWorksLoader] Failed decoding embedded component "' + candBlock.name + '":', err && err.message ? err.message : err);
+        }
+      }
       embeddedDataCache.set(candBlock.name, result);
       return result;
     }
@@ -1473,7 +1704,11 @@
               result.mesh.color = result.color;
             }
           }
-        } catch (e) {}
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[SolidWorksLoader] Failed resolving sibling "' + fName + '":', err && err.message ? err.message : err);
+          }
+        }
       }
       siblingDataCache.set(cacheKey, result);
       return result;
@@ -1513,7 +1748,6 @@
 
       var partKey = normalizePartKey(fName || stepName);
 
-      // 1. Check virtual / embedded component streams inside this .SLDASM
       var candBlock = findEmbeddedComponentBlock(fName, stepName, partKey);
       if (candBlock) {
         var emb = loadEmbeddedComponent(candBlock);
@@ -1523,7 +1757,6 @@
         if (emb.mesh && emb.mesh.triangles > 0) return emb.mesh;
       }
 
-      // 2. Check external siblingResolver callback
       if (typeof siblingResolver === 'function') {
         var sib = await loadSiblingComponent(fName);
         if (partKey && sib.color && !partColorCache.has(partKey)) {
@@ -1536,8 +1769,14 @@
     }
 
     var placedMeshes = [];
+    var rootTreeNode = {
+      name: rootModel.attrs.swName || baseFileName(fileName) || 'Assembly',
+      isHidden: false,
+      meshes: [],
+      children: []
+    };
 
-    async function walk(model, pathPrefix, matrix, depth) {
+    async function walk(model, pathPrefix, matrix, depth, parentTreeNode, parentHidden) {
       if (depth > 8 || !model) return;
       var modelName = model.attrs.swName || '';
       var refs = findChildren(model, 'swReference');
@@ -1545,13 +1784,15 @@
       for (var r = 0; r < refs.length; r++) {
         var ref = refs[r];
         var a = ref.attrs;
-        if (a.swSuppressed === 'YES' || a.swHidden === 'YES') continue;
+        if (a.swSuppressed === 'YES') continue;
 
+        var isHidden = Boolean(parentHidden || a.swHidden === 'YES');
         var child = models.get(a.swModelRef);
         if (!child) continue;
 
         var step = (a.swName || 'Comp') + '-' + (a.swReferenceNumber || '1') + '@' + modelName;
         var fullPath = pathPrefix ? (pathPrefix + '/' + step) : step;
+        var meshName = a.swName ? (a.swName + '-' + (a.swReferenceNumber || '1')) : fullPath;
 
         var placement = parseRigidTransform(a.swTransform);
         if (!placement) continue;
@@ -1564,7 +1805,14 @@
 
         var childFile = files.get(child.attrs.swFileRef);
         if (childFile && childFile.attrs.swDocType === 'ASSEMBLY') {
-          await walk(child, fullPath, world, depth + 1);
+          var subAsmNode = {
+            name: meshName,
+            isHidden: isHidden,
+            meshes: [],
+            children: []
+          };
+          parentTreeNode.children.push(subAsmNode);
+          await walk(child, fullPath, world, depth + 1, subAsmNode, isHidden);
           continue;
         }
 
@@ -1590,27 +1838,43 @@
           }
         }
 
-        if (!rawMesh || rawMesh.triangles === 0) continue;
+        if (!rawMesh || rawMesh.triangles === 0) {
+          if (isHidden) {
+            // Preserve hidden tree node even when tessellation is absent
+            parentTreeNode.children.push({
+              name: meshName,
+              isHidden: true,
+              meshes: [],
+              children: []
+            });
+          }
+          continue;
+        }
 
         var transformed = transformRawMesh(rawMesh, world, isMirrored);
-        var meshName = a.swName ? (a.swName + '-' + (a.swReferenceNumber || '1')) : fullPath;
         var extractedColor = rawMesh.color || (await resolvePartColor(child, a.swName || ''));
         var partColor = extractedColor || asmDocColor || DEFAULT_COLOR.slice();
-        placedMeshes.push(buildMeshObject(meshName, transformed.position, transformed.normal, partColor, transformed.brepFaces));
+        var meshIdx = placedMeshes.length;
+        var meshObj = buildMeshObject(meshName, transformed.position, transformed.normal, partColor, transformed.brepFaces, {
+          isHidden: isHidden,
+          assemblyPath: fullPath
+        });
+        meshObj.id = meshIdx;
+        placedMeshes.push(meshObj);
+        parentTreeNode.meshes.push(meshIdx);
       }
     }
 
-    await walk(rootModel, '', IDENTITY_MATRIX, 0);
-    return placedMeshes;
+    await walk(rootModel, '', IDENTITY_MATRIX, 0, rootTreeNode, false);
+    return { meshes: placedMeshes, assemblyTree: rootTreeNode };
   }
 
   /**
    * Main entry point: parses .SLDPRT or .SLDASM buffer into onTessellationComplete schema.
-   * Returns a Promise (supports async siblingResolver for .SLDASM).
    *
    * @param {ArrayBuffer|Uint8Array} buffer
    * @param {string} [fileName]
-   * @param {Function} [siblingResolver] - Optional (fileName) => ArrayBuffer|Uint8Array|Promise
+   * @param {Function} [siblingResolver]
    * @returns {Promise<Object>}
    */
   async function parse(buffer, fileName, siblingResolver) {
@@ -1621,16 +1885,20 @@
     var docColor = extractAppearanceColor(blocks);
 
     var meshes = [];
+    var assemblyTree = null;
     if (format === 'SLDASM') {
-      meshes = await parseAssembly(blocks, fileName, siblingResolver);
+      var asmResult = await parseAssembly(blocks, fileName, siblingResolver);
+      meshes = asmResult.meshes;
+      assemblyTree = asmResult.assemblyTree;
     }
 
-    // Fallback to DisplayLists (for .SLDPRT, or .SLDASM without COMPINSTANCETREE)
     if (meshes.length === 0) {
       var rawMesh = extractRawMeshFromBlocks(blocks);
       if (rawMesh && rawMesh.triangles > 0) {
         var partName = baseFileName(fileName) || 'SolidBody_1';
-        meshes.push(buildMeshObject(partName, rawMesh.position, rawMesh.normal, rawMesh.color || docColor, rawMesh.brepFaces));
+        var partMesh = buildMeshObject(partName, rawMesh.position, rawMesh.normal, rawMesh.color || docColor, rawMesh.brepFaces);
+        partMesh.id = 0;
+        meshes.push(partMesh);
       }
     }
 
@@ -1659,6 +1927,7 @@
       meshCount: meshes.length,
       isMultiBody: meshes.length > 1,
       meshes: meshes,
+      assemblyTree: assemblyTree,
       totalTriangles: totalTriangles,
       surfaceAreaMm2: totalArea,
       areaMm2: totalArea,
@@ -1678,6 +1947,9 @@
     readTables: readTables,
     meshFromTables: meshFromTables,
     readDirectory: readDirectory,
+    parseXml: parseXml,
+    decodeStreamText: decodeStreamText,
+    extractAppearanceColor: extractAppearanceColor,
     crc32: crc32
   };
 }));

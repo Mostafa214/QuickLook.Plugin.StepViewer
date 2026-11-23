@@ -22,6 +22,7 @@ self.onmessage = async function (e) {
             if (!res || !res.ok) return null;
             return await res.arrayBuffer();
           } catch (err) {
+            console.warn('[SolidWorksWorker] Sibling fetch failed for "' + sibName + '":', err && err.message ? err.message : err);
             return null;
           }
         }
@@ -58,6 +59,7 @@ self.onmessage = async function (e) {
 
         addTransferable(m.position);
         addTransferable(m.normal);
+        addTransferable(m.vertexColors);
         addTransferable(m.index);
         addTransferable(m.edgeIndices);
 

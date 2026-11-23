@@ -1,4 +1,4 @@
-// Web Worker for Non-blocking Open CASCADE STEP B-Rep Tessellation
+// Web Worker for Non-blocking Open CASCADE STEP / IGES / BREP B-Rep Tessellation
 /* global importScripts, occtimportjs */
 
 let occt = null;
@@ -11,38 +11,48 @@ const WASM_IDB_NAME = 'QuickLook_OcctWasmIDB';
 const WASM_STORE_NAME = 'wasm_store';
 const WASM_KEY = 'occt_wasm_binary_v1';
 
+const ADAPTIVE_LARGE_BYTES = 25 * 1024 * 1024; // 25 MB
+const ADAPTIVE_HUGE_BYTES = 75 * 1024 * 1024;  // 75 MB
+
+function openWasmIdb() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open(WASM_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains(WASM_STORE_NAME)) {
+                req.result.createObjectStore(WASM_STORE_NAME);
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('Failed to open WASM IndexedDB'));
+    });
+}
+
 async function getWasmSource() {
     const wasmUrl = (typeof location !== 'undefined' && location.href)
         ? new URL(WASM_FILE, location.href).href
         : WASM_FILE;
 
+    let openedCache = null;
+
     // 1. Try CacheStorage first (activates Chromium V8 bytecode & code cache)
     if (typeof caches !== 'undefined') {
         try {
-            const cache = await caches.open(WASM_CACHE_NAME);
-            let match = await cache.match(wasmUrl);
+            openedCache = await caches.open(WASM_CACHE_NAME);
+            const match = await openedCache.match(wasmUrl);
             if (match) {
                 return { type: 'cache_storage', response: match };
             }
-            // Populate cache asynchronously in background for future launches
-            fetch(wasmUrl).then(resp => {
-                if (resp && resp.ok) cache.put(wasmUrl, resp);
-            }).catch(() => {});
-        } catch (e) {
-            // Fall through to IndexedDB
+        } catch (err) {
+            openedCache = null;
+            console.warn('[STEP WASM] CacheStorage lookup failed, falling back:', err && err.message ? err.message : err);
         }
     }
 
-    // 2. Try IndexedDB ArrayBuffer
+    // 2. Try IndexedDB ArrayBuffer (always close handle in finally)
     if (typeof indexedDB !== 'undefined') {
+        let db = null;
         try {
-            const db = await new Promise((resolve, reject) => {
-                const req = indexedDB.open(WASM_IDB_NAME, 1);
-                req.onupgradeneeded = () => req.result.createObjectStore(WASM_STORE_NAME);
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => reject(req.error);
-            });
-
+            db = await openWasmIdb();
             const buf = await new Promise((resolve, reject) => {
                 const tx = db.transaction(WASM_STORE_NAME, 'readonly');
                 const req = tx.objectStore(WASM_STORE_NAME).get(WASM_KEY);
@@ -53,23 +63,53 @@ async function getWasmSource() {
             if (buf && buf instanceof ArrayBuffer && buf.byteLength > 0) {
                 return { type: 'indexeddb', buffer: buf };
             }
-
-            // Fetch, save in IDB for next launch, and return buffer
-            const resp = await fetch(wasmUrl);
-            const fetchedBuf = await resp.arrayBuffer();
-            try {
-                const tx = db.transaction(WASM_STORE_NAME, 'readwrite');
-                tx.objectStore(WASM_STORE_NAME).put(fetchedBuf, WASM_KEY);
-            } catch (err) {}
-
-            return { type: 'network_cached_to_idb', buffer: fetchedBuf };
-        } catch (e) {
-            // Fall through to plain network fetch
+        } catch (err) {
+            console.warn('[STEP WASM] IndexedDB lookup failed, falling back to network:', err && err.message ? err.message : err);
+        } finally {
+            if (db && typeof db.close === 'function') {
+                db.close();
+            }
         }
     }
 
-    // 3. Fallback to direct network fetch
+    // 3. Single network fetch, persisting into CacheStorage (or IndexedDB if CacheStorage unavailable)
     const resp = await fetch(wasmUrl);
+    if (!resp || !resp.ok) {
+        throw new Error('Failed to fetch OpenCASCADE WASM (' + (resp ? resp.status : 'no response') + ')');
+    }
+
+    if (openedCache) {
+        try {
+            await openedCache.put(wasmUrl, resp.clone());
+            return { type: 'network_cached_to_cache', response: resp };
+        } catch (err) {
+            console.warn('[STEP WASM] CacheStorage put failed:', err && err.message ? err.message : err);
+            return { type: 'network_direct', response: resp };
+        }
+    }
+
+    if (typeof indexedDB !== 'undefined') {
+        const fetchedBuf = await resp.arrayBuffer();
+        let db = null;
+        try {
+            db = await openWasmIdb();
+            await new Promise((resolve, reject) => {
+                const tx = db.transaction(WASM_STORE_NAME, 'readwrite');
+                tx.objectStore(WASM_STORE_NAME).put(fetchedBuf, WASM_KEY);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+            return { type: 'network_cached_to_idb', buffer: fetchedBuf };
+        } catch (err) {
+            console.warn('[STEP WASM] IndexedDB store failed:', err && err.message ? err.message : err);
+            return { type: 'network_direct_buffer', buffer: fetchedBuf };
+        } finally {
+            if (db && typeof db.close === 'function') {
+                db.close();
+            }
+        }
+    }
+
     return { type: 'network_direct', response: resp };
 }
 
@@ -79,18 +119,23 @@ function getOcct() {
         const startInitTime = Date.now();
         occtInitPromise = occtimportjs({
             locateFile: (path) => path,
-            instantiateWasm: function(imports, successCallback) {
+            instantiateWasm: function (imports, successCallback) {
                 (async () => {
                     try {
                         const source = await getWasmSource();
                         let result = null;
 
                         if (source.response && typeof WebAssembly.instantiateStreaming === 'function') {
+                            const fallbackResponse = typeof source.response.clone === 'function'
+                                ? source.response.clone()
+                                : null;
                             try {
                                 result = await WebAssembly.instantiateStreaming(source.response, imports);
                                 wasmInitTelemetry.source = source.type;
                             } catch (streamErr) {
-                                const buf = await source.response.arrayBuffer();
+                                console.warn('[STEP WASM] instantiateStreaming failed, falling back to ArrayBuffer:', streamErr && streamErr.message ? streamErr.message : streamErr);
+                                const respForBuf = fallbackResponse || source.response;
+                                const buf = await respForBuf.arrayBuffer();
                                 result = await WebAssembly.instantiate(buf, imports);
                                 wasmInitTelemetry.source = source.type + '_fallback_buffer';
                             }
@@ -127,11 +172,72 @@ function getOcct() {
     return occtInitPromise;
 }
 
-function extractEdgeFeatures(posArray, edgeIndices) {
+function selectAdaptiveTessellationParams(byteLength, userParams) {
+    if (userParams && typeof userParams === 'object') {
+        return userParams;
+    }
+    if (typeof byteLength === 'number' && byteLength > ADAPTIVE_HUGE_BYTES) {
+        return {
+            linearUnit: 'millimeter',
+            linearDeflectionType: 'bounding_box_ratio',
+            linearDeflection: 0.008,
+            angularDeflection: 0.85
+        };
+    }
+    if (typeof byteLength === 'number' && byteLength > ADAPTIVE_LARGE_BYTES) {
+        return {
+            linearUnit: 'millimeter',
+            linearDeflectionType: 'bounding_box_ratio',
+            linearDeflection: 0.003,
+            angularDeflection: 0.6
+        };
+    }
+    // Optimal OpenCASCADE internal fast-path for standard CAD files
+    return null;
+}
+
+function serializeAssemblyTree(node, meshCount, visited) {
+    if (!node || typeof node !== 'object') return null;
+    const seen = visited || new Set();
+    if (seen.has(node)) return null;
+    seen.add(node);
+
+    const meshIndices = [];
+    if (Array.isArray(node.meshes)) {
+        for (let i = 0; i < node.meshes.length; i++) {
+            const idx = node.meshes[i];
+            if (typeof idx === 'number' && idx >= 0 && idx < meshCount) {
+                meshIndices.push(idx);
+            }
+        }
+    }
+
+    const children = [];
+    if (Array.isArray(node.children)) {
+        for (let i = 0; i < node.children.length; i++) {
+            const child = serializeAssemblyTree(node.children[i], meshCount, seen);
+            if (child) children.push(child);
+        }
+    }
+
+    return {
+        name: (typeof node.name === 'string' && node.name.trim()) ? node.name.trim() : 'Assembly',
+        meshes: meshIndices,
+        children: children
+    };
+}
+
+function extractEdgeFeatures(posArray, edgeIndices, modelRadius) {
     if (!edgeIndices || edgeIndices.length === 0) return [];
 
-    // Spatial quantization to connect coincident edge vertices (1 micron = 10^-3 mm precision)
-    const invTol = 1000;
+    const radiusScale = (typeof modelRadius === 'number' && isFinite(modelRadius) && modelRadius > 0)
+        ? modelRadius
+        : 50.0;
+    const snapTol = Math.max(1e-6, Math.min(1e-3, radiusScale * 1e-5));
+    const invTol = 1.0 / snapTol;
+    const minCircleRadius = Math.max(1e-4, radiusScale * 1e-4);
+    const minLineLength = Math.max(1e-4, radiusScale * 5e-4);
+
     const ptToNode = new Map();
     const nodes = [];
     function getNode(idx) {
@@ -149,7 +255,7 @@ function extractEdgeFeatures(posArray, edgeIndices) {
     }
 
     const adj = new Map();
-    const numEdges = edgeIndices.length / 2;
+    const numEdges = Math.floor(edgeIndices.length / 2);
     for (let i = 0; i < numEdges; i++) {
         const nA = getNode(edgeIndices[i * 2]);
         const nB = getNode(edgeIndices[i * 2 + 1]);
@@ -163,7 +269,6 @@ function extractEdgeFeatures(posArray, edgeIndices) {
     const visited = new Set();
     const features = [];
 
-    // Traverse all connected loops and paths
     for (const startNode of adj.keys()) {
         if (visited.has(startNode)) continue;
         const loop = [startNode];
@@ -173,12 +278,11 @@ function extractEdgeFeatures(posArray, edgeIndices) {
 
         while (true) {
             const nbrs = adj.get(curr) || [];
-            // Check if loop completes back to startNode
             if (loop.length >= 6 && nbrs.includes(startNode) && prev !== startNode) {
                 isClosed = true;
                 break;
             }
-            let next = nbrs.find(n => n !== prev && !visited.has(n));
+            const next = nbrs.find(n => n !== prev && !visited.has(n));
             if (next === undefined) break;
             visited.add(next);
             loop.push(next);
@@ -206,9 +310,8 @@ function extractEdgeFeatures(posArray, edgeIndices) {
                 sumR += r;
             }
             const avgR = sumR / loop.length;
-            const rVar = (maxR - minR) / avgR;
+            const rVar = avgR > 0 ? (maxR - minR) / avgR : Infinity;
 
-            // Compute circle normal from cross product of points along circumference
             const pt0 = nodes[loop[0]].pt;
             const pt1 = nodes[loop[Math.floor(loop.length / 3)]].pt;
             const pt2 = nodes[loop[Math.floor(2 * loop.length / 3)]].pt;
@@ -218,10 +321,9 @@ function extractEdgeFeatures(posArray, edgeIndices) {
             let ny = v1[2] * v2[0] - v1[0] * v2[2];
             let nz = v1[0] * v2[1] - v1[1] * v2[0];
             const nLen = Math.hypot(nx, ny, nz);
-            if (nLen > 1e-6) { nx /= nLen; ny /= nLen; nz /= nLen; }
+            if (nLen > 1e-9) { nx /= nLen; ny /= nLen; nz /= nLen; }
 
-            // If radius variation is < 8% and radius > 0.2mm, it's a circle!
-            if (avgR > 0.2 && rVar <= 0.08) {
+            if (avgR >= minCircleRadius && rVar <= 0.08) {
                 const pts = new Float32Array(loop.length * 3);
                 for (let k = 0; k < loop.length; k++) {
                     const pt = nodes[loop[k]].pt;
@@ -246,10 +348,10 @@ function extractEdgeFeatures(posArray, edgeIndices) {
         let segStart = 0;
         const ptA0 = nodes[loop[0]].pt;
         const ptB0 = nodes[loop[1]].pt;
-        let dx0 = ptB0[0] - ptA0[0];
-        let dy0 = ptB0[1] - ptA0[1];
-        let dz0 = ptB0[2] - ptA0[2];
-        let len0 = Math.hypot(dx0, dy0, dz0);
+        const dx0 = ptB0[0] - ptA0[0];
+        const dy0 = ptB0[1] - ptA0[1];
+        const dz0 = ptB0[2] - ptA0[2];
+        const len0 = Math.hypot(dx0, dy0, dz0);
         let dirX = dx0 / (len0 || 1), dirY = dy0 / (len0 || 1), dirZ = dz0 / (len0 || 1);
 
         for (let i = 1; i < loop.length; i++) {
@@ -271,7 +373,7 @@ function extractEdgeFeatures(posArray, edgeIndices) {
                 const p2 = nodes[pEndV].pt;
                 const totalLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]);
 
-                if (totalLen > 0.4) {
+                if (totalLen >= minLineLength) {
                     const count = (i - segStart + 1);
                     const pts = new Float32Array(count * 3);
                     for (let c = 0; c < count; c++) {
@@ -297,12 +399,23 @@ function extractEdgeFeatures(posArray, edgeIndices) {
     return features;
 }
 
-function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
+function detectFaceCylinder(posArray, normArray, idxArray, first, last, modelRadius) {
     if (!normArray || last - first < 2) return null;
+
+    const radiusScale = (typeof modelRadius === 'number' && isFinite(modelRadius) && modelRadius > 0)
+        ? modelRadius
+        : 50.0;
+    const minRadius = Math.max(1e-4, radiusScale * 1e-4);
+    const maxRadius = Math.max(radiusScale * 50.0, 1e-2);
+    const radialAbsTol = Math.max(1e-5, radiusScale * 1e-4);
+
     const faceVerts = [];
     const faceNorms = [];
     const vSet = new Set();
-    for (let t = first; t <= last; t++) {
+    const numTriangles = Math.floor(idxArray.length / 3);
+    const endTri = Math.min(last, numTriangles - 1);
+
+    for (let t = first; t <= endTri; t++) {
         for (let k = 0; k < 3; k++) {
             const vIdx = idxArray[t * 3 + k];
             if (!vSet.has(vIdx)) {
@@ -318,8 +431,9 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
     let axis = null;
     let maxCrossLen = 0;
     const lenF = faceNorms.length;
-    for (let i = 0; i < lenF; i += 2) {
-        for (let j = i + 1; j < lenF; j += 2) {
+    const stride = lenF > 48 ? Math.ceil(lenF / 24) : 1;
+    for (let i = 0; i < lenF; i += stride) {
+        for (let j = i + 1; j < lenF; j += stride) {
             const n1 = faceNorms[i], n2 = faceNorms[j];
             const cx = n1[1] * n2[2] - n1[2] * n2[1];
             const cy = n1[2] * n2[0] - n1[0] * n2[2];
@@ -359,8 +473,9 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
     let bestC = null;
     let bestR = 0;
     const vCount = faceVerts.length;
-    for (let i = 0; i < vCount; i += 3) {
-        for (let j = i + 1; j < vCount; j += 3) {
+    const vStride = vCount > 60 ? Math.ceil(vCount / 20) : 1;
+    for (let i = 0; i < vCount; i += vStride) {
+        for (let j = i + 1; j < vCount; j += vStride) {
             const p1 = faceVerts[i], n1 = faceNorms[i];
             const p2 = faceVerts[j], n2 = faceNorms[j];
 
@@ -384,7 +499,7 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
 
             if (t1 * t2 > 0) {
                 const r = Math.abs(t1);
-                if (r > 0.2 && r < 5000) {
+                if (r >= minRadius && r <= maxRadius) {
                     bestC = { u: p1x + t1 * n1x, v: p1y + t1 * n1y, isHole: t1 > 0 };
                     bestR = r;
                     break;
@@ -393,7 +508,7 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
         }
         if (bestC) break;
     }
-    if (!bestC || bestR <= 0.2) return null;
+    if (!bestC || bestR < minRadius) return null;
 
     let validCount = 0;
     let minH = Infinity, maxH = -Infinity;
@@ -403,7 +518,7 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
         const py = p[0] * vx + p[1] * vy + p[2] * vz;
         const ph = p[0] * axis[0] + p[1] * axis[1] + p[2] * axis[2];
         const dist = Math.hypot(px - bestC.u, py - bestC.v);
-        if (Math.abs(dist - bestR) <= 0.08 * bestR + 0.1) validCount++;
+        if (Math.abs(dist - bestR) <= 0.08 * bestR + radialAbsTol) validCount++;
         if (ph < minH) minH = ph;
         if (ph > maxH) maxH = ph;
     }
@@ -425,6 +540,357 @@ function detectFaceCylinder(posArray, normArray, idxArray, first, last) {
     };
 }
 
+function isFacePlanar(posArray, idxArray, triNormals, first, last, modelRadius) {
+    const numTriangles = Math.floor(idxArray.length / 3);
+    const endTri = Math.min(last, numTriangles - 1);
+    if (first > endTri) return false;
+
+    let avgNx = 0, avgNy = 0, avgNz = 0;
+    let validTris = 0;
+    let refX = 0, refY = 0, refZ = 0;
+    let hasRef = false;
+
+    for (let t = first; t <= endTri; t++) {
+        const nx = triNormals[t * 3];
+        const ny = triNormals[t * 3 + 1];
+        const nz = triNormals[t * 3 + 2];
+        if (nx * nx + ny * ny + nz * nz < 0.25) continue;
+        avgNx += nx;
+        avgNy += ny;
+        avgNz += nz;
+        validTris++;
+        if (!hasRef) {
+            const v0 = idxArray[t * 3] * 3;
+            refX = posArray[v0];
+            refY = posArray[v0 + 1];
+            refZ = posArray[v0 + 2];
+            hasRef = true;
+        }
+    }
+
+    if (validTris === 0) return false;
+    const nLen = Math.hypot(avgNx, avgNy, avgNz);
+    if (nLen < 1e-6) return false;
+    avgNx /= nLen;
+    avgNy /= nLen;
+    avgNz /= nLen;
+
+    const radiusScale = (typeof modelRadius === 'number' && isFinite(modelRadius) && modelRadius > 0)
+        ? modelRadius
+        : 50.0;
+    const planeTol = Math.max(1e-4, radiusScale * 1e-3);
+
+    for (let t = first; t <= endTri; t++) {
+        const nx = triNormals[t * 3];
+        const ny = triNormals[t * 3 + 1];
+        const nz = triNormals[t * 3 + 2];
+        if (nx * nx + ny * ny + nz * nz >= 0.25) {
+            const dot = nx * avgNx + ny * avgNy + nz * avgNz;
+            if (dot < 0.995) return false;
+        }
+        for (let k = 0; k < 3; k++) {
+            const v = idxArray[t * 3 + k] * 3;
+            const dist = Math.abs(
+                (posArray[v] - refX) * avgNx +
+                (posArray[v + 1] - refY) * avgNy +
+                (posArray[v + 2] - refZ) * avgNz
+            );
+            if (dist > planeTol) return false;
+        }
+    }
+
+    return true;
+}
+
+function processOcctResult(result, format, data, startTime) {
+    const meshes = [];
+    const autoPalette = [
+        [0.722, 0.753, 0.800], // Matte Polished Aluminum #b8c0cc
+        [0.290, 0.545, 0.749], // Titanium Cyan #4a8bbf
+        [0.761, 0.608, 0.408], // Engineering Bronze #c29b68
+        [0.353, 0.549, 0.463], // Anodized Sage #5a8c76
+        [0.549, 0.408, 0.659], // Manganese Violet #8c68a8
+        [0.659, 0.322, 0.322], // Oxide Red #a85252
+        [0.850, 0.650, 0.250]  // Industrial Brass #d9a640
+    ];
+
+    if (result.meshes && result.meshes.length > 0) {
+        for (let i = 0; i < result.meshes.length; i++) {
+            const m = result.meshes[i];
+            if (!m.attributes || !m.attributes.position) continue;
+
+            // Safely copy out of WebAssembly heap into standalone typed arrays
+            const posArray = new Float32Array(m.attributes.position.array);
+            const normArray = (m.attributes.normal && m.attributes.normal.array)
+                ? new Float32Array(m.attributes.normal.array)
+                : null;
+            const idxArray = (m.index && m.index.array)
+                ? new Uint32Array(m.index.array)
+                : null;
+
+            // Single pass over vertices: compute AABB & bounding radius
+            let minX = Infinity, minY = Infinity, minZ = Infinity;
+            let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+            const numVerts = Math.floor(posArray.length / 3);
+            for (let v = 0; v < numVerts; v++) {
+                const vx = posArray[v * 3];
+                const vy = posArray[v * 3 + 1];
+                const vz = posArray[v * 3 + 2];
+                if (vx < minX) minX = vx;
+                if (vx > maxX) maxX = vx;
+                if (vy < minY) minY = vy;
+                if (vy > maxY) maxY = vy;
+                if (vz < minZ) minZ = vz;
+                if (vz > maxZ) maxZ = vz;
+            }
+            if (numVerts === 0) {
+                minX = minY = minZ = maxX = maxY = maxZ = 0;
+            }
+            const sizeX = maxX - minX;
+            const sizeY = maxY - minY;
+            const sizeZ = maxZ - minZ;
+            const modelRadius = Math.max(0.5 * Math.hypot(sizeX, sizeY, sizeZ), 1e-6);
+
+            // Single pass over triangles: compute face areas, body area, body signed volume, and triangle normals
+            let bodyAreaMm2 = 0;
+            let bodyVolMm3 = 0;
+            let edgeIndices = null;
+            let edgeFeatures = [];
+            const brepFaceSummaries = [];
+
+            if (idxArray) {
+                const numTriangles = Math.floor(idxArray.length / 3);
+                const hasBrepFaces = Array.isArray(m.brep_faces) && m.brep_faces.length > 0;
+                const triToFace = hasBrepFaces ? new Int32Array(numTriangles) : null;
+                const faceAreas = hasBrepFaces ? new Float64Array(m.brep_faces.length) : null;
+
+                if (hasBrepFaces) {
+                    triToFace.fill(-1);
+                    for (let f = 0; f < m.brep_faces.length; f++) {
+                        const face = m.brep_faces[f];
+                        const startT = Math.max(0, face.first | 0);
+                        const endT = Math.min(numTriangles - 1, face.last | 0);
+                        for (let t = startT; t <= endT; t++) {
+                            triToFace[t] = f;
+                        }
+                    }
+                }
+
+                const triNormals = new Float32Array(numTriangles * 3);
+                for (let t = 0; t < numTriangles; t++) {
+                    const i0 = idxArray[t * 3] * 3;
+                    const i1 = idxArray[t * 3 + 1] * 3;
+                    const i2 = idxArray[t * 3 + 2] * 3;
+
+                    const ax = posArray[i0], ay = posArray[i0 + 1], az = posArray[i0 + 2];
+                    const bx = posArray[i1], by = posArray[i1 + 1], bz = posArray[i1 + 2];
+                    const cx = posArray[i2], cy = posArray[i2 + 1], cz = posArray[i2 + 2];
+
+                    const abx = bx - ax, aby = by - ay, abz = bz - az;
+                    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+                    const crossX = aby * acz - abz * acy;
+                    const crossY = abz * acx - abx * acz;
+                    const crossZ = abx * acy - aby * acx;
+                    const crossLen = Math.hypot(crossX, crossY, crossZ);
+                    const triArea = 0.5 * crossLen;
+
+                    bodyAreaMm2 += triArea;
+                    bodyVolMm3 += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
+
+                    if (crossLen > 1e-12) {
+                        const invLen = 1.0 / crossLen;
+                        triNormals[t * 3] = crossX * invLen;
+                        triNormals[t * 3 + 1] = crossY * invLen;
+                        triNormals[t * 3 + 2] = crossZ * invLen;
+                    }
+
+                    if (hasBrepFaces) {
+                        const fId = triToFace[t];
+                        if (fId >= 0) {
+                            faceAreas[fId] += triArea;
+                        }
+                    }
+                }
+
+                // Extract True B-Rep Topological Feature Edges (matching SolidWorks HLR display)
+                if (hasBrepFaces) {
+                    const vertToSpatial = new Int32Array(numVerts);
+                    const pDict = new Map();
+                    let sCount = 0;
+                    const weldTol = Math.max(1e-6, Math.min(1e-4, modelRadius * 1e-6));
+                    const invTol = 1.0 / weldTol;
+                    for (let v = 0; v < numVerts; v++) {
+                        const vx = Math.round(posArray[v * 3] * invTol);
+                        const vy = Math.round(posArray[v * 3 + 1] * invTol);
+                        const vz = Math.round(posArray[v * 3 + 2] * invTol);
+                        const k = vx + '_' + vy + '_' + vz;
+                        let sId = pDict.get(k);
+                        if (sId === undefined) {
+                            sId = sCount++;
+                            pDict.set(k, sId);
+                        }
+                        vertToSpatial[v] = sId;
+                    }
+
+                    const edgeMap = new Map();
+                    for (let t = 0; t < numTriangles; t++) {
+                        const i0 = idxArray[t * 3];
+                        const i1 = idxArray[t * 3 + 1];
+                        const i2 = idxArray[t * 3 + 2];
+                        const s0 = vertToSpatial[i0];
+                        const s1 = vertToSpatial[i1];
+                        const s2 = vertToSpatial[i2];
+                        const fId = triToFace[t];
+
+                        const pairs = [
+                            [i0, i1, s0, s1],
+                            [i1, i2, s1, s2],
+                            [i2, i0, s2, s0]
+                        ];
+                        for (let p = 0; p < 3; p++) {
+                            const origA = pairs[p][0];
+                            const origB = pairs[p][1];
+                            const sa = pairs[p][2];
+                            const sb = pairs[p][3];
+                            if (sa === sb) continue;
+                            const minS = sa < sb ? sa : sb;
+                            const maxS = sa < sb ? sb : sa;
+                            const k = minS + '_' + maxS;
+                            const item = edgeMap.get(k);
+                            if (!item) {
+                                edgeMap.set(k, { a: origA, b: origB, f1: fId, f2: -1, t1: t, t2: -1, count: 1 });
+                            } else {
+                                if (item.f2 === -1 && fId !== item.f1) {
+                                    item.f2 = fId;
+                                    item.t2 = t;
+                                } else if (item.t2 === -1) {
+                                    item.t2 = t;
+                                }
+                                item.count++;
+                            }
+                        }
+                    }
+
+                    const lines = [];
+                    const isClosedSolid = Math.abs(bodyVolMm3) >= Math.max(1e-7, Math.pow(modelRadius, 3) * 1e-9);
+                    for (const [, e] of edgeMap) {
+                        if (e.f1 >= 0 && e.f2 >= 0 && e.f1 !== e.f2) {
+                            if (e.t1 >= 0 && e.t2 >= 0) {
+                                const n1x = triNormals[e.t1 * 3], n1y = triNormals[e.t1 * 3 + 1], n1z = triNormals[e.t1 * 3 + 2];
+                                const n2x = triNormals[e.t2 * 3], n2y = triNormals[e.t2 * 3 + 1], n2z = triNormals[e.t2 * 3 + 2];
+                                const dot = n1x * n2x + n1y * n2y + n1z * n2z;
+                                if (dot < 0.88) {
+                                    lines.push(e.a, e.b);
+                                }
+                            }
+                        } else if (e.count === 1 && !isClosedSolid) {
+                            lines.push(e.a, e.b);
+                        }
+                    }
+                    edgeIndices = new Uint32Array(lines);
+                    edgeFeatures = extractEdgeFeatures(posArray, edgeIndices, modelRadius);
+
+                    // Summarize individual B-Rep faces using precomputed faceAreas + per-face colors + accurate classification
+                    for (let f = 0; f < m.brep_faces.length; f++) {
+                        const bf = m.brep_faces[f];
+                        const cylData = detectFaceCylinder(posArray, normArray, idxArray, bf.first, bf.last, modelRadius);
+                        let surfaceType;
+                        if (cylData) {
+                            surfaceType = 'cylinder';
+                        } else if (isFacePlanar(posArray, idxArray, triNormals, bf.first, bf.last, modelRadius)) {
+                            surfaceType = 'plane';
+                        } else {
+                            surfaceType = 'freeform';
+                        }
+
+                        const faceColor = (Array.isArray(bf.color) && bf.color.length >= 3)
+                            ? [bf.color[0], bf.color[1], bf.color[2]]
+                            : null;
+
+                        brepFaceSummaries.push({
+                            id: f + 1,
+                            first: bf.first,
+                            last: bf.last,
+                            triangleCount: Math.max(0, bf.last - bf.first + 1),
+                            areaMm2: faceAreas[f],
+                            color: faceColor,
+                            surfaceType: surfaceType,
+                            cylinder: cylData
+                        });
+                    }
+                }
+            }
+
+            const defaultColor = autoPalette[i % autoPalette.length];
+
+            meshes.push({
+                id: i,
+                name: m.name || ('Solid ' + (i + 1)),
+                color: m.color || defaultColor,
+                hasOriginalColor: !!m.color,
+                position: posArray,
+                normal: normArray,
+                index: idxArray,
+                edgeIndices: edgeIndices,
+                edgeFeatures: edgeFeatures,
+                brepFaces: brepFaceSummaries,
+                volumeMm3: Math.abs(bodyVolMm3),
+                areaMm2: bodyAreaMm2,
+                bbox: {
+                    min: [minX, minY, minZ],
+                    max: [maxX, maxY, maxZ],
+                    size: [sizeX, sizeY, sizeZ]
+                }
+            });
+        }
+    }
+
+    const assemblyTree = result.root ? serializeAssemblyTree(result.root, meshes.length) : null;
+    const elapsedMs = Date.now() - startTime;
+
+    // Zero-Copy Transferable Objects (deduplicated) including edgeFeatures[j].points.buffer
+    const transferSet = new Set();
+    const addTransferable = (typedArray) => {
+        if (typedArray && typedArray.buffer && typeof typedArray.buffer.byteLength === 'number') {
+            transferSet.add(typedArray.buffer);
+        }
+    };
+
+    for (let i = 0; i < meshes.length; i++) {
+        const m = meshes[i];
+        addTransferable(m.position);
+        addTransferable(m.normal);
+        addTransferable(m.index);
+        addTransferable(m.edgeIndices);
+        if (Array.isArray(m.edgeFeatures)) {
+            for (let j = 0; j < m.edgeFeatures.length; j++) {
+                const ef = m.edgeFeatures[j];
+                if (ef && ef.points) {
+                    addTransferable(ef.points);
+                }
+            }
+        }
+    }
+
+    return {
+        payload: {
+            type: 'PARSE_SUCCESS',
+            loadId: data.loadId,
+            format: format,
+            fileName: data.fileName,
+            meshes: meshes,
+            assemblyTree: assemblyTree,
+            meshCount: meshes.length,
+            isMultiBody: meshes.length > 1,
+            elapsedMs: elapsedMs,
+            cacheKey: data.cacheKey,
+            bufferSize: data.bufferSize,
+            wasmSource: wasmInitTelemetry.source
+        },
+        transferables: Array.from(transferSet)
+    };
+}
+
 self.onmessage = async function (e) {
     const data = e.data;
     if (!data) return;
@@ -438,13 +904,17 @@ self.onmessage = async function (e) {
                 wasmSource: wasmInitTelemetry.source
             });
         } catch (err) {
-            self.postMessage({ type: 'ERROR', message: 'Failed to initialize OpenCASCADE WASM: ' + (err.message || err) });
+            self.postMessage({
+                type: 'ERROR',
+                message: 'Failed to initialize OpenCASCADE WASM: ' + (err && err.message ? err.message : String(err))
+            });
         }
         return;
     }
 
     if (data.type === 'PARSE') {
         const startTime = Date.now();
+        const loadId = data.loadId;
         try {
             const instance = await getOcct();
             const arrayBuffer = data.buffer;
@@ -453,12 +923,7 @@ self.onmessage = async function (e) {
             }
 
             const uint8Data = new Uint8Array(arrayBuffer);
-
-            // Use null by default for optimal Open CASCADE internal fast-path
-            let params = null;
-            if (data.params && typeof data.params === 'object') {
-                params = data.params;
-            }
+            const params = selectAdaptiveTessellationParams(uint8Data.byteLength, data.params);
 
             const fileName = data.fileName || '';
             const ext = fileName.toLowerCase().split('.').pop();
@@ -469,7 +934,6 @@ self.onmessage = async function (e) {
             } else if (ext === 'brep') {
                 format = 'BREP';
             } else {
-                // Header sniff fallback
                 const snippet = String.fromCharCode.apply(null, uint8Data.subarray(0, Math.min(uint8Data.length, 128)));
                 if (snippet.indexOf('ISO-10303-21') >= 0) {
                     format = 'STEP';
@@ -480,7 +944,6 @@ self.onmessage = async function (e) {
                 }
             }
 
-            // Perform CAD B-Rep tessellation in WebAssembly
             let result = null;
             if (format === 'IGES') {
                 result = instance.ReadIgesFile(uint8Data, params);
@@ -494,275 +957,13 @@ self.onmessage = async function (e) {
                 throw new Error('Open CASCADE failed to parse ' + format + ' file geometry.');
             }
 
-            const meshes = [];
-
-            if (result.meshes && result.meshes.length > 0) {
-                for (let i = 0; i < result.meshes.length; i++) {
-                    const m = result.meshes[i];
-                    if (!m.attributes || !m.attributes.position) continue;
-
-                    // Safely copy out of WebAssembly heap into standalone typed arrays
-                    const posArray = new Float32Array(m.attributes.position.array);
-                    const normArray = (m.attributes.normal && m.attributes.normal.array)
-                        ? new Float32Array(m.attributes.normal.array)
-                        : null;
-                    const idxArray = (m.index && m.index.array)
-                        ? new Uint32Array(m.index.array)
-                        : null;
-
-                    // Extract True B-Rep Topological Feature Edges (matching SolidWorks HLR display)
-                    let edgeIndices = null;
-                    let edgeFeatures = [];
-                    if (m.brep_faces && m.brep_faces.length > 0 && idxArray) {
-                        const numTriangles = idxArray.length / 3;
-                        const triToFace = new Int32Array(numTriangles);
-                        triToFace.fill(-1);
-                        for (let f = 0; f < m.brep_faces.length; f++) {
-                            const face = m.brep_faces[f];
-                            for (let t = face.first; t <= face.last && t < numTriangles; t++) {
-                                triToFace[t] = f;
-                            }
-                        }
-
-                        // Precalculate normalized geometric triangle normals and body signed volume
-                        let bodyVol = 0;
-                        const triNormals = new Float32Array(numTriangles * 3);
-                        for (let t = 0; t < numTriangles; t++) {
-                            const i0 = idxArray[t * 3] * 3;
-                            const i1 = idxArray[t * 3 + 1] * 3;
-                            const i2 = idxArray[t * 3 + 2] * 3;
-                            const ax = posArray[i0], ay = posArray[i0 + 1], az = posArray[i0 + 2];
-                            const bx = posArray[i1], by = posArray[i1 + 1], bz = posArray[i1 + 2];
-                            const cx = posArray[i2], cy = posArray[i2 + 1], cz = posArray[i2 + 2];
-                            bodyVol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
-                            const abx = bx - ax, aby = by - ay, abz = bz - az;
-                            const acx = cx - ax, acy = cy - ay, acz = cz - az;
-                            let nx = aby * acz - abz * acy;
-                            let ny = abz * acx - abx * acz;
-                            let nz = abx * acy - aby * acx;
-                            const len = Math.hypot(nx, ny, nz);
-                            if (len > 1e-7) {
-                                triNormals[t * 3] = nx / len;
-                                triNormals[t * 3 + 1] = ny / len;
-                                triNormals[t * 3 + 2] = nz / len;
-                            }
-                        }
-
-                        // Spatial vertex quantization to unify coincident seam vertices across face boundaries (0.1 micron precision)
-                        const numVerts = posArray.length / 3;
-                        const vertToSpatial = new Int32Array(numVerts);
-                        const pDict = new Map();
-                        let sCount = 0;
-                        const invTol = 10000; // 0.1 micron precision (10^-4 mm)
-                        for (let v = 0; v < numVerts; v++) {
-                            const vx = Math.round(posArray[v * 3] * invTol);
-                            const vy = Math.round(posArray[v * 3 + 1] * invTol);
-                            const vz = Math.round(posArray[v * 3 + 2] * invTol);
-                            const k = vx + '_' + vy + '_' + vz;
-                            let sId = pDict.get(k);
-                            if (sId === undefined) {
-                                sId = sCount++;
-                                pDict.set(k, sId);
-                            }
-                            vertToSpatial[v] = sId;
-                        }
-
-                        const edgeMap = new Map();
-                        for (let t = 0; t < numTriangles; t++) {
-                            const i0 = idxArray[t * 3];
-                            const i1 = idxArray[t * 3 + 1];
-                            const i2 = idxArray[t * 3 + 2];
-                            const s0 = vertToSpatial[i0];
-                            const s1 = vertToSpatial[i1];
-                            const s2 = vertToSpatial[i2];
-                            const fId = triToFace[t];
-                            const pairs = [[i0, i1, s0, s1], [i1, i2, s1, s2], [i2, i0, s2, s0]];
-                            for (let p = 0; p < 3; p++) {
-                                const origA = pairs[p][0];
-                                const origB = pairs[p][1];
-                                const sa = pairs[p][2];
-                                const sb = pairs[p][3];
-                                if (sa === sb) continue; // degenerate edge
-                                const minS = sa < sb ? sa : sb;
-                                const maxS = sa < sb ? sb : sa;
-                                const k = minS + '_' + maxS;
-                                let item = edgeMap.get(k);
-                                if (!item) {
-                                    edgeMap.set(k, { a: origA, b: origB, f1: fId, f2: -1, t1: t, t2: -1, count: 1 });
-                                } else {
-                                    if (item.f2 === -1 && fId !== item.f1) {
-                                        item.f2 = fId;
-                                        item.t2 = t;
-                                    } else if (item.t2 === -1) {
-                                        item.t2 = t;
-                                    }
-                                    item.count++;
-                                }
-                            }
-                        }
-
-                        const lines = [];
-                        const isClosedSolid = Math.abs(bodyVol) >= 1e-4;
-                        for (const [, e] of edgeMap) {
-                            // 1. Sharp Crease between two distinct B-Rep faces (both faces valid and f1 !== f2)
-                            if (e.f1 >= 0 && e.f2 >= 0 && e.f1 !== e.f2) {
-                                if (e.t1 >= 0 && e.t2 >= 0) {
-                                    const n1x = triNormals[e.t1 * 3], n1y = triNormals[e.t1 * 3 + 1], n1z = triNormals[e.t1 * 3 + 2];
-                                    const n2x = triNormals[e.t2 * 3], n2y = triNormals[e.t2 * 3 + 1], n2z = triNormals[e.t2 * 3 + 2];
-                                    const dot = n1x * n2x + n1y * n2y + n1z * n2z;
-                                    // SolidWorks "Tangent Edges Removed" mode:
-                                    // Suppress tangent blends, fillets, and smooth curvature transitions (dot >= 0.88 / angle <= 28 deg).
-                                    // Keep sharp mechanical creases (steps, holes, cuts, chamfers where dot < 0.88).
-                                    if (dot < 0.88) {
-                                        lines.push(e.a, e.b);
-                                    }
-                                }
-                            }
-                            // 2. Open boundary edge of an open sheet / surface body (only on non-solid open shells)
-                            else if (e.count === 1 && !isClosedSolid) {
-                                lines.push(e.a, e.b);
-                            }
-                            // Note: on closed solids, all internal triangle edges and periodic seams have f1 === f2 or f2 === -1 and are suppressed.
-                        }
-                        edgeIndices = new Uint32Array(lines);
-                        edgeFeatures = extractEdgeFeatures(posArray, edgeIndices);
-                    }
-
-                    // Extract per-body metrics: surface area, signed volume, bounding box, and face details
-                    let bodyAreaMm2 = 0;
-                    let bodyVolMm3 = 0;
-                    let minX = Infinity, minY = Infinity, minZ = Infinity;
-                    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-
-                    const numVerts = posArray.length / 3;
-                    for (let v = 0; v < numVerts; v++) {
-                        const vx = posArray[v * 3];
-                        const vy = posArray[v * 3 + 1];
-                        const vz = posArray[v * 3 + 2];
-                        if (vx < minX) minX = vx;
-                        if (vx > maxX) maxX = vx;
-                        if (vy < minY) minY = vy;
-                        if (vy > maxY) maxY = vy;
-                        if (vz < minZ) minZ = vz;
-                        if (vz > maxZ) maxZ = vz;
-                    }
-
-                    const brepFaceSummaries = [];
-                    if (idxArray) {
-                        const numTriangles = idxArray.length / 3;
-                        for (let t = 0; t < numTriangles; t++) {
-                            const i0 = idxArray[t * 3] * 3;
-                            const i1 = idxArray[t * 3 + 1] * 3;
-                            const i2 = idxArray[t * 3 + 2] * 3;
-
-                            const ax = posArray[i0], ay = posArray[i0 + 1], az = posArray[i0 + 2];
-                            const bx = posArray[i1], by = posArray[i1 + 1], bz = posArray[i1 + 2];
-                            const cx = posArray[i2], cy = posArray[i2 + 1], cz = posArray[i2 + 2];
-
-                            const abx = bx - ax, aby = by - ay, abz = bz - az;
-                            const acx = cx - ax, acy = cy - ay, acz = cz - az;
-                            const crossX = aby * acz - abz * acy;
-                            const crossY = abz * acx - abx * acz;
-                            const crossZ = abx * acy - aby * acx;
-                            bodyAreaMm2 += 0.5 * Math.hypot(crossX, crossY, crossZ);
-
-                            bodyVolMm3 += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
-                        }
-
-                        // Summarize individual B-Rep faces if available
-                        if (m.brep_faces && m.brep_faces.length > 0) {
-                            for (let f = 0; f < m.brep_faces.length; f++) {
-                                const bf = m.brep_faces[f];
-                                let fArea = 0;
-                                for (let t = bf.first; t <= bf.last && t < numTriangles; t++) {
-                                    const i0 = idxArray[t * 3] * 3;
-                                    const i1 = idxArray[t * 3 + 1] * 3;
-                                    const i2 = idxArray[t * 3 + 2] * 3;
-                                    const abx = posArray[i1] - posArray[i0];
-                                    const aby = posArray[i1 + 1] - posArray[i0 + 1];
-                                    const abz = posArray[i1 + 2] - posArray[i0 + 2];
-                                    const acx = posArray[i2] - posArray[i0];
-                                    const acy = posArray[i2 + 1] - posArray[i0 + 1];
-                                    const acz = posArray[i2 + 2] - posArray[i0 + 2];
-                                    fArea += 0.5 * Math.hypot(aby * acz - abz * acy, abz * acx - abx * acz, abx * acy - aby * acx);
-                                }
-                                const cylData = detectFaceCylinder(posArray, normArray, idxArray, bf.first, bf.last);
-                                brepFaceSummaries.push({
-                                    id: f + 1,
-                                    first: bf.first,
-                                    last: bf.last,
-                                    triangleCount: Math.max(0, bf.last - bf.first + 1),
-                                    areaMm2: fArea,
-                                    surfaceType: cylData ? 'cylinder' : 'plane',
-                                    cylinder: cylData
-                                });
-                            }
-                        }
-                    }
-
-                    // Auto-assigned palette colors for multi-body discrimination (Studio Graphite palette)
-                    const autoPalette = [
-                        [0.722, 0.753, 0.800], // Matte Polished Aluminum #b8c0cc
-                        [0.290, 0.545, 0.749], // Titanium Cyan #4a8bbf
-                        [0.761, 0.608, 0.408], // Engineering Bronze #c29b68
-                        [0.353, 0.549, 0.463], // Anodized Sage #5a8c76
-                        [0.549, 0.408, 0.659], // Manganese Violet #8c68a8
-                        [0.659, 0.322, 0.322], // Oxide Red #a85252
-                        [0.850, 0.650, 0.250]  // Industrial Brass #d9a640
-                    ];
-                    const defaultColor = autoPalette[i % autoPalette.length];
-
-                    meshes.push({
-                        id: i,
-                        name: m.name || ('Solid ' + (i + 1)),
-                        color: m.color || defaultColor,
-                        hasOriginalColor: !!m.color,
-                        position: posArray,
-                        normal: normArray,
-                        index: idxArray,
-                        edgeIndices: edgeIndices,
-                        edgeFeatures: edgeFeatures,
-                        brepFaces: brepFaceSummaries,
-                        volumeMm3: Math.abs(bodyVolMm3),
-                        areaMm2: bodyAreaMm2,
-                        bbox: {
-                            min: [minX, minY, minZ],
-                            max: [maxX, maxY, maxZ],
-                            size: [maxX - minX, maxY - minY, maxZ - minZ]
-                        }
-                    });
-                }
-            }
-
-            const elapsedMs = Date.now() - startTime;
-
-            // Zero-Copy Transferable Objects: transfer underlying ArrayBuffers directly to main thread
-            const transferables = [];
-            for (let i = 0; i < meshes.length; i++) {
-                const m = meshes[i];
-                if (m.position && m.position.buffer) transferables.push(m.position.buffer);
-                if (m.normal && m.normal.buffer) transferables.push(m.normal.buffer);
-                if (m.index && m.index.buffer) transferables.push(m.index.buffer);
-                if (m.edgeIndices && m.edgeIndices.buffer) transferables.push(m.edgeIndices.buffer);
-            }
-
-            self.postMessage({
-                type: 'PARSE_SUCCESS',
-                format: format,
-                fileName: data.fileName,
-                meshes: meshes,
-                meshCount: meshes.length,
-                isMultiBody: meshes.length > 1,
-                elapsedMs: elapsedMs,
-                cacheKey: data.cacheKey,
-                bufferSize: data.bufferSize,
-                wasmSource: wasmInitTelemetry.source
-            }, transferables);
-
+            const processed = processOcctResult(result, format, data, startTime);
+            self.postMessage(processed.payload, processed.transferables);
         } catch (err) {
             self.postMessage({
                 type: 'PARSE_ERROR',
-                message: err.message || String(err)
+                loadId: loadId,
+                message: (err && err.message) ? err.message : String(err)
             });
         }
     }
