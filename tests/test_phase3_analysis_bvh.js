@@ -289,6 +289,27 @@ runTest('Test 7 (Wave 3): CoM skips hidden bodies, unifies density units, return
   // Toggle CoM off -> gizmo removed and disposed
   sandbox.CadAnalysis.toggleCoM(false);
   assert.strictEqual(sandbox.scene.getObjectByName('centerOfMassGizmoGroup'), undefined, 'Gizmo must be removed on toggle off');
+
+  // Verify CoM readout reads CadStore.get('currentUnit') / getUnitMeta even when window.currentUnit is 'mm'
+  const readoutEl = { innerHTML: '', innerText: '' };
+  const origGetById = sandbox.document.getElementById;
+  sandbox.document.getElementById = (id) => (id === 'com-coords-readout' ? readoutEl : origGetById(id));
+  sandbox.currentUnit = 'mm';
+  sandbox.CadStore = {
+    get: (k) => (k === 'currentUnit' ? 'in' : undefined),
+    getUnitMeta: () => ({ label: 'in', factor: 1 / 25.4, decimals: 3 }),
+    emit: () => {},
+    on: () => {}
+  };
+  b1.visible = true;
+  b1.position.set(25.4, 0, 0);
+  b1.updateMatrixWorld(true);
+  sandbox.CadAnalysis.toggleCoM(true);
+  assert.ok(readoutEl.innerHTML.includes('X: 1.000') && readoutEl.innerHTML.includes(' in<'),
+    `CoM readout must read CadStore currentUnit (in), got: ${readoutEl.innerHTML}`);
+  sandbox.CadAnalysis.toggleCoM(false);
+  delete sandbox.CadStore;
+  sandbox.document.getElementById = origGetById;
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);

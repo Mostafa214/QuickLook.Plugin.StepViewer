@@ -453,18 +453,29 @@ runTest('Test 9 (Wave 3): Geometric fixes — hole planar pitch, clamped point-t
 runTest('Test 10 (Wave 3): Live CadStore unit refresh on pins, section-plane clipping & Pro Inspection Tools (3-Pt Angle, Arc Radius, Bounding Envelope)', () => {
   const sb = createSandbox(true);
   const listeners = {};
+  const storeState = { unit: 'mm', isMeasureActive: false };
   sb.CadStore = {
-    _unit: 'mm',
     on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
     off(ev, fn) { if (listeners[ev]) listeners[ev] = listeners[ev].filter(f => f !== fn); },
     emit(ev, payload) { (listeners[ev] || []).forEach(fn => fn(payload)); },
-    get(k) { return k === 'unit' ? this._unit : undefined; },
+    get(k) { return storeState[k]; },
+    set(k, v) { storeState[k] = v; },
     formatDimension(mm) {
-      return this._unit === 'in' ? `${(mm / 25.4).toFixed(3)} in` : `${Number(mm).toFixed(2)} mm`;
+      return storeState.unit === 'in' ? `${(mm / 25.4).toFixed(3)} in` : `${Number(mm).toFixed(2)} mm`;
     },
-    convertFromMm(mm) { return this._unit === 'in' ? mm / 25.4 : mm; }
+    convertFromMm(mm) { return storeState.unit === 'in' ? mm / 25.4 : mm; }
   };
   sb.MeasureEngine.initMeasureEngine();
+
+  // Standalone CadStore (without legacy window.isMeasureActive proxy) must sync toggleMeasureMode(true/false)
+  delete sb.isMeasureActive;
+  sb.MeasureEngine.toggleMeasureMode(true);
+  assert.strictEqual(storeState.isMeasureActive, true, 'toggleMeasureMode(true) must write CadStore isMeasureActive=true');
+  assert.strictEqual(sb.MeasureEngine.isMeasureActive(), true, 'isMeasureActive() must return true with standalone CadStore');
+  sb.MeasureEngine.toggleMeasureMode(false);
+  assert.strictEqual(storeState.isMeasureActive, false, 'toggleMeasureMode(false) must write CadStore isMeasureActive=false');
+  assert.strictEqual(sb.MeasureEngine.isMeasureActive(), false, 'isMeasureActive() must return false after toggleMeasureMode(false)');
+  sb.MeasureEngine.toggleMeasureMode(true);
 
   // Pin a 25.4 mm measurement, then emit unitChanged -> must refresh to 1.000 in!
   const p = sb.MeasureEngine.pinMeasurement({
@@ -473,11 +484,11 @@ runTest('Test 10 (Wave 3): Live CadStore unit refresh on pins, section-plane cli
     points: [new THREE.Vector3(0, 0, 0), new THREE.Vector3(25.4, 0, 0)]
   });
   assert.strictEqual(p.valueText, '25.40 mm');
-  sb.CadStore._unit = 'in';
+  storeState.unit = 'in';
   sb.CadStore.emit('unitChanged', 'in');
   const refreshed = sb.MeasureEngine.getPinnedMeasurements().find(x => x.id === p.id);
   assert.strictEqual(refreshed.valueText, '1.000 in', `Expected live pin refresh to 1.000 in, got ${refreshed.valueText}`);
-  sb.CadStore._unit = 'mm';
+  storeState.unit = 'mm';
 
   // Section-plane awareness: point behind sectionPlane (x > 0 clipped by normal (-1,0,0), constant 0) is clipped!
   sb.isSectionActive = true;

@@ -115,6 +115,10 @@
 
   function _setIsMeasureActive(val) {
     const b = !!val;
+    const store = _getCadStore();
+    if (store && typeof store.set === 'function') {
+      store.set('isMeasureActive', b);
+    }
     if (rootScope) rootScope.isMeasureActive = b;
   }
 

@@ -777,10 +777,18 @@
       in: { label: 'in', factor: 1 / 25.4, decimals: 3 },
       ft: { label: 'ft', factor: 1 / 304.8, decimals: 4 }
     };
-    const unitVal = typeof currentUnit !== 'undefined' ? currentUnit : (window.currentUnit || 'mm');
-    const meta = (typeof window !== 'undefined' && window.CadState && typeof window.CadState.getUnitMeta === 'function')
-      ? window.CadState.getUnitMeta(unitVal)
-      : (fallbackMeta[unitVal] || fallbackMeta.mm);
+    const store = _getCadStore();
+    const storeUnit = (store && typeof store.get === 'function')
+      ? (store.get('currentUnit') || store.get('unit'))
+      : null;
+    const unitVal = (typeof storeUnit === 'string' && storeUnit)
+      ? storeUnit
+      : (typeof currentUnit !== 'undefined' ? currentUnit : (window.currentUnit || 'mm'));
+    const meta = (store && typeof store.getUnitMeta === 'function')
+      ? store.getUnitMeta(unitVal)
+      : ((typeof window !== 'undefined' && window.CadState && typeof window.CadState.getUnitMeta === 'function')
+        ? window.CadState.getUnitMeta(unitVal)
+        : (fallbackMeta[unitVal] || fallbackMeta.mm));
     const u = meta.label;
     const factor = meta.factor;
     const dec = meta.decimals;
