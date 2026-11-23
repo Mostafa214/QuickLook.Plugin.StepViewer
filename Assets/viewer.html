@@ -1,46 +1,37 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://step-viewer.local; script-src 'self' https://step-viewer.local 'unsafe-inline'; style-src 'self' https://step-viewer.local 'unsafe-inline'; connect-src 'self' https://step-viewer.local https://cad-stream.local https://api.github.com; img-src 'self' data: blob: https://step-viewer.local; worker-src 'self' blob:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://step-viewer.local; script-src 'self' https://step-viewer.local; style-src 'self' https://step-viewer.local 'unsafe-inline'; connect-src 'self' https://step-viewer.local https://cad-stream.local https://api.github.com; img-src 'self' data: blob: https://step-viewer.local; worker-src 'self' blob:;">
   <title>QuickLook CAD Studio</title>
   <link rel="stylesheet" href="css/viewer.css">
-  <style>
-    /* Exploded View Single-Body Disabled State & Tool Inactive Styles (Milestone 4) */
-    .btn[disabled],
-    .btn.disabled {
-      opacity: 0.4 !important;
-      pointer-events: none !important;
-      cursor: not-allowed !important;
-    }
-  </style>
-  <script>
-    (function() {
-      try {
-        var savedTheme = localStorage.getItem('quicklook_stp_theme');
-        if (savedTheme === 'light') {
-          document.documentElement.classList.add('theme-light');
-          if (document.body) {
-            document.body.classList.add('theme-light');
-          } else {
-            document.addEventListener('DOMContentLoaded', function() {
-              if (document.body) document.body.classList.add('theme-light');
-            });
-          }
-        }
-      } catch (e) {}
-    })();
-  </script>
 </head>
 <body>
   <div id="canvas-container" class="viewport-container">
+    <!-- Live WYSIWYG Capture Studio Safe-Frame Viewfinder Overlay -->
+    <div id="capture-viewfinder-overlay" class="capture-viewfinder-overlay" style="display: none;" aria-hidden="true">
+      <div id="capture-safe-frame" class="capture-safe-frame">
+        <div class="capture-reticle-corner corner-tl"></div>
+        <div class="capture-reticle-corner corner-tr"></div>
+        <div class="capture-reticle-corner corner-bl"></div>
+        <div class="capture-reticle-corner corner-br"></div>
+        <div class="capture-frame-badge">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="5" width="18" height="14" rx="2"/>
+            <line x1="8" y1="5" x2="8" y2="19" stroke-dasharray="2 2"/>
+            <line x1="16" y1="5" x2="16" y2="19" stroke-dasharray="2 2"/>
+          </svg>
+          <span id="capture-frame-readout">2560 × 1440 px • 16:9</span>
+        </div>
+      </div>
+    </div>
+
     <!-- Dynamic Draft Angle Gradient Legend Overlay (Milestone M4) -->
     <div id="draft-angle-legend" class="draft-angle-legend" style="display: none;" aria-hidden="true" role="region" aria-label="Draft Angle Color Legend">
-      <!-- Legend Header -->
       <div class="legend-header">
         <div class="legend-title-row">
-          <svg class="legend-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="legend-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
             <circle cx="12" cy="12" r="9"/>
             <path d="M12 3v9l6 3"/>
           </svg>
@@ -49,14 +40,12 @@
         <span id="legend-threshold-badge" class="legend-threshold-badge">±3.0°</span>
       </div>
 
-      <!-- Legend Body: Color Bar + Dynamic Ticks -->
       <div class="legend-body">
         <div class="legend-bar-track" id="draft-legend-bar">
           <div class="legend-bar-gradient legend-gradient-bar" id="legend-bar-gradient"></div>
         </div>
 
         <div class="legend-scale" id="legend-scale">
-          <!-- Default graduated ticks for ±3.0° -->
           <div class="legend-tick-row major-tick" style="bottom: 100%;">
             <span class="legend-tick-line"></span>
             <span class="legend-tick-label">+3.0°</span>
@@ -88,7 +77,6 @@
         </div>
       </div>
 
-      <!-- Semantic Zone Badges -->
       <div class="legend-zones" id="legend-zones">
         <div class="legend-zone-item zone-safe" title="Positive Safe Draft (Greater than threshold angle)">
           <span class="legend-zone-dot dot-safe"></span>
@@ -106,15 +94,13 @@
     </div>
   </div>
 
-
   <!-- Compact In-App 1-Click Auto-Updater Widget -->
   <div class="update-compact-container" id="update-compact-container" style="display: none;">
     <div class="update-pill-row">
-      <!-- The morphing update / progress / restart button -->
-      <button id="btn-update-action" class="btn-update-action" onclick="AutoUpdater.handleButtonClick()" title="Click to update">
+      <button id="btn-update-action" class="btn-update-action" title="Click to update">
         <div id="btn-update-progress-fill" class="btn-update-progress-fill"></div>
         <div id="btn-update-content" class="btn-update-content">
-          <svg class="update-svg-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+          <svg class="update-svg-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
@@ -123,50 +109,47 @@
         </div>
       </button>
 
-      <!-- Highlights / Notes Toggle Button -->
-      <button id="btn-update-info" class="btn-update-info" onclick="AutoUpdater.toggleHighlights()" title="View update highlights">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+      <button id="btn-update-info" class="btn-update-info" title="View update highlights">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <circle cx="12" cy="12" r="10"></circle>
           <line x1="12" y1="16" x2="12" y2="12"></line>
           <line x1="12" y1="8" x2="12.01" y2="8"></line>
         </svg>
       </button>
 
-      <!-- Dismiss Button -->
-      <button id="btn-update-dismiss" class="btn-update-dismiss" onclick="AutoUpdater.dismiss()" title="Dismiss update notification">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <button id="btn-update-dismiss" class="btn-update-dismiss" title="Dismiss update notification">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
         </svg>
       </button>
     </div>
 
-    <!-- Single-line Highlights Drawer -->
     <div id="update-highlights-drawer" class="update-highlights-drawer" style="display: none;">
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2" style="flex-shrink:0;">
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="update-highlight-icon">
         <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
       </svg>
-      <span id="update-highlights-text" class="update-highlights-text">Highlights: Hardware-accelerated WASM cache, multi-CAD support & 3D section tools</span>
+      <span id="update-highlights-text" class="update-highlights-text">Highlights: Hardware-accelerated WASM cache, multi-CAD support &amp; 3D section tools</span>
     </div>
   </div>
 
-  <!-- Minimalist Technical HUD Badge -->
+  <!-- Minimalist Technical HUD Telemetry Badge (Top-Left) -->
   <div class="hud-badge" id="info-badge">
-    <div class="badge-title" id="badge-filename">Loading STEP Model...</div>
+    <div class="badge-title selectable-text" id="badge-filename">Loading STEP Model...</div>
     <div class="hud-divider"></div>
-    <div class="badge-dim" id="badge-dim" style="display: none;">
-      <span id="dim-text"></span>
+    <div class="badge-dim selectable-text" id="badge-dim" style="display: none;">
+      <span id="dim-text" class="selectable-text"></span>
     </div>
-    <div class="badge-sub" id="badge-status">
+    <div class="badge-sub selectable-text" id="badge-status">
       <span class="spinner" id="spinner"></span>
-      <span id="status-text">Initializing CAD Kernel...</span>
+      <span id="status-text" class="selectable-text">Initializing CAD Kernel...</span>
     </div>
     <div class="progress-track" id="loading-progress-bar">
       <div class="progress-fill"></div>
     </div>
   </div>
 
-  <!-- Floating Segmented Engineering Toolbar (Refined 4-Group Architecture) -->
+  <!-- Bottom-Left Floating Compact Tool Dock -->
   <div class="toolbar" id="toolbar-dock" role="toolbar" aria-label="Engineering Workbench Toolbar">
     <!-- Group 1: Navigation & Camera -->
     <div class="toolbar-segment" data-segment="nav">
@@ -189,8 +172,8 @@
       </button>
       <button class="btn" id="btn-view-top" title="Top View [2] (Click for Bottom)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-          <circle cx="12" cy="12" r="9"/>
-          <circle cx="12" cy="4"/>
+          <rect x="4" y="4" width="16" height="16" rx="2"/>
+          <line x1="4" y1="9" x2="20" y2="9"/>
         </svg>
         <span>Top</span>
       </button>
@@ -213,7 +196,7 @@
     <!-- Group 2: Display & Render Mode -->
     <div class="toolbar-segment" data-segment="display">
       <button class="btn active" id="btn-edges" title="Shaded with Edges [E]">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
           <polygon points="12 2 21 7 12 12 3 7" fill="currentColor" fill-opacity="0.18"/>
           <polygon points="3 7 12 12 12 22 3 17" fill="currentColor" fill-opacity="0.06"/>
           <polygon points="12 12 21 7 21 17 12 22" fill="currentColor" fill-opacity="0.12"/>
@@ -231,8 +214,8 @@
         </svg>
         <span>Wire</span>
       </button>
-      <button class="btn" id="btn-realview" title="RealView Studio PBR Reflections & Floor Shadows">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <button class="btn" id="btn-realview" title="RealView Studio PBR Reflections &amp; Floor Shadows">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="8"/>
           <path d="M8.5 9.5a4 4 0 0 1 5-1.5"/>
           <circle cx="9.5" cy="9.5" r="1" fill="currentColor"/>
@@ -241,8 +224,8 @@
       </button>
       <button class="btn" id="btn-autorotate" title="Toggle Auto-Rotation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="4" y="4" width="16" height="16" rx="2"/>
-          <line x1="4" y1="12" x2="20" y2="12" stroke-dasharray="2,2"/>
+          <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+          <polyline points="21 3 21 9 15 9"/>
         </svg>
         <span>Rotate</span>
       </button>
@@ -268,17 +251,16 @@
         </svg>
         <span>Explode</span>
       </button>
-      <button class="btn" id="btn-measure" title="Smart Measure Points & Distances [M]">
+      <button class="btn" id="btn-measure" title="Smart Measure Points &amp; Distances [M]">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-          <circle cx="12" cy="4" r="2"/>
-          <line x1="12" y1="2" x2="12" y2="3"/>
-          <path d="M11 6L5 21"/>
-          <path d="M13 6l6 15"/>
-          <path d="M7.5 15a9 9 0 0 1 9 0"/>
+          <path d="M3 17L17 3l4 4L7 21 3 17z"/>
+          <line x1="14" y1="6" x2="16" y2="8"/>
+          <line x1="11" y1="9" x2="13" y2="11"/>
+          <line x1="8" y1="12" x2="10" y2="14"/>
         </svg>
         <span>Measure</span>
       </button>
-      <button class="btn" id="btn-analysis" title="Engineering CAD Analysis & Diagnostics [A]">
+      <button class="btn" id="btn-analysis" title="Engineering CAD Analysis &amp; Diagnostics [A]">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="7"/>
           <circle cx="12" cy="12" r="2.5"/>
@@ -291,34 +273,41 @@
 
     <div class="toolbar-divider" role="separator"></div>
 
-    <!-- Group 4: Hierarchy & Metadata -->
+    <!-- Group 4: Hierarchy, Metadata & Capture Studio -->
     <div class="toolbar-segment" data-segment="hierarchy">
-      <button class="btn" id="btn-tree" title="Model & Assembly Tree [T]">
+      <button class="btn" id="btn-tree" title="Model &amp; Assembly Tree [T]">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
           <path d="M4 6h16M4 12h10M4 18h14M8 6v12"/>
         </svg>
         <span>Tree</span>
       </button>
-      <button class="btn" id="btn-props" title="Physical Properties & Weight Estimator [P]">
+      <button class="btn" id="btn-props" title="Physical Properties &amp; Weight Estimator [P]">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
           <path d="M12 3v18M6 8l6-5 6 5M4 14l2-6 2 6a4 4 0 0 1-4 0zM16 14l2-6 2 6a4 4 0 0 1-4 0z"/>
         </svg>
         <span>Mass</span>
       </button>
-      <button class="btn" id="btn-snapshot" title="Engineering CAD Export & Snapshot [K]">
+      <button class="btn" id="btn-snapshot" title="Capture Studio &amp; CAD Export [K] (Ctrl+Shift+C Quick Copy)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
           <circle cx="12" cy="13" r="4"/>
         </svg>
-        <span>Snap</span>
+        <span>Capture</span>
       </button>
     </div>
   </div>
 
-  <!-- Top-Right HUD Controls Cluster (BBox, Units, Theme, Cache) -->
+  <!-- Top-Right HUD Controls Cluster (Command Palette, BBox, Units, Theme, Cache) -->
   <div id="hud-top-right" class="hud-controls-cluster" role="toolbar" aria-label="HUD Overlays">
-    <button class="btn hud-btn" id="btn-bbox-hud" title="Toggle Aerospace Bounding Box & Dimensions [B]">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+    <button class="btn hud-btn" id="btn-cmd-palette" title="Command Palette &amp; Display Modes [Ctrl+K]">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="4 17 10 11 4 5"/>
+        <line x1="12" y1="19" x2="20" y2="19"/>
+      </svg>
+      <span>Cmd</span>
+    </button>
+    <button class="btn hud-btn" id="btn-bbox-hud" title="Toggle Aerospace Bounding Box &amp; Dimensions [B]">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5">
         <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
         <path d="m3.3 7 8.7 5 8.7-5"/>
         <path d="M12 22V12"/>
@@ -328,7 +317,7 @@
     <div class="unit-selector-wrap" id="unit-selector-wrap">
       <button class="btn hud-btn" id="btn-units" title="Select Display Units (mm / cm / m / in / ft) [U]" aria-haspopup="true" aria-expanded="false" aria-controls="unit-menu-popover">
         <span id="unit-indicator" class="unit-indicator">MM</span>
-        <svg class="unit-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <svg class="unit-chevron" viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="3 4.5 6 7.5 9 4.5"/>
         </svg>
       </button>
@@ -366,11 +355,11 @@
         </div>
       </div>
     </div>
-    <button class="btn hud-btn" id="btn-theme-switch" title="Toggle Theme (Dark / Light)">
-      <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <button class="btn hud-btn" id="btn-theme-switch" title="Toggle Theme (Industrial Dark / Studio Light)">
+      <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/>
       </svg>
-      <svg id="theme-icon-moon" class="theme-icon" style="display:none;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <svg id="theme-icon-moon" class="theme-icon" style="display:none;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
       </svg>
       <span id="theme-btn-label">Theme</span>
@@ -390,7 +379,7 @@
     <div class="viewcube-controls">
       <button id="vc-btn-persp" class="vc-mini-btn active" title="Toggle Camera Projection (Orthographic / Perspective)">Ortho</button>
       <button id="vc-btn-home" class="vc-mini-btn" title="Isometric Home [1]">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
           <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
           <polyline points="9 22 9 12 15 12 15 22"/>
         </svg>
@@ -398,16 +387,34 @@
     </div>
   </div>
 
-  <!-- Unified Collapsible Right Inspector Drawer (v2.0.0) -->
+  <!-- Unified Collapsible Right Inspector Drawer (Matte Industrial Surface) -->
   <div id="inspector-drawer" class="inspector-drawer">
     <div class="drawer-header">
       <div class="drawer-tabs">
-        <button class="drawer-tab active" data-tab="tree" title="Model Tree [T]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 10H3"/><path d="M21 6H3"/><path d="M21 14H3"/><path d="M21 18H3"/></svg> <span>Tree</span></button>
-        <button class="drawer-tab" data-tab="measure" title="Smart Measure [M]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m19 5-3-3-11 11 3 3 11-11Z"/><path d="m14 7 1 1"/><path d="m11 10 1 1"/><path d="m8 13 1 1"/></svg> <span>Measure</span></button>
-        <button class="drawer-tab" data-tab="section" title="Cross Section [S]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20Z"/></svg> <span>Section</span></button>
-        <button class="drawer-tab" data-tab="mass" title="Mass & Materials [P]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><line x1="3" y1="6" x2="21" y2="6"/></svg> <span>Mass</span></button>
-        <button class="drawer-tab" data-tab="analysis" title="CAD Analysis [A]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M3 12h18"/><path d="M12 3v18"/></svg> <span>Analysis</span></button>
-        <button class="drawer-tab" data-tab="export" title="Engineering Export [K]"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg> <span>Export</span></button>
+        <button class="drawer-tab active" data-tab="tree" title="Model Tree [T]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 10H3"/><path d="M21 6H3"/><path d="M21 14H3"/><path d="M21 18H3"/></svg>
+          <span>Tree</span>
+        </button>
+        <button class="drawer-tab" data-tab="measure" title="Smart Measure [M]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m19 5-3-3-11 11 3 3 11-11Z"/><path d="m14 7 1 1"/><path d="m11 10 1 1"/><path d="m8 13 1 1"/></svg>
+          <span>Measure</span>
+        </button>
+        <button class="drawer-tab" data-tab="section" title="Cross Section [S]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20Z"/></svg>
+          <span>Section</span>
+        </button>
+        <button class="drawer-tab" data-tab="mass" title="Mass &amp; Materials [P]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><line x1="3" y1="6" x2="21" y2="6"/></svg>
+          <span>Mass</span>
+        </button>
+        <button class="drawer-tab" data-tab="analysis" title="CAD Analysis [A]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>
+          <span>Analysis</span>
+        </button>
+        <button class="drawer-tab" data-tab="export" title="Capture Studio &amp; Export [K]">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Capture</span>
+        </button>
       </div>
       <button class="drawer-close-btn" id="btn-close-drawer" title="Close Drawer [Esc]">✕</button>
     </div>
@@ -416,32 +423,49 @@
       <div id="drawer-tab-tree" class="drawer-tab-content drawer-tab-pane active" data-tab="tree" style="display: flex;">
         <div id="tree-panel" class="tree-panel" style="display: flex;">
           <div class="tree-header">
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <span style="font-size: 13px;">🌳</span>
+            <div class="tree-header-title-wrap">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6h16M4 12h10M4 18h14M8 6v12"/>
+              </svg>
               <span class="tree-title">Model Tree</span>
               <span id="tree-body-count" class="tree-count-badge">0 Bodies</span>
             </div>
-            <button id="btn-close-tree" class="btn-copy" style="font-size: 11px; padding: 1px 6px;">✕</button>
+            <button id="btn-close-tree" class="btn-copy">✕</button>
           </div>
 
           <!-- Batch Control Bar -->
           <div class="tree-batch-bar">
-            <button id="btn-tree-showall" class="tree-batch-btn" title="Show all bodies">👁️ Show All</button>
-            <button id="btn-tree-solidall" class="tree-batch-btn" title="Make all bodies solid">👻 Solid All</button>
-            <button id="btn-tree-autocolor" class="tree-batch-btn" title="Auto-colorize all assembly bodies">🎨 Colors</button>
-            <button id="btn-tree-resetiso" class="tree-batch-btn" title="Reset isolation">🎯 All</button>
+            <button id="btn-tree-showall" class="tree-batch-btn" title="Show all bodies">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>Show All</span>
+            </button>
+            <button id="btn-tree-solidall" class="tree-batch-btn" title="Make all bodies solid">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/></svg>
+              <span>Solid All</span>
+            </button>
+            <button id="btn-tree-autocolor" class="tree-batch-btn" title="Auto-colorize all assembly bodies">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z"/></svg>
+              <span>Colors</span>
+            </button>
+            <button id="btn-tree-resetiso" class="tree-batch-btn" title="Reset isolation">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
+              <span>All</span>
+            </button>
           </div>
 
           <!-- Interactive Exploded View Section -->
           <div id="tree-explode-section" class="tree-explode-section" style="display: none;">
             <div class="tree-explode-header">
-              <span class="tree-explode-title">💥 Exploded View</span>
+              <span class="tree-explode-title">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l4 4-4 4M20 8l-4 4 4 4M12 4v4M12 16v4M8 12h8"/></svg>
+                <span>Exploded View</span>
+              </span>
               <span id="explode-percent-label" class="explode-percent-label">0%</span>
             </div>
             <div class="tree-explode-controls">
               <input type="range" id="explode-slider" min="0" max="100" value="0" class="explode-slider" title="Drag to explode assembly">
               <div class="tree-explode-btns">
-                <button id="btn-explode-toggle" class="btn-explode-action" title="Toggle Auto-Explode / Collapse [X]">Explode ⏵</button>
+                <button id="btn-explode-toggle" class="btn-explode-action" title="Toggle Auto-Explode / Collapse [X]">Explode</button>
                 <label class="explode-trail-toggle" title="Show SolidWorks-style dashed assembly trails">
                   <input type="checkbox" id="chk-explode-trails" checked>
                   <span>Trails</span>
@@ -459,17 +483,22 @@
       <!-- Tab 2: Smart Measure -->
       <div id="drawer-tab-measure" class="drawer-tab-content drawer-tab-pane" data-tab="measure" style="display: none;">
         <div id="measure-card" class="measure-card" style="display: flex;">
-          <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-            <div class="measure-title" id="measure-card-title">📐 Smart Measure</div>
-            <div style="display: flex; align-items: center; gap: 4px;">
+          <div class="measure-header-row">
+            <div class="measure-title-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 17L17 3l4 4L7 21 3 17z"/><line x1="14" y1="6" x2="16" y2="8"/><line x1="11" y1="9" x2="13" y2="11"/><line x1="8" y1="12" x2="10" y2="14"/>
+              </svg>
+              <div class="measure-title" id="measure-card-title">Smart Measure</div>
+            </div>
+            <div class="measure-header-actions">
               <button id="btn-pin-measure" class="btn-copy" title="Pin active measurement to viewport">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
                 </svg>
                 <span>Pin</span>
               </button>
               <button id="btn-copy-measure" class="btn-copy" title="Copy dimension to clipboard">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                   <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
                 </svg>
@@ -477,10 +506,10 @@
               </button>
             </div>
           </div>
-          <div class="measure-main" id="measure-dist">Select Edge or Point</div>
-          <div class="measure-sub" id="measure-deltas">Hover over edges or holes for auto-detect</div>
-          <div class="measure-sub" id="measure-extra" style="display: none;"></div>
-          <div class="measure-sub" id="measure-angle" style="display: none;">Angle: 0.0°</div>
+          <div class="measure-main selectable-text" id="measure-dist">Select Edge or Point</div>
+          <div class="measure-sub selectable-text" id="measure-deltas">Hover over edges or holes for auto-detect</div>
+          <div class="measure-sub selectable-text" id="measure-extra" style="display: none;"></div>
+          <div class="measure-sub selectable-text" id="measure-angle" style="display: none;">Angle: 0.0°</div>
           <div class="measure-mode-row">
             <button id="btn-measure-wall" class="btn-xs" title="Probe opposite wall thickness along face normal">Wall Thickness</button>
             <button id="btn-measure-clearance" class="btn-xs" title="Measure minimum clearance between two bodies">Min Clearance</button>
@@ -490,7 +519,7 @@
               <span class="measure-pins-title">Pinned Dimensions</span>
               <button id="btn-clear-pins" class="btn-xs" title="Clear all pinned measurements">Clear All</button>
             </div>
-            <div id="measure-pins-list" class="measure-pins-list">
+            <div id="measure-pins-list" class="measure-pins-list selectable-text">
               <div class="measure-pins-empty">No pinned measurements yet.</div>
             </div>
           </div>
@@ -506,17 +535,16 @@
             <button class="btn-sm" id="btn-sec-y" title="Cut along Y Plane">Y</button>
             <button class="btn-sm" id="btn-sec-z" title="Cut along Z Plane">Z</button>
             <button class="btn-sm" id="btn-sec-flip" title="Flip Cut Direction">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-inline-end:3px;"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
-              Flip
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
+              <span>Flip</span>
             </button>
           </div>
 
           <div class="sec-divider"></div>
 
-          <!-- Live Physical Position & Snap to Center -->
           <div class="sec-pos-wrap">
             <button class="btn-sm sec-btn-center" id="btn-sec-center" title="Snap to Part Center (0 mm)">Center</button>
-            <span id="sec-offset-val" class="sec-offset-badge" title="Physical offset from center">X: +0.00 mm</span>
+            <span id="sec-offset-val" class="sec-offset-badge selectable-text" title="Physical offset from center">X: +0.00 mm</span>
           </div>
 
           <div class="sec-slider-row">
@@ -529,15 +557,14 @@
 
           <div class="sec-divider"></div>
 
-          <!-- SolidWorks Capping & Glass Helper Plane Toggles -->
           <div class="tool-group">
             <button class="btn-sm active" id="btn-sec-cap" title="Toggle SolidWorks Solid Capping Fill">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-inline-end:3px;"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
-              Cap
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+              <span>Cap</span>
             </button>
             <button class="btn-sm active" id="btn-sec-plane" title="Toggle 3D Glass Cutting Plane Helper">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-inline-end:3px;"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-              Plane
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <span>Plane</span>
             </button>
           </div>
         </div>
@@ -545,48 +572,51 @@
 
       <!-- Tab 4: Mass & Materials -->
       <div id="drawer-tab-mass" class="drawer-tab-content drawer-tab-pane" data-tab="mass" style="display: none;">
-        <div id="props-card" class="measure-card" style="display: flex; width: 100%; max-height: none;">
-          <div style="display: flex; align-items: center; justify-content: space-between;">
-            <div class="measure-title">⚖️ Physical Properties & Mass</div>
-            <button id="btn-close-props" class="btn-copy" style="font-size:12px; padding: 2px 7px;">✕</button>
+        <div id="props-card" class="measure-card" style="display: flex;">
+          <div class="measure-header-row">
+            <div class="measure-title-wrap">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v18M6 8l6-5 6 5M4 14l2-6 2 6a4 4 0 0 1-4 0zM16 14l2-6 2 6a4 4 0 0 1-4 0z"/>
+              </svg>
+              <div class="measure-title">Physical Properties &amp; Mass</div>
+            </div>
+            <button id="btn-close-props" class="btn-copy">✕</button>
           </div>
-          <div class="props-stats-block">
-            <div><span class="props-stat-label">Volume:</span> <strong id="prop-vol" class="props-stat-value">-</strong></div>
-            <div><span class="props-stat-label">Surface Area:</span> <strong id="prop-area" class="props-stat-value">-</strong></div>
-            <div><span class="props-stat-label">Bounding Box:</span> <strong id="prop-bbox" class="props-stat-value">-</strong></div>
+          <div class="props-stats-block selectable-text">
+            <div><span class="props-stat-label">Volume:</span> <strong id="prop-vol" class="props-stat-value selectable-text">-</strong></div>
+            <div><span class="props-stat-label">Surface Area:</span> <strong id="prop-area" class="props-stat-value selectable-text">-</strong></div>
+            <div><span class="props-stat-label">Bounding Box:</span> <strong id="prop-bbox" class="props-stat-value selectable-text">-</strong></div>
           </div>
 
-          <!-- Multi-Body Selector in Mass Modal -->
           <div id="props-body-row" class="props-body-row" style="display: none;">
             <label class="props-field-label" for="props-body-select">SELECTED SOLID / BODY</label>
             <select id="props-body-select" class="mat-search-input props-body-select"></select>
           </div>
 
-          <!-- Active Material Summary Banner -->
-          <div id="active-mat-banner" class="active-mat-banner">
+          <div id="active-mat-banner" class="active-mat-banner selectable-text">
             <div class="active-mat-row">
-              <span id="active-mat-name" class="active-mat-name">Aluminum 6061-T6</span>
-              <span id="active-mat-density" class="active-mat-density">2.70 g/cm³</span>
+              <span id="active-mat-name" class="active-mat-name selectable-text">Aluminum 6061-T6</span>
+              <span id="active-mat-density" class="active-mat-density selectable-text">2.70 g/cm³</span>
             </div>
             <div class="active-mat-mass-row">
               <span class="active-mat-mass-label">Total Mass</span>
-              <strong id="active-mat-weight" class="active-mat-weight">-</strong>
+              <strong id="active-mat-weight" class="active-mat-weight selectable-text">-</strong>
             </div>
           </div>
 
-          <!-- 3D Printing & Infill Estimation Panel (Milestone 4) -->
           <div id="section-infill" class="infill-section-card">
             <div class="infill-header">
-              <span class="infill-title">🖨️ 3D Print &amp; Infill Estimator</span>
+              <span class="infill-title">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12l2 6H4l2-6z"/><path d="M10 9v6l2 3 2-3V9"/><line x1="4" y1="21" x2="20" y2="21"/></svg>
+                <span>3D Print &amp; Infill Estimator</span>
+              </span>
               <span id="infill-val" class="infill-val-badge">20%</span>
             </div>
 
-            <!-- Infill Slider -->
             <div class="infill-slider-wrap">
               <input type="range" id="infill-slider" class="infill-slider" min="5" max="100" value="20" step="1" title="Adjust Infill Density (5% to 100%)" />
             </div>
 
-            <!-- Quick Presets -->
             <div class="infill-presets-row">
               <button type="button" class="btn-preset-infill btn-copy" data-infill="15">15%</button>
               <button type="button" class="btn-preset-infill btn-copy active" data-infill="20">20%</button>
@@ -594,43 +624,39 @@
               <button type="button" class="btn-preset-infill btn-copy" data-infill="100">100%</button>
             </div>
 
-            <!-- Print Estimation Metrics Grid -->
-            <div class="infill-metrics-grid">
+            <div class="infill-metrics-grid selectable-text">
               <div>
                 <span class="infill-metric-label">Part Mass</span>
-                <strong id="print-est-mass" class="infill-metric-val">-</strong>
+                <strong id="print-est-mass" class="infill-metric-val selectable-text">-</strong>
               </div>
               <div>
                 <span class="infill-metric-label">1.75mm Filament</span>
-                <strong id="print-est-length" class="infill-metric-val">-</strong>
+                <strong id="print-est-length" class="infill-metric-val selectable-text">-</strong>
               </div>
               <div class="infill-metric-spool-row">
                 <span class="infill-metric-label">1kg Spool Usage</span>
-                <strong id="print-est-spool" class="infill-metric-val">-</strong>
+                <strong id="print-est-spool" class="infill-metric-val selectable-text">-</strong>
               </div>
             </div>
           </div>
 
-          <!-- Search & Add Custom Button -->
           <div class="mat-search-row">
-            <input type="text" id="mat-search" class="mat-search-input" placeholder="🔍 Search material (e.g. 6061, Steel, Delrin)..." />
-            <button id="btn-toggle-custom" class="btn-copy" style="white-space: nowrap; font-size: 10px; padding: 5px 8px;" title="Add Custom Material">+ Custom</button>
+            <input type="text" id="mat-search" class="mat-search-input" placeholder="Search material (e.g. 6061, Steel, Delrin)..." />
+            <button id="btn-toggle-custom" class="btn-copy" title="Add Custom Material">+ Custom</button>
           </div>
 
-          <!-- Add Custom Material Form -->
           <div id="custom-mat-form" class="custom-mat-form" style="display: none;">
             <div class="custom-mat-title">Create Custom Material</div>
-            <input type="text" id="custom-mat-name" class="mat-search-input" placeholder="Material Name (e.g. Inconel 718)" style="margin-bottom: 5px;" />
-            <div style="display: flex; gap: 6px; margin-bottom: 6px;">
+            <input type="text" id="custom-mat-name" class="mat-search-input" placeholder="Material Name (e.g. Inconel 718)" />
+            <div class="custom-mat-density-row">
               <input type="number" id="custom-mat-density" class="mat-search-input" placeholder="Density (g/cm³)" step="0.01" min="0.01" />
             </div>
-            <div style="display: flex; justify-content: flex-end; gap: 6px;">
-              <button id="btn-cancel-custom" class="btn-copy" style="font-size: 10px;">Cancel</button>
+            <div class="custom-mat-actions">
+              <button id="btn-cancel-custom" class="btn-copy">Cancel</button>
               <button id="btn-save-custom" class="btn-copy btn-save-custom">Save</button>
             </div>
           </div>
 
-          <!-- Materials Scroll List -->
           <div id="mat-list" class="mat-list-container"></div>
         </div>
       </div>
@@ -644,14 +670,14 @@
               <span class="analysis-label">Interference Check</span>
               <button id="btn-run-collision" class="btn-xs">Check Collisions</button>
             </div>
-            <div id="collision-results" class="analysis-readout-muted">No active collision check.</div>
+            <div id="collision-results" class="analysis-readout-muted selectable-text">No active collision check.</div>
           </div>
           <div class="analysis-card">
             <div class="analysis-row">
               <span class="analysis-label">Center of Mass (3D Gizmo)</span>
               <button id="btn-toggle-com" class="btn-xs">Show CoM</button>
             </div>
-            <div id="com-coords-readout" class="analysis-readout-accent">X: 0.0, Y: 0.0, Z: 0.0 mm</div>
+            <div id="com-coords-readout" class="analysis-readout-accent selectable-text">X: 0.0, Y: 0.0, Z: 0.0 mm</div>
           </div>
           <div class="analysis-card" id="card-draft-analysis">
             <div class="analysis-row">
@@ -660,24 +686,23 @@
             </div>
             <div class="analysis-subtext">Injection molding pull angle (&gt;3° Safe, 0-3° Warning, &lt;0° Undercut)</div>
 
-            <!-- Milestone 3: Interactive Reference Planes & Pull Direction Controls (TSK-05) -->
-            <div id="draft-controls-panel" class="draft-controls-panel" style="margin-top: 8px; display: none;">
+            <div id="draft-controls-panel" class="draft-controls-panel" style="display: none;">
               <div class="draft-section-label">PULL DIRECTION / REFERENCE PLANE</div>
-              <div class="tool-group" style="margin-bottom: 6px;">
+              <div class="tool-group">
                 <button class="btn-sm active" id="btn-draft-plane-xy" title="Pull along XY Plane Normal (+Z / -Z)">XY</button>
                 <button class="btn-sm" id="btn-draft-plane-yz" title="Pull along YZ Plane Normal (+X / -X)">YZ</button>
                 <button class="btn-sm" id="btn-draft-plane-zx" title="Pull along ZX Plane Normal (+Y / -Y)">ZX</button>
                 <button class="btn-sm" id="btn-draft-flip" title="Invert Pull Direction Vector">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-inline-end:3px;">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>
                   </svg>
-                  Flip
+                  <span>Flip</span>
                 </button>
               </div>
 
-              <div class="tool-group" style="margin-bottom: 8px;">
-                <button class="btn-sm" id="btn-draft-pick-face" style="width: 100%; justify-content: center; display: flex; align-items: center; gap: 5px;" title="Click any part surface to extract face normal as pull vector">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <div class="tool-group">
+                <button class="btn-sm btn-pick-face-full" id="btn-draft-pick-face" title="Click any part surface to extract face normal as pull vector">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                     <circle cx="12" cy="12" r="10"/>
                     <line x1="12" y1="8" x2="12" y2="16"/>
                     <line x1="8" y1="12" x2="16" y2="12"/>
@@ -686,15 +711,13 @@
                 </button>
               </div>
 
-              <!-- Active Vector Readout Badge -->
-              <div class="draft-readout-wrap">
+              <div class="draft-readout-wrap selectable-text">
                 <span class="draft-readout-label">Active Vector:</span>
-                <span id="draft-pull-dir-readout" class="draft-readout-badge" title="Current unit pull vector">Z: (0.00, 0.00, 1.00)</span>
+                <span id="draft-pull-dir-readout" class="draft-readout-badge selectable-text" title="Current unit pull vector">Z: (0.00, 0.00, 1.00)</span>
               </div>
 
-              <!-- Draft Threshold Slider -->
-              <div class="draft-threshold-wrap" style="margin-top: 8px;">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 3px;">
+              <div class="draft-threshold-wrap">
+                <div class="draft-threshold-header">
                   <span class="draft-section-label">MIN DRAFT ANGLE:</span>
                   <span id="draft-angle-val" class="draft-val-badge">3.0°</span>
                 </div>
@@ -725,21 +748,21 @@
                   </select>
                 </div>
               </div>
-              <div id="overhang-stats" class="analysis-readout-muted">Overhang check inactive.</div>
+              <div id="overhang-stats" class="analysis-readout-muted selectable-text">Overhang check inactive.</div>
             </div>
-            <div class="sec-divider" style="margin: 8px 0;"></div>
+            <div class="sec-divider"></div>
             <div class="printability-section">
               <div class="analysis-row">
                 <span class="printability-sublabel">Open / Non-Manifold Edges</span>
                 <button id="btn-toggle-manifold" class="btn-xs" title="Detect boundary and non-manifold mesh edges">Check Mesh</button>
               </div>
-              <div id="manifold-stats" class="analysis-readout-muted">Mesh watertightness not checked.</div>
+              <div id="manifold-stats" class="analysis-readout-muted selectable-text">Mesh watertightness not checked.</div>
             </div>
           </div>
           <div class="analysis-card">
-            <div class="analysis-row" style="display: flex; justify-content: space-between; align-items: center;">
+            <div class="analysis-row">
               <span class="analysis-label">2D Engineering Blueprint</span>
-              <div style="display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end;">
+              <div class="blueprint-btn-group">
                 <button id="btn-preview-blueprint" class="btn-xs" title="Open Interactive 2D Engineering Blueprint Studio">Preview</button>
                 <button id="btn-generate-blueprint" class="btn-xs active" title="Save as High-Resolution 300 DPI PNG Image">Save PNG</button>
                 <button id="btn-blueprint-pdf" class="btn-xs" title="Save as Standard ISO A3 PDF Document">PDF</button>
@@ -751,143 +774,209 @@
         </div>
       </div>
 
-      <!-- Tab 6: Engineering Export -->
+      <!-- Tab 6: 3-Mode Capture Studio & CAD Export -->
       <div id="drawer-tab-export" class="drawer-tab-content drawer-tab-pane" data-tab="export" style="display: none;">
         <div id="snapshot-panel" class="snapshot-panel" style="display: flex;">
           <div class="snap-panel-header">
             <div class="snap-panel-title">
-              <svg viewBox="0 0 24 24" class="snap-icon" fill="none" stroke="currentColor" stroke-width="2">
+              <svg viewBox="0 0 24 24" class="snap-icon" fill="none" stroke="currentColor" stroke-width="1.5">
                 <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                 <circle cx="12" cy="13" r="4"/>
               </svg>
-              <span>Engineering CAD Export</span>
+              <span>Capture Studio</span>
             </div>
-            <button id="btn-close-snapshot" class="btn-copy" style="font-size:11px; padding: 2px 7px;">✕</button>
+            <span id="snap-live-res-readout" class="snap-res-pill">2560 × 1440 px</span>
+            <button id="btn-close-snapshot" class="btn-copy">✕</button>
           </div>
 
-          <!-- Mode Selector -->
+          <!-- 1. 3-Mode Capture Studio Selector -->
           <div class="snap-section">
-            <label class="snap-label">PRESET THEME</label>
+            <label class="snap-label">CAPTURE MODE</label>
             <div class="snap-btn-group">
-              <button class="snap-mode-btn active" id="snap-mode-trans" data-mode="transparent" title="Pure geometry cutout with transparent alpha background">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <button class="snap-tb-btn" id="snap-tb-none" data-tb="none" data-studio-mode="studio" title="Mode 1: Pure zero-clutter high-resolution 3D studio render">
+                <span>Studio Render</span>
+              </button>
+              <button class="snap-tb-btn" id="snap-tb-review" data-tb="review" data-studio-mode="review" title="Mode 2: Engineering review shot with dynamic calibrated scale bar &amp; callout note">
+                <span>Review Shot</span>
+              </button>
+              <button class="snap-tb-btn active" id="snap-tb-full" data-tb="full" data-studio-mode="spec_sheet" title="Mode 3: ISO 7200 technical spec sheet with structured title block &amp; 4-view option">
+                <span>ISO Spec Sheet</span>
+              </button>
+            </div>
+            <button class="snap-tb-btn" id="snap-tb-badge" data-tb="badge" data-studio-mode="badge" style="display:none;" title="QR Passport Badge">
+              <span>QR Badge</span>
+            </button>
+          </div>
+
+          <!-- 2. Aspect Ratio Viewfinder (Safe Frame) -->
+          <div class="snap-section">
+            <div class="snap-label-row">
+              <label class="snap-label">VIEWFINDER ASPECT RATIO</label>
+              <button type="button" id="snap-btn-autoframe" class="btn-xs snap-autoframe-btn" title="Auto-Frame model inside safe frame with 15% margin">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+                <span>Auto-Frame 15%</span>
+              </button>
+            </div>
+            <div class="snap-aspect-grid">
+              <button type="button" class="snap-aspect-btn active" data-aspect="free" title="Free Viewport Aspect Ratio">Free</button>
+              <button type="button" class="snap-aspect-btn" data-aspect="16:9" title="16:9 Widescreen Presentation">16:9</button>
+              <button type="button" class="snap-aspect-btn" data-aspect="4:3" title="4:3 Technical Documentation">4:3</button>
+              <button type="button" class="snap-aspect-btn" data-aspect="1:1" title="1:1 Square Catalog Shot">1:1</button>
+              <button type="button" class="snap-aspect-btn" data-aspect="a3" title="ISO A4/A3 Landscape Drawing Ratio (1.414:1)">A3/A4</button>
+            </div>
+          </div>
+
+          <!-- 3. Backdrop Environment -->
+          <div class="snap-section">
+            <label class="snap-label">BACKDROP ENVIRONMENT</label>
+            <div class="snap-btn-group snap-backdrop-grid">
+              <button class="snap-mode-btn active" id="snap-mode-trans" data-mode="transparent" title="Pure geometry cutout with transparent alpha channel">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
                   <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/>
                   <path d="M7 17l4-5 3 3 4-6"/>
                 </svg>
                 <span>Transparent</span>
               </button>
-              <button class="snap-mode-btn" id="snap-mode-white" data-mode="white" title="High-contrast CAD edges on pure white paper (SolidWorks HLR style)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <rect x="4" y="2" width="16" height="20" rx="2" fill="#ffffff" stroke="#94a3b8"/>
-                  <line x1="8" y1="6" x2="16" y2="6" stroke="#0f172a"/>
-                  <line x1="8" y1="10" x2="16" y2="10" stroke="#0f172a"/>
-                  <line x1="8" y1="14" x2="12" y2="14" stroke="#0f172a"/>
-                </svg>
-                <span>Tech White</span>
-              </button>
-              <button class="snap-mode-btn" id="snap-mode-dark" data-mode="dark" title="Polished neutral slate studio without floor grid lines">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                  <rect x="3" y="3" width="18" height="18" rx="2" fill="#181a20" stroke="#475569"/>
-                  <circle cx="12" cy="12" r="4" stroke="#38bdf8"/>
+              <button class="snap-mode-btn" id="snap-mode-dark" data-mode="dark" title="Industrial Dark Matte Slate Studio (#111317)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                  <circle cx="12" cy="12" r="4"/>
                 </svg>
                 <span>Studio Dark</span>
               </button>
+              <button class="snap-mode-btn" id="snap-mode-white" data-mode="white" title="Technical White Paper Backdrop (#FFFFFF)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="4" y="2" width="16" height="20" rx="2"/>
+                  <line x1="8" y1="6" x2="16" y2="6"/>
+                  <line x1="8" y1="10" x2="16" y2="10"/>
+                  <line x1="8" y1="14" x2="12" y2="14"/>
+                </svg>
+                <span>Tech White</span>
+              </button>
+              <button class="snap-mode-btn" id="snap-mode-blueprint" data-mode="blueprint" title="Engineering Blueprint Grid Backdrop">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                  <line x1="3" y1="9" x2="21" y2="9"/>
+                  <line x1="3" y1="15" x2="21" y2="15"/>
+                  <line x1="9" y1="3" x2="9" y2="21"/>
+                  <line x1="15" y1="3" x2="15" y2="21"/>
+                </svg>
+                <span>Blueprint</span>
+              </button>
             </div>
           </div>
 
-          <!-- Resolution Selector -->
+          <!-- 4. Output Resolution & Format -->
           <div class="snap-section">
-            <label class="snap-label">OUTPUT RESOLUTION</label>
+            <div class="snap-label-row">
+              <label class="snap-label">RESOLUTION &amp; FORMAT</label>
+              <div class="snap-format-pills" role="group" aria-label="Image Format">
+                <button type="button" class="snap-format-btn active" data-format="png" title="Lossless PNG Image">PNG</button>
+                <button type="button" class="snap-format-btn" data-format="jpeg" title="High-Quality JPEG Image">JPEG</button>
+                <button type="button" class="snap-format-btn" data-format="webp" title="Modern WebP Image">WebP</button>
+              </div>
+            </div>
             <div class="snap-btn-group">
-              <button class="snap-res-btn active" id="snap-res-2x" data-scale="2" title="Double display resolution (~2K) - Ideal balance of speed & razor sharpness">
-                <span class="snap-res-tag">2× High-DPI</span>
+              <button class="snap-res-btn" id="snap-res-1x" data-scale="1" title="Current viewport pixel size">
+                <span class="snap-res-tag">1× Native</span>
+                <span class="snap-res-desc">Standard</span>
+              </button>
+              <button class="snap-res-btn active" id="snap-res-2x" data-scale="2" title="Double display resolution (~2K) - Razor sharp">
+                <span class="snap-res-tag">2× HD</span>
                 <span class="snap-res-desc">Sharp</span>
               </button>
-              <button class="snap-res-btn" id="snap-res-4k" data-scale="4" title="Full 4K Ultra HD (3840×2160) - Perfect for prints & presentations">
+              <button class="snap-res-btn" id="snap-res-4k" data-scale="4" title="4K Ultra HD (up to 4096px) - Print &amp; Design Review">
                 <span class="snap-res-tag">4K Ultra</span>
                 <span class="snap-res-desc">Print / Deck</span>
               </button>
-              <button class="snap-res-btn" id="snap-res-1x" data-scale="1" title="Current viewport pixel size">
-                <span class="snap-res-tag">1× Viewport</span>
-                <span class="snap-res-desc">Native</span>
-              </button>
             </div>
           </div>
 
-          <!-- Camera Angle Quick Framing -->
+          <!-- 5. Camera Orientation Quick Framing (Zero Emojis, Crisp 1.5px Technical SVGs) -->
           <div class="snap-section">
-            <label class="snap-label">CAMERA ANGLE</label>
-            <div class="snap-btn-group" style="grid-template-columns: repeat(4, 1fr);">
+            <label class="snap-label">CAMERA ORIENTATION</label>
+            <div class="snap-angle-grid">
               <button class="snap-angle-btn active" id="snap-angle-iso" data-angle="iso" title="Standard Isometric View">
-                <span>📐 Iso</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+                  <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/>
+                </svg>
+                <span>Iso</span>
               </button>
               <button class="snap-angle-btn" id="snap-angle-front" data-angle="front" title="Front Elevation View">
-                <span>🔲 Front</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+                  <rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="3"/>
+                </svg>
+                <span>Front</span>
               </button>
               <button class="snap-angle-btn" id="snap-angle-top" data-angle="top" title="Top Plan View">
-                <span>🔝 Top</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+                  <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/>
+                </svg>
+                <span>Top</span>
               </button>
               <button class="snap-angle-btn" id="snap-angle-right" data-angle="right" title="Right Profile View">
-                <span>➡️ Right</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
+                  <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>
+                </svg>
+                <span>Right</span>
               </button>
             </div>
           </div>
 
-          <!-- Title Block & QR Mode -->
+          <!-- 6. Engineering Overlays & ISO 7200 Spec Sheet Options -->
           <div class="snap-section">
-            <label class="snap-label">TITLE BLOCK & QR MODE</label>
-            <div class="snap-btn-group" style="grid-template-columns: repeat(3, 1fr);">
-              <button class="snap-tb-btn active" id="snap-tb-full" data-tb="full" title="Executive Engineering Stamp with Specs Card & Scannable QR">
-                <span>Full + QR</span>
-              </button>
-              <button class="snap-tb-btn" id="snap-tb-badge" data-tb="badge" title="Minimalist Corner Seal with QR Passport Only">
-                <span>QR Badge</span>
-              </button>
-              <button class="snap-tb-btn" id="snap-tb-none" data-tb="none" title="Clean Viewport without any title block or badge">
-                <span>Clean</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Engineering Overlays / Options -->
-          <div class="snap-section">
-            <label class="snap-label">PROVENANCE & OVERLAYS</label>
+            <label class="snap-label">TECHNICAL OVERLAYS &amp; SPEC SHEET</label>
             <div class="snap-options-grid">
-              <label class="snap-checkbox-row" id="row-opt-qr" title="Embed scannable ISO/IEC QR passport containing model specs and link">
-                <input type="checkbox" id="snap-opt-qr" checked />
-                <span>Include Scannable QR Code</span>
-              </label>
-              <label class="snap-checkbox-row" title="Include Material name, density, estimated mass and filament consumption in stamp">
-                <input type="checkbox" id="snap-opt-mat" checked />
-                <span>Include Material & Mass</span>
-              </label>
               <label class="snap-checkbox-row" title="Render soft studio ground contact shadow under model">
                 <input type="checkbox" id="snap-opt-shadow" checked />
-                <span>Studio Ground Shadow</span>
+                <span>Studio Ground Contact Shadow</span>
               </label>
-              <label class="snap-checkbox-row" title="Composite active dimension labels and leader lines onto image">
+              <label class="snap-checkbox-row" title="Composite active 3D measurement labels and leader lines onto image">
                 <input type="checkbox" id="snap-opt-dims" checked />
-                <span>Include Active Measurements</span>
+                <span>Include Active 3D Measurements</span>
+              </label>
+              <label class="snap-checkbox-row" id="row-opt-scalebar" title="Draw calibrated real-world scale bar calculated from camera frustum">
+                <input type="checkbox" id="snap-opt-scalebar" checked />
+                <span>Dynamic Real-World Scale Bar</span>
+              </label>
+              <label class="snap-checkbox-row" id="row-opt-mat" title="Sum total mass and material across all visible assembly bodies in ISO title block">
+                <input type="checkbox" id="snap-opt-mat" checked />
+                <span>Total Assembly Mass &amp; Material</span>
+              </label>
+              <label class="snap-checkbox-row" id="row-opt-4view" title="Composite a 2×2 multi-view contact sheet (Isometric + Front + Top + Right)">
+                <input type="checkbox" id="snap-opt-4view" />
+                <span>4-View Contact Sheet (Iso/Front/Top/Right)</span>
+              </label>
+              <label class="snap-checkbox-row" id="row-opt-qr" title="Optional: Embed monochrome PLM/Web QR cell inside ISO 7200 Title Block">
+                <input type="checkbox" id="snap-opt-qr" />
+                <span>Include PLM/Web QR in Title Block</span>
               </label>
             </div>
-            <!-- Custom QR Note / URL Input -->
-            <div id="snap-qr-custom-container" style="display: flex; flex-direction: column; gap: 3px; margin-top: 3px;">
-              <span class="snap-sub-label">CUSTOM LINK OR PART NOTE (EMBEDDED IN QR):</span>
-              <input type="text" id="snap-qr-note" class="snap-text-input" placeholder="e.g. https://company.com/drawing or Rev 3.2..." maxlength="120" />
+
+            <!-- 2D Review Callout / Revision Note Input -->
+            <div id="snap-review-callout-container" class="snap-input-group">
+              <span class="snap-sub-label">2D REVIEW CALLOUT / ENGINEERING NOTE:</span>
+              <input type="text" id="snap-review-callout" class="snap-text-input" placeholder="e.g. CRITICAL DATUM A — CHECK CLEARANCE 0.25mm" maxlength="120" />
+            </div>
+
+            <!-- Optional QR PLM Link Input (Shown only when QR is opted in) -->
+            <div id="snap-qr-custom-container" class="snap-input-group" style="display: none;">
+              <span class="snap-sub-label">PLM / DRAWING URL OR PASSPORT NOTE (QR):</span>
+              <input type="text" id="snap-qr-note" class="snap-text-input" placeholder="e.g. https://plm.company.com/part/1042 or Rev 3.0" maxlength="120" />
             </div>
           </div>
 
-          <!-- Action Buttons -->
+          <!-- 7. Capture Actions -->
           <div class="snap-actions">
-            <button id="snap-btn-copy" class="snap-primary-btn" title="Render and copy image directly to clipboard [Ctrl+V ready]">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button id="snap-btn-copy" class="snap-primary-btn" title="Render and copy image directly to clipboard [Ctrl+Shift+C]">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
               </svg>
               <span id="snap-copy-label">Copy Image</span>
             </button>
-            <button id="snap-btn-save" class="snap-secondary-btn" title="Render and save as PNG file">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button id="snap-btn-save" class="snap-secondary-btn" title="Render and save image file">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                 <polyline points="7 10 12 15 17 10"/>
                 <line x1="12" y1="15" x2="12" y2="3"/>
@@ -896,7 +985,7 @@
             </button>
           </div>
 
-          <!-- 3D Format Conversion & Export -->
+          <!-- 8. 3D Format Conversion & Export -->
           <div class="snap-section model-export-section">
             <label class="snap-label">CONVERT &amp; EXPORT 3D MODEL</label>
             <div class="model-export-grid">
@@ -923,7 +1012,7 @@
   <div id="color-picker-popover" class="color-popover" style="display: none;">
     <div class="color-popover-header">
       <div class="color-popover-title">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
           <circle cx="12" cy="12" r="10"></circle>
           <path d="m4.93 4.93 4.24 4.24"></path>
           <path d="m14.83 9.17 4.24-4.24"></path>
@@ -933,10 +1022,9 @@
         </svg>
         <span id="color-popover-body-name">Body Appearance</span>
       </div>
-      <button id="btn-close-color-popover" class="btn-copy" style="font-size: 11px; padding: 1px 6px;">✕</button>
+      <button id="btn-close-color-popover" class="btn-copy">✕</button>
     </div>
 
-    <!-- Pinned Original CAD Color with 1-click Reset -->
     <div class="color-popover-section">
       <div class="color-popover-label">CAD Source Color</div>
       <div class="cad-orig-row">
@@ -944,7 +1032,7 @@
           <span id="popover-orig-swatch" class="color-swatch-lg"></span>
           <div class="cad-orig-text">
             <span class="cad-orig-title">Original STEP Color</span>
-            <span id="popover-orig-hex" class="cad-orig-hex">#CCCCCC</span>
+            <span id="popover-orig-hex" class="cad-orig-hex selectable-text">#CCCCCC</span>
           </div>
         </div>
         <button id="btn-reset-orig-color" class="btn-popover-action" title="Restore original STEP model color">
@@ -953,7 +1041,6 @@
       </div>
     </div>
 
-    <!-- Metals & Engineering Finishes -->
     <div class="color-popover-section">
       <div class="color-popover-label">Engineering Metals</div>
       <div class="swatches-grid">
@@ -984,9 +1071,8 @@
       </div>
     </div>
 
-    <!-- Industrial Plastics & Safety Palettes -->
     <div class="color-popover-section">
-      <div class="color-popover-label">Plastics & Safety Palettes</div>
+      <div class="color-popover-label">Plastics &amp; Safety Palettes</div>
       <div class="swatches-grid">
         <button class="swatch-btn" data-color="#ffd000" data-metal="0.0" data-rough="0.4" title="Safety Yellow">
           <span class="swatch-circle" style="background: #ffd000;"></span>
@@ -1015,20 +1101,18 @@
       </div>
     </div>
 
-    <!-- Custom Hex / Color Picker -->
     <div class="color-popover-section">
       <div class="color-popover-label">Custom Swatch</div>
       <div class="custom-color-row">
-        <input type="color" id="popover-color-input" class="popover-color-input" value="#38bdf8" />
-        <span id="popover-color-hex-val" class="popover-hex-text">#38BDF8</span>
+        <input type="color" id="popover-color-input" class="popover-color-input" value="#ea580c" />
+        <span id="popover-color-hex-val" class="popover-hex-text selectable-text">#EA580C</span>
         <button id="btn-apply-custom-color" class="btn-popover-action">Apply</button>
       </div>
     </div>
 
-    <!-- 3D Printing Material Presets -->
     <div class="color-popover-section">
-      <div class="color-popover-label" style="display:flex; justify-content:space-between; align-items:center;">
-        <span>3D Printing Presets</span>
+      <div class="color-popover-label-row">
+        <span class="color-popover-label">3D Printing Presets</span>
         <span class="popover-sub-unit">1.75mm Filament</span>
       </div>
       <div class="materials-grid">
@@ -1062,8 +1146,7 @@
         </button>
       </div>
 
-      <!-- Live 3D Printing Filament Meter -->
-      <div id="popover-mat-meter" class="popover-mat-meter">
+      <div id="popover-mat-meter" class="popover-mat-meter selectable-text">
         <div class="meter-stat">
           <span class="meter-label">Active Material</span>
           <span id="meter-mat-name" class="meter-val text-sky">Custom / Default</span>
@@ -1079,23 +1162,29 @@
       </div>
     </div>
 
-    <!-- Body Opacity Slider -->
     <div class="color-popover-section">
-      <div style="display:flex; justify-content:space-between; align-items:center;">
+      <div class="color-popover-label-row">
         <span class="color-popover-label">Body Opacity / X-Ray</span>
         <span id="popover-opacity-val" class="opacity-val-text">100%</span>
       </div>
-      <div style="display:flex; align-items:center; gap:8px;">
+      <div class="popover-opacity-row">
         <span class="popover-range-bound">10%</span>
-        <input type="range" id="popover-opacity-slider" class="sec-slider" min="10" max="100" value="100" style="flex:1;" />
+        <input type="range" id="popover-opacity-slider" class="sec-slider" min="10" max="100" value="100" />
         <span class="popover-range-bound">100%</span>
       </div>
     </div>
   </div>
 
-  <!-- Isolate Banner -->
+  <!-- Isolate Banner (Zero Emoji, Crisp Technical Alert SVG) -->
   <div id="isolate-banner" class="isolate-banner" style="display: none;">
-    <span>⚠️ Isolated: <strong id="isolate-body-name">Body 1</strong></span>
+    <span class="isolate-banner-label">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
+        <line x1="12" y1="9" x2="12" y2="13"/>
+        <line x1="12" y1="17" x2="12.01" y2="17"/>
+      </svg>
+      <span>Isolated: <strong id="isolate-body-name">Body 1</strong></span>
+    </span>
     <button id="btn-exit-isolate">Show All [Exit]</button>
   </div>
 
@@ -1105,11 +1194,12 @@
   <!-- Smart Cursor Tooltip for Edge Detection -->
   <div id="measure-tooltip" class="measure-tooltip" style="display: none;"></div>
 
-  <div id="triad-container" style="position: absolute; bottom: 14px; left: 16px; width: 70px; height: 70px; pointer-events: none; z-index: 999;">
+  <!-- 3D Triad Orientation Indicator (Strict --token-z-triad, no inline z-index) -->
+  <div id="triad-container" class="triad-container">
     <canvas id="triad-canvas" width="70" height="70"></canvas>
   </div>
 
-  <!-- Centered Floating Shortcuts Hints Bar (v2.0.0) -->
+  <!-- Floating Shortcuts Hints Bar -->
   <div class="hints" id="hints-bar" role="complementary" aria-label="Keyboard Shortcuts">
     <span>Scroll: Zoom</span><span class="hint-sep">|</span>
     <span>Middle: Rotate</span><span class="hint-sep">|</span>
@@ -1128,35 +1218,49 @@
     <span class="hint-secondary">X: Explode</span><span class="hint-sep hint-secondary-sep">|</span>
     <span class="hint-secondary">A: Analysis</span><span class="hint-sep hint-secondary-sep">|</span>
     <span class="hint-secondary">P: Mass</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">K: Snap</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">U: Units</span><span class="hint-sep hint-secondary-sep">|</span>
+    <span class="hint-secondary">K: Capture</span><span class="hint-sep hint-secondary-sep">|</span>
+    <span class="hint-secondary">Ctrl+K: Cmd</span><span class="hint-sep hint-secondary-sep">|</span>
     <span>?: Shortcuts</span>
   </div>
 
-  <!-- Bottom-Right Floating HUD Cluster (Stacked Update & Shortcuts Toggle - TSK-11) -->
+  <!-- Bottom-Right Floating HUD Cluster (Stacked Update & Shortcuts Toggle) -->
   <div class="bottom-hud-cluster" id="bottom-hud-cluster" role="region" aria-label="QuickLook HUD Controls">
-    <!-- Check for Updates: Neatly stacked directly above the shortcuts toggle button -->
-    <button id="btn-check-update" class="hud-pill-btn hud-update-btn" onclick="AutoUpdater.checkForUpdates(true)" title="Check for updates on GitHub" aria-label="Check for updates">
-      <svg class="hud-pill-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+    <button id="btn-check-update" class="hud-pill-btn hud-update-btn" title="Check for updates on GitHub" aria-label="Check for updates">
+      <svg class="hud-pill-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0">
         <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
       </svg>
       <span id="hint-version-text" class="hud-pill-text">v3.0.2</span>
     </button>
 
-    <!-- Shortcuts Toggle Button -->
     <button id="btn-toggle-shortcuts" class="hud-pill-btn hud-shortcuts-btn" title="Toggle Keyboard Shortcuts [?]" aria-expanded="true" aria-controls="hints-bar">
       <span class="hud-shortcuts-badge">?</span>
       <span class="hud-pill-text">Shortcuts</span>
     </button>
   </div>
+
+  <!-- SolidWorks Preview Thumbnail Fallback -->
   <div id="sw-preview-fallback" class="sw-preview-fallback" style="display: none;" role="region" aria-label="SolidWorks Preview Thumbnail">
     <div class="sw-preview-card">
       <div class="sw-preview-badge">SolidWorks Preview Thumbnail — No cached 3D DisplayLists</div>
       <img id="sw-preview-img" class="sw-preview-img" alt="SolidWorks Preview Thumbnail" />
-      <div id="sw-preview-caption" class="sw-preview-caption"></div>
+      <div id="sw-preview-caption" class="sw-preview-caption selectable-text"></div>
     </div>
   </div>
-  <div id="error-container"></div>
+  <div id="error-container" class="selectable-text"></div>
+
+  <!-- Ctrl+K Command Palette Modal -->
+  <div id="command-palette-modal" class="cmd-palette-overlay" role="dialog" aria-modal="true" aria-label="Workbench Command Palette" aria-hidden="true" style="display: none;">
+    <div class="cmd-palette-dialog">
+      <div class="cmd-palette-search-row">
+        <svg class="cmd-palette-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+        </svg>
+        <input type="text" id="cmd-palette-input" class="cmd-palette-input" placeholder="Type a command, display mode (Matcap, Zebra, HLR), view, or unit..." autocomplete="off" spellcheck="false" />
+        <span class="cmd-palette-esc-badge">ESC</span>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+    </div>
+  </div>
 
   <!-- Interactive 2D Engineering Blueprint Studio Modal -->
   <div id="blueprint-preview-modal" class="bp-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="bp-modal-title" aria-hidden="true" style="display: none;">
@@ -1164,7 +1268,7 @@
       <header class="bp-modal-header">
         <div class="bp-modal-brand">
           <div class="bp-modal-icon" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="3" width="18" height="18" rx="2"/>
               <path d="M3 9h18M9 21V9"/>
             </svg>
@@ -1194,7 +1298,7 @@
         </div>
 
         <button type="button" id="btn-close-blueprint-modal" class="bp-modal-close" title="Close Studio (Esc)" aria-label="Close Blueprint Studio">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
           </svg>
         </button>
@@ -1234,7 +1338,7 @@
   <script src="js/vendor/OBJExporter.js"></script>
   <script src="js/vendor/GLTFExporter.js"></script>
   <script src="js/cadState.js"></script>
-  <script src="js/adminTwin.js"></script>
+  <script src="js/modelCache.js"></script>
   <script src="js/materialsEngine.js"></script>
   <script src="js/sectionEngine.js"></script>
   <script src="js/explodedView.js"></script>

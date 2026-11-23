@@ -1,42 +1,127 @@
 /**
- * QuickLook CAD Studio - Unified Workbench UI & Theme Engine (v2.0.0)
- * Manages the Unified Right Inspector Drawer, Live Theme Switcher (Dark/Light),
- * Aerospace Bounding Box Callouts (Concept 3), and Viewport HUD Badges.
+ * QuickLook CAD Studio - Unified Workbench UI, Theme, Command Palette & Host IPC Engine (v3.0)
+ * Manages:
+ * - CSP-compliant early theme bootstrap (Industrial Dark default + Studio Light)
+ * - Reactive CadStore subscriptions (unitChanged, themeChanged, displayModeChanged, modelLoaded, explodeChanged)
+ * - Unified Right Inspector Drawer & 6 Display Modes (Shaded+Edges, Shaded, Wireframe, HLR, Matcap, Zebra)
+ * - Ctrl+K Command Palette & LazyModuleLoader
+ * - Typed C# Host IPC message handling (APP_VERSION, HOST_TOAST, UPDATE_PROGRESS, UPDATE_READY, UPDATE_ERROR, INPUT_FOCUS_STATE)
  */
-(function () {
+(function (rootScope) {
   'use strict';
 
+  const PREFS_KEY = 'quicklook_cad_prefs_v1';
+  const LEGACY_THEME_KEY = 'quicklook_stp_theme';
+
   let activeTheme = 'dark'; // 'dark' | 'light'
+  let activeDisplayMode = 'shaded_edges'; // 'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra'
   let isDrawerOpen = false;
   let activeTab = 'tree';
   let isBoundingBoxActive = false;
   let bboxHelperGroup = null;
-  let bboxCalloutSprites = [];
-
-  const PREFS_KEY = 'quicklook_cad_prefs_v1';
   let isApplyingSavedPrefs = false;
+  let isCmdPaletteOpen = false;
+  let cmdPaletteSelectedIndex = 0;
+  let filteredCommands = [];
+  let zebraTexture = null;
 
+  // =========================================================================
+  // 1. Lazy Module Loader (Deduplicated On-Demand Script Loader)
+  // =========================================================================
+  const loadedModulePromises = new Map();
+
+  function isScriptAlreadyPresent(src) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
+    const normalized = String(src || '').trim();
+    if (!normalized) return false;
+    const scripts = document.querySelectorAll('script[src]');
+    if (!scripts || typeof scripts.forEach !== 'function') return false;
+    let found = false;
+    scripts.forEach((el) => {
+      const attr = el.getAttribute ? el.getAttribute('src') : el.src;
+      if (attr && (attr === normalized || attr.endsWith('/' + normalized))) {
+        found = true;
+      }
+    });
+    return found;
+  }
+
+  function loadModule(src) {
+    const cleanSrc = String(src || '').trim();
+    if (!cleanSrc) return Promise.reject(new Error('Invalid module src'));
+    if (loadedModulePromises.has(cleanSrc)) {
+      return loadedModulePromises.get(cleanSrc);
+    }
+    if (isScriptAlreadyPresent(cleanSrc)) {
+      const resolved = Promise.resolve(cleanSrc);
+      loadedModulePromises.set(cleanSrc, resolved);
+      return resolved;
+    }
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      return Promise.resolve(cleanSrc);
+    }
+
+    const promise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = cleanSrc;
+      script.async = true;
+      script.onload = () => resolve(cleanSrc);
+      script.onerror = () => {
+        loadedModulePromises.delete(cleanSrc);
+        reject(new Error(`Failed to load module: ${cleanSrc}`));
+      };
+      const target = document.head || document.body || document.documentElement;
+      if (target && typeof target.appendChild === 'function') {
+        target.appendChild(script);
+      } else {
+        resolve(cleanSrc);
+      }
+    });
+
+    loadedModulePromises.set(cleanSrc, promise);
+    return promise;
+  }
+
+  const LazyModuleLoader = {
+    load: loadModule,
+    isLoaded: (src) => loadedModulePromises.has(src) || isScriptAlreadyPresent(src)
+  };
+
+  // =========================================================================
+  // 2. Unified Preferences & Early Theme Bootstrap (CSP-Compliant)
+  // =========================================================================
   function loadPreferences() {
-    if (window.CadPrefs && typeof window.CadPrefs.load === 'function') {
+    if (typeof window !== 'undefined' && window.CadPrefs && typeof window.CadPrefs.load === 'function') {
       return window.CadPrefs.load();
     }
     try {
-      const raw = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem(PREFS_KEY) : null;
+      const storage = (typeof localStorage !== 'undefined' && localStorage) ? localStorage : null;
+      const raw = storage ? storage.getItem(PREFS_KEY) : null;
       const parsed = raw ? JSON.parse(raw) : {};
+      let fallbackTheme = 'dark';
+      if (storage) {
+        const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
+        if (legacyTheme === 'light' || legacyTheme === 'dark') {
+          fallbackTheme = legacyTheme;
+        }
+      }
       return {
         defaultUnit: ['mm', 'cm', 'm', 'in', 'ft'].includes(parsed.defaultUnit) ? parsed.defaultUnit : 'mm',
         showHlrEdges: typeof parsed.showHlrEdges === 'boolean' ? parsed.showHlrEdges : true,
         defaultCameraMode: parsed.defaultCameraMode === 'persp' ? 'persp' : 'ortho',
-        theme: parsed.theme === 'light' ? 'light' : 'dark'
+        theme: (parsed.theme === 'light' || parsed.theme === 'dark') ? parsed.theme : fallbackTheme
       };
-    } catch (e) {
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[WorkbenchUI] Preference load fallback:', err && err.message ? err.message : err);
+      }
       return { defaultUnit: 'mm', showHlrEdges: true, defaultCameraMode: 'ortho', theme: 'dark' };
     }
   }
 
   function savePreferences(partial) {
-    if (isApplyingSavedPrefs) return;
-    if (window.CadPrefs && typeof window.CadPrefs.save === 'function') {
+    if (isApplyingSavedPrefs) return loadPreferences();
+    if (typeof window !== 'undefined' && window.CadPrefs && typeof window.CadPrefs.save === 'function') {
       return window.CadPrefs.save(partial);
     }
     const current = loadPreferences();
@@ -44,15 +129,54 @@
     try {
       if (typeof localStorage !== 'undefined' && localStorage) {
         localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+        if (next.theme === 'light' || next.theme === 'dark') {
+          localStorage.setItem(LEGACY_THEME_KEY, next.theme);
+        }
       }
-    } catch (e) {}
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[WorkbenchUI] Preference save skipped:', err && err.message ? err.message : err);
+      }
+    }
     return next;
   }
 
+  function applyDomThemeAttributes(theme) {
+    const isLight = (theme === 'light');
+    if (typeof document === 'undefined') return;
+    if (document.documentElement) {
+      if (document.documentElement.classList && typeof document.documentElement.classList.toggle === 'function') {
+        document.documentElement.classList.toggle('theme-light', isLight);
+      }
+      if (typeof document.documentElement.setAttribute === 'function') {
+        document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
+      }
+    }
+    if (document.body) {
+      if (document.body.classList && typeof document.body.classList.toggle === 'function') {
+        document.body.classList.toggle('theme-light', isLight);
+      }
+      if (typeof document.body.setAttribute === 'function') {
+        document.body.setAttribute('data-theme', isLight ? 'light' : 'dark');
+      }
+    }
+  }
+
+  // Execute immediate CSP-safe theme bootstrap on script evaluation
+  (function bootstrapThemeImmediately() {
+    const initialPrefs = loadPreferences();
+    activeTheme = initialPrefs.theme === 'light' ? 'light' : 'dark';
+    applyDomThemeAttributes(activeTheme);
+  })();
+
+  // =========================================================================
+  // 3. Multi-Unit Formatting & CadStore Reactive Subscriptions
+  // =========================================================================
   function syncUnitUi(unit) {
-    const meta = (window.CadState && typeof window.CadState.getUnitMeta === 'function')
+    if (typeof document === 'undefined') return;
+    const meta = (typeof window !== 'undefined' && window.CadState && typeof window.CadState.getUnitMeta === 'function')
       ? window.CadState.getUnitMeta(unit)
-      : { id: unit || 'mm', label: unit || 'mm', badge: String(unit || 'mm').toUpperCase(), fullName: String(unit || 'mm').toUpperCase(), color: '#38bdf8' };
+      : { id: unit || 'mm', label: unit || 'mm', badge: String(unit || 'mm').toUpperCase(), fullName: String(unit || 'mm').toUpperCase(), color: '#EA580C' };
 
     const btn = document.getElementById('btn-units');
     if (btn) {
@@ -83,28 +207,30 @@
       });
     }
 
-    if (typeof window.updateBoundingBoxBadge === 'function') {
-      window.updateBoundingBoxBadge();
-    }
-    if (typeof window.updatePhysicalPropertiesCard === 'function') {
-      window.updatePhysicalPropertiesCard();
-    }
-    if (Array.isArray(window.selectedCadEntities) && window.selectedCadEntities.length > 0 &&
-        typeof window.clearMeasurement === 'function' && typeof window.handleUnifiedClick === 'function') {
-      const ents = [...window.selectedCadEntities];
-      window.clearMeasurement(false);
-      ents.forEach(e => window.handleUnifiedClick(e));
-    }
-    if (window.isSectionActive && typeof window.updateSectionPlane === 'function') {
-      window.updateSectionPlane();
-    }
-    if (window.CadAnalysis && typeof window.CadAnalysis.isComActive === 'function' && window.CadAnalysis.isComActive()) {
-      window.CadAnalysis.refreshCoM();
+    if (typeof window !== 'undefined') {
+      if (typeof window.updateBoundingBoxBadge === 'function') {
+        window.updateBoundingBoxBadge();
+      }
+      if (typeof window.updatePhysicalPropertiesCard === 'function') {
+        window.updatePhysicalPropertiesCard();
+      }
+      if (Array.isArray(window.selectedCadEntities) && window.selectedCadEntities.length > 0 &&
+          typeof window.clearMeasurement === 'function' && typeof window.handleUnifiedClick === 'function') {
+        const ents = [...window.selectedCadEntities];
+        window.clearMeasurement(false);
+        ents.forEach(e => window.handleUnifiedClick(e));
+      }
+      if (window.isSectionActive && typeof window.updateSectionPlane === 'function') {
+        window.updateSectionPlane();
+      }
+      if (window.CadAnalysis && typeof window.CadAnalysis.isComActive === 'function' && window.CadAnalysis.isComActive()) {
+        window.CadAnalysis.refreshCoM();
+      }
     }
   }
 
   function installMultiUnitFormatters() {
-    if (!window.CadState) return;
+    if (typeof window === 'undefined' || !window.CadState) return;
     window.formatDim = (mmVal) => window.CadState.formatLength(mmVal);
     window.formatCoord = (mmVal) => {
       const meta = window.CadState.getUnitMeta();
@@ -121,7 +247,7 @@
   }
 
   function cycleUnitsMulti() {
-    const next = (window.CadState && typeof window.CadState.cycleCurrentUnit === 'function')
+    const next = (typeof window !== 'undefined' && window.CadState && typeof window.CadState.cycleCurrentUnit === 'function')
       ? window.CadState.cycleCurrentUnit()
       : 'mm';
     syncUnitUi(next);
@@ -129,27 +255,59 @@
     return next;
   }
 
+  let cadStoreSubscriptionsBound = false;
+  function setupCadStoreSubscriptions() {
+    if (cadStoreSubscriptionsBound) return;
+    const store = (typeof window !== 'undefined' && window.CadStore) ? window.CadStore : null;
+    if (!store || typeof store.on !== 'function') return;
+    cadStoreSubscriptionsBound = true;
+
+    store.on('unitChanged', (payload) => {
+      const unit = (payload && payload.value) ? payload.value : store.get('currentUnit');
+      syncUnitUi(unit);
+      savePreferences({ defaultUnit: unit });
+    });
+
+    store.on('themeChanged', (payload) => {
+      const nextTheme = (payload && payload.value) ? payload.value : store.get('theme');
+      if ((nextTheme === 'light' || nextTheme === 'dark') && nextTheme !== activeTheme) {
+        toggleTheme(nextTheme, { silent: true });
+      }
+    });
+
+    store.on('displayModeChanged', (payload) => {
+      const nextMode = (payload && payload.value) ? payload.value : store.get('displayMode');
+      if (nextMode && nextMode !== activeDisplayMode) {
+        setDisplayMode(nextMode, { fromStore: true });
+      }
+    });
+
+    store.on('modelLoaded', () => {
+      updateExplodeToolState();
+      if (isBoundingBoxActive) {
+        toggleBoundingBox(true);
+      }
+    });
+
+    store.on('explodeChanged', (payload) => {
+      const pct = (payload && typeof payload.value === 'number') ? payload.value : store.get('currentExplodePercent');
+      if (typeof document !== 'undefined') {
+        const lbl = document.getElementById('explode-percent-label');
+        if (lbl && typeof pct === 'number') lbl.innerText = `${Math.round(pct)}%`;
+      }
+      updateExplodeToolState();
+    });
+  }
+
   function setupPreferencePersistence() {
     installMultiUnitFormatters();
+    setupCadStoreSubscriptions();
 
-    // Replace materialsEngine's 2-unit toggleUnits with 5-unit cycler, while preserving
-    // custom unit-toggle mocks in isolated unit tests.
-    if (typeof window.toggleUnits !== 'function' || window.toggleUnits.toString().includes('updateBoundingBoxBadge')) {
+    // If MaterialsEngine loaded its legacy 2-unit toggleUnits (or none is defined), install 5-unit cycler.
+    // If an isolated unit test injected a custom mock window.toggleUnits (without MaterialsEngine),
+    // preserve the mock and rely on CadStore 'unitChanged' event subscription.
+    if (typeof window.toggleUnits !== 'function' || window.MaterialsEngine) {
       window.toggleUnits = cycleUnitsMulti;
-      window.toggleUnits._isPrefsHooked = true;
-    }
-
-    if (typeof window.toggleUnits === 'function' && !window.toggleUnits._isPrefsHooked) {
-      const origToggleUnits = window.toggleUnits;
-      const hookedToggleUnits = function () {
-        const ret = origToggleUnits.apply(this, arguments);
-        const unit = (typeof window.currentUnit === 'string') ? window.currentUnit : 'mm';
-        syncUnitUi(unit);
-        savePreferences({ defaultUnit: unit });
-        return ret;
-      };
-      hookedToggleUnits._isPrefsHooked = true;
-      window.toggleUnits = hookedToggleUnits;
     }
 
     const setUnitPopoverOpen = (isOpen) => {
@@ -238,7 +396,11 @@
     if (btnEdges && !btnEdges._isPrefsBound) {
       btnEdges._isPrefsBound = true;
       btnEdges.addEventListener('click', () => {
-        savePreferences({ showHlrEdges: btnEdges.classList.contains('active') });
+        const active = btnEdges.classList.contains('active');
+        savePreferences({ showHlrEdges: active });
+        if (window.CadStore && typeof window.CadStore.set === 'function') {
+          window.CadStore.set('displayMode', active ? 'shaded_edges' : 'shaded', { silent: true });
+        }
       });
     }
 
@@ -254,17 +416,6 @@
       }
     };
 
-    if (typeof window.toggleRealViewMode === 'function' && !window.toggleRealViewMode._isRealViewSynced) {
-      const origToggleRealView = window.toggleRealViewMode;
-      const syncedToggleRealView = function () {
-        const active = origToggleRealView.apply(this, arguments);
-        syncRealViewBtn(active);
-        return active;
-      };
-      syncedToggleRealView._isRealViewSynced = true;
-      window.toggleRealViewMode = syncedToggleRealView;
-    }
-
     const btnRealView = document.getElementById('btn-realview');
     if (btnRealView) {
       syncRealViewBtn(!!window.isRealViewActive);
@@ -274,8 +425,8 @@
           if (typeof window.toggleRealViewMode === 'function') {
             const active = window.toggleRealViewMode();
             syncRealViewBtn(active);
-            if (typeof showToast === 'function') {
-              showToast(active ? 'RealView Studio: ON (PBR Reflections & Shadows)' : 'RealView Studio: OFF');
+            if (typeof window.showToast === 'function') {
+              window.showToast(active ? 'RealView Studio: ON (PBR Reflections & Shadows)' : 'RealView Studio: OFF');
             }
           }
         });
@@ -310,6 +461,7 @@
     try {
       if (prefs.theme === 'light' || prefs.theme === 'dark') {
         activeTheme = prefs.theme;
+        applyDomThemeAttributes(activeTheme);
         if (prefs.theme === 'light') {
           toggleTheme('light', { silent: true });
         }
@@ -338,12 +490,440 @@
     }
   }
 
+  // =========================================================================
+  // 4. Display Modes (Shaded+Edges, Shaded, Wireframe, HLR, Matcap, Zebra)
+  // =========================================================================
+  function getZebraStripeTexture() {
+    if (zebraTexture) return zebraTexture;
+    const ThreeLib = (typeof window !== 'undefined' && window.THREE) ? window.THREE : (typeof THREE !== 'undefined' ? THREE : null);
+    if (!ThreeLib || typeof document === 'undefined') return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const stripes = 16;
+    const stripeH = canvas.height / stripes;
+    for (let i = 0; i < stripes; i++) {
+      ctx.fillStyle = (i % 2 === 0) ? '#F8FAFC' : '#111317';
+      ctx.fillRect(0, i * stripeH, canvas.width, stripeH);
+    }
+    const tex = new ThreeLib.CanvasTexture(canvas);
+    tex.mapping = ThreeLib.EquirectangularReflectionMapping;
+    tex.needsUpdate = true;
+    zebraTexture = tex;
+    return tex;
+  }
+
+  function setDisplayMode(mode, options) {
+    const normalized = String(mode || 'shaded_edges').toLowerCase();
+    const validModes = ['shaded_edges', 'shaded', 'wireframe', 'hlr', 'matcap', 'zebra'];
+    if (!validModes.includes(normalized)) return activeDisplayMode;
+    activeDisplayMode = normalized;
+
+    if (!(options && options.fromStore) && typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.set === 'function') {
+      window.CadStore.set('displayMode', activeDisplayMode, { silent: true });
+    }
+
+    const bodies = (typeof window !== 'undefined' && Array.isArray(window.modelBodies)) ? window.modelBodies : [];
+    const isLight = (activeTheme === 'light');
+    const ThreeLib = (typeof window !== 'undefined' && window.THREE) ? window.THREE : (typeof THREE !== 'undefined' ? THREE : null);
+
+    bodies.forEach((b) => {
+      if (!b || !b.mesh || !b.material) return;
+      const mat = b.material;
+      const edges = b.edgeMesh || b.mesh.userData?.edgeLines;
+
+      // Restore base color if leaving HLR/Matcap/Zebra
+      const baseCol = b.customColor || b.originalColor || (ThreeLib ? new ThreeLib.Color(0xb8c0cc) : null);
+
+      if (normalized === 'shaded_edges') {
+        mat.wireframe = false;
+        if (baseCol && mat.color && typeof mat.color.copy === 'function') {
+          mat.color.copy(b.mesh.userData?.hasOriginalFaceColors && !b.customColor ? new ThreeLib.Color(0xffffff) : baseCol);
+        }
+        mat.vertexColors = Boolean(b.mesh.userData?.hasOriginalFaceColors && !b.customColor);
+        mat.metalness = 0.35;
+        mat.roughness = 0.34;
+        mat.envMap = null;
+        if (edges) edges.visible = true;
+      } else if (normalized === 'shaded') {
+        mat.wireframe = false;
+        if (baseCol && mat.color && typeof mat.color.copy === 'function') {
+          mat.color.copy(b.mesh.userData?.hasOriginalFaceColors && !b.customColor ? new ThreeLib.Color(0xffffff) : baseCol);
+        }
+        mat.vertexColors = Boolean(b.mesh.userData?.hasOriginalFaceColors && !b.customColor);
+        mat.metalness = 0.35;
+        mat.roughness = 0.34;
+        mat.envMap = null;
+        if (edges) edges.visible = false;
+      } else if (normalized === 'wireframe') {
+        mat.wireframe = true;
+        mat.envMap = null;
+        if (edges) edges.visible = false;
+      } else if (normalized === 'hlr') {
+        mat.wireframe = false;
+        mat.vertexColors = false;
+        if (ThreeLib && mat.color) {
+          mat.color.setHex(isLight ? 0xFFFFFF : 0x15181E);
+        }
+        mat.metalness = 0.0;
+        mat.roughness = 1.0;
+        mat.envMap = null;
+        if (edges) {
+          edges.visible = true;
+          if (b.edgesMat && b.edgesMat.color && ThreeLib) {
+            b.edgesMat.color.setHex(isLight ? 0x0F172A : 0xF8FAFC);
+          }
+        }
+      } else if (normalized === 'matcap') {
+        mat.wireframe = false;
+        mat.vertexColors = false;
+        if (ThreeLib && mat.color) {
+          mat.color.setHex(0xD6D3D1);
+        }
+        mat.metalness = 0.12;
+        mat.roughness = 0.42;
+        mat.envMap = null;
+        if (edges) edges.visible = false;
+      } else if (normalized === 'zebra') {
+        mat.wireframe = false;
+        mat.vertexColors = false;
+        if (ThreeLib && mat.color) {
+          mat.color.setHex(0xFFFFFF);
+        }
+        mat.metalness = 1.0;
+        mat.roughness = 0.02;
+        const zTex = getZebraStripeTexture();
+        if (zTex) mat.envMap = zTex;
+        if (edges) edges.visible = false;
+      }
+      mat.needsUpdate = true;
+    });
+
+    if (typeof document !== 'undefined') {
+      const btnEdges = document.getElementById('btn-edges');
+      const btnWire = document.getElementById('btn-wireframe');
+      if (btnEdges && btnEdges.classList) {
+        btnEdges.classList.toggle('active', normalized === 'shaded_edges' || normalized === 'hlr');
+      }
+      if (btnWire && btnWire.classList) {
+        btnWire.classList.toggle('active', normalized === 'wireframe');
+      }
+    }
+
+    if (!(options && options.silent) && typeof window !== 'undefined' && typeof window.showToast === 'function') {
+      const labels = {
+        shaded_edges: 'Shaded + B-Rep Edges',
+        shaded: 'Shaded (No Edges)',
+        wireframe: 'Wireframe Mesh',
+        hlr: 'Hidden Line Removed (HLR)',
+        matcap: 'Matcap Studio Clay',
+        zebra: 'Zebra Continuity Stripes'
+      };
+      window.showToast(`Display Mode: ${labels[normalized] || normalized}`);
+    }
+
+    return activeDisplayMode;
+  }
+
+  // =========================================================================
+  // 5. Ctrl+K Command Palette
+  // =========================================================================
+  function getCommandDefinitions() {
+    return [
+      { id: 'mode-shaded-edges', category: 'Display Modes', label: 'Display: Shaded with Edges', shortcut: 'E', action: () => setDisplayMode('shaded_edges') },
+      { id: 'mode-shaded', category: 'Display Modes', label: 'Display: Shaded (No Edges)', shortcut: '', action: () => setDisplayMode('shaded') },
+      { id: 'mode-wireframe', category: 'Display Modes', label: 'Display: Wireframe Mesh', shortcut: 'W', action: () => setDisplayMode('wireframe') },
+      { id: 'mode-hlr', category: 'Display Modes', label: 'Display: Hidden Line Removed (HLR)', shortcut: '', action: () => setDisplayMode('hlr') },
+      { id: 'mode-matcap', category: 'Display Modes', label: 'Display: Matcap Studio Clay', shortcut: '', action: () => setDisplayMode('matcap') },
+      { id: 'mode-zebra', category: 'Display Modes', label: 'Display: Zebra Continuity Stripes', shortcut: '', action: () => setDisplayMode('zebra') },
+      { id: 'mode-realview', category: 'Display Modes', label: 'Toggle RealView Studio PBR Reflections', shortcut: '', action: () => document.getElementById('btn-realview')?.click() },
+
+      { id: 'tool-tree', category: 'Workbench Tools', label: 'Open Model & Assembly Tree', shortcut: 'T', action: () => openDrawer('tree') },
+      { id: 'tool-measure', category: 'Workbench Tools', label: 'Open Smart Measure Caliper', shortcut: 'M', action: () => openDrawer('measure') },
+      { id: 'tool-section', category: 'Workbench Tools', label: 'Open Cross-Section Plane Cut', shortcut: 'S', action: () => openDrawer('section') },
+      { id: 'tool-mass', category: 'Workbench Tools', label: 'Open Physical Properties & Mass', shortcut: 'P', action: () => openDrawer('mass') },
+      { id: 'tool-analysis', category: 'Workbench Tools', label: 'Open Engineering CAD Analysis', shortcut: 'A', action: () => openDrawer('analysis') },
+      { id: 'tool-capture', category: 'Workbench Tools', label: 'Open 3-Mode Capture Studio', shortcut: 'K', action: () => openDrawer('export') },
+      { id: 'tool-blueprint', category: 'Workbench Tools', label: 'Open 2D Engineering Blueprint Studio', shortcut: '', action: () => window.BlueprintEngine?.openBlueprintPreview?.() },
+      { id: 'tool-explode', category: 'Workbench Tools', label: 'Toggle Exploded Assembly View', shortcut: 'X', action: () => window.toggleExplode?.() },
+      { id: 'tool-bbox', category: 'Workbench Tools', label: 'Toggle Bounding Box Envelope', shortcut: 'B', action: () => toggleBoundingBox() },
+
+      { id: 'cap-quick-copy', category: 'Capture Studio', label: 'Quick Copy 2× Studio Render to Clipboard', shortcut: 'Ctrl+Shift+C', action: () => window.SnapshotEngine?.quickCopyStudioRender?.() },
+      { id: 'cap-mode-studio', category: 'Capture Studio', label: 'Capture Studio: Mode 1 — Studio Render', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-none')?.click(); } },
+      { id: 'cap-mode-review', category: 'Capture Studio', label: 'Capture Studio: Mode 2 — Engineering Review Shot', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-review')?.click(); } },
+      { id: 'cap-mode-iso', category: 'Capture Studio', label: 'Capture Studio: Mode 3 — ISO 7200 Spec Sheet', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-full')?.click(); } },
+
+      { id: 'view-fit', category: 'Camera & Navigation', label: 'Zoom to Fit All', shortcut: 'F', action: () => window.autoFitCamera?.() },
+      { id: 'view-iso', category: 'Camera & Navigation', label: 'Camera: Isometric View', shortcut: '1', action: () => document.getElementById('btn-view-iso')?.click() },
+      { id: 'view-top', category: 'Camera & Navigation', label: 'Camera: Top Plan View', shortcut: '2', action: () => document.getElementById('btn-view-top')?.click() },
+      { id: 'view-front', category: 'Camera & Navigation', label: 'Camera: Front Elevation View', shortcut: '3', action: () => document.getElementById('btn-view-front')?.click() },
+      { id: 'view-right', category: 'Camera & Navigation', label: 'Camera: Right Profile View', shortcut: '4', action: () => document.getElementById('btn-view-right')?.click() },
+      { id: 'view-ortho', category: 'Camera & Navigation', label: 'Toggle Orthographic / Perspective Camera', shortcut: 'O', action: () => window.toggleOrthoPersp?.() },
+
+      { id: 'pref-theme', category: 'Preferences', label: 'Toggle Theme (Industrial Dark / Studio Light)', shortcut: '', action: () => toggleTheme() },
+      { id: 'pref-units', category: 'Preferences', label: 'Cycle Display Units (mm / cm / m / in / ft)', shortcut: 'U', action: () => cycleUnitsMulti() }
+    ];
+  }
+
+  function renderCommandPaletteList(query = '') {
+    if (typeof document === 'undefined') return;
+    const listEl = document.getElementById('cmd-palette-list');
+    if (!listEl) return;
+
+    const q = String(query || '').trim().toLowerCase();
+    const allCmds = getCommandDefinitions();
+    filteredCommands = q
+      ? allCmds.filter(c => c.label.toLowerCase().includes(q) || c.category.toLowerCase().includes(q) || c.shortcut.toLowerCase().includes(q))
+      : allCmds;
+
+    if (cmdPaletteSelectedIndex >= filteredCommands.length) {
+      cmdPaletteSelectedIndex = 0;
+    }
+
+    listEl.innerHTML = '';
+    let lastCategory = null;
+
+    filteredCommands.forEach((cmd, idx) => {
+      if (cmd.category !== lastCategory) {
+        lastCategory = cmd.category;
+        const catEl = document.createElement('div');
+        catEl.className = 'cmd-palette-category';
+        catEl.textContent = cmd.category;
+        listEl.appendChild(catEl);
+      }
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmd-palette-item' + (idx === cmdPaletteSelectedIndex ? ' active' : '');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('data-cmd-id', cmd.id);
+
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = cmd.label;
+      btn.appendChild(labelSpan);
+
+      if (cmd.shortcut) {
+        const kbd = document.createElement('span');
+        kbd.className = 'cmd-palette-kbd';
+        kbd.textContent = cmd.shortcut;
+        btn.appendChild(kbd);
+      }
+
+      btn.addEventListener('click', () => {
+        closeCommandPalette();
+        cmd.action();
+      });
+
+      listEl.appendChild(btn);
+    });
+  }
+
+  function openCommandPalette() {
+    if (typeof document === 'undefined') return;
+    const modal = document.getElementById('command-palette-modal');
+    if (!modal) return;
+    isCmdPaletteOpen = true;
+    cmdPaletteSelectedIndex = 0;
+    modal.style.display = 'flex';
+    modal.setAttribute('aria-hidden', 'false');
+    const input = document.getElementById('cmd-palette-input');
+    if (input) {
+      input.value = '';
+      renderCommandPaletteList('');
+      if (typeof input.focus === 'function') input.focus();
+    } else {
+      renderCommandPaletteList('');
+    }
+  }
+
+  function closeCommandPalette() {
+    if (typeof document === 'undefined') return;
+    const modal = document.getElementById('command-palette-modal');
+    if (!modal) return;
+    isCmdPaletteOpen = false;
+    modal.style.display = 'none';
+    modal.setAttribute('aria-hidden', 'true');
+  }
+
+  function toggleCommandPalette() {
+    if (isCmdPaletteOpen) closeCommandPalette();
+    else openCommandPalette();
+  }
+
+  function setupCommandPalette() {
+    if (typeof document === 'undefined') return;
+    const btnCmd = document.getElementById('btn-cmd-palette');
+    btnCmd?.addEventListener('click', () => toggleCommandPalette());
+
+    const modal = document.getElementById('command-palette-modal');
+    modal?.addEventListener('click', (e) => {
+      if (e && e.target === modal) closeCommandPalette();
+    });
+
+    const input = document.getElementById('cmd-palette-input');
+    input?.addEventListener('input', () => {
+      cmdPaletteSelectedIndex = 0;
+      renderCommandPaletteList(input.value);
+    });
+
+    input?.addEventListener('keydown', (e) => {
+      if (!isCmdPaletteOpen) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (filteredCommands.length > 0) {
+          cmdPaletteSelectedIndex = (cmdPaletteSelectedIndex + 1) % filteredCommands.length;
+          renderCommandPaletteList(input.value);
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (filteredCommands.length > 0) {
+          cmdPaletteSelectedIndex = (cmdPaletteSelectedIndex - 1 + filteredCommands.length) % filteredCommands.length;
+          renderCommandPaletteList(input.value);
+        }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const selected = filteredCommands[cmdPaletteSelectedIndex];
+        if (selected) {
+          closeCommandPalette();
+          selected.action();
+        }
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCommandPalette();
+      }
+    });
+  }
+
+  // =========================================================================
+  // 6. C# Host Typed IPC Message Handling & Input Focus State Reporting
+  // =========================================================================
+  function handleHostMessage(rawMsg) {
+    if (!rawMsg) return false;
+    let msg = rawMsg;
+    if (typeof rawMsg === 'string') {
+      try {
+        msg = JSON.parse(rawMsg);
+      } catch (err) {
+        return false;
+      }
+    }
+    if (!msg || typeof msg !== 'object') return false;
+
+    const msgType = String(msg.type || msg.action || '').toUpperCase();
+    const payload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : msg;
+
+    switch (msgType) {
+      case 'APP_VERSION': {
+        const version = payload.version || msg.version;
+        if (typeof version === 'string' && version.trim()) {
+          const normalized = version.trim().startsWith('v') ? version.trim() : ('v' + version.trim());
+          if (typeof window !== 'undefined') {
+            window.APP_CURRENT_VERSION = normalized;
+            if (window.CadStore) window.CadStore.version = normalized;
+            if (window.AutoUpdater && typeof window.AutoUpdater.setCurrentVersion === 'function') {
+              window.AutoUpdater.setCurrentVersion(normalized);
+            }
+          }
+          if (typeof document !== 'undefined') {
+            const verEl = document.getElementById('hint-version-text');
+            if (verEl) verEl.innerText = normalized;
+          }
+        }
+        return true;
+      }
+
+      case 'HOST_TOAST': {
+        const text = payload.message || msg.message;
+        if (text && typeof window !== 'undefined' && typeof window.showToast === 'function') {
+          window.showToast(String(text));
+        }
+        return true;
+      }
+
+      case 'UPDATE_PROGRESS': {
+        if (typeof window !== 'undefined' && typeof window.onUpdateDownloadProgress === 'function') {
+          window.onUpdateDownloadProgress(payload.percent, payload.receivedBytes, payload.totalBytes);
+        }
+        return true;
+      }
+
+      case 'UPDATE_READY': {
+        if (typeof window !== 'undefined' && typeof window.onUpdateDownloadCompleted === 'function') {
+          window.onUpdateDownloadCompleted(payload.version);
+        }
+        return true;
+      }
+
+      case 'UPDATE_ERROR': {
+        const errText = payload.error || payload.message || msg.error || 'Update error';
+        if (typeof window !== 'undefined' && typeof window.onUpdateError === 'function') {
+          window.onUpdateError(errText);
+        }
+        return true;
+      }
+
+      case 'RESET_SCENE': {
+        if (isCmdPaletteOpen) closeCommandPalette();
+        if (typeof window !== 'undefined' && typeof window.clearModel === 'function') {
+          window.clearModel();
+        }
+        return true;
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  let hostListenersBound = false;
+  function setupHostMessageListeners() {
+    if (hostListenersBound || typeof window === 'undefined') return;
+    hostListenersBound = true;
+
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEventListener === 'function') {
+      window.chrome.webview.addEventListener('message', (e) => {
+        if (e && e.data) handleHostMessage(e.data);
+      });
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const reportFocus = (isFocused) => {
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+          window.chrome.webview.postMessage({
+            type: 'INPUT_FOCUS_STATE',
+            action: 'INPUT_FOCUS_STATE',
+            isFocused: Boolean(isFocused)
+          });
+        }
+      };
+
+      const isEditable = (el) => {
+        if (!el) return false;
+        const tag = el.tagName ? el.tagName.toUpperCase() : '';
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+      };
+
+      document.addEventListener('focusin', (e) => {
+        if (isEditable(e && e.target)) reportFocus(true);
+      });
+      document.addEventListener('focusout', (e) => {
+        if (isEditable(e && e.target)) reportFocus(false);
+      });
+    }
+  }
+
+  // =========================================================================
+  // 7. Drawer, Measure v2, Analysis, Theme & Bounding Box Controllers
+  // =========================================================================
   function setupMeasureV2Listeners() {
     const btnPinMeasure = document.getElementById('btn-pin-measure');
     btnPinMeasure?.addEventListener('click', () => {
       const pinned = window.MeasureEngine?.pinMeasurement?.();
-      if (!pinned && typeof showToast === 'function') {
-        showToast('Measure an edge, hole, or two points first to pin it.');
+      if (!pinned && typeof window.showToast === 'function') {
+        window.showToast('Measure an edge, hole, or two points first to pin it.');
       }
     });
 
@@ -379,6 +959,7 @@
     setupThemeSwitcher();
     setupBoundingBoxEngine();
     setupDrawerKeyboardEtiquette();
+    setupCommandPalette();
     setupAnalysisListeners();
     setupMeasureV2Listeners();
     setupExplodeKeyboardGuard();
@@ -386,6 +967,10 @@
     updateExplodeToolState();
     setupPreferencePersistence();
     restoreSavedPreferences();
+    setupHostMessageListeners();
+    if (typeof window !== 'undefined' && window.AutoUpdater && typeof window.AutoUpdater.bindDomListeners === 'function') {
+      window.AutoUpdater.bindDomListeners();
+    }
   }
 
   const mapToolToTab = {
@@ -410,7 +995,6 @@
     const drawer = document.getElementById('inspector-drawer');
     if (!drawer) return;
 
-    // Hook tab buttons inside drawer header
     drawer.querySelectorAll('.drawer-tab').forEach(tabBtn => {
       tabBtn.addEventListener('click', () => {
         const tab = tabBtn.dataset.tab;
@@ -418,7 +1002,6 @@
       });
     });
 
-    // Hook master close button and legacy panel close buttons
     ['btn-close-drawer', 'btn-close-tree', 'btn-close-props', 'btn-close-snapshot'].forEach(btnId => {
       document.getElementById(btnId)?.addEventListener('click', (e) => {
         e?.stopPropagation?.();
@@ -426,7 +1009,6 @@
       });
     });
 
-    // Wire toolbar triggers to open/toggle respective drawer tab
     Object.entries(mapToolToTab).forEach(([btnId, tabName]) => {
       const btn = document.getElementById(btnId);
       if (btn) {
@@ -452,7 +1034,7 @@
     if (!drawer) return;
     isDrawerOpen = true;
     drawer.classList.add('open');
-    document.body.classList.add('drawer-open');
+    if (document.body) document.body.classList.add('drawer-open');
     switchDrawerTab(tabName);
   }
 
@@ -462,27 +1044,26 @@
     const closingTab = activeTab;
     isDrawerOpen = false;
     drawer.classList.remove('open');
-    document.body.classList.remove('drawer-open');
+    if (document.body) document.body.classList.remove('drawer-open');
 
-    // Remove active highlight from all drawer-associated toolbar buttons
     Object.keys(mapToolToTab).forEach(btnId => {
       document.getElementById(btnId)?.classList.remove('active');
     });
 
-    // Deactivate all header tab buttons
     drawer.querySelectorAll('.drawer-tab').forEach(t => t.classList.remove('active'));
 
-    // Clean up active CAD subsystem modes gracefully
     if (closingTab === 'measure' && typeof window.toggleMeasureMode === 'function' && window.isMeasureActive) {
       window.toggleMeasureMode(false);
     }
     if (closingTab === 'section' && typeof window.toggleSectionView === 'function' && window.isSectionActive) {
       window.toggleSectionView(false);
     }
+    if (closingTab === 'export' && window.SnapshotEngine && typeof window.SnapshotEngine.onCaptureStudioVisibilityChanged === 'function') {
+      window.SnapshotEngine.onCaptureStudioVisibilityChanged(false);
+    }
     if (window.CadAnalysis && typeof window.CadAnalysis.isPickingFace === 'function' && window.CadAnalysis.isPickingFace()) {
       window.CadAnalysis.stopFacePicking();
     }
-    // Milestone M4: Hide Draft Legend and clean up draft analysis when drawer closes
     if (window.CadAnalysis && typeof window.CadAnalysis.hideDraftLegend === 'function') {
       window.CadAnalysis.hideDraftLegend();
     }
@@ -502,7 +1083,6 @@
     const drawer = document.getElementById('inspector-drawer');
     if (!drawer) return;
 
-    // Toggle tab header buttons
     drawer.querySelectorAll('.drawer-tab').forEach(t => {
       const isNowActive = (t.dataset.tab === tabName);
       t.classList.toggle('active', isNowActive);
@@ -511,14 +1091,12 @@
       }
     });
 
-    // Toggle tab content panes
     drawer.querySelectorAll('.drawer-tab-content, .drawer-tab-pane').forEach(c => {
       const isActive = c.dataset.tab === tabName;
       c.style.display = isActive ? 'flex' : 'none';
       c.classList.toggle('active', isActive);
     });
 
-    // Ensure inner legacy panels are always visible (flex) inside active pane
     const innerPanels = {
       tree: 'tree-panel',
       measure: 'measure-card',
@@ -533,7 +1111,6 @@
       if (el) el.style.display = 'flex';
     }
 
-    // Synchronize toolbar button active state
     const targetToolId = mapTabToTool[tabName] || null;
     Object.keys(mapToolToTab).forEach(btnId => {
       const btn = document.getElementById(btnId);
@@ -542,7 +1119,6 @@
       }
     });
 
-    // Lifecycle transitions for CAD subsystems
     if (previousTab !== tabName) {
       if (previousTab === 'measure' && typeof window.toggleMeasureMode === 'function' && window.isMeasureActive) {
         window.toggleMeasureMode(false);
@@ -550,10 +1126,12 @@
       if (previousTab === 'section' && typeof window.toggleSectionView === 'function' && window.isSectionActive) {
         window.toggleSectionView(false);
       }
+      if (previousTab === 'export' && window.SnapshotEngine && typeof window.SnapshotEngine.onCaptureStudioVisibilityChanged === 'function') {
+        window.SnapshotEngine.onCaptureStudioVisibilityChanged(false);
+      }
       if (window.CadAnalysis && typeof window.CadAnalysis.isPickingFace === 'function' && window.CadAnalysis.isPickingFace()) {
         window.CadAnalysis.stopFacePicking();
       }
-      // Milestone M4: Suspend Draft Analysis and hide legend when switching away from analysis tab
       if (previousTab === 'analysis') {
         if (window.CadAnalysis && typeof window.CadAnalysis.hideDraftLegend === 'function') {
           window.CadAnalysis.hideDraftLegend();
@@ -585,6 +1163,9 @@
       if (typeof window.initSnapshotSystem === 'function') {
         window.initSnapshotSystem();
       }
+      if (window.SnapshotEngine && typeof window.SnapshotEngine.onCaptureStudioVisibilityChanged === 'function') {
+        window.SnapshotEngine.onCaptureStudioVisibilityChanged(isDrawerOpen);
+      }
     }
   }
 
@@ -612,7 +1193,6 @@
       if (window.BlueprintEngine?.downloadSvg) window.BlueprintEngine.downloadSvg();
     });
 
-    // 2D Engineering Blueprint Studio Modal Controls
     document.getElementById('btn-close-blueprint-modal')?.addEventListener('click', () => {
       if (window.BlueprintEngine?.closeBlueprintPreview) window.BlueprintEngine.closeBlueprintPreview();
     });
@@ -658,33 +1238,35 @@
       if (window.BlueprintEngine?.downloadPdf) window.BlueprintEngine.downloadPdf();
     });
 
-    // 3D Model Format Conversion & Export Buttons (Phase 4)
-    document.querySelectorAll('.model-export-btn[data-export-format]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const format = btn.getAttribute('data-export-format');
-        const exporter = window.ModelExportEngine;
-        const group = (typeof cadGroup !== 'undefined' ? cadGroup : null) || window.cadGroup;
-        if (!exporter || typeof exporter.exportCurrentModel !== 'function') {
-          if (typeof showToast === 'function') showToast('Model exporter is not ready.');
-          return;
-        }
-        btn.disabled = true;
-        try {
-          await exporter.exportCurrentModel(format, window.currentLoadedModelName || 'CAD_Model', group);
-        } catch (err) {
-          if (typeof showToast === 'function') {
-            showToast(`Export error: ${(err && err.message) || 'Failed to export 3D model'}`);
+    const exportBtns = document.querySelectorAll ? document.querySelectorAll('.model-export-btn[data-export-format]') : [];
+    if (exportBtns && typeof exportBtns.forEach === 'function') {
+      exportBtns.forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const format = btn.getAttribute('data-export-format');
+          const exporter = window.ModelExportEngine;
+          const group = (typeof cadGroup !== 'undefined' ? cadGroup : null) || window.cadGroup;
+          if (!exporter || typeof exporter.exportCurrentModel !== 'function') {
+            if (typeof window.showToast === 'function') window.showToast('Model exporter is not ready.');
+            return;
           }
-        } finally {
-          btn.disabled = false;
-        }
+          btn.disabled = true;
+          try {
+            await exporter.exportCurrentModel(format, window.currentLoadedModelName || 'CAD_Model', group);
+          } catch (err) {
+            if (typeof window.showToast === 'function') {
+              window.showToast(`Export error: ${(err && err.message) || 'Failed to export 3D model'}`);
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
       });
-    });
+    }
+
     document.getElementById('btn-bp-export-svg')?.addEventListener('click', () => {
       if (window.BlueprintEngine?.downloadSvg) window.BlueprintEngine.downloadSvg();
     });
 
-    // Milestone 3: Draft Analysis Controls (TSK-05)
     document.getElementById('btn-draft-plane-xy')?.addEventListener('click', () => {
       if (window.CadAnalysis?.setPullPlane) window.CadAnalysis.setPullPlane('XY');
     });
@@ -725,7 +1307,6 @@
     angleSlider?.addEventListener('input', handleAngleInput);
     angleSlider?.addEventListener('change', handleAngleInput);
 
-    // Phase 5: 3D Printability Diagnostics (Overhang Heatmap & Manifold Edges)
     const btnOverhang = document.getElementById('btn-toggle-overhang');
     btnOverhang?.addEventListener('click', () => {
       const active = window.CadAnalysis?.toggleOverhangHeatmap?.();
@@ -765,7 +1346,8 @@
 
   function setupThemeSwitcher() {
     const themeBtn = document.getElementById('btn-theme-switch');
-    if (themeBtn) {
+    if (themeBtn && !themeBtn._themeBound) {
+      themeBtn._themeBound = true;
       themeBtn.addEventListener('click', () => toggleTheme());
     }
   }
@@ -774,29 +1356,25 @@
     activeTheme = targetTheme || (activeTheme === 'dark' ? 'light' : 'dark');
     const isLight = (activeTheme === 'light');
 
-    if (document.body) {
-      document.body.classList.toggle('theme-light', isLight);
-    }
-    if (document.documentElement) {
-      document.documentElement.classList.toggle('theme-light', isLight);
+    applyDomThemeAttributes(activeTheme);
+
+    if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.set === 'function') {
+      window.CadStore.set('theme', activeTheme, { silent: true });
     }
 
-    // 1. Sync Three.js WebGL lighting, tone mapping exposure & shadows
     if (typeof window.updateThemeLighting === 'function') {
       window.updateThemeLighting(isLight);
     }
 
-    // 2. Sync Three.js Scene Background
     const ThreeLib = window.THREE || (typeof THREE !== 'undefined' ? THREE : null);
     if (window.scene && ThreeLib) {
-      const bgHex = isLight ? 0xf1f5f9 : 0x080a0f;
+      const bgHex = isLight ? 0xF1F4F9 : 0x111317;
       window.scene.background = new ThreeLib.Color(bgHex);
     }
 
-    // 3. Update GridHelper colors WITHOUT destroying or resetting position/bounds
     if (window.gridHelper && window.gridHelper.material && ThreeLib) {
-      const gridColor = isLight ? new ThreeLib.Color(0xcbd5e1) : new ThreeLib.Color(0x334155);
-      const centerColor = isLight ? new ThreeLib.Color(0x0284c7) : new ThreeLib.Color(0x38bdf8);
+      const gridColor = isLight ? new ThreeLib.Color(0xCBD5E1) : new ThreeLib.Color(0x262B35);
+      const centerColor = new ThreeLib.Color(0xEA580C);
       const setMatColor = (mat, col) => {
         if (!mat || !mat.color) return;
         if (typeof mat.color.copy === 'function') {
@@ -815,7 +1393,6 @@
       }
     }
 
-    // 4. Update Theme Button Icon & Tooltip
     const sunIcon = document.getElementById('theme-icon-sun');
     const moonIcon = document.getElementById('theme-icon-moon');
     const themeBtn = document.getElementById('btn-theme-switch');
@@ -825,15 +1402,14 @@
       moonIcon.style.display = isLight ? 'block' : 'none';
     }
     if (themeBtn) {
-      themeBtn.title = isLight ? 'Switch to Dark Studio Vignette' : 'Switch to Light Engineering Workbench';
+      themeBtn.title = isLight ? 'Switch to Industrial Dark Workbench' : 'Switch to Studio Light Workbench';
     }
     if (label) {
       label.innerText = isLight ? 'Light' : 'Dark';
     }
 
-    // 5. Update Bounding Box line color if active
     if (isBoundingBoxActive && bboxHelperGroup && typeof bboxHelperGroup.traverse === 'function') {
-      const bboxColorHex = isLight ? 0x0284c7 : 0x00f0ff;
+      const bboxColorHex = isLight ? 0xEA580C : 0xF97316;
       bboxHelperGroup.traverse((child) => {
         if (child && child.isLineSegments && child.material && child.material.color) {
           if (typeof child.material.color.setHex === 'function') {
@@ -845,24 +1421,32 @@
       });
     }
 
-    // 6. Save persistence to localStorage
     savePreferences({ theme: activeTheme });
     try {
-      localStorage.setItem('quicklook_stp_theme', activeTheme);
-    } catch (e) {}
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.setItem(LEGACY_THEME_KEY, activeTheme);
+      }
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[WorkbenchUI] Legacy theme sync skipped:', err && err.message ? err.message : err);
+      }
+    }
 
     if (!(options && options.silent) && typeof window.showToast === 'function') {
-      window.showToast(`Theme: ${isLight ? 'Light Engineering Workbench' : 'Dark CAD Studio'}`);
+      window.showToast(`Theme: ${isLight ? 'Studio Light Workbench' : 'Industrial Dark Workbench'}`);
     }
   }
 
   function setupBoundingBoxEngine() {
-    bboxHelperGroup = new THREE.Group();
+    const ThreeLib = window.THREE || (typeof THREE !== 'undefined' ? THREE : null);
+    if (!ThreeLib) return;
+    bboxHelperGroup = new ThreeLib.Group();
     bboxHelperGroup.name = 'bboxCalloutGroup';
     if (window.scene) window.scene.add(bboxHelperGroup);
 
     const bboxBtn = document.getElementById('btn-bbox-hud');
-    if (bboxBtn) {
+    if (bboxBtn && !bboxBtn._bboxBound) {
+      bboxBtn._bboxBound = true;
       bboxBtn.addEventListener('click', () => toggleBoundingBox());
     }
   }
@@ -872,38 +1456,39 @@
     const btn = document.getElementById('btn-bbox-hud');
     if (btn) btn.classList.toggle('active', isBoundingBoxActive);
 
+    const ThreeLib = window.THREE || (typeof THREE !== 'undefined' ? THREE : null);
+    if (!ThreeLib) return;
+
     if (!bboxHelperGroup && window.scene) {
-      bboxHelperGroup = new THREE.Group();
+      bboxHelperGroup = new ThreeLib.Group();
       window.scene.add(bboxHelperGroup);
     }
+    if (!bboxHelperGroup) return;
 
     bboxHelperGroup.clear();
-    bboxCalloutSprites = [];
 
     if (!isBoundingBoxActive || !window.modelGroup) return;
 
-    const box = new THREE.Box3().setFromObject(window.modelGroup);
+    const box = new ThreeLib.Box3().setFromObject(window.modelGroup);
     if (box.isEmpty()) return;
 
-    // High-contrast Bounding Box Lines (SolidWorks Blue in Light Mode, Cyan Aerospace in Dark Mode)
     const isLight = (activeTheme === 'light');
-    const bboxColorHex = isLight ? 0x0284c7 : 0x00f0ff;
-    const size = box.getSize(new THREE.Vector3());
-    const center = box.getCenter(new THREE.Vector3());
+    const bboxColorHex = isLight ? 0xEA580C : 0xF97316;
+    const size = box.getSize(new ThreeLib.Vector3());
+    const center = box.getCenter(new ThreeLib.Vector3());
 
-    const boxGeom = new THREE.BoxGeometry(size.x, size.y, size.z);
-    const boxEdges = new THREE.EdgesGeometry(boxGeom);
-    const boxMat = new THREE.LineBasicMaterial({
+    const boxGeom = new ThreeLib.BoxGeometry(size.x, size.y, size.z);
+    const boxEdges = new ThreeLib.EdgesGeometry(boxGeom);
+    const boxMat = new ThreeLib.LineBasicMaterial({
       color: bboxColorHex,
       linewidth: 2,
       transparent: true,
-      opacity: 0.85
+      opacity: 0.90
     });
-    const boxLine = new THREE.LineSegments(boxEdges, boxMat);
+    const boxLine = new ThreeLib.LineSegments(boxEdges, boxMat);
     boxLine.position.copy(center);
     bboxHelperGroup.add(boxLine);
 
-    // Callout dimension labels in mm/in
     const dimX = (typeof window.formatDim === 'function') ? window.formatDim(size.x) : `${size.x.toFixed(1)} mm`;
     const dimY = (typeof window.formatDim === 'function') ? window.formatDim(size.y) : `${size.y.toFixed(1)} mm`;
     const dimZ = (typeof window.formatDim === 'function') ? window.formatDim(size.z) : `${size.z.toFixed(1)} mm`;
@@ -926,17 +1511,34 @@
   function setupDrawerKeyboardEtiquette() {
     if (typeof window.addEventListener !== 'function') return;
     window.addEventListener('keydown', (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-      if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.altKey) {
+      if (!e) return;
+
+      // Ctrl+K / Cmd+K: Toggle Command Palette
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        toggleCommandPalette();
+        return;
+      }
+
+      // Ctrl+Shift+C: Instant 2x Studio Render Quick Copy
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        if (window.SnapshotEngine && typeof window.SnapshotEngine.quickCopyStudioRender === 'function') {
+          window.SnapshotEngine.quickCopyStudioRender();
+        }
+        return;
+      }
+
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
+      if ((e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.altKey && !e.metaKey) {
         toggleBoundingBox();
       }
     });
   }
 
   // =========================================================================
-  // Milestone 4: Exploded View Tool Adaptation & Shortcut 'X' Interception
+  // 8. Exploded View Tool Adaptation & Shortcut 'X' Interception
   // =========================================================================
-
   function isSingleBodyStlModel(format, meshCount) {
     const curFormat = format || (typeof window.activeCadFormat !== 'undefined' ? window.activeCadFormat : 'STEP');
     let count;
@@ -952,6 +1554,7 @@
 
   function updateExplodeToolState(format, meshCount) {
     hookExplodeLifecycle();
+    if (typeof document === 'undefined') return;
     const btnExplode = document.getElementById('btn-explode');
     if (!btnExplode) return;
 
@@ -984,7 +1587,6 @@
       btnExplode.style.cursor = 'pointer';
       btnExplode.title = 'Exploded Assembly View [X]';
     } else {
-      // Single-body STEP / IGES / BREP
       btnExplode.disabled = false;
       btnExplode.removeAttribute('disabled');
       btnExplode.classList.remove('disabled');
@@ -1022,11 +1624,11 @@
     };
 
     activeExplodeKeyGuardListener = onKeyDown;
-    window.addEventListener('keydown', onKeyDown, true); // Capture phase is critical to intercept before bubbling listeners
+    window.addEventListener('keydown', onKeyDown, true);
   }
 
   function hookExplodeLifecycle() {
-    // Wrap window.buildModelTree
+    if (typeof window === 'undefined') return;
     if (typeof window.buildModelTree === 'function' && !window.buildModelTree._isExplodeHooked) {
       const origBuildModelTree = window.buildModelTree;
       const hookedBuildModelTree = function (meshes) {
@@ -1039,7 +1641,6 @@
       window.buildModelTree = hookedBuildModelTree;
     }
 
-    // Wrap window.initExplodeVectors
     if (typeof window.initExplodeVectors === 'function' && !window.initExplodeVectors._isExplodeHooked) {
       const origInitExplodeVectors = window.initExplodeVectors;
       const hookedInitExplodeVectors = function () {
@@ -1051,7 +1652,6 @@
       window.initExplodeVectors = hookedInitExplodeVectors;
     }
 
-    // Wrap window.resetExplodedView
     if (typeof window.resetExplodedView === 'function' && !window.resetExplodedView._isExplodeHooked) {
       const origResetExplodedView = window.resetExplodedView;
       const hookedResetExplodedView = function () {
@@ -1063,7 +1663,6 @@
       window.resetExplodedView = hookedResetExplodedView;
     }
 
-    // Wrap window.toggleExplode
     if (typeof window.toggleExplode === 'function' && !window.toggleExplode._isExplodeHooked) {
       const origToggleExplode = window.toggleExplode;
       const hookedToggleExplode = function () {
@@ -1080,7 +1679,6 @@
     }
   }
 
-  // Automatic immediate & DOMContentLoaded attachment
   if (typeof document !== 'undefined' && document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       setupExplodeKeyboardGuard();
@@ -1092,7 +1690,7 @@
     hookExplodeLifecycle();
   }
 
-  window.WorkbenchUI = {
+  const WorkbenchUI = {
     init: initWorkbenchUI,
     openDrawer,
     closeDrawer,
@@ -1101,21 +1699,44 @@
     isDrawerOpen: () => isDrawerOpen,
     getActiveTab: () => activeTab,
     getActiveTheme: () => activeTheme,
+    getActiveDisplayMode: () => activeDisplayMode,
+    setDisplayMode,
     toggleTheme,
     toggleBoundingBox,
     updateExplodeToolState,
     isSingleBodyStlModel,
     setupExplodeKeyboardGuard,
-    hookExplodeLifecycle
+    hookExplodeLifecycle,
+    openCommandPalette,
+    closeCommandPalette,
+    toggleCommandPalette,
+    isCommandPaletteOpen: () => isCmdPaletteOpen,
+    handleHostMessage,
+    loadModule
   };
 
-  window.initWorkbenchUI = initWorkbenchUI;
-  window.openDrawer = openDrawer;
-  window.closeDrawer = closeDrawer;
-  window.toggleDrawer = toggleDrawer;
-  window.switchDrawerTab = switchDrawerTab;
-  window.toggleTheme = toggleTheme;
-  window.toggleBoundingBox = toggleBoundingBox;
-  window.updateExplodeToolState = updateExplodeToolState;
-  window.isSingleBodyStlModel = isSingleBodyStlModel;
-})();
+  if (typeof window !== 'undefined') {
+    window.WorkbenchUI = WorkbenchUI;
+    window.LazyModuleLoader = LazyModuleLoader;
+    window.initWorkbenchUI = initWorkbenchUI;
+    window.openDrawer = openDrawer;
+    window.closeDrawer = closeDrawer;
+    window.toggleDrawer = toggleDrawer;
+    window.switchDrawerTab = switchDrawerTab;
+    window.toggleTheme = toggleTheme;
+    window.toggleBoundingBox = toggleBoundingBox;
+    window.updateExplodeToolState = updateExplodeToolState;
+    window.isSingleBodyStlModel = isSingleBodyStlModel;
+    window.setDisplayMode = setDisplayMode;
+  } else if (rootScope) {
+    rootScope.WorkbenchUI = WorkbenchUI;
+    rootScope.LazyModuleLoader = LazyModuleLoader;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      WorkbenchUI,
+      LazyModuleLoader
+    };
+  }
+})(typeof self !== 'undefined' ? self : this);
