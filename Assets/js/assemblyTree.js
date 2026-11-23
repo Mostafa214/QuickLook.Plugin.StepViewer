@@ -255,7 +255,7 @@
     var triCount = (b.data && b.data.index)
       ? Math.round(b.data.index.length / 3).toLocaleString()
       : ((b.data && b.data.position) ? Math.round(b.data.position.length / 9).toLocaleString() : '0');
-    var safeName = escapeHtml(b.name);
+    const safeName = escapeHtml(b.name);
     var instanceBadge = (b.data && (b.data.isInstanced || b.data.sharedGeometryId !== undefined))
       ? '<span class="tree-instance-badge" title="Instanced / Shared Geometry">×Inst</span>'
       : '';
