@@ -193,27 +193,47 @@ if ($Install) {
         Write-Host "  -> Target detected: Roaming QuickLook ($roamingPluginBase)" -ForegroundColor Cyan
     }
 
-    # Stop QuickLook first to release file locks on loaded DLLs
-    $qlProcess = Get-Process -Name "QuickLook" -ErrorAction SilentlyContinue
-    if ($qlProcess) {
+    # Capture running QuickLook executable (for portable installs) before stopping to release file locks
+    $quickLookExePath = $null
+    $qlProcess = @(Get-Process -Name "QuickLook" -ErrorAction SilentlyContinue)
+    if ($qlProcess.Count -gt 0) {
+        try {
+            $quickLookExePath = $qlProcess[0].MainModule.FileName
+        } catch {
+            $quickLookExePath = $null
+        }
         Write-Host "  -> Stopping running QuickLook process to unlock plugin files..." -ForegroundColor Yellow
-        Stop-Process -Name "QuickLook" -Force
-        Start-Sleep -Milliseconds 1200
+        Stop-Process -Name "QuickLook" -Force -ErrorAction SilentlyContinue
+        $qlProcess | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
     }
 
     foreach ($targetFolder in $installTargets) {
-        if (Test-Path $targetFolder) {
-            Remove-Item $targetFolder -Recurse -Force
+        $maxRetries = 12
+        for ($attempt = 1; $attempt -le $maxRetries; $attempt++) {
+            try {
+                if (Test-Path -LiteralPath $targetFolder) {
+                    Remove-Item -LiteralPath $targetFolder -Recurse -Force -ErrorAction Stop
+                }
+                New-Item -ItemType Directory -Path $targetFolder -Force | Out-Null
+                Get-ChildItem -LiteralPath $stageDir -Force | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination $targetFolder -Recurse -Force -ErrorAction Stop
+                }
+                break
+            } catch {
+                if ($attempt -eq $maxRetries) { throw }
+                Start-Sleep -Milliseconds 350
+            }
         }
-        New-Item -ItemType Directory -Path $targetFolder -Force | Out-Null
-        Copy-Item -Path "$stageDir\*" -Destination $targetFolder -Recurse -Force
         Write-Host "  -> Plugin installed to: $targetFolder" -ForegroundColor Green
     }
 
     # Restart QuickLook if requested
     if ($RestartQuickLook) {
         Write-Host "  -> Starting QuickLook with updated plugin..." -ForegroundColor Yellow
-        if (Test-Path (Split-Path $storePluginBase)) {
+        $isStoreExe = (-not [string]::IsNullOrWhiteSpace($quickLookExePath)) -and ($quickLookExePath -like "*\WindowsApps\*")
+        if (-not [string]::IsNullOrWhiteSpace($quickLookExePath) -and (-not $isStoreExe) -and (Test-Path -LiteralPath $quickLookExePath)) {
+            Start-Process -FilePath $quickLookExePath
+        } elseif (Test-Path -LiteralPath (Split-Path $storePluginBase)) {
             Start-Process "explorer.exe" -ArgumentList "shell:AppsFolder\21090PaddyXu.QuickLook_egxr34yet59cg!Main"
         } else {
             Start-Process "QuickLook.exe"

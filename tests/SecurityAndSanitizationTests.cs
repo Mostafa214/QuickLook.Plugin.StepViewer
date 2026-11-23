@@ -230,31 +230,33 @@ namespace QuickLook.Plugin.StepViewer.Tests
 
         #endregion
 
-        #region SEC-06: Transport Layer Security Protocols
+        #region SEC-06: Transport Layer Security Protocols (Per-Handler HttpClient, No Process-Wide Mutation)
 
         [Fact]
-        public void ConfigureSecurityProtocols_ExplicitlyConfiguresTls12AndTls13()
+        public void CreateHardenedHttpHandler_ExplicitlyConfiguresTls12AndTls13WithoutMutatingServicePointManager()
         {
             var previousProtocols = ServicePointManager.SecurityProtocol;
             try
             {
-                // Reset to baseline/insecure default
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.SystemDefault;
 
-                PluginUpdateService.ConfigureSecurityProtocols();
+                var ssl = PluginUpdateService.GetConfiguredSslProtocols();
+                Assert.True((ssl & System.Security.Authentication.SslProtocols.Tls12) != 0,
+                    "HttpClientHandler.SslProtocols must explicitly include TLS 1.2.");
+                Assert.True((ssl & System.Security.Authentication.SslProtocols.Tls13) != 0,
+                    "HttpClientHandler.SslProtocols must explicitly include TLS 1.3.");
+#pragma warning disable CS0618
+                Assert.False((ssl & System.Security.Authentication.SslProtocols.Ssl3) != 0,
+                    "HttpClientHandler.SslProtocols must NOT include deprecated SSL 3.0.");
+                Assert.False((ssl & System.Security.Authentication.SslProtocols.Tls) != 0,
+                    "HttpClientHandler.SslProtocols must NOT include deprecated TLS 1.0.");
+                Assert.False((ssl & System.Security.Authentication.SslProtocols.Tls11) != 0,
+                    "HttpClientHandler.SslProtocols must NOT include deprecated TLS 1.1.");
+#pragma warning restore CS0618
+                Assert.Equal(System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13, ssl);
 
-                // SEC-06 Assertions
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) != 0,
-                    "ServicePointManager.SecurityProtocol must explicitly include TLS 1.2.");
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls13) != 0,
-                    "ServicePointManager.SecurityProtocol must explicitly include TLS 1.3.");
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Ssl3) != 0,
-                    "ServicePointManager.SecurityProtocol must NOT include deprecated SSL 3.0.");
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls) != 0,
-                    "ServicePointManager.SecurityProtocol must NOT include deprecated TLS 1.0.");
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls11) != 0,
-                    "ServicePointManager.SecurityProtocol must NOT include deprecated TLS 1.1.");
-                Assert.Equal(SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13, ServicePointManager.SecurityProtocol);
+                // Process-wide ServicePointManager must remain untouched
+                Assert.Equal(SecurityProtocolType.SystemDefault, ServicePointManager.SecurityProtocol);
             }
             finally
             {
@@ -263,22 +265,11 @@ namespace QuickLook.Plugin.StepViewer.Tests
         }
 
         [Fact]
-        public void ConfigureSecurityProtocols_IsIdempotentAcrossMultipleInvocations()
+        public void CreateHardenedHttpHandler_IsConsistentAcrossMultipleInvocations()
         {
-            var previousProtocols = ServicePointManager.SecurityProtocol;
-            try
-            {
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.SystemDefault;
-
-                PluginUpdateService.ConfigureSecurityProtocols();
-                PluginUpdateService.ConfigureSecurityProtocols();
-
-                Assert.Equal(SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13, ServicePointManager.SecurityProtocol);
-            }
-            finally
-            {
-                ServicePointManager.SecurityProtocol = previousProtocols;
-            }
+            var expected = System.Security.Authentication.SslProtocols.Tls12 | System.Security.Authentication.SslProtocols.Tls13;
+            Assert.Equal(expected, PluginUpdateService.GetConfiguredSslProtocols());
+            Assert.Equal(expected, PluginUpdateService.GetConfiguredSslProtocols());
         }
 
         #endregion
@@ -457,7 +448,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
             string code = File.ReadAllText(csPath);
 
             // Extract ConfigureWebView method body using brace counting
-            int methodIndex = code.IndexOf("ConfigureWebView", StringComparison.Ordinal);
+            int methodIndex = code.IndexOf("public static void ConfigureWebView(", StringComparison.Ordinal);
             Assert.True(methodIndex >= 0, "WebViewEnvironmentManager.cs must contain ConfigureWebView method.");
 
             int openBrace = code.IndexOf('{', methodIndex);
@@ -478,18 +469,13 @@ namespace QuickLook.Plugin.StepViewer.Tests
                 methodBody.Contains("AreHostObjectsAllowed = false") || methodBody.Contains("AreHostObjectsAllowed=false"),
                 "ConfigureWebView must set webView.Settings.AreHostObjectsAllowed = false;");
 
-            // Verify NavigationStarting handler is wired with IsValidViewerNavigationUrl check and e.Cancel = true
-            Assert.Contains("NavigationStarting", methodBody);
-            Assert.Contains("IsValidViewerNavigationUrl", methodBody);
-            Assert.True(
-                methodBody.Contains("Cancel = true") || methodBody.Contains("Cancel=true"),
-                "NavigationStarting handler must set e.Cancel = true; for unauthorized URLs.");
-
-            // Verify NewWindowRequested handler suppresses popups with e.Handled = true
-            Assert.Contains("NewWindowRequested", methodBody);
-            Assert.True(
-                methodBody.Contains("Handled = true") || methodBody.Contains("Handled=true"),
-                "NewWindowRequested handler must set e.Handled = true; to cancel popup windows.");
+            // Verify NavigationStarting and NewWindowRequested handlers are wired and unsubscribable
+            Assert.Contains("NavigationStarting += HandleNavigationStarting", methodBody);
+            Assert.Contains("NewWindowRequested += HandleNewWindowRequested", methodBody);
+            Assert.Contains("IsValidViewerNavigationUrl", code);
+            Assert.Contains("e.Cancel = true", code);
+            Assert.Contains("e.Handled = true", code);
+            Assert.Contains("UnconfigureWebView", code);
         }
 
         #endregion

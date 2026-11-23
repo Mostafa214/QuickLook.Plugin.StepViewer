@@ -30,9 +30,13 @@
     </Reference>
     <Reference Include="System.IO.Compression" />
     <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Net.Http" />
   </ItemGroup>
 
   <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>QuickLook.Plugin.StepViewer.Tests</_Parameter1>
+    </AssemblyAttribute>
     <!-- Exclude test project files from host plugin project -->
     <Compile Remove="tests\**" />
     <None Remove="tests\**" />

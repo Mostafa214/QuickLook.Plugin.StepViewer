@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
@@ -9,8 +12,9 @@ using Microsoft.Web.WebView2.Core;
 namespace QuickLook.Plugin.StepViewer
 {
     /// <summary>
-    /// Encapsulates snapshot export security, path traversal guards,
-    /// format validation, file writing, and clipboard copying.
+    /// Encapsulates Capture Studio snapshot export security, path traversal guards,
+    /// PNG/WebP/JPEG/SVG/PDF magic-byte validation, Release targetPath gating,
+    /// atomic file writing, and non-blocking async clipboard retry.
     /// </summary>
     public static class SnapshotExportService
     {
@@ -18,6 +22,7 @@ namespace QuickLook.Plugin.StepViewer
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 ".png",
+                ".webp",
                 ".jpg",
                 ".jpeg",
                 ".svg",
@@ -47,6 +52,30 @@ namespace QuickLook.Plugin.StepViewer
                 "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
             };
 
+        /// <summary>
+        /// Explicit internal test hook override for silent JS-supplied targetPath writes.
+        /// In Release builds this defaults to false (disabled); in Debug builds it defaults to true
+        /// for automated test harnesses unless explicitly overridden.
+        /// </summary>
+        internal static bool? AllowDirectTargetPathOverrideForTests { get; set; }
+
+        internal static bool IsDirectTargetPathEnabledByBuildConfig
+        {
+            get
+            {
+#if DEBUG
+                return true;
+#else
+                return false;
+#endif
+            }
+        }
+
+        internal static bool IsDirectTargetPathAllowed()
+        {
+            return AllowDirectTargetPathOverrideForTests ?? IsDirectTargetPathEnabledByBuildConfig;
+        }
+
         public static bool IsValidSnapshotTargetPath(string path)
         {
             return TryValidateSnapshotTargetPath(path, out _);
@@ -68,7 +97,7 @@ namespace QuickLook.Plugin.StepViewer
             if (string.IsNullOrWhiteSpace(rawPath))
                 return false;
 
-            if (rawPath.EndsWith(".") || rawPath.EndsWith(" "))
+            if (rawPath.EndsWith(".", StringComparison.Ordinal) || rawPath.EndsWith(" ", StringComparison.Ordinal))
                 return false;
 
             string trimmed = rawPath.Trim();
@@ -88,7 +117,7 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
 
             // 3. Reject UNC / network shares / device paths
-            if (trimmed.StartsWith(@"\\") || trimmed.StartsWith("//"))
+            if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) || trimmed.StartsWith("//", StringComparison.Ordinal))
                 return false;
 
             // 4. Must be a rooted drive path: e.g. C:\...
@@ -100,7 +129,7 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
 
             // 6. Reject trailing dots or spaces
-            if (trimmed.EndsWith(".") || trimmed.EndsWith(" "))
+            if (trimmed.EndsWith(".", StringComparison.Ordinal) || trimmed.EndsWith(" ", StringComparison.Ordinal))
                 return false;
 
             // 7. Canonicalize full path
@@ -109,8 +138,9 @@ namespace QuickLook.Plugin.StepViewer
             {
                 fullPath = Path.GetFullPath(trimmed);
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"Snapshot path canonicalization failed: {ex.Message}");
                 return false;
             }
 
@@ -143,15 +173,36 @@ namespace QuickLook.Plugin.StepViewer
             return true;
         }
 
-        public static string SanitizeSnapshotDefaultName(string rawName)
+        public static string SanitizeSnapshotDefaultName(string rawName, string preferredFormat = null)
         {
-            return SanitizeDefaultFileName(rawName, "CAD_Snapshot.png", AllowedSnapshotExtensions, ".png");
+            string fallbackExt = ResolveSnapshotExtension(rawName, preferredFormat);
+            string fallbackName = "CAD_Snapshot" + fallbackExt;
+            return SanitizeDefaultFileName(rawName, fallbackName, AllowedSnapshotExtensions, fallbackExt);
         }
 
         public static string SanitizeModelExportDefaultName(string rawName, string fallbackExtension = ".stl")
         {
             string ext = AllowedModelExportExtensions.Contains(fallbackExtension) ? fallbackExtension : ".stl";
             return SanitizeDefaultFileName(rawName, $"CAD_Model{ext}", AllowedModelExportExtensions, ext);
+        }
+
+        private static string ResolveSnapshotExtension(string defaultName, string format)
+        {
+            if (!string.IsNullOrWhiteSpace(format))
+            {
+                string fmt = "." + format.Trim().TrimStart('.').ToLowerInvariant();
+                if (fmt == ".jpeg") return ".jpg";
+                if (AllowedSnapshotExtensions.Contains(fmt)) return fmt;
+            }
+
+            if (!string.IsNullOrWhiteSpace(defaultName))
+            {
+                string ext = Path.GetExtension(defaultName.Trim());
+                if (!string.IsNullOrEmpty(ext) && AllowedSnapshotExtensions.Contains(ext))
+                    return ext.ToLowerInvariant();
+            }
+
+            return ".png";
         }
 
         private static string SanitizeDefaultFileName(string rawName, string fallbackName, HashSet<string> allowedExtensions, string fallbackExtension)
@@ -185,50 +236,73 @@ namespace QuickLook.Plugin.StepViewer
             return fileName;
         }
 
+        /// <summary>
+        /// Strictly validates magic-byte / header signatures for PNG, WebP, JPEG, PDF, and SVG payloads.
+        /// </summary>
         public static bool IsValidImageHeader(byte[] bytes)
         {
+            return DetectSnapshotFormat(bytes) != null;
+        }
+
+        /// <summary>
+        /// Detects the canonical Capture Studio format ("png", "webp", "jpeg", "pdf", "svg")
+        /// from strict magic-byte headers, or returns null if unrecognized/malicious.
+        /// </summary>
+        public static string DetectSnapshotFormat(byte[] bytes)
+        {
             if (bytes == null || bytes.Length < 3)
-                return false;
+                return null;
 
             // PNG signature: 89 50 4E 47 0D 0A 1A 0A
             if (bytes.Length >= 8 &&
                 bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
                 bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
             {
-                return true;
+                return "png";
             }
 
-            // JPEG signature: FF D8 FF
+            // WebP RIFF container signature: "RIFF" (0..3) + size (4..7) + "WEBP" (8..11)
+            if (bytes.Length >= 12 &&
+                bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+            {
+                return "webp";
+            }
+
+            // JPEG SOI + marker signature: FF D8 FF
             if (bytes.Length >= 3 &&
                 bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
             {
-                return true;
+                return "jpeg";
             }
 
-            // PDF signature: %PDF- (0x25, 0x50, 0x44, 0x46, 0x2D)
+            // PDF signature: %PDF- (25 50 44 46 2D)
             if (bytes.Length >= 5 &&
                 bytes[0] == 0x25 && bytes[1] == 0x50 && bytes[2] == 0x44 && bytes[3] == 0x46 && bytes[4] == 0x2D)
             {
-                return true;
+                return "pdf";
             }
 
-            // SVG signature: <?xml, <svg, or <!DOCTYPE
+            // SVG signature: UTF-8 text without null bytes starting with <svg, <?xml, or <!DOCTYPE
             if (bytes.Length >= 4)
             {
-                try
+                int scanLen = Math.Min(bytes.Length, 256);
+                for (int i = 0; i < scanLen; i++)
                 {
-                    string prefix = System.Text.Encoding.UTF8.GetString(bytes, 0, Math.Min(bytes.Length, 128)).TrimStart();
-                    if (prefix.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) ||
-                        prefix.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) ||
-                        prefix.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
+                    if (bytes[i] == 0)
+                        return null;
                 }
-                catch { }
+
+                string prefix = Encoding.UTF8.GetString(bytes, 0, scanLen).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+                if (prefix.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) ||
+                    prefix.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) ||
+                    prefix.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "svg";
+                }
             }
 
-            return false;
+            return null;
         }
 
         public static bool HandleSaveSnapshot(SaveSnapshotMessage snap)
@@ -246,30 +320,33 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                string base64Data = Regex.Replace(dataUrl, @"^data:(image\/[a-zA-Z0-9\+\-]+|application\/pdf|application\/octet-stream);base64,", "");
+                string base64Data = Regex.Replace(dataUrl, @"^data:(image\/[a-zA-Z0-9\+\-\.]+|application\/pdf|application\/octet-stream);base64,", "");
                 byte[] imageBytes = Convert.FromBase64String(base64Data);
 
-                if (!IsValidImageHeader(imageBytes))
+                string detectedFormat = DetectSnapshotFormat(imageBytes);
+                if (detectedFormat == null)
                 {
-                    StepViewerControl.Log("[Security] Snapshot data rejected: invalid image header signature.");
-                    _ = webView?.ExecuteScriptAsync(
-                        IpcScriptBuilder.BuildShowToastScript("Error: Invalid image header signature.")
-                    );
+                    StepViewerControl.Log("[Security] Snapshot data rejected: invalid image/document header signature.");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Invalid image header signature.", "error", snap.RequestId));
                     return false;
                 }
 
-                // Direct write path (for automation/tests): strictly validated
+                // Direct write path (strictly gated behind #if DEBUG / explicit internal test hook)
                 if (!string.IsNullOrEmpty(directTargetPath))
                 {
+                    if (!IsDirectTargetPathAllowed())
+                    {
+                        StepViewerControl.Log($"[Security] Direct snapshot targetPath write rejected by Release policy: {directTargetPath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Direct target path writes are disabled.", "error", snap.RequestId));
+                        return false;
+                    }
+
                     if (TryValidateSnapshotTargetPath(directTargetPath, out string safeTargetPath))
                     {
-                        // SEC-02: Prevent silent file overwrite
-                        if (File.Exists(safeTargetPath))
+                        if (Directory.Exists(safeTargetPath) || File.Exists(safeTargetPath))
                         {
                             StepViewerControl.Log($"[Security] Snapshot direct target path rejected: file already exists at {safeTargetPath}");
-                            _ = webView?.ExecuteScriptAsync(
-                                IpcScriptBuilder.BuildShowToastScript($"Error: File already exists: {Path.GetFileName(safeTargetPath)}")
-                            );
+                            IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", snap.RequestId));
                             return false;
                         }
 
@@ -277,42 +354,37 @@ namespace QuickLook.Plugin.StepViewer
                         if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
                             Directory.CreateDirectory(parent);
 
-                        File.WriteAllBytes(safeTargetPath, imageBytes);
-                        _ = webView?.ExecuteScriptAsync(
-                            IpcScriptBuilder.BuildShowToastScript($"Saved: {Path.GetFileName(safeTargetPath)}")
-                        );
+                        if (!TryWriteFileAtomicCreateNew(safeTargetPath, imageBytes))
+                        {
+                            StepViewerControl.Log($"[Security] Snapshot atomic create rejected (already exists or locked): {safeTargetPath}");
+                            IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", snap.RequestId));
+                            return false;
+                        }
+
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(safeTargetPath)}", "success", snap.RequestId));
                         return true;
                     }
                     else
                     {
                         StepViewerControl.Log($"[Security] Snapshot direct target path rejected due to security policy: {directTargetPath}");
-                        string directFileName;
-                        try
-                        {
-                            directFileName = Path.GetFileName(directTargetPath);
-                        }
-                        catch
-                        {
-                            directFileName = directTargetPath;
-                        }
-                        _ = webView?.ExecuteScriptAsync(
-                            IpcScriptBuilder.BuildShowToastScript($"Error: Invalid snapshot target path: {directFileName}")
-                        );
+                        string directFileName = SafeExtractFileName(directTargetPath);
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: Invalid snapshot target path: {directFileName}", "error", snap.RequestId));
                         return false;
                     }
                 }
 
-                // Safe Fallback: interactive SaveFileDialog
-                string safeDefaultName = SanitizeSnapshotDefaultName(defaultName);
-                bool isSvg = safeDefaultName.EndsWith(".svg", StringComparison.OrdinalIgnoreCase);
-                bool isPdf = safeDefaultName.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
+                // Safe interactive SaveFileDialog supporting PNG, WebP, JPEG, SVG, PDF
+                string preferredExt = ResolveSnapshotExtension(defaultName, !string.IsNullOrEmpty(snap.Format) ? snap.Format : detectedFormat);
+                string safeDefaultName = SanitizeSnapshotDefaultName(defaultName, preferredExt);
+                var dialogConfig = GetSnapshotDialogConfig(preferredExt);
+
                 var sfd = new Microsoft.Win32.SaveFileDialog
                 {
-                    Title = isPdf ? "Save CAD Engineering Drawing (PDF)" : (isSvg ? "Save CAD Engineering Blueprint (SVG)" : "Save CAD Engineering Image (PNG)"),
-                    Filter = "PNG Image (*.png)|*.png|PDF Document (*.pdf)|*.pdf|Scalable Vector Graphics (*.svg)|*.svg|JPEG Image (*.jpg)|*.jpg|All Supported Formats (*.png;*.pdf;*.svg;*.jpg)|*.png;*.pdf;*.svg;*.jpg",
-                    FilterIndex = isPdf ? 2 : (isSvg ? 3 : 1),
+                    Title = dialogConfig.Title,
+                    Filter = "PNG Image (*.png)|*.png|WebP Image (*.webp)|*.webp|JPEG Image (*.jpg;*.jpeg)|*.jpg;*.jpeg|Scalable Vector Graphics (*.svg)|*.svg|PDF Document (*.pdf)|*.pdf|All Supported Formats (*.png;*.webp;*.jpg;*.jpeg;*.svg;*.pdf)|*.png;*.webp;*.jpg;*.jpeg;*.svg;*.pdf",
+                    FilterIndex = dialogConfig.FilterIndex,
                     FileName = safeDefaultName,
-                    DefaultExt = isPdf ? ".pdf" : (isSvg ? ".svg" : ".png"),
+                    DefaultExt = preferredExt,
                     AddExtension = true
                 };
 
@@ -323,13 +395,11 @@ namespace QuickLook.Plugin.StepViewer
                     string ext = Path.GetExtension(savePath);
                     if (!AllowedSnapshotExtensions.Contains(ext))
                     {
-                        savePath = Path.ChangeExtension(savePath, isPdf ? ".pdf" : (isSvg ? ".svg" : ".png"));
+                        savePath = Path.ChangeExtension(savePath, preferredExt);
                     }
 
                     File.WriteAllBytes(savePath, imageBytes);
-                    _ = webView?.ExecuteScriptAsync(
-                        IpcScriptBuilder.BuildShowToastScript($"Saved: {Path.GetFileName(savePath)}")
-                    );
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(savePath)}", "success", snap.RequestId));
                     return true;
                 }
 
@@ -346,14 +416,44 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
-        public static void HandleCopySnapshot(CopySnapshotMessage copySnap)
+        private static (string Title, int FilterIndex) GetSnapshotDialogConfig(string ext)
         {
-            if (copySnap == null || string.IsNullOrEmpty(copySnap.Data)) return;
+            switch ((ext ?? ".png").ToLowerInvariant())
+            {
+                case ".webp":
+                    return ("Save CAD Capture Studio Image (WebP)", 2);
+                case ".jpg":
+                case ".jpeg":
+                    return ("Save CAD Capture Studio Image (JPEG)", 3);
+                case ".svg":
+                    return ("Save CAD Engineering Blueprint (SVG)", 4);
+                case ".pdf":
+                    return ("Save CAD Engineering Drawing (PDF)", 5);
+                default:
+                    return ("Save CAD Capture Studio Image (PNG)", 1);
+            }
+        }
+
+        /// <summary>
+        /// Copies a snapshot image to the Windows Clipboard using non-blocking async Task.Delay retries
+        /// instead of blocking the WPF UI thread with Thread.Sleep.
+        /// </summary>
+        public static async Task<bool> HandleCopySnapshotAsync(CopySnapshotMessage copySnap, CoreWebView2 webView = null)
+        {
+            if (copySnap == null || string.IsNullOrEmpty(copySnap.Data))
+                return false;
 
             try
             {
-                string base64Data = Regex.Replace(copySnap.Data, @"^data:image\/[a-zA-Z]+;base64,", "");
+                string base64Data = Regex.Replace(copySnap.Data, @"^data:image\/[a-zA-Z0-9\+\-\.]+;base64,", "");
                 byte[] imageBytes = Convert.FromBase64String(base64Data);
+                if (!IsValidImageHeader(imageBytes))
+                {
+                    StepViewerControl.Log("[Security] Clipboard snapshot rejected: invalid image header signature.");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Invalid clipboard image signature.", "error", copySnap.RequestId));
+                    return false;
+                }
+
                 var bitmap = new BitmapImage();
                 using (var ms = new MemoryStream(imageBytes))
                 {
@@ -364,17 +464,25 @@ namespace QuickLook.Plugin.StepViewer
                 }
                 bitmap.Freeze();
 
-                for (int i = 0; i < 3; i++)
+                const int maxAttempts = 4;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
                     try
                     {
                         Clipboard.SetImage(bitmap);
                         StepViewerControl.Log("Copied high-res CAD export image directly to Windows Clipboard.");
-                        break;
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Snapshot copied to clipboard.", "success", copySnap.RequestId));
+                        return true;
                     }
-                    catch (System.Runtime.InteropServices.COMException)
+                    catch (COMException ex)
                     {
-                        System.Threading.Thread.Sleep(60);
+                        if (attempt == maxAttempts - 1)
+                        {
+                            StepViewerControl.Log($"Clipboard copy failed after {maxAttempts} attempts: {ex.Message}");
+                            IpcMessenger.TryPost(webView, HostToastMessage.Create("Clipboard busy. Please try copying again.", "error", copySnap.RequestId));
+                            return false;
+                        }
+                        await Task.Delay(60);
                     }
                 }
             }
@@ -382,6 +490,8 @@ namespace QuickLook.Plugin.StepViewer
             {
                 StepViewerControl.Log($"Clipboard copy error: {ex.Message}");
             }
+
+            return false;
         }
 
         public static bool IsValidModelExportPayload(string formatOrExt, byte[] bytes)
@@ -400,7 +510,7 @@ namespace QuickLook.Plugin.StepViewer
                         return true;
                 }
 
-                string head = System.Text.Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 64)).TrimStart();
+                string head = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 64)).TrimStart();
                 return head.StartsWith("solid", StringComparison.OrdinalIgnoreCase);
             }
 
@@ -450,26 +560,29 @@ namespace QuickLook.Plugin.StepViewer
                 if (!IsValidModelExportPayload(format, modelBytes))
                 {
                     StepViewerControl.Log($"[Security] Model export rejected: invalid {format.ToUpperInvariant()} payload signature.");
-                    _ = webView?.ExecuteScriptAsync(
-                        IpcScriptBuilder.BuildShowToastScript($"Error: Invalid {format.ToUpperInvariant()} export payload.")
-                    );
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: Invalid {format.ToUpperInvariant()} export payload.", "error", msg.RequestId));
                     return false;
                 }
 
                 if (!string.IsNullOrEmpty(msg.TargetPath))
                 {
+                    if (!IsDirectTargetPathAllowed())
+                    {
+                        StepViewerControl.Log($"[Security] Direct model export targetPath write rejected by Release policy: {msg.TargetPath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Direct target path writes are disabled.", "error", msg.RequestId));
+                        return false;
+                    }
+
                     if (!TryValidateModelExportTargetPath(msg.TargetPath, out string safeTargetPath))
                     {
                         StepViewerControl.Log($"[Security] Model export target path rejected: {msg.TargetPath}");
                         return false;
                     }
 
-                    if (File.Exists(safeTargetPath))
+                    if (Directory.Exists(safeTargetPath) || File.Exists(safeTargetPath))
                     {
                         StepViewerControl.Log($"[Security] Model export target path rejected: file already exists at {safeTargetPath}");
-                        _ = webView?.ExecuteScriptAsync(
-                            IpcScriptBuilder.BuildShowToastScript($"Error: File already exists: {Path.GetFileName(safeTargetPath)}")
-                        );
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", msg.RequestId));
                         return false;
                     }
 
@@ -477,10 +590,14 @@ namespace QuickLook.Plugin.StepViewer
                     if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
                         Directory.CreateDirectory(parent);
 
-                    File.WriteAllBytes(safeTargetPath, modelBytes);
-                    _ = webView?.ExecuteScriptAsync(
-                        IpcScriptBuilder.BuildShowToastScript($"Exported: {Path.GetFileName(safeTargetPath)}")
-                    );
+                    if (!TryWriteFileAtomicCreateNew(safeTargetPath, modelBytes))
+                    {
+                        StepViewerControl.Log($"[Security] Model export atomic create rejected: {safeTargetPath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", msg.RequestId));
+                        return false;
+                    }
+
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Exported: {Path.GetFileName(safeTargetPath)}", "success", msg.RequestId));
                     return true;
                 }
 
@@ -507,9 +624,7 @@ namespace QuickLook.Plugin.StepViewer
                     }
 
                     File.WriteAllBytes(savePath, modelBytes);
-                    _ = webView?.ExecuteScriptAsync(
-                        IpcScriptBuilder.BuildShowToastScript($"Exported: {Path.GetFileName(savePath)}")
-                    );
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Exported: {Path.GetFileName(savePath)}", "success", msg.RequestId));
                     return true;
                 }
 
@@ -523,6 +638,35 @@ namespace QuickLook.Plugin.StepViewer
                     MessageBox.Show($"Failed to export 3D model:\n{ex.Message}", "QuickLook STEP Viewer", MessageBoxButton.OK, MessageBoxImage.Error);
                 }
                 return false;
+            }
+        }
+
+        private static bool TryWriteFileAtomicCreateNew(string path, byte[] bytes)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush();
+                }
+                return true;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+
+        private static string SafeExtractFileName(string rawPath)
+        {
+            try
+            {
+                return Path.GetFileName(rawPath);
+            }
+            catch (ArgumentException)
+            {
+                return rawPath;
             }
         }
     }

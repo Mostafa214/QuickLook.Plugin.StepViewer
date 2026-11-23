@@ -10,39 +10,69 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void Parse_ViewportReady_ReturnsCorrectType()
         {
-            string json = "{\"type\":\"VIEWPORT_READY\"}";
+            string json = "{\"type\":\"VIEWPORT_READY\",\"requestId\":\"init-1\"}";
             var msg = IpcMessageParser.Parse(json);
             Assert.NotNull(msg);
             Assert.IsType<ViewportReadyMessage>(msg);
             Assert.Equal("VIEWPORT_READY", msg.Type);
+            Assert.Equal("init-1", msg.RequestId);
         }
 
-        [Fact]
-        public void Parse_ModelLoaded_ReturnsCorrectType()
+        [Theory]
+        [InlineData("{\"type\":\"MODEL_LOADED\"}")]
+        [InlineData("{\"type\":\"MODEL_READY\",\"requestId\":\"req-42\",\"payload\":{\"meshCount\":4,\"triangles\":1200,\"elapsedMs\":45.5}}")]
+        [InlineData("{\"type\":\"LOADED\",\"meshCount\":2,\"triangles\":500,\"elapsedMs\":12.0}")]
+        public void Parse_ModelLoadedVariants_ReturnsCorrectTypeAndMetrics(string json)
         {
-            string json = "{\"type\":\"MODEL_LOADED\"}";
-            var msg = IpcMessageParser.Parse(json);
+            var msg = IpcMessageParser.Parse(json) as ModelLoadedMessage;
             Assert.NotNull(msg);
-            Assert.IsType<ModelLoadedMessage>(msg);
+            if (json.Contains("req-42"))
+            {
+                Assert.Equal("req-42", msg.RequestId);
+                Assert.Equal(4, msg.MeshCount);
+                Assert.Equal(1200L, msg.Triangles);
+                Assert.Equal(45.5, msg.ElapsedMs);
+            }
         }
 
-        [Fact]
-        public void Parse_ModelError_ReturnsMessageWithDetails()
+        [Theory]
+        [InlineData("{\"type\":\"MODEL_ERROR\",\"message\":\"Tessellation failed: memory limit\"}", "Tessellation failed: memory limit")]
+        [InlineData("{\"type\":\"LOAD_ERROR\",\"requestId\":\"err-9\",\"payload\":{\"message\":\"Corrupt STEP header\"}}", "Corrupt STEP header")]
+        [InlineData("{\"type\":\"ERROR\",\"message\":\"Worker crashed\"}", "Worker crashed")]
+        public void Parse_ModelErrorVariants_ReturnsMessageWithDetails(string json, string expectedMessage)
         {
-            string json = "{\"type\":\"MODEL_ERROR\",\"message\":\"Tessellation failed: memory limit\"}";
             var msg = IpcMessageParser.Parse(json) as ModelErrorMessage;
             Assert.NotNull(msg);
-            Assert.Equal("Tessellation failed: memory limit", msg.Message);
+            Assert.Equal(expectedMessage, msg.Message);
+        }
+
+        [Theory]
+        [InlineData("{\"type\":\"INPUT_FOCUS_STATE\",\"payload\":{\"isFocused\":true}}", true)]
+        [InlineData("{\"type\":\"INPUT_FOCUS_STATE\",\"payload\":{\"isFocused\":false}}", false)]
+        [InlineData("{\"type\":\"INPUT_FOCUS_STATE\",\"isFocused\":true}", true)]
+        [InlineData("{\"type\":\"INPUT_FOCUS_STATE\",\"focused\":true}", true)]
+        public void Parse_InputFocusState_ExtractsFocusFlag(string json, bool expectedFocused)
+        {
+            var msg = IpcMessageParser.Parse(json) as InputFocusStateMessage;
+            Assert.NotNull(msg);
+            Assert.Equal(expectedFocused, msg.IsFocused);
         }
 
         [Fact]
-        public void Parse_SaveSnapshot_ExtractsFields()
+        public void Parse_SaveSnapshot_ExtractsFieldsFromFlatAndEnvelopeShapes()
         {
-            string json = "{\"type\":\"SAVE_SNAPSHOT\",\"data\":\"data:image/png;base64,iVBORw0KGgo=\",\"defaultName\":\"snap.png\",\"targetPath\":\"C:\\\\out\\\\img.png\"}";
-            var msg = IpcMessageParser.Parse(json) as SaveSnapshotMessage;
-            Assert.NotNull(msg);
-            Assert.Equal("snap.png", msg.DefaultName);
-            Assert.Equal(@"C:\out\img.png", msg.TargetPath);
+            string flatJson = "{\"type\":\"SAVE_SNAPSHOT\",\"data\":\"data:image/png;base64,iVBORw0KGgo=\",\"defaultName\":\"snap.png\",\"targetPath\":\"C:\\\\out\\\\img.png\"}";
+            var flat = IpcMessageParser.Parse(flatJson) as SaveSnapshotMessage;
+            Assert.NotNull(flat);
+            Assert.Equal("snap.png", flat.DefaultName);
+            Assert.Equal(@"C:\out\img.png", flat.TargetPath);
+
+            string envJson = "{\"type\":\"SAVE_SNAPSHOT\",\"requestId\":\"cap-7\",\"payload\":{\"data\":\"data:image/webp;base64,UklGRg==\",\"defaultName\":\"render.webp\",\"format\":\"webp\"}}";
+            var env = IpcMessageParser.Parse(envJson) as SaveSnapshotMessage;
+            Assert.NotNull(env);
+            Assert.Equal("cap-7", env.RequestId);
+            Assert.Equal("render.webp", env.DefaultName);
+            Assert.Equal("webp", env.Format);
         }
 
         [Fact]
@@ -74,35 +104,90 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void Parse_UnknownType_ReturnsUnknownInboundMessage()
         {
-            string json = "{\"type\":\"SOME_FUTURE_TYPE\",\"custom\":123}";
+            string json = "{\"type\":\"SOME_FUTURE_TYPE\",\"requestId\":\"r99\",\"custom\":123}";
             var result = IpcMessageParser.Parse(json);
             Assert.NotNull(result);
-            Assert.IsType<UnknownInboundMessage>(result);
+            var unknown = Assert.IsType<UnknownInboundMessage>(result);
+            Assert.Equal("r99", unknown.RequestId);
         }
 
         [Fact]
-        public void IpcScriptBuilder_ToastScript_EscapesQuotesAndNewlinesProperly()
+        public void OutboundDtos_RoundTripAllTypedPostWebMessageContracts()
         {
-            string message = "Saved \"file's name\"\nNewline\r\nDone!";
-            string script = IpcScriptBuilder.BuildShowToastScript(message);
-            Assert.Contains("showToast", script);
-            // Verify script has no raw unescaped newlines that would cause JS syntax errors
-            Assert.DoesNotContain("\r", script);
-            Assert.DoesNotContain("\n", script);
-        }
-
-        [Fact]
-        public void CommandSerialization_LoadModelCommand_ProducesValidJson()
-        {
-            var cmd = new LoadModelCommand
+            // 1. HOST_TOAST with quotes and newlines safely JSON-escaped
+            var toast = HostToastMessage.Create("Saved \"file's name\"\nNewline\r\nDone!", "success", "t-1");
+            string toastJson = IpcMessenger.Serialize(toast);
+            Assert.DoesNotContain("\r", toastJson);
+            Assert.DoesNotContain("\n", toastJson);
+            using (var doc = JsonDocument.Parse(toastJson))
             {
-                Action = "LOAD_URL",
-                Url = "https://cad-stream.local/cad-file",
-                FileName = "test.step"
-            };
-            string json = JsonSerializer.Serialize(cmd, IpcJsonOptions.Default);
-            Assert.Contains("\"action\":\"LOAD_URL\"", json);
-            Assert.Contains("\"fileName\":\"test.step\"", json);
+                Assert.Equal("HOST_TOAST", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("t-1", doc.RootElement.GetProperty("requestId").GetString());
+                Assert.Equal("Saved \"file's name\"\nNewline\r\nDone!", doc.RootElement.GetProperty("payload").GetProperty("message").GetString());
+                Assert.Equal("success", doc.RootElement.GetProperty("payload").GetProperty("level").GetString());
+            }
+
+            // 2. RESET_SCENE
+            string resetJson = IpcMessenger.Serialize(ResetSceneCommand.Create("file_switch", "r-1"));
+            using (var doc = JsonDocument.Parse(resetJson))
+            {
+                Assert.Equal("RESET_SCENE", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("file_switch", doc.RootElement.GetProperty("payload").GetProperty("reason").GetString());
+            }
+
+            // 3. APP_VERSION
+            string verJson = IpcMessenger.Serialize(AppVersionMessage.Create("v3.0.2", "v-1"));
+            using (var doc = JsonDocument.Parse(verJson))
+            {
+                Assert.Equal("APP_VERSION", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("v3.0.2", doc.RootElement.GetProperty("payload").GetProperty("version").GetString());
+            }
+
+            // 4. UPDATE_PROGRESS
+            string progJson = IpcMessenger.Serialize(UpdateProgressMessage.Create(64, 6400, 10000, "u-1"));
+            using (var doc = JsonDocument.Parse(progJson))
+            {
+                Assert.Equal("UPDATE_PROGRESS", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal(64, doc.RootElement.GetProperty("payload").GetProperty("percent").GetInt32());
+                Assert.Equal(6400L, doc.RootElement.GetProperty("payload").GetProperty("receivedBytes").GetInt64());
+                Assert.Equal(10000L, doc.RootElement.GetProperty("payload").GetProperty("totalBytes").GetInt64());
+            }
+
+            // 5. UPDATE_READY
+            string readyJson = IpcMessenger.Serialize(UpdateReadyMessage.Create("v3.1.0", "u-1"));
+            using (var doc = JsonDocument.Parse(readyJson))
+            {
+                Assert.Equal("UPDATE_READY", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("v3.1.0", doc.RootElement.GetProperty("payload").GetProperty("version").GetString());
+            }
+
+            // 6. UPDATE_ERROR
+            string errJson = IpcMessenger.Serialize(UpdateErrorMessage.Create("SHA-256 mismatch", "u-1"));
+            using (var doc = JsonDocument.Parse(errJson))
+            {
+                Assert.Equal("UPDATE_ERROR", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("SHA-256 mismatch", doc.RootElement.GetProperty("payload").GetProperty("error").GetString());
+            }
+        }
+
+        [Fact]
+        public void CommandSerialization_LoadModelCommand_ProducesUnifiedAndCompatJson()
+        {
+            var meta = new StepMetadata { Format = "STEP", Schema = "AP214", OriginatingSystem = "SolidWorks", LengthUnit = "MILLIMETRE", FileSizeBytes = 2048 };
+            var cmd = LoadModelCommand.Create("https://cad-stream.local/cad-file?id=abc123", "test.step", "abc123", meta, "req-1");
+            string json = IpcMessenger.Serialize(cmd);
+
+            using (var doc = JsonDocument.Parse(json))
+            {
+                Assert.Equal("LOAD_URL", doc.RootElement.GetProperty("type").GetString());
+                Assert.Equal("LOAD_URL", doc.RootElement.GetProperty("action").GetString());
+                Assert.Equal("req-1", doc.RootElement.GetProperty("requestId").GetString());
+                Assert.Equal("test.step", doc.RootElement.GetProperty("fileName").GetString());
+                var payload = doc.RootElement.GetProperty("payload");
+                Assert.Equal("https://cad-stream.local/cad-file?id=abc123", payload.GetProperty("url").GetString());
+                Assert.Equal("abc123", payload.GetProperty("tokenId").GetString());
+                Assert.Equal("AP214", payload.GetProperty("schema").GetString());
+            }
         }
     }
 }

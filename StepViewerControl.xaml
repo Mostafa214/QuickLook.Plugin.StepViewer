@@ -11,8 +11,8 @@
         <!-- Microsoft Edge WebView2 Hosting Three.js CAD Viewport -->
         <wv2:WebView2 x:Name="WebViewControl" Focusable="False" />
 
-        <!-- Initial Startup Loading Overlay -->
-        <Border x:Name="LoadingOverlay" Background="#1A1A1A" Visibility="Visible">
+        <!-- Fallback Loading Overlay (Collapsed by default so QuickLook IsBusy spinner is the single indicator) -->
+        <Border x:Name="LoadingOverlay" Background="#1A1A1A" Visibility="Collapsed">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                 <ProgressBar IsIndeterminate="True" Width="220" Height="4" Background="#2B2B2B" Foreground="#0078D4" BorderThickness="0" Margin="0,0,0,16"/>
                 <TextBlock x:Name="TxtLoadingStatus" Text="Initializing 3D CAD Engine..." Foreground="#A0A0A0" FontSize="14" HorizontalAlignment="Center" FontFamily="Segoe UI"/>

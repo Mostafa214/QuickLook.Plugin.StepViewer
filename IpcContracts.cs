@@ -2,6 +2,7 @@ using System;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Web.WebView2.Core;
 
 namespace QuickLook.Plugin.StepViewer
 {
@@ -26,7 +27,8 @@ namespace QuickLook.Plugin.StepViewer
 
     /// <summary>
     /// Base class for all messages received from the WebView2 JavaScript environment.
-    /// Supports both 'type' and 'action' discriminator fields sent by viewer.html.
+    /// Unified on 'type' + optional 'requestId' + optional 'payload', while retaining
+    /// inbound 'action' compatibility for existing callers and tests.
     /// </summary>
     public class InboundMessageBase
     {
@@ -36,21 +38,25 @@ namespace QuickLook.Plugin.StepViewer
         [JsonPropertyName("action")]
         public string Action { get; set; }
 
+        [JsonPropertyName("requestId")]
+        public string RequestId { get; set; }
+
+        [JsonPropertyName("payload")]
+        public JsonElement? Payload { get; set; }
+
         [JsonIgnore]
         public string MessageType => !string.IsNullOrEmpty(Type) ? Type : Action;
     }
 
     /// <summary>
-    /// Sent by viewer.html:2792 when Three.js scene, controls, and worker are ready.
-    /// Payload: { type: 'VIEWPORT_READY' }
+    /// Sent when the Three.js scene, controls, and viewport host bridge are initialized.
     /// </summary>
     public sealed class ViewportReadyMessage : InboundMessageBase
     {
     }
 
     /// <summary>
-    /// Sent by viewer.html:3389-3394 when CAD model tessellation and rendering complete.
-    /// Payload: { type: 'LOADED', meshCount, triangles, elapsedMs }
+    /// Sent when CAD model tessellation and rendering complete (MODEL_READY / MODEL_LOADED / LOADED).
     /// </summary>
     public sealed class ModelLoadedMessage : InboundMessageBase
     {
@@ -65,8 +71,7 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Sent by viewer.html:8403 when an error occurs during model loading or parsing.
-    /// Payload: { type: 'ERROR', message: string }
+    /// Sent when an error occurs during model loading or parsing (LOAD_ERROR / MODEL_ERROR / ERROR).
     /// </summary>
     public sealed class ModelErrorMessage : InboundMessageBase
     {
@@ -75,8 +80,17 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Sent by viewer.html:6130-6136 when requesting the host to save a snapshot image.
-    /// Payload: { type: 'SAVE_SNAPSHOT', action: 'SAVE_SNAPSHOT', data, defaultName, targetPath }
+    /// Sent by JS when keyboard focus enters or leaves an editable input/textarea/select control
+    /// so the host knows whether to forward QuickLook navigation accelerator keys.
+    /// </summary>
+    public sealed class InputFocusStateMessage : InboundMessageBase
+    {
+        [JsonPropertyName("isFocused")]
+        public bool IsFocused { get; set; }
+    }
+
+    /// <summary>
+    /// Sent when requesting the host to save a Capture Studio snapshot (PNG, WebP, JPEG, SVG, PDF).
     /// </summary>
     public sealed class SaveSnapshotMessage : InboundMessageBase
     {
@@ -88,11 +102,13 @@ namespace QuickLook.Plugin.StepViewer
 
         [JsonPropertyName("targetPath")]
         public string TargetPath { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
     }
 
     /// <summary>
-    /// Sent by viewer.html when requesting native Windows Clipboard copy.
-    /// Payload: { type: 'COPY_SNAPSHOT_CLIPBOARD', action: 'COPY_SNAPSHOT_CLIPBOARD', data }
+    /// Sent when requesting native Windows Clipboard copy of a rendered snapshot.
     /// </summary>
     public sealed class CopySnapshotMessage : InboundMessageBase
     {
@@ -101,8 +117,7 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Sent by viewerApp/modelExportEngine when requesting the host to export the 3D model
-    /// as Binary STL (.stl), Wavefront OBJ (.obj), or Binary glTF (.glb).
+    /// Sent when requesting the host to export the 3D model as Binary STL, Wavefront OBJ, or GLB.
     /// </summary>
     public sealed class ExportModelMessage : InboundMessageBase
     {
@@ -120,10 +135,9 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Sent by viewer.html:2526-2530 when requesting the host to download an auto-update package.
-    /// Payload: { action: 'START_UPDATE_DOWNLOAD', downloadUrl, version }
+    /// Sent when requesting the host to download an auto-update package.
     /// </summary>
-    public class StartUpdateDownloadMessage : InboundMessageBase
+    public sealed class StartUpdateDownloadMessage : InboundMessageBase
     {
         [JsonPropertyName("downloadUrl")]
         public string DownloadUrl { get; set; }
@@ -133,41 +147,14 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Alias for updater download request.
+    /// Sent when requesting the host to restart QuickLook and apply the staged update.
     /// </summary>
-    public sealed class UpdateDownloadRequest : StartUpdateDownloadMessage
+    public sealed class ApplyUpdateRestartMessage : InboundMessageBase
     {
     }
 
     /// <summary>
-    /// Sent by viewer.html:2546-2548 when requesting the host to restart and apply updates.
-    /// Payload: { action: 'APPLY_UPDATE_AND_RESTART' }
-    /// </summary>
-    public class ApplyUpdateRestartMessage : InboundMessageBase
-    {
-    }
-
-    /// <summary>
-    /// Alias for updater restart request.
-    /// </summary>
-    public sealed class UpdateRestartRequest : ApplyUpdateRestartMessage
-    {
-    }
-
-    /// <summary>
-    /// Updater error notification DTO.
-    /// </summary>
-    public sealed class UpdateErrorMessage
-    {
-        [JsonPropertyName("action")]
-        public string Action { get; set; } = "UPDATE_ERROR";
-
-        [JsonPropertyName("error")]
-        public string Error { get; set; }
-    }
-
-    /// <summary>
-    /// Catch-all DTO for unknown or unhandled messages.
+    /// Catch-all DTO for unknown or future inbound messages.
     /// </summary>
     public sealed class UnknownInboundMessage : InboundMessageBase
     {
@@ -176,45 +163,322 @@ namespace QuickLook.Plugin.StepViewer
 
     #endregion
 
-    #region Outbound IPC DTOs (C# Host -> JavaScript)
+    #region Outbound IPC DTOs (C# Host -> JavaScript via PostWebMessageAsJson)
 
     /// <summary>
-    /// Dispatched via PostWebMessageAsJson to instruct Three.js to fetch and tessellate a CAD file.
-    /// Handled by viewer.html:8422 (msg.action === 'LOAD_URL').
+    /// Base class for all typed messages sent from the C# host to JavaScript via PostWebMessageAsJson.
+    /// Carries unified 'type', optional 'requestId', and 'action' mirrored for backward compatibility.
     /// </summary>
-    public sealed class LoadModelCommand
+    public abstract class OutboundMessageBase
     {
+        private string _type;
+
+        [JsonPropertyName("type")]
+        public string Type
+        {
+            get => _type;
+            set => _type = value;
+        }
+
         [JsonPropertyName("action")]
-        public string Action { get; set; } = "LOAD_URL";
+        public string Action
+        {
+            get => _type;
+            set => _type = value;
+        }
+
+        [JsonPropertyName("requestId")]
+        public string RequestId { get; set; }
+    }
+
+    public sealed class LoadModelPayload
+    {
+        [JsonPropertyName("url")]
+        public string Url { get; set; }
+
+        [JsonPropertyName("fileName")]
+        public string FileName { get; set; }
+
+        [JsonPropertyName("tokenId")]
+        public string TokenId { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
+
+        [JsonPropertyName("schema")]
+        public string Schema { get; set; }
+
+        [JsonPropertyName("originatingSystem")]
+        public string OriginatingSystem { get; set; }
+
+        [JsonPropertyName("lengthUnit")]
+        public string LengthUnit { get; set; }
+
+        [JsonPropertyName("fileSizeBytes")]
+        public long FileSizeBytes { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson to instruct the viewport to fetch and tessellate a CAD file.
+    /// </summary>
+    public sealed class LoadModelCommand : OutboundMessageBase
+    {
+        public LoadModelCommand()
+        {
+            Type = "LOAD_URL";
+        }
 
         [JsonPropertyName("url")]
         public string Url { get; set; }
 
         [JsonPropertyName("fileName")]
         public string FileName { get; set; }
+
+        [JsonPropertyName("payload")]
+        public LoadModelPayload Payload { get; set; }
+
+        public static LoadModelCommand Create(string url, string fileName, string tokenId, StepMetadata metadata, string requestId = null)
+        {
+            var payload = new LoadModelPayload
+            {
+                Url = url,
+                FileName = fileName,
+                TokenId = tokenId,
+                Format = metadata?.Format,
+                Schema = metadata?.Schema,
+                OriginatingSystem = metadata?.OriginatingSystem,
+                LengthUnit = metadata?.LengthUnit,
+                FileSizeBytes = metadata?.FileSizeBytes ?? 0
+            };
+
+            return new LoadModelCommand
+            {
+                Type = "LOAD_URL",
+                RequestId = requestId ?? tokenId,
+                Url = url,
+                FileName = fileName,
+                Payload = payload
+            };
+        }
+    }
+
+    public sealed class ResetScenePayload
+    {
+        [JsonPropertyName("reason")]
+        public string Reason { get; set; }
     }
 
     /// <summary>
-    /// Dispatched via PostWebMessageAsJson for parameterless viewport lifecycle actions.
-    /// Handled by viewer.html:8435, 8449, 8451 ('CANCEL', 'DISPOSE', 'RESET_VIEW', 'TOGGLE_WIREFRAME').
+    /// Dispatched via PostWebMessageAsJson before loading a new file into a pooled warm WebView2 instance.
     /// </summary>
-    public sealed class ViewportActionCommand
+    public sealed class ResetSceneCommand : OutboundMessageBase
     {
-        [JsonPropertyName("action")]
-        public string Action { get; set; }
+        public ResetSceneCommand()
+        {
+            Type = "RESET_SCENE";
+        }
 
-        public static ViewportActionCommand Cancel => new ViewportActionCommand { Action = "CANCEL" };
-        public static ViewportActionCommand Dispose => new ViewportActionCommand { Action = "DISPOSE" };
-        public static ViewportActionCommand ResetView => new ViewportActionCommand { Action = "RESET_VIEW" };
-        public static ViewportActionCommand ToggleWireframe => new ViewportActionCommand { Action = "TOGGLE_WIREFRAME" };
+        [JsonPropertyName("payload")]
+        public ResetScenePayload Payload { get; set; }
+
+        public static ResetSceneCommand Create(string reason = "file_switch", string requestId = null)
+        {
+            return new ResetSceneCommand
+            {
+                Type = "RESET_SCENE",
+                RequestId = requestId,
+                Payload = new ResetScenePayload { Reason = reason }
+            };
+        }
+    }
+
+    public sealed class AppVersionPayload
+    {
+        [JsonPropertyName("version")]
+        public string Version { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson in response to VIEWPORT_READY so JS receives
+    /// the authoritative host assembly/metadata version.
+    /// </summary>
+    public sealed class AppVersionMessage : OutboundMessageBase
+    {
+        public AppVersionMessage()
+        {
+            Type = "APP_VERSION";
+        }
+
+        [JsonPropertyName("payload")]
+        public AppVersionPayload Payload { get; set; }
+
+        public static AppVersionMessage Create(string version, string requestId = null)
+        {
+            return new AppVersionMessage
+            {
+                Type = "APP_VERSION",
+                RequestId = requestId,
+                Payload = new AppVersionPayload { Version = version ?? string.Empty }
+            };
+        }
+    }
+
+    public sealed class UpdateProgressPayload
+    {
+        [JsonPropertyName("percent")]
+        public int Percent { get; set; }
+
+        [JsonPropertyName("receivedBytes")]
+        public long ReceivedBytes { get; set; }
+
+        [JsonPropertyName("totalBytes")]
+        public long TotalBytes { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson as the update package downloads.
+    /// </summary>
+    public sealed class UpdateProgressMessage : OutboundMessageBase
+    {
+        public UpdateProgressMessage()
+        {
+            Type = "UPDATE_PROGRESS";
+        }
+
+        [JsonPropertyName("payload")]
+        public UpdateProgressPayload Payload { get; set; }
+
+        public static UpdateProgressMessage Create(int percent, long receivedBytes, long totalBytes, string requestId = null)
+        {
+            return new UpdateProgressMessage
+            {
+                Type = "UPDATE_PROGRESS",
+                RequestId = requestId,
+                Payload = new UpdateProgressPayload
+                {
+                    Percent = percent,
+                    ReceivedBytes = receivedBytes,
+                    TotalBytes = totalBytes
+                }
+            };
+        }
+    }
+
+    public sealed class UpdateReadyPayload
+    {
+        [JsonPropertyName("version")]
+        public string Version { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson when an update package is verified and staged.
+    /// </summary>
+    public sealed class UpdateReadyMessage : OutboundMessageBase
+    {
+        public UpdateReadyMessage()
+        {
+            Type = "UPDATE_READY";
+        }
+
+        [JsonPropertyName("payload")]
+        public UpdateReadyPayload Payload { get; set; }
+
+        public static UpdateReadyMessage Create(string version, string requestId = null)
+        {
+            return new UpdateReadyMessage
+            {
+                Type = "UPDATE_READY",
+                RequestId = requestId,
+                Payload = new UpdateReadyPayload { Version = version ?? string.Empty }
+            };
+        }
+    }
+
+    public sealed class UpdateErrorPayload
+    {
+        [JsonPropertyName("error")]
+        public string Error { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson when an update download or verification fails.
+    /// </summary>
+    public sealed class UpdateErrorMessage : OutboundMessageBase
+    {
+        public UpdateErrorMessage()
+        {
+            Type = "UPDATE_ERROR";
+        }
+
+        [JsonPropertyName("payload")]
+        public UpdateErrorPayload Payload { get; set; }
+
+        public static UpdateErrorMessage Create(string error, string requestId = null)
+        {
+            return new UpdateErrorMessage
+            {
+                Type = "UPDATE_ERROR",
+                RequestId = requestId,
+                Payload = new UpdateErrorPayload { Error = error ?? "Unknown update error" }
+            };
+        }
+    }
+
+    public sealed class HostToastPayload
+    {
+        [JsonPropertyName("message")]
+        public string Message { get; set; }
+
+        [JsonPropertyName("level")]
+        public string Level { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson to surface host status notifications in the viewport toast UI.
+    /// </summary>
+    public sealed class HostToastMessage : OutboundMessageBase
+    {
+        public HostToastMessage()
+        {
+            Type = "HOST_TOAST";
+        }
+
+        [JsonPropertyName("payload")]
+        public HostToastPayload Payload { get; set; }
+
+        public static HostToastMessage Create(string message, string level = "info", string requestId = null)
+        {
+            return new HostToastMessage
+            {
+                Type = "HOST_TOAST",
+                RequestId = requestId,
+                Payload = new HostToastPayload
+                {
+                    Message = message ?? string.Empty,
+                    Level = string.IsNullOrEmpty(level) ? "info" : level
+                }
+            };
+        }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson for parameterless viewport lifecycle commands.
+    /// </summary>
+    public sealed class ViewportActionCommand : OutboundMessageBase
+    {
+        public static ViewportActionCommand Cancel => new ViewportActionCommand { Type = "CANCEL" };
+        public static ViewportActionCommand Dispose => new ViewportActionCommand { Type = "DISPOSE" };
+        public static ViewportActionCommand ResetView => new ViewportActionCommand { Type = "RESET_VIEW" };
+        public static ViewportActionCommand ToggleWireframe => new ViewportActionCommand { Type = "TOGGLE_WIREFRAME" };
     }
 
     #endregion
 
-    #region IPC Message Parser & Safe Script Helpers
+    #region IPC Message Parser & Transport Helper
 
     /// <summary>
-    /// Robust, non-regex JSON message parser for incoming WebView2 payloads.
+    /// Robust JSON message parser for incoming WebView2 payloads supporting both
+    /// unified { type, requestId, payload } envelopes and flat legacy shapes.
     /// </summary>
     public static class IpcMessageParser
     {
@@ -245,6 +509,14 @@ namespace QuickLook.Plugin.StepViewer
                     if (string.IsNullOrEmpty(discriminator))
                         return null;
 
+                    JsonElement payload = default;
+                    bool hasObjectPayload = root.TryGetProperty("payload", out var payloadProp) &&
+                                            payloadProp.ValueKind == JsonValueKind.Object;
+                    if (hasObjectPayload)
+                    {
+                        payload = payloadProp;
+                    }
+
                     switch (discriminator.ToUpperInvariant())
                     {
                         case "VIEWPORT_READY":
@@ -252,30 +524,115 @@ namespace QuickLook.Plugin.StepViewer
 
                         case "LOADED":
                         case "MODEL_LOADED":
-                            return JsonSerializer.Deserialize<ModelLoadedMessage>(json, IpcJsonOptions.Default);
+                        case "MODEL_READY":
+                        {
+                            var msg = JsonSerializer.Deserialize<ModelLoadedMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload)
+                            {
+                                if (msg.MeshCount == 0 && TryGetInt32(payload, "meshCount", out int mc)) msg.MeshCount = mc;
+                                if (msg.Triangles == 0 && TryGetInt64(payload, "triangles", out long tri)) msg.Triangles = tri;
+                                if (msg.ElapsedMs == 0 && TryGetDouble(payload, "elapsedMs", out double ms)) msg.ElapsedMs = ms;
+                            }
+                            return msg;
+                        }
 
                         case "ERROR":
                         case "MODEL_ERROR":
-                            return JsonSerializer.Deserialize<ModelErrorMessage>(json, IpcJsonOptions.Default);
+                        case "LOAD_ERROR":
+                        {
+                            var msg = JsonSerializer.Deserialize<ModelErrorMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload && string.IsNullOrEmpty(msg.Message))
+                            {
+                                if (TryGetString(payload, "message", out string errText) ||
+                                    TryGetString(payload, "error", out errText))
+                                {
+                                    msg.Message = errText;
+                                }
+                            }
+                            return msg;
+                        }
+
+                        case "INPUT_FOCUS_STATE":
+                        {
+                            var msg = JsonSerializer.Deserialize<InputFocusStateMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null)
+                            {
+                                if (TryGetBool(root, "focused", out bool rootFocused))
+                                {
+                                    msg.IsFocused = rootFocused;
+                                }
+                                if (hasObjectPayload)
+                                {
+                                    if (TryGetBool(payload, "isFocused", out bool focused) ||
+                                        TryGetBool(payload, "focused", out focused))
+                                    {
+                                        msg.IsFocused = focused;
+                                    }
+                                }
+                            }
+                            return msg;
+                        }
 
                         case "SAVE_SNAPSHOT":
-                            return JsonSerializer.Deserialize<SaveSnapshotMessage>(json, IpcJsonOptions.Default);
+                        {
+                            var msg = JsonSerializer.Deserialize<SaveSnapshotMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload)
+                            {
+                                if (string.IsNullOrEmpty(msg.Data) && TryGetString(payload, "data", out string data)) msg.Data = data;
+                                if (string.IsNullOrEmpty(msg.DefaultName) && TryGetString(payload, "defaultName", out string name)) msg.DefaultName = name;
+                                if (string.IsNullOrEmpty(msg.TargetPath) && TryGetString(payload, "targetPath", out string target)) msg.TargetPath = target;
+                                if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
+                            }
+                            return msg;
+                        }
 
                         case "COPY_SNAPSHOT_CLIPBOARD":
-                            return JsonSerializer.Deserialize<CopySnapshotMessage>(json, IpcJsonOptions.Default);
+                        {
+                            var msg = JsonSerializer.Deserialize<CopySnapshotMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload && string.IsNullOrEmpty(msg.Data))
+                            {
+                                if (TryGetString(payload, "data", out string data)) msg.Data = data;
+                            }
+                            return msg;
+                        }
 
                         case "EXPORT_MODEL":
-                            return JsonSerializer.Deserialize<ExportModelMessage>(json, IpcJsonOptions.Default);
+                        {
+                            var msg = JsonSerializer.Deserialize<ExportModelMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload)
+                            {
+                                if (string.IsNullOrEmpty(msg.Data) && TryGetString(payload, "data", out string data)) msg.Data = data;
+                                if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
+                                if (string.IsNullOrEmpty(msg.DefaultName) && TryGetString(payload, "defaultName", out string name)) msg.DefaultName = name;
+                                if (string.IsNullOrEmpty(msg.TargetPath) && TryGetString(payload, "targetPath", out string target)) msg.TargetPath = target;
+                            }
+                            return msg;
+                        }
 
                         case "START_UPDATE_DOWNLOAD":
                         case "PERFORM_AUTO_UPDATE":
-                            return JsonSerializer.Deserialize<StartUpdateDownloadMessage>(json, IpcJsonOptions.Default);
+                        {
+                            var msg = JsonSerializer.Deserialize<StartUpdateDownloadMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload)
+                            {
+                                if (string.IsNullOrEmpty(msg.DownloadUrl) && TryGetString(payload, "downloadUrl", out string url)) msg.DownloadUrl = url;
+                                if (string.IsNullOrEmpty(msg.Version) && TryGetString(payload, "version", out string ver)) msg.Version = ver;
+                            }
+                            return msg;
+                        }
 
                         case "APPLY_UPDATE_AND_RESTART":
                             return JsonSerializer.Deserialize<ApplyUpdateRestartMessage>(json, IpcJsonOptions.Default);
 
                         default:
-                            return new UnknownInboundMessage { RawJson = json, Type = discriminator };
+                        {
+                            var unknown = new UnknownInboundMessage { RawJson = json, Type = discriminator };
+                            if (TryGetString(root, "requestId", out string reqId))
+                            {
+                                unknown.RequestId = reqId;
+                            }
+                            return unknown;
+                        }
                     }
                 }
             }
@@ -284,31 +641,113 @@ namespace QuickLook.Plugin.StepViewer
                 return null;
             }
         }
+
+        private static bool TryGetString(JsonElement obj, string name, out string value)
+        {
+            value = null;
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.String)
+                {
+                    value = prop.Value.GetString();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetBool(JsonElement obj, string name, out bool value)
+        {
+            value = false;
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.True) { value = true; return true; }
+                    if (prop.Value.ValueKind == JsonValueKind.False) { value = false; return true; }
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetInt32(JsonElement obj, string name, out int value)
+        {
+            value = 0;
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out value))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetInt64(JsonElement obj, string name, out long value)
+        {
+            value = 0;
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt64(out value))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryGetDouble(JsonElement obj, string name, out double value)
+        {
+            value = 0;
+            foreach (var prop in obj.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase) && prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetDouble(out value))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /// <summary>
-    /// Constructs injection-proof JavaScript calls for functions defined in viewer.html.
-    /// All dynamic string arguments are serialized via System.Text.Json, completely preventing XSS/injection.
+    /// Unified serializer and safe WebView2 JSON message dispatcher replacing legacy ExecuteScriptAsync calls.
     /// </summary>
-    public static class IpcScriptBuilder
+    public static class IpcMessenger
     {
-        public static string BuildShowToastScript(string message)
+        public static string Serialize<T>(T message) where T : OutboundMessageBase
         {
-            string safeJson = JsonSerializer.Serialize(message ?? string.Empty, IpcJsonOptions.Default);
-            return $"if (typeof showToast === 'function') showToast({safeJson});";
+            if (message == null)
+                throw new ArgumentNullException(nameof(message));
+
+            return JsonSerializer.Serialize<object>(message, IpcJsonOptions.Default);
         }
 
-        public static string BuildUpdateProgressScript(int percent, long receivedBytes, long totalBytes)
+        public static bool TryPost<T>(CoreWebView2 webView, T message) where T : OutboundMessageBase
         {
-            return $"if (typeof window.onUpdateDownloadProgress === 'function') window.onUpdateDownloadProgress({percent}, {receivedBytes}, {totalBytes});";
-        }
+            if (webView == null || message == null)
+                return false;
 
-        public const string UpdateCompletedScript = "if (typeof window.onUpdateDownloadCompleted === 'function') window.onUpdateDownloadCompleted();";
-
-        public static string BuildUpdateErrorScript(string errorMsg)
-        {
-            string safeJson = JsonSerializer.Serialize(errorMsg ?? "Unknown update error", IpcJsonOptions.Default);
-            return $"if (typeof window.onUpdateError === 'function') window.onUpdateError({safeJson});";
+            try
+            {
+                string json = Serialize(message);
+                webView.PostWebMessageAsJson(json);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException ex)
+            {
+                StepViewerControl.Log($"IPC PostWebMessageAsJson skipped (WebView invalid state): {ex.Message}");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"IPC PostWebMessageAsJson error ({message.Type}): {ex.Message}");
+                return false;
+            }
         }
     }
 

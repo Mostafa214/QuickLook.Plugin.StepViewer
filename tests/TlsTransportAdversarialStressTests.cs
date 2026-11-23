@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Net;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Security.Authentication;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -18,37 +19,34 @@ namespace QuickLook.Plugin.StepViewer.Tests
 
     /// <summary>
     /// Adversarial stress tests for SEC-06 Transport Security Protocols.
-    /// Stress-tests downgrade resistance, concurrency, and WebClient call-site guarantees.
+    /// Verifies per-handler TLS 1.2/1.3 enforcement via HttpClientHandler, absence of obsolete WebClient
+    /// and process-wide ServicePointManager mutations, CancellationToken support, and concurrency safety.
     /// </summary>
     [Collection("ServicePointManager")]
     public class TlsTransportAdversarialStressTests
     {
         [Fact]
-        public void DowngradeAttack_WhenLegacyProtocolsForced_ConfigureSecurityProtocolsPurgesLegacyAndEnforcesTls12Tls13()
+        public void PerHandlerTlsHardening_EnforcesTls12AndTls13WithoutMutatingProcessGlobalServicePointManager()
         {
             var previousProtocols = ServicePointManager.SecurityProtocol;
             try
             {
-                // Adversarially simulate an active downgrade attack or legacy environment
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls;
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Ssl3) != 0);
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls) != 0);
+                // Adversarially set process-global protocol to legacy value and verify PluginUpdateService
+                // enforces TLS 1.2/1.3 on its own HttpClientHandler without mutating global host state.
+                var legacyBaseline = SecurityProtocolType.SystemDefault;
+                ServicePointManager.SecurityProtocol = legacyBaseline;
 
-                // Act: Trigger protocol configuration
-                PluginUpdateService.ConfigureSecurityProtocols();
+                var ssl = PluginUpdateService.GetConfiguredSslProtocols();
+                Assert.True((ssl & SslProtocols.Tls12) != 0, "Handler must include TLS 1.2.");
+                Assert.True((ssl & SslProtocols.Tls13) != 0, "Handler must include TLS 1.3.");
+#pragma warning disable CS0618
+                Assert.False((ssl & SslProtocols.Ssl3) != 0, "Handler must NOT include SSL 3.0.");
+                Assert.False((ssl & SslProtocols.Tls) != 0, "Handler must NOT include TLS 1.0.");
+                Assert.False((ssl & SslProtocols.Tls11) != 0, "Handler must NOT include TLS 1.1.");
+#pragma warning restore CS0618
+                Assert.Equal(SslProtocols.Tls12 | SslProtocols.Tls13, ssl);
 
-                // Assert: Protocol must be strictly upgraded; all insecure protocols purged
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Ssl3) != 0,
-                    "SecurityProtocol must NOT contain SSL 3.0 after ConfigureSecurityProtocols.");
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls) != 0,
-                    "SecurityProtocol must NOT contain TLS 1.0 after ConfigureSecurityProtocols.");
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls11) != 0,
-                    "SecurityProtocol must NOT contain TLS 1.1 after ConfigureSecurityProtocols.");
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) != 0,
-                    "SecurityProtocol must contain TLS 1.2 after ConfigureSecurityProtocols.");
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls13) != 0,
-                    "SecurityProtocol must contain TLS 1.3 after ConfigureSecurityProtocols.");
-                Assert.Equal(SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13, ServicePointManager.SecurityProtocol);
+                Assert.Equal(legacyBaseline, ServicePointManager.SecurityProtocol);
             }
             finally
             {
@@ -57,32 +55,22 @@ namespace QuickLook.Plugin.StepViewer.Tests
         }
 
         [Fact]
-        public async Task DowngradeAttack_WhenLegacyProtocolsForced_ResolveExpectedSha256Async_ImmediatelyEnforcesModernTls()
+        public async Task ResolveExpectedSha256Async_HonorsCancellationTokenWithoutMutatingServicePointManager()
         {
             var previousProtocols = ServicePointManager.SecurityProtocol;
             try
             {
-                // Force legacy protocol state
-                ServicePointManager.SecurityProtocol = SecurityProtocolType.Ssl3 | SecurityProtocolType.Tls | SecurityProtocolType.Tls11;
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.SystemDefault;
 
-                // Trigger update routine (which attempts out-of-band SHA-256 retrieval via WebClient)
                 var dummyUri = new Uri("https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/download/v9.9.9/package.qlplugin");
-                try
+                using (var cts = new CancellationTokenSource())
                 {
-                    await PluginUpdateService.ResolveExpectedSha256Async(dummyUri, "v9.9.9");
-                }
-                catch
-                {
-                    // Network call to dummy release may throw or return null; protocol configuration must happen regardless
+                    cts.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                        () => PluginUpdateService.ResolveExpectedSha256Async(dummyUri, "v9.9.9", cts.Token));
                 }
 
-                // Assert protocol was upgraded immediately prior to network execution
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Ssl3) != 0);
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls) != 0);
-                Assert.False((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls11) != 0);
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) != 0);
-                Assert.True((ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls13) != 0);
-                Assert.Equal(SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13, ServicePointManager.SecurityProtocol);
+                Assert.Equal(SecurityProtocolType.SystemDefault, ServicePointManager.SecurityProtocol);
             }
             finally
             {
@@ -91,75 +79,63 @@ namespace QuickLook.Plugin.StepViewer.Tests
         }
 
         [Fact]
-        public void IdempotencyAndThreadSafety_100ConcurrentThreads_ProtocolFlagsRemainStrictlyTls12AndTls13()
+        public void Concurrency_100ConcurrentThreads_HardenedHandlersAlwaysStrictlyTls12AndTls13()
         {
-            var previousProtocols = ServicePointManager.SecurityProtocol;
-            try
+            const int threadCount = 100;
+            const int iterationsPerThread = 50;
+            var failures = new ConcurrentBag<string>();
+            var countdown = new CountdownEvent(threadCount);
+            var startSignal = new ManualResetEventSlim(false);
+            var expected = SslProtocols.Tls12 | SslProtocols.Tls13;
+
+            var threads = new Thread[threadCount];
+            for (int i = 0; i < threadCount; i++)
             {
-                const int threadCount = 100;
-                const int iterationsPerThread = 200;
-                var failures = new ConcurrentBag<string>();
-                var countdown = new CountdownEvent(threadCount);
-                var startSignal = new ManualResetEventSlim(false);
-                var expected = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls13;
-
-                var threads = new Thread[threadCount];
-                for (int i = 0; i < threadCount; i++)
+                threads[i] = new Thread(() =>
                 {
-                    threads[i] = new Thread(() =>
-                    {
-                        countdown.Signal();
-                        startSignal.Wait();
+                    countdown.Signal();
+                    startSignal.Wait();
 
-                        for (int iter = 0; iter < iterationsPerThread; iter++)
+                    for (int iter = 0; iter < iterationsPerThread; iter++)
+                    {
+                        try
                         {
-                            try
+                            var ssl = PluginUpdateService.GetConfiguredSslProtocols();
+                            if (ssl != expected)
                             {
-                                PluginUpdateService.ConfigureSecurityProtocols();
-                                var current = ServicePointManager.SecurityProtocol;
-                                if (current != expected)
-                                {
-                                    failures.Add($"Thread observed unexpected protocol flags: {current}");
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                failures.Add($"Thread encountered exception: {ex.Message}");
+                                failures.Add($"Unexpected handler SslProtocols: {ssl}");
                             }
                         }
-                    });
-                    threads[i].IsBackground = true;
-                    threads[i].Start();
-                }
-
-                // Wait for all 100 threads to queue at the barrier, then release all simultaneously
-                countdown.Wait();
-                startSignal.Set();
-
-                for (int i = 0; i < threadCount; i++)
-                {
-                    threads[i].Join();
-                }
-
-                Assert.Empty(failures);
-                Assert.Equal(expected, ServicePointManager.SecurityProtocol);
+                        catch (Exception ex)
+                        {
+                            failures.Add($"Thread encountered exception: {ex.Message}");
+                        }
+                    }
+                });
+                threads[i].IsBackground = true;
+                threads[i].Start();
             }
-            finally
+
+            countdown.Wait();
+            startSignal.Set();
+
+            for (int i = 0; i < threadCount; i++)
             {
-                ServicePointManager.SecurityProtocol = previousProtocols;
+                threads[i].Join();
             }
+
+            Assert.Empty(failures);
         }
 
         [Fact]
-        public void WebClientExecutionProbe_EveryWebClientInstantiationInPluginUpdateService_GuaranteesConfigureSecurityProtocolsInvoked()
+        public void IlAudit_PluginUpdateService_ZeroWebClientAndZeroServicePointManagerMutations()
         {
             var serviceType = typeof(PluginUpdateService);
             var typesToInspect = new List<Type> { serviceType };
             typesToInspect.AddRange(serviceType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic));
 
-            int totalWebClientSites = 0;
-            int unhardenedSites = 0;
-            var failureDetails = new List<string>();
+            var violations = new List<string>();
+            bool foundHttpClientHandler = false;
 
             foreach (var type in typesToInspect)
             {
@@ -169,34 +145,21 @@ namespace QuickLook.Plugin.StepViewer.Tests
                     var body = method.GetMethodBody();
                     if (body == null) continue;
 
-                    byte[] il = body.GetILAsByteArray();
-                    var webClientOffsets = new List<int>();
-                    var configProtocolsOffsets = new List<int>();
+                    InspectMethodIl(body.GetILAsByteArray(), type.Module, $"{type.Name}::{method.Name}", violations, ref foundHttpClientHandler);
+                }
 
-                    DecodeMethodCalls(il, type.Module, webClientOffsets, configProtocolsOffsets);
-
-                    if (webClientOffsets.Count > 0)
+                if (type.TypeInitializer != null)
+                {
+                    var cctorBody = type.TypeInitializer.GetMethodBody();
+                    if (cctorBody != null)
                     {
-                        totalWebClientSites += webClientOffsets.Count;
-                        if (configProtocolsOffsets.Count == 0)
-                        {
-                            unhardenedSites += webClientOffsets.Count;
-                            failureDetails.Add($"Method {type.Name}::{method.Name} instantiates WebClient ({webClientOffsets.Count} sites) without calling ConfigureSecurityProtocols.");
-                        }
-                        else
-                        {
-                            // Verify that every WebClient is preceded by ConfigureSecurityProtocols
-                            int firstWebClient = webClientOffsets[0];
-                            int firstConfig = configProtocolsOffsets[0];
-                            Assert.True(firstConfig < firstWebClient,
-                                $"In {type.Name}::{method.Name}, ConfigureSecurityProtocols (offset {firstConfig}) must precede WebClient instantiation (offset {firstWebClient}).");
-                        }
+                        InspectMethodIl(cctorBody.GetILAsByteArray(), type.Module, $"{type.Name}::.cctor", violations, ref foundHttpClientHandler);
                     }
                 }
             }
 
-            Assert.True(totalWebClientSites > 0, "At least one WebClient call site must be identified in PluginUpdateService.");
-            Assert.True(unhardenedSites == 0, string.Join("; ", failureDetails));
+            Assert.Empty(violations);
+            Assert.True(foundHttpClientHandler, "PluginUpdateService must construct HttpClientHandler for hardened HttpClient transport.");
         }
 
         private static readonly OpCode[] s_singleByteOpCodes = BuildOpCodeTable(1);
@@ -219,46 +182,47 @@ namespace QuickLook.Plugin.StepViewer.Tests
             return table;
         }
 
-        private static void DecodeMethodCalls(
+        private static void InspectMethodIl(
             byte[] il,
             Module module,
-            List<int> webClientOffsets,
-            List<int> configProtocolsOffsets)
+            string ownerName,
+            List<string> violations,
+            ref bool foundHttpClientHandler)
         {
             int i = 0;
             while (i < il.Length)
             {
-                int offset = i;
                 byte code = il[i++];
                 OpCode opCode = code == 0xFE && i < il.Length
                     ? s_twoByteOpCodes[il[i++]]
                     : s_singleByteOpCodes[code];
 
-                if (opCode == OpCodes.Newobj && i + 4 <= il.Length)
+                if ((opCode == OpCodes.Newobj || opCode == OpCodes.Call || opCode == OpCodes.Callvirt) && i + 4 <= il.Length)
                 {
                     int token = BitConverter.ToInt32(il, i);
                     try
                     {
                         var callee = module.ResolveMethod(token);
-                        if (callee != null && callee.DeclaringType == typeof(WebClient))
+                        if (callee != null)
                         {
-                            webClientOffsets.Add(offset);
+                            if (callee.DeclaringType == typeof(WebClient))
+                            {
+                                violations.Add($"Obsolete WebClient usage detected in {ownerName}");
+                            }
+                            if (callee.DeclaringType == typeof(ServicePointManager) && callee.Name == "set_SecurityProtocol")
+                            {
+                                violations.Add($"Process-wide ServicePointManager.SecurityProtocol mutation detected in {ownerName}");
+                            }
+                            if (callee.DeclaringType != null && callee.DeclaringType.Name == "HttpClientHandler")
+                            {
+                                foundHttpClientHandler = true;
+                            }
                         }
                     }
-                    catch { }
-                }
-                else if ((opCode == OpCodes.Call || opCode == OpCodes.Callvirt) && i + 4 <= il.Length)
-                {
-                    int token = BitConverter.ToInt32(il, i);
-                    try
+                    catch (ArgumentException)
                     {
-                        var callee = module.ResolveMethod(token);
-                        if (callee != null && callee.Name == "ConfigureSecurityProtocols")
-                        {
-                            configProtocolsOffsets.Add(offset);
-                        }
+                        // Non-method metadata token in generic/external instruction
                     }
-                    catch { }
                 }
 
                 switch (opCode.OperandType)
@@ -294,43 +258,6 @@ namespace QuickLook.Plugin.StepViewer.Tests
                         break;
                 }
             }
-        }
-
-        [Fact]
-        public void StaticConstructor_GuaranteesInitialProtocolHardening()
-        {
-            var serviceType = typeof(PluginUpdateService);
-            var cctor = serviceType.TypeInitializer;
-            Assert.NotNull(cctor);
-
-            var body = cctor.GetMethodBody();
-            Assert.NotNull(body);
-
-            byte[] il = body.GetILAsByteArray();
-            bool callsConfigureSecurityProtocols = false;
-
-            for (int i = 0; i < il.Length; i++)
-            {
-                byte op = il[i];
-                if (op == 0x28 || op == 0x6f)
-                {
-                    int token = BitConverter.ToInt32(il, i + 1);
-                    try
-                    {
-                        var callee = serviceType.Module.ResolveMethod(token);
-                        if (callee != null && callee.Name == "ConfigureSecurityProtocols")
-                        {
-                            callsConfigureSecurityProtocols = true;
-                            break;
-                        }
-                    }
-                    catch { }
-                    i += 4;
-                }
-            }
-
-            Assert.True(callsConfigureSecurityProtocols,
-                "PluginUpdateService static constructor (.cctor) must invoke ConfigureSecurityProtocols.");
         }
     }
 }

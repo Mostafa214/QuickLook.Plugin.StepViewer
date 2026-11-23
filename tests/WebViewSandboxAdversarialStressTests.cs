@@ -138,11 +138,18 @@ namespace QuickLook.Plugin.StepViewer.Tests
             return args;
         }
 
-        private static object GetClosureInstance()
+        private static MethodInfo GetPopupHandlerMethod()
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            var singletonField = cType.GetField("<>9", BindingFlags.NonPublic | BindingFlags.Static);
-            return singletonField?.GetValue(null) ?? Activator.CreateInstance(cType, true);
+            return typeof(WebViewEnvironmentManager).GetMethod(
+                nameof(WebViewEnvironmentManager.HandleNewWindowRequested),
+                BindingFlags.Public | BindingFlags.Static);
+        }
+
+        private static MethodInfo GetNavigationHandlerMethod()
+        {
+            return typeof(WebViewEnvironmentManager).GetMethod(
+                nameof(WebViewEnvironmentManager.HandleNavigationStarting),
+                BindingFlags.Public | BindingFlags.Static);
         }
 
         #endregion
@@ -233,19 +240,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void PopupSuppression_HandlerBytecodeIsUnconditional()
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            Assert.NotNull(cType);
-
-            MethodInfo popupHandler = null;
-            foreach (var m in cType.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                var parameters = m.GetParameters();
-                if (parameters.Length == 2 && parameters[1].ParameterType == typeof(CoreWebView2NewWindowRequestedEventArgs))
-                {
-                    popupHandler = m;
-                    break;
-                }
-            }
+            MethodInfo popupHandler = GetPopupHandlerMethod();
             Assert.NotNull(popupHandler);
 
             var body = popupHandler.GetMethodBody();
@@ -254,7 +249,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
 
             bool foundSetHandled = false;
             int setHandledOffset = -1;
-            var module = cType.Module;
+            var module = typeof(WebViewEnvironmentManager).Module;
 
             for (int i = 0; i < il.Length - 5; i++)
             {
@@ -303,19 +298,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [InlineData(null)]
         public void PopupSuppression_EmpiricalInvocation_UnconditionallyMarksHandledTrue(string targetUri)
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            object targetInstance = GetClosureInstance();
-
-            MethodInfo popupHandler = null;
-            foreach (var m in cType.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                var parameters = m.GetParameters();
-                if (parameters.Length == 2 && parameters[1].ParameterType == typeof(CoreWebView2NewWindowRequestedEventArgs))
-                {
-                    popupHandler = m;
-                    break;
-                }
-            }
+            MethodInfo popupHandler = GetPopupHandlerMethod();
             Assert.NotNull(popupHandler);
 
             Func<bool> isHandled;
@@ -323,7 +306,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.False(isHandled(), "Initial state of Handled should be false.");
 
             // Invoke compiled handler
-            popupHandler.Invoke(targetInstance, new object[] { null, eventArgs });
+            popupHandler.Invoke(null, new object[] { null, eventArgs });
 
             // Assert: Handled MUST be true
             Assert.True(isHandled(), $"NewWindowRequested handler must set Handled = true for target URL: {targetUri}");
@@ -337,23 +320,13 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void NavigationCancellation_HandlerBytecodeEnforcesCancellationOnInvalidUrl()
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            MethodInfo navHandler = null;
-            foreach (var m in cType.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                var parameters = m.GetParameters();
-                if (parameters.Length == 2 && parameters[1].ParameterType == typeof(CoreWebView2NavigationStartingEventArgs))
-                {
-                    navHandler = m;
-                    break;
-                }
-            }
+            MethodInfo navHandler = GetNavigationHandlerMethod();
             Assert.NotNull(navHandler);
 
             var body = navHandler.GetMethodBody();
             Assert.NotNull(body);
             byte[] il = body.GetILAsByteArray();
-            var module = cType.Module;
+            var module = typeof(WebViewEnvironmentManager).Module;
 
             bool callsIsValidUrl = false;
             bool callsSetCancel = false;
@@ -410,19 +383,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [InlineData("ABOUT:BLANK", false)]
         public void NavigationCancellation_EmpiricalInvocation_CancelsInvalidUrlsOnly(string navigationUri, bool expectedCancelled)
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            object targetInstance = GetClosureInstance();
-
-            MethodInfo navHandler = null;
-            foreach (var m in cType.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                var parameters = m.GetParameters();
-                if (parameters.Length == 2 && parameters[1].ParameterType == typeof(CoreWebView2NavigationStartingEventArgs))
-                {
-                    navHandler = m;
-                    break;
-                }
-            }
+            MethodInfo navHandler = GetNavigationHandlerMethod();
             Assert.NotNull(navHandler);
 
             Func<bool> isCancelled;
@@ -430,7 +391,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.False(isCancelled(), "Initial state of Cancel should be false.");
 
             // Invoke compiled handler
-            navHandler.Invoke(targetInstance, new object[] { null, eventArgs });
+            navHandler.Invoke(null, new object[] { null, eventArgs });
 
             // Assert: Cancel state matches expectation
             Assert.Equal(expectedCancelled, isCancelled());
@@ -495,19 +456,8 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void Concurrency_ConcurrentHandlerInvocations_MaintainsThreadSafety()
         {
-            var cType = typeof(WebViewEnvironmentManager).GetNestedType("<>c", BindingFlags.NonPublic);
-            object targetInstance = GetClosureInstance();
-
-            MethodInfo popupHandler = null;
-            MethodInfo navHandler = null;
-            foreach (var m in cType.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                var p = m.GetParameters();
-                if (p.Length == 2 && p[1].ParameterType == typeof(CoreWebView2NewWindowRequestedEventArgs))
-                    popupHandler = m;
-                if (p.Length == 2 && p[1].ParameterType == typeof(CoreWebView2NavigationStartingEventArgs))
-                    navHandler = m;
-            }
+            MethodInfo popupHandler = GetPopupHandlerMethod();
+            MethodInfo navHandler = GetNavigationHandlerMethod();
             Assert.NotNull(popupHandler);
             Assert.NotNull(navHandler);
 
@@ -532,7 +482,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
                             // Test popup handler
                             Func<bool> isHandled;
                             var winArgs = CreateNewWindowArgs("https://evil.com/exploit" + i, out isHandled);
-                            popupHandler.Invoke(targetInstance, new object[] { null, winArgs });
+                            popupHandler.Invoke(null, new object[] { null, winArgs });
                             if (!isHandled() || !winArgs.Handled)
                             {
                                 errors.Add($"Popup not handled at iteration {i}");
@@ -541,7 +491,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
                             // Test nav handler with invalid url
                             Func<bool> isCancelledBad;
                             var navArgsBad = CreateNavigationStartingArgs("https://attacker.com/login" + i, out isCancelledBad);
-                            navHandler.Invoke(targetInstance, new object[] { null, navArgsBad });
+                            navHandler.Invoke(null, new object[] { null, navArgsBad });
                             if (!isCancelledBad() || !navArgsBad.Cancel)
                             {
                                 errors.Add($"Invalid URL navigation not cancelled at iteration {i}");
@@ -550,7 +500,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
                             // Test nav handler with valid url
                             Func<bool> isCancelledGood;
                             var navArgsGood = CreateNavigationStartingArgs("https://step-viewer.local/model.step", out isCancelledGood);
-                            navHandler.Invoke(targetInstance, new object[] { null, navArgsGood });
+                            navHandler.Invoke(null, new object[] { null, navArgsGood });
                             if (isCancelledGood() || navArgsGood.Cancel)
                             {
                                 errors.Add($"Valid URL was incorrectly cancelled at iteration {i}");

@@ -34,6 +34,19 @@ namespace QuickLook.Plugin.StepViewer
         private const int MaxPreambleScanSize = 32 * 1024;
 
         /// <summary>
+        /// Optional internal observer invoked each time StepMetadataParser opens a file for inspection.
+        /// Used by unit tests to assert single-open extension-first dispatch.
+        /// </summary>
+        [ThreadStatic]
+        internal static Action<string> FileOpenObserver;
+
+        private static FileStream OpenReadStream(string path)
+        {
+            FileOpenObserver?.Invoke(path);
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        }
+
+        /// <summary>
         /// Instantly verifies if a file conforms to ISO 10303-21 physical format.
         /// Executes in less than 2ms using non-blocking stream access.
         /// </summary>
@@ -44,7 +57,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[HeaderBufferSize];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -55,8 +68,9 @@ namespace QuickLook.Plugin.StepViewer
                     return headerSnippet.StartsWith("ISO-10303-21;", StringComparison.OrdinalIgnoreCase);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsStepFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -71,7 +85,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[HeaderBufferSize];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -79,14 +93,24 @@ namespace QuickLook.Plugin.StepViewer
                         return false;
 
                     string headerSnippet = Encoding.ASCII.GetString(buffer, 0, bytesRead).TrimStart('\r', '\n', ' ', '\t', '\0', '\uFEFF');
-                    return headerSnippet.StartsWith("DBRep_DrawableShape", StringComparison.OrdinalIgnoreCase) ||
-                           headerSnippet.IndexOf("CASCADE Topology", StringComparison.OrdinalIgnoreCase) >= 0;
+                    return IsBrepPreamble(headerSnippet);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsBrepFile error ({path}): {ex.Message}");
                 return false;
             }
+        }
+
+        private static bool IsBrepPreamble(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length < 16)
+                return false;
+
+            string trimmed = text.TrimStart('\r', '\n', ' ', '\t', '\0', '\uFEFF');
+            return trimmed.StartsWith("DBRep_DrawableShape", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.IndexOf("CASCADE Topology", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         /// <summary>
@@ -99,7 +123,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[HeaderBufferSize];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -107,36 +131,154 @@ namespace QuickLook.Plugin.StepViewer
                         return false;
 
                     string text = Encoding.ASCII.GetString(buffer, 0, bytesRead);
-                    string[] lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                    foreach (var line in lines)
-                    {
-                        if (line.Length >= 73)
-                        {
-                            char sectionId = line[72];
-                            if (sectionId == 'S' || sectionId == 'G' || sectionId == 'D')
-                                return true;
-                        }
-                    }
-
-                    if (text.IndexOf("IGES", StringComparison.OrdinalIgnoreCase) >= 0)
-                        return true;
-
-                    return false;
+                    return IsIgesPreamble(text);
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsIgesFile error ({path}): {ex.Message}");
                 return false;
             }
         }
 
+        private static bool IsIgesPreamble(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.Length < 80)
+                return false;
+
+            string[] lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var line in lines)
+            {
+                if (line.Length >= 73)
+                {
+                    char sectionId = line[72];
+                    if (sectionId == 'S' || sectionId == 'G' || sectionId == 'D')
+                        return true;
+                }
+            }
+
+            return text.IndexOf("IGES", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         /// <summary>
-        /// Instantly verifies if a file conforms to STL (Binary or ASCII) format.
-        /// Executes in less than 2ms using non-blocking stream access.
+        /// Instantly verifies if a file conforms to STL (Binary or ASCII) format in a single file open.
         /// </summary>
         public static bool IsStlFile(string path)
         {
-            return IsBinaryStlFile(path, out _, out _) || IsAsciiStlFile(path, out _);
+            return TryInspectStlSingleOpen(path, out _, out _, out _);
+        }
+
+        /// <summary>
+        /// Single-open STL detector classifying Binary STL (64-bit length check) or ASCII STL.
+        /// </summary>
+        private static bool TryInspectStlSingleOpen(string path, out bool isBinary, out uint triangleCount, out string headerOrSolidName)
+        {
+            isBinary = false;
+            triangleCount = 0;
+            headerOrSolidName = string.Empty;
+
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                return false;
+
+            try
+            {
+                var fi = new FileInfo(path);
+                if (fi.Length < 15)
+                    return false;
+
+                using (var stream = OpenReadStream(path))
+                {
+                    int bufferSize = (int)Math.Min(fi.Length, 4096);
+                    byte[] buffer = new byte[bufferSize];
+                    int bytesRead = stream.Read(buffer, 0, bufferSize);
+                    if (bytesRead < 15)
+                        return false;
+
+                    // 1. Check Binary STL first (exact 84 + 50 * count in 64-bit integer space)
+                    if (fi.Length >= 84 && bytesRead >= 84 &&
+                        TryMatchBinaryStlHeader(buffer, fi.Length, out uint binCount, out string binHeader))
+                    {
+                        isBinary = true;
+                        triangleCount = binCount;
+                        headerOrSolidName = binHeader;
+                        return true;
+                    }
+
+                    // 2. Check ASCII STL from the already-read preamble buffer
+                    if (TryMatchAsciiStlBuffer(buffer, bytesRead, out string solidName))
+                    {
+                        isBinary = false;
+                        headerOrSolidName = solidName;
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"TryInspectStlSingleOpen error ({path}): {ex.Message}");
+            }
+
+            return false;
+        }
+
+        private static bool TryMatchBinaryStlHeader(byte[] headerBuffer, long fileLength, out uint triangleCount, out string headerText)
+        {
+            triangleCount = 0;
+            headerText = string.Empty;
+
+            uint count = BitConverter.ToUInt32(headerBuffer, 80);
+            long expectedLength = 84L + ((long)count * 50L);
+
+            if (fileLength != expectedLength)
+                return false;
+
+            triangleCount = count;
+            var sb = new StringBuilder();
+            for (int i = 0; i < 80; i++)
+            {
+                byte b = headerBuffer[i];
+                if ((b >= 32 && b <= 126) || b == '\t')
+                {
+                    sb.Append((char)b);
+                }
+                else if (b == 0)
+                {
+                    break;
+                }
+            }
+            headerText = sb.ToString().Trim();
+            return true;
+        }
+
+        private static bool TryMatchAsciiStlBuffer(byte[] buffer, int bytesRead, out string solidName)
+        {
+            solidName = string.Empty;
+            if (bytesRead < 15)
+                return false;
+
+            for (int i = 0; i < bytesRead; i++)
+            {
+                if (buffer[i] == 0)
+                    return false;
+            }
+
+            string text = Encoding.UTF8.GetString(buffer, 0, bytesRead).TrimStart('\r', '\n', ' ', '\t', '\uFEFF');
+            if (!text.StartsWith("solid", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (text.Length > 5 && !char.IsWhiteSpace(text[5]))
+                return false;
+
+            int firstNewline = text.IndexOfAny(new[] { '\r', '\n' });
+            string firstLine = (firstNewline >= 0 ? text.Substring(0, firstNewline) : text).Trim();
+            if (firstLine.Length > 5)
+            {
+                solidName = firstLine.Substring(5).Trim().Trim('\"', '\'');
+            }
+
+            bool hasFacet = text.IndexOf("facet", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool hasEndSolid = text.IndexOf("endsolid", StringComparison.OrdinalIgnoreCase) >= 0;
+            return hasFacet || hasEndSolid;
         }
 
         /// <summary>
@@ -157,40 +299,19 @@ namespace QuickLook.Plugin.StepViewer
                 if (fi.Length < 84)
                     return false;
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] headerBuffer = new byte[84];
                     int bytesRead = stream.Read(headerBuffer, 0, 84);
                     if (bytesRead < 84)
                         return false;
 
-                    uint count = BitConverter.ToUInt32(headerBuffer, 80);
-                    long expectedLength = 84L + ((long)count * 50L);
-
-                    if (fi.Length == expectedLength)
-                    {
-                        triangleCount = count;
-                        var sb = new StringBuilder();
-                        for (int i = 0; i < 80; i++)
-                        {
-                            byte b = headerBuffer[i];
-                            if ((b >= 32 && b <= 126) || b == '\t')
-                            {
-                                sb.Append((char)b);
-                            }
-                            else if (b == 0)
-                            {
-                                break;
-                            }
-                        }
-                        headerText = sb.ToString().Trim();
-                        return true;
-                    }
+                    return TryMatchBinaryStlHeader(headerBuffer, fi.Length, out triangleCount, out headerText);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Suppress I/O exceptions on locked or inaccessible files
+                StepViewerControl.Log($"IsBinaryStlFile error ({path}): {ex.Message}");
             }
 
             return false;
@@ -209,50 +330,20 @@ namespace QuickLook.Plugin.StepViewer
             try
             {
                 var fi = new FileInfo(path);
-                if (fi.Length < 15) // Minimal: "solid\nendsolid"
+                if (fi.Length < 15)
                     return false;
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     int bufferSize = (int)Math.Min(fi.Length, 4096);
                     byte[] buffer = new byte[bufferSize];
                     int bytesRead = stream.Read(buffer, 0, bufferSize);
-                    if (bytesRead < 15)
-                        return false;
-
-                    // An ASCII STL must not contain null bytes in the header preamble
-                    for (int i = 0; i < bytesRead; i++)
-                    {
-                        if (buffer[i] == 0)
-                            return false;
-                    }
-
-                    string text = Encoding.UTF8.GetString(buffer, 0, bytesRead).TrimStart('\r', '\n', ' ', '\t', '\uFEFF');
-                    if (!text.StartsWith("solid", StringComparison.OrdinalIgnoreCase))
-                        return false;
-
-                    if (text.Length > 5 && !char.IsWhiteSpace(text[5]))
-                        return false;
-
-                    // Extract optional solid name on first line
-                    int firstNewline = text.IndexOfAny(new[] { '\r', '\n' });
-                    string firstLine = firstNewline >= 0 ? text.Substring(0, firstNewline) : text;
-                    firstLine = firstLine.Trim();
-                    if (firstLine.Length > 5)
-                    {
-                        solidName = firstLine.Substring(5).Trim().Trim('\"', '\'');
-                    }
-
-                    // Verify facet loop or endsolid structure
-                    bool hasFacet = text.IndexOf("facet", StringComparison.OrdinalIgnoreCase) >= 0;
-                    bool hasEndSolid = text.IndexOf("endsolid", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                    return hasFacet || hasEndSolid;
+                    return TryMatchAsciiStlBuffer(buffer, bytesRead, out solidName);
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Suppress I/O exceptions
+                StepViewerControl.Log($"IsAsciiStlFile error ({path}): {ex.Message}");
             }
 
             return false;
@@ -273,7 +364,7 @@ namespace QuickLook.Plugin.StepViewer
                 if (fi.Length < 30)
                     return false;
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] magic = new byte[4];
                     if (stream.Read(magic, 0, 4) != 4)
@@ -285,23 +376,22 @@ namespace QuickLook.Plugin.StepViewer
                     stream.Position = 0;
                     using (var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: true))
                     {
-                        bool hasModel = false;
                         foreach (var entry in archive.Entries)
                         {
                             string normalized = entry.FullName.Replace('\\', '/').TrimStart('/');
                             if (normalized.Equals("3D/3dmodel.model", StringComparison.OrdinalIgnoreCase) ||
                                 normalized.EndsWith(".model", StringComparison.OrdinalIgnoreCase))
                             {
-                                hasModel = true;
-                                break;
+                                return true;
                             }
                         }
-                        return hasModel;
+                        return false;
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"Is3mfFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -320,24 +410,23 @@ namespace QuickLook.Plugin.StepViewer
                 if (fi.Length < 12)
                     return false;
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] header = new byte[12];
                     if (stream.Read(header, 0, 12) != 12)
                         return false;
 
-                    // Magic: "glTF" (0x67, 0x6C, 0x54, 0x46)
                     if (header[0] != 0x67 || header[1] != 0x6C || header[2] != 0x54 || header[3] != 0x46)
                         return false;
 
-                    // Version 2 (little-endian uint32)
                     uint version = (uint)(header[4] | (header[5] << 8) | (header[6] << 16) | (header[7] << 24));
                     uint totalLength = (uint)(header[8] | (header[9] << 8) | (header[10] << 16) | (header[11] << 24));
                     return version == 2 && totalLength >= 12;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsGlbFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -352,7 +441,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[8192];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -373,8 +462,9 @@ namespace QuickLook.Plugin.StepViewer
                            text.IndexOf("\"version\"", StringComparison.Ordinal) >= 0;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsGltfFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -389,7 +479,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[512];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -408,8 +498,9 @@ namespace QuickLook.Plugin.StepViewer
                            text.IndexOf("format binary_big_endian", StringComparison.OrdinalIgnoreCase) >= 0;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsPlyFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -425,7 +516,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     byte[] buffer = new byte[8192];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
@@ -470,8 +561,9 @@ namespace QuickLook.Plugin.StepViewer
                     return false;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsObjFile error ({path}): {ex.Message}");
                 return false;
             }
         }
@@ -490,7 +582,7 @@ namespace QuickLook.Plugin.StepViewer
                 if (fi.Length < 8)
                     return false;
 
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = OpenReadStream(path))
                 {
                     int toRead = (int)Math.Min(fi.Length, 65536);
                     byte[] header = new byte[toRead];
@@ -532,40 +624,73 @@ namespace QuickLook.Plugin.StepViewer
                     return false;
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"IsSolidWorksFile error ({path}): {ex.Message}");
                 return false;
             }
         }
 
         /// <summary>
-        /// Universal CAD &amp; 3D mesh format validator checking STEP, IGES, BREP, STL, 3MF, OBJ, PLY, GLB, GLTF, or SolidWorks.
+        /// Universal CAD &amp; 3D mesh format validator with fast extension-first dispatch (1 file open
+        /// for known extensions), falling back to sequential probing only for unknown/ambiguous extensions.
         /// </summary>
         public static bool IsValidCadFile(string path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 return false;
 
-            return IsStepFile(path) ||
-                   IsIgesFile(path) ||
-                   IsBrepFile(path) ||
-                   IsStlFile(path) ||
-                   Is3mfFile(path) ||
-                   IsGlbFile(path) ||
-                   IsGltfFile(path) ||
-                   IsPlyFile(path) ||
-                   IsObjFile(path) ||
-                   IsSolidWorksFile(path);
+            string ext = (Path.GetExtension(path) ?? string.Empty).ToLowerInvariant();
+            switch (ext)
+            {
+                case ".step":
+                case ".stp":
+                case ".p21":
+                    return IsStepFile(path);
+                case ".iges":
+                case ".igs":
+                    return IsIgesFile(path);
+                case ".brep":
+                    return IsBrepFile(path);
+                case ".stl":
+                    return IsStlFile(path);
+                case ".3mf":
+                    return Is3mfFile(path);
+                case ".glb":
+                    return IsGlbFile(path);
+                case ".gltf":
+                    return IsGltfFile(path);
+                case ".ply":
+                    return IsPlyFile(path);
+                case ".obj":
+                    return IsObjFile(path);
+                case ".sldprt":
+                case ".sldasm":
+                    return IsSolidWorksFile(path);
+                default:
+                    // Unknown or ambiguous extension: sequential magic-byte/header probing
+                    return IsStepFile(path) ||
+                           IsIgesFile(path) ||
+                           IsBrepFile(path) ||
+                           IsStlFile(path) ||
+                           Is3mfFile(path) ||
+                           IsGlbFile(path) ||
+                           IsGltfFile(path) ||
+                           IsPlyFile(path) ||
+                           IsObjFile(path) ||
+                           IsSolidWorksFile(path);
+            }
         }
 
         /// <summary>
-        /// Efficiently parses CAD metadata for STEP, IGES, BREP, or STL.
+        /// Efficiently parses CAD metadata using fast extension-first dispatch (1 file open for known
+        /// extensions), falling back to sequential probing only for unknown/ambiguous extensions.
         /// </summary>
         public static StepMetadata ExtractMetadata(string path)
         {
             var metadata = new StepMetadata();
 
-            if (!File.Exists(path))
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 return metadata;
 
             try
@@ -574,128 +699,220 @@ namespace QuickLook.Plugin.StepViewer
                 metadata.FileSizeBytes = fileInfo.Length;
                 metadata.FileName = Path.GetFileName(path);
 
-                if (IsBrepFile(path))
+                string ext = (Path.GetExtension(path) ?? string.Empty).ToLowerInvariant();
+                switch (ext)
                 {
-                    metadata.Format = "BREP";
-                    metadata.Schema = "OpenCASCADE B-Rep";
-                    metadata.OriginatingSystem = "OpenCASCADE Technology";
-                    metadata.LengthUnit = "MILLIMETRE";
+                    case ".step":
+                    case ".stp":
+                    case ".p21":
+                        PopulateStepMetadata(path, metadata);
+                        return metadata;
 
-                    string head = ReadPreamble(path);
-                    var match = Regex.Match(head, @"CASCADE\s+Topology\s+([A-Za-z0-9_]+)", RegexOptions.IgnoreCase);
-                    if (match.Success)
-                    {
-                        metadata.Schema = $"OpenCASCADE B-Rep ({match.Groups[1].Value})";
-                    }
-                    return metadata;
-                }
+                    case ".brep":
+                        if (TryPopulateBrepMetadata(path, metadata))
+                            return metadata;
+                        break;
 
-                if (IsIgesFile(path))
-                {
-                    metadata.Format = "IGES";
-                    metadata.Schema = "IGES 5.3";
-                    metadata.OriginatingSystem = "IGES CAD Processor";
-                    metadata.LengthUnit = "MILLIMETRE";
+                    case ".iges":
+                    case ".igs":
+                        if (TryPopulateIgesMetadata(path, metadata))
+                            return metadata;
+                        break;
 
-                    ParseIgesMetadata(path, metadata);
-                    return metadata;
-                }
+                    case ".stl":
+                        if (TryPopulateStlMetadata(path, metadata))
+                            return metadata;
+                        break;
 
-                if (IsBinaryStlFile(path, out uint triangleCount, out string headerText))
-                {
-                    metadata.Format = "STL";
-                    metadata.Schema = triangleCount > 0 ? $"Binary STL ({triangleCount:N0} facets)" : "Binary STL";
-                    metadata.OriginatingSystem = !string.IsNullOrWhiteSpace(headerText) ? headerText : "3D Mesh Model";
-                    metadata.LengthUnit = "MILLIMETRE";
-                    return metadata;
-                }
+                    case ".3mf":
+                        if (Is3mfFile(path))
+                        {
+                            Populate3mfMetadata(metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (IsAsciiStlFile(path, out string solidName))
-                {
-                    metadata.Format = "STL";
-                    metadata.Schema = "ASCII STL";
-                    metadata.OriginatingSystem = !string.IsNullOrWhiteSpace(solidName) ? solidName : "3D Mesh Model";
-                    metadata.LengthUnit = "MILLIMETRE";
-                    return metadata;
-                }
+                    case ".glb":
+                        if (IsGlbFile(path))
+                        {
+                            PopulateGlbMetadata(metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (Is3mfFile(path))
-                {
-                    metadata.Format = "3MF";
-                    metadata.Schema = "3D Manufacturing Format";
-                    metadata.OriginatingSystem = "3MF Consortium";
-                    metadata.LengthUnit = "MILLIMETRE";
-                    return metadata;
-                }
+                    case ".gltf":
+                        if (IsGltfFile(path))
+                        {
+                            PopulateGltfMetadata(metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (IsGlbFile(path))
-                {
-                    metadata.Format = "GLB";
-                    metadata.Schema = "glTF 2.0 Binary";
-                    metadata.OriginatingSystem = "Khronos glTF 2.0";
-                    metadata.LengthUnit = "METRE";
-                    return metadata;
-                }
+                    case ".ply":
+                        if (IsPlyFile(path))
+                        {
+                            PopulatePlyMetadata(metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (IsGltfFile(path))
-                {
-                    metadata.Format = "GLTF";
-                    metadata.Schema = "glTF 2.0 JSON";
-                    metadata.OriginatingSystem = "Khronos glTF 2.0";
-                    metadata.LengthUnit = "METRE";
-                    return metadata;
-                }
+                    case ".obj":
+                        if (IsObjFile(path))
+                        {
+                            PopulateObjMetadata(metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (IsPlyFile(path))
-                {
-                    metadata.Format = "PLY";
-                    metadata.Schema = "Polygon File Format";
-                    metadata.OriginatingSystem = "3D Mesh Model";
-                    metadata.LengthUnit = "MILLIMETRE";
-                    return metadata;
-                }
+                    case ".sldprt":
+                    case ".sldasm":
+                        if (IsSolidWorksFile(path))
+                        {
+                            PopulateSolidWorksMetadata(ext, metadata);
+                            return metadata;
+                        }
+                        break;
 
-                if (IsObjFile(path))
-                {
-                    metadata.Format = "OBJ";
-                    metadata.Schema = "Wavefront OBJ";
-                    metadata.OriginatingSystem = "3D Mesh Model";
-                    metadata.LengthUnit = "MILLIMETRE";
-                    return metadata;
-                }
-
-                if (IsSolidWorksFile(path))
-                {
-                    string ext = Path.GetExtension(path);
-                    bool isAsm = string.Equals(ext, ".sldasm", StringComparison.OrdinalIgnoreCase);
-                    metadata.Format = isAsm ? "SLDASM" : "SLDPRT";
-                    metadata.Schema = isAsm ? "SolidWorks Assembly" : "SolidWorks Part";
-                    metadata.OriginatingSystem = "Dassault Systèmes SolidWorks";
-                    metadata.LengthUnit = "METRE";
-                    return metadata;
-                }
-
-                // Default: STEP
-                metadata.Format = "STEP";
-                string preambleText = ReadPreamble(path);
-                if (!string.IsNullOrEmpty(preambleText))
-                {
-                    ParseStepFileName(preambleText, metadata);
-                    ParseStepSchema(preambleText, metadata);
-                    ParseStepUnits(preambleText, metadata);
+                    default:
+                        // Unknown or ambiguous extension: sequential probing
+                        if (TryPopulateBrepMetadata(path, metadata)) return metadata;
+                        if (TryPopulateIgesMetadata(path, metadata)) return metadata;
+                        if (TryPopulateStlMetadata(path, metadata)) return metadata;
+                        if (Is3mfFile(path)) { Populate3mfMetadata(metadata); return metadata; }
+                        if (IsGlbFile(path)) { PopulateGlbMetadata(metadata); return metadata; }
+                        if (IsGltfFile(path)) { PopulateGltfMetadata(metadata); return metadata; }
+                        if (IsPlyFile(path)) { PopulatePlyMetadata(metadata); return metadata; }
+                        if (IsObjFile(path)) { PopulateObjMetadata(metadata); return metadata; }
+                        if (IsSolidWorksFile(path)) { PopulateSolidWorksMetadata(ext, metadata); return metadata; }
+                        PopulateStepMetadata(path, metadata);
+                        return metadata;
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Fallback to defaults on error
+                StepViewerControl.Log($"ExtractMetadata error ({path}): {ex.Message}");
             }
 
             return metadata;
         }
 
-        private static void ParseIgesMetadata(string path, StepMetadata metadata)
+        private static void PopulateStepMetadata(string path, StepMetadata metadata)
+        {
+            metadata.Format = "STEP";
+            string preambleText = ReadPreamble(path);
+            if (!string.IsNullOrEmpty(preambleText))
+            {
+                ParseStepFileName(preambleText, metadata);
+                ParseStepSchema(preambleText, metadata);
+                ParseStepUnits(preambleText, metadata);
+            }
+        }
+
+        private static bool TryPopulateBrepMetadata(string path, StepMetadata metadata)
+        {
+            string head = ReadPreamble(path);
+            if (!IsBrepPreamble(head))
+                return false;
+
+            metadata.Format = "BREP";
+            metadata.Schema = "OpenCASCADE B-Rep";
+            metadata.OriginatingSystem = "OpenCASCADE Technology";
+            metadata.LengthUnit = "MILLIMETRE";
+
+            var match = Regex.Match(head, @"CASCADE\s+Topology\s+([A-Za-z0-9_]+)", RegexOptions.IgnoreCase);
+            if (match.Success)
+            {
+                metadata.Schema = $"OpenCASCADE B-Rep ({match.Groups[1].Value})";
+            }
+            return true;
+        }
+
+        private static bool TryPopulateIgesMetadata(string path, StepMetadata metadata)
         {
             string content = ReadPreamble(path);
+            if (!IsIgesPreamble(content))
+                return false;
+
+            metadata.Format = "IGES";
+            metadata.Schema = "IGES 5.3";
+            metadata.OriginatingSystem = "IGES CAD Processor";
+            metadata.LengthUnit = "MILLIMETRE";
+
+            ParseIgesMetadataContent(content, metadata);
+            return true;
+        }
+
+        private static bool TryPopulateStlMetadata(string path, StepMetadata metadata)
+        {
+            if (!TryInspectStlSingleOpen(path, out bool isBinary, out uint triangleCount, out string headerOrSolidName))
+                return false;
+
+            metadata.Format = "STL";
+            metadata.LengthUnit = "MILLIMETRE";
+            if (isBinary)
+            {
+                metadata.Schema = triangleCount > 0 ? $"Binary STL ({triangleCount:N0} facets)" : "Binary STL";
+                metadata.OriginatingSystem = !string.IsNullOrWhiteSpace(headerOrSolidName) ? headerOrSolidName : "3D Mesh Model";
+            }
+            else
+            {
+                metadata.Schema = "ASCII STL";
+                metadata.OriginatingSystem = !string.IsNullOrWhiteSpace(headerOrSolidName) ? headerOrSolidName : "3D Mesh Model";
+            }
+            return true;
+        }
+
+        private static void Populate3mfMetadata(StepMetadata metadata)
+        {
+            metadata.Format = "3MF";
+            metadata.Schema = "3D Manufacturing Format";
+            metadata.OriginatingSystem = "3MF Consortium";
+            metadata.LengthUnit = "MILLIMETRE";
+        }
+
+        private static void PopulateGlbMetadata(StepMetadata metadata)
+        {
+            metadata.Format = "GLB";
+            metadata.Schema = "glTF 2.0 Binary";
+            metadata.OriginatingSystem = "Khronos glTF 2.0";
+            metadata.LengthUnit = "METRE";
+        }
+
+        private static void PopulateGltfMetadata(StepMetadata metadata)
+        {
+            metadata.Format = "GLTF";
+            metadata.Schema = "glTF 2.0 JSON";
+            metadata.OriginatingSystem = "Khronos glTF 2.0";
+            metadata.LengthUnit = "METRE";
+        }
+
+        private static void PopulatePlyMetadata(StepMetadata metadata)
+        {
+            metadata.Format = "PLY";
+            metadata.Schema = "Polygon File Format";
+            metadata.OriginatingSystem = "3D Mesh Model";
+            metadata.LengthUnit = "MILLIMETRE";
+        }
+
+        private static void PopulateObjMetadata(StepMetadata metadata)
+        {
+            metadata.Format = "OBJ";
+            metadata.Schema = "Wavefront OBJ";
+            metadata.OriginatingSystem = "3D Mesh Model";
+            metadata.LengthUnit = "MILLIMETRE";
+        }
+
+        private static void PopulateSolidWorksMetadata(string ext, StepMetadata metadata)
+        {
+            bool isAsm = string.Equals(ext, ".sldasm", StringComparison.OrdinalIgnoreCase);
+            metadata.Format = isAsm ? "SLDASM" : "SLDPRT";
+            metadata.Schema = isAsm ? "SolidWorks Assembly" : "SolidWorks Part";
+            metadata.OriginatingSystem = "Dassault Systèmes SolidWorks";
+            metadata.LengthUnit = "METRE";
+        }
+
+        private static void ParseIgesMetadataContent(string content, StepMetadata metadata)
+        {
             if (string.IsNullOrEmpty(content))
                 return;
 
@@ -781,7 +998,7 @@ namespace QuickLook.Plugin.StepViewer
 
         private static string ReadPreamble(string path)
         {
-            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var stream = OpenReadStream(path))
             using (var reader = new StreamReader(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 4096))
             {
                 var sb = new StringBuilder();

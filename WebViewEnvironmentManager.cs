@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -9,35 +10,58 @@ using Microsoft.Web.WebView2.Core;
 namespace QuickLook.Plugin.StepViewer
 {
     /// <summary>
-    /// Manages CoreWebView2 environment initialization, profile cleanup,
-    /// asset directory resolution, and web resource streaming interceptors.
+    /// Manages CoreWebView2 environment initialization, background profile cleanup,
+    /// asset directory resolution, strict CORS/caching headers, and token-isolated file streaming.
     /// </summary>
     public static class WebViewEnvironmentManager
     {
+        public const string ViewerOrigin = "https://step-viewer.local";
+        public const string StreamOrigin = "https://cad-stream.local";
+
+        private static readonly object s_envLock = new object();
         private static CoreWebView2Environment s_sharedEnvironment;
         private static Task<CoreWebView2Environment> s_initEnvTask;
 
         /// <summary>
-        /// Returns the shared CoreWebView2Environment singleton, initializing it if needed.
+        /// Returns the shared CoreWebView2Environment singleton, initializing it once on demand.
+        /// Safe to pre-warm from Plugin.Init() without blocking the UI thread.
         /// </summary>
         public static async Task<CoreWebView2Environment> GetSharedEnvironmentAsync()
         {
             if (s_sharedEnvironment != null)
                 return s_sharedEnvironment;
 
-            if (s_initEnvTask == null)
+            Task<CoreWebView2Environment> taskToAwait;
+            lock (s_envLock)
             {
-                s_initEnvTask = CreateEnvironmentAsync();
+                if (s_sharedEnvironment != null)
+                    return s_sharedEnvironment;
+
+                if (s_initEnvTask == null)
+                {
+                    s_initEnvTask = CreateEnvironmentAsync();
+                }
+                taskToAwait = s_initEnvTask;
             }
 
             try
             {
-                s_sharedEnvironment = await s_initEnvTask;
-                return s_sharedEnvironment;
+                var env = await taskToAwait.ConfigureAwait(false);
+                lock (s_envLock)
+                {
+                    s_sharedEnvironment = env;
+                }
+                return env;
             }
             catch
             {
-                s_initEnvTask = null;
+                lock (s_envLock)
+                {
+                    if (ReferenceEquals(s_initEnvTask, taskToAwait))
+                    {
+                        s_initEnvTask = null;
+                    }
+                }
                 throw;
             }
         }
@@ -50,48 +74,79 @@ namespace QuickLook.Plugin.StepViewer
                 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string profilesDir = Path.Combine(localAppData, "pooi.moe", "QuickLook", "WebView2_Profiles");
 
-                // Clean up orphaned profile directories from old closed processes
-                if (Directory.Exists(profilesDir))
-                {
-                    foreach (var dir in Directory.GetDirectories(profilesDir, "pid_*"))
-                    {
-                        var dirName = Path.GetFileName(dir);
-                        if (dirName.StartsWith("pid_") && int.TryParse(dirName.Substring(4), out int oldPid))
-                        {
-                            if (oldPid != pid)
-                            {
-                                try
-                                {
-                                    Process.GetProcessById(oldPid);
-                                }
-                                catch (ArgumentException)
-                                {
-                                    try
-                                    {
-                                        Directory.Delete(dir, true);
-                                        StepViewerControl.Log($"Cleaned up old profile: {dir}");
-                                    }
-                                    catch (Exception deleteEx)
-                                    {
-                                        StepViewerControl.Log($"Profile directory delete error: {deleteEx.Message}");
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // Offload orphaned profile directory cleanup to a background thread so UI startup never blocks
+                _ = Task.Run(() => CleanupOrphanedProfiles(profilesDir, pid));
 
                 string userDataFolder = Path.Combine(profilesDir, $"pid_{pid}");
                 Directory.CreateDirectory(userDataFolder);
-                StepViewerControl.Log($"Creating shared environment on STA thread at: {userDataFolder}");
-                return await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+                StepViewerControl.Log($"Creating shared environment at: {userDataFolder}");
+                return await CoreWebView2Environment.CreateAsync(null, userDataFolder).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 StepViewerControl.Log($"Custom environment creation failed: {ex.Message}. Falling back to temp folder...");
                 string tempUserDataFolder = Path.Combine(Path.GetTempPath(), "QuickLook_StepViewer_WebView2", $"pid_{pid}");
                 Directory.CreateDirectory(tempUserDataFolder);
-                return await CoreWebView2Environment.CreateAsync(null, tempUserDataFolder);
+                return await CoreWebView2Environment.CreateAsync(null, tempUserDataFolder).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Deletes orphaned WebView2 profile folders left behind by terminated QuickLook processes.
+        /// Executed asynchronously on a background thread via Task.Run.
+        /// </summary>
+        internal static void CleanupOrphanedProfiles(string profilesDir, int currentPid)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(profilesDir) || !Directory.Exists(profilesDir))
+                    return;
+
+                foreach (var dir in Directory.GetDirectories(profilesDir, "pid_*"))
+                {
+                    var dirName = Path.GetFileName(dir);
+                    if (string.IsNullOrEmpty(dirName) ||
+                        !dirName.StartsWith("pid_", StringComparison.OrdinalIgnoreCase) ||
+                        !int.TryParse(dirName.Substring(4), out int oldPid) ||
+                        oldPid == currentPid)
+                    {
+                        continue;
+                    }
+
+                    bool isProcessAlive = false;
+                    try
+                    {
+                        using (var proc = Process.GetProcessById(oldPid))
+                        {
+                            isProcessAlive = !proc.HasExited;
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        isProcessAlive = false;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        isProcessAlive = false;
+                    }
+
+                    if (!isProcessAlive)
+                    {
+                        try
+                        {
+                            Directory.Delete(dir, true);
+                            StepViewerControl.Log($"Cleaned up old profile: {dir}");
+                        }
+                        catch (Exception deleteEx)
+                        {
+                            StepViewerControl.Log($"Profile directory delete error ({dir}): {deleteEx.Message}");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"Orphaned profile cleanup scan error: {ex.Message}");
             }
         }
 
@@ -133,7 +188,30 @@ namespace QuickLook.Plugin.StepViewer
         }
 
         /// <summary>
-        /// Disables unnecessary browser chrome, locks down security boundaries, and registers domain filters for virtual host mapping.
+        /// Named static handler for NavigationStarting so ConfigureWebView and UnconfigureWebView
+        /// can deterministically subscribe and unsubscribe without memory leaks.
+        /// </summary>
+        public static void HandleNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
+        {
+            if (e == null) return;
+            if (!IsValidViewerNavigationUrl(e.Uri))
+            {
+                e.Cancel = true;
+                StepViewerControl.Log($"[Security] Blocked unauthorized navigation attempt to: {e.Uri}");
+            }
+        }
+
+        /// <summary>
+        /// Named static handler for NewWindowRequested that unconditionally blocks popups.
+        /// </summary>
+        public static void HandleNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            e.Handled = true;
+            StepViewerControl.Log($"[Security] Blocked unauthorized popup window request to: {e.Uri}");
+        }
+
+        /// <summary>
+        /// Disables unnecessary browser chrome, locks down security boundaries, and registers domain filters.
         /// </summary>
         public static void ConfigureWebView(CoreWebView2 webView)
         {
@@ -147,90 +225,152 @@ namespace QuickLook.Plugin.StepViewer
             webView.Settings.AreHostObjectsAllowed = false;
 
             // Security Hardening (SEC-05): Restrict navigation strictly to authorized viewer origin
-            webView.NavigationStarting += (s, e) =>
-            {
-                if (!IsValidViewerNavigationUrl(e.Uri))
-                {
-                    e.Cancel = true;
-                    StepViewerControl.Log($"[Security] Blocked unauthorized navigation attempt to: {e.Uri}");
-                }
-            };
+            webView.NavigationStarting += HandleNavigationStarting;
 
             // Security Hardening (SEC-05): Cancel all popup window and new window requests
-            webView.NewWindowRequested += (s, e) =>
-            {
-                e.Handled = true;
-                StepViewerControl.Log($"[Security] Blocked unauthorized popup window request to: {e.Uri}");
-            };
+            webView.NewWindowRequested += HandleNewWindowRequested;
 
             webView.AddWebResourceRequestedFilter("https://step-viewer.local/*", CoreWebView2WebResourceContext.All);
             webView.AddWebResourceRequestedFilter("https://cad-stream.local/*", CoreWebView2WebResourceContext.All);
         }
 
         /// <summary>
-        /// Intercepts requests to https://step-viewer.local/ (assets) and https://cad-stream.local/cad-file (STEP file)
-        /// and streams them directly from disk in the host C# process, bypassing AppContainer sandbox limits.
+        /// Unsubscribes navigation and popup handlers registered by ConfigureWebView.
+        /// </summary>
+        public static void UnconfigureWebView(CoreWebView2 webView)
+        {
+            if (webView == null) return;
+            webView.NavigationStarting -= HandleNavigationStarting;
+            webView.NewWindowRequested -= HandleNewWindowRequested;
+        }
+
+        /// <summary>
+        /// Builds response headers for immutable static Assets/ resources (JS, WASM, CSS, HTML, fonts).
+        /// Enables aggressive WebView2 HTTP caching and narrows CORS strictly to https://step-viewer.local.
+        /// </summary>
+        public static string BuildStaticAssetHeaders(string contentType)
+        {
+            return $"Content-Type: {contentType}\r\nAccess-Control-Allow-Origin: {ViewerOrigin}\r\nCache-Control: public, max-age=31536000, immutable\r\n";
+        }
+
+        /// <summary>
+        /// Builds response headers for dynamic CAD file streams (never cached, strictly scoped CORS).
+        /// </summary>
+        public static string BuildDynamicStreamHeaders(string contentType = "application/octet-stream")
+        {
+            return $"Content-Type: {contentType}\r\nAccess-Control-Allow-Origin: {ViewerOrigin}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\n";
+        }
+
+        /// <summary>
+        /// Builds CORS preflight response headers strictly narrowed to https://step-viewer.local.
+        /// </summary>
+        public static string BuildCorsPreflightHeaders()
+        {
+            return $"Access-Control-Allow-Origin: {ViewerOrigin}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\n";
+        }
+
+        /// <summary>
+        /// Builds plain-text error response headers with strict CORS origin.
+        /// </summary>
+        public static string BuildErrorHeaders()
+        {
+            return $"Content-Type: text/plain; charset=utf-8\r\nAccess-Control-Allow-Origin: {ViewerOrigin}\r\nCache-Control: no-store\r\n";
+        }
+
+        /// <summary>
+        /// Resolves a static asset request URI strictly inside assetsDir.
+        /// Does NOT fall back to Path.GetFileName so broken or traversal paths fail closed with 404.
+        /// </summary>
+        public static bool TryResolveAssetFilePath(string assetsDir, string requestUri, out string resolvedPath)
+        {
+            resolvedPath = null;
+            if (string.IsNullOrWhiteSpace(assetsDir) || string.IsNullOrWhiteSpace(requestUri))
+                return false;
+
+            if (!requestUri.StartsWith("https://step-viewer.local/", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            try
+            {
+                var uriObj = new Uri(requestUri);
+                var rawPath = uriObj.AbsolutePath.TrimStart('/');
+                if (string.IsNullOrEmpty(rawPath))
+                    rawPath = "viewer.html";
+
+                string decodedPath = Uri.UnescapeDataString(rawPath);
+                if (decodedPath.IndexOf('\0') >= 0 || decodedPath.Contains(".."))
+                    return false;
+
+                string relPath = decodedPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
+                if (Path.IsPathRooted(relPath))
+                    return false;
+
+                string fullAssetsDir = Path.GetFullPath(assetsDir);
+                string baseDirWithSep = fullAssetsDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                    ? fullAssetsDir
+                    : fullAssetsDir + Path.DirectorySeparatorChar;
+
+                string fullLocalPath = Path.GetFullPath(Path.Combine(fullAssetsDir, relPath));
+                if (!fullLocalPath.StartsWith(baseDirWithSep, StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                if (!File.Exists(fullLocalPath))
+                    return false;
+
+                resolvedPath = fullLocalPath;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"Asset path resolution rejected ({requestUri}): {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Resolves a request-token stream URL (https://cad-stream.local/cad-file?id=&lt;guid&gt;)
+        /// from an immutable token-to-filepath dictionary so rapid file switches never stream stale files.
+        /// </summary>
+        public static bool TryResolveStreamTokenPath(
+            ConcurrentDictionary<string, string> tokenMap,
+            string requestUri,
+            out string resolvedPath)
+        {
+            resolvedPath = null;
+            if (tokenMap == null || string.IsNullOrWhiteSpace(requestUri))
+                return false;
+
+            string tokenId = ExtractQueryParam(requestUri, "id");
+            if (string.IsNullOrWhiteSpace(tokenId))
+                return false;
+
+            return tokenMap.TryGetValue(tokenId, out resolvedPath) && !string.IsNullOrWhiteSpace(resolvedPath);
+        }
+
+        /// <summary>
+        /// Intercepts requests to https://step-viewer.local/ (static cached assets) and
+        /// https://cad-stream.local/cad-file?id=&lt;guid&gt; (token-isolated dynamic CAD streams).
         /// </summary>
         public static void HandleWebResourceRequested(
             CoreWebView2 webView,
             CoreWebView2WebResourceRequestedEventArgs e,
             string assetsDir,
-            string currentFilePath)
+            ConcurrentDictionary<string, string> streamTokens,
+            string activeTokenId)
         {
             var uri = e.Request.Uri;
             if (string.IsNullOrEmpty(uri) || webView?.Environment == null) return;
 
-            // 1. Intercept Web Assets (HTML, JS, WASM, CSS, Images)
+            // 1. Intercept Static Web Assets (HTML, JS, WASM, CSS, Images) with immutable caching
             if (uri.StartsWith("https://step-viewer.local/", StringComparison.OrdinalIgnoreCase))
             {
                 try
                 {
-                    var uriObj = new Uri(uri);
-                    var rawPath = uriObj.AbsolutePath.TrimStart('/');
-                    if (string.IsNullOrEmpty(rawPath)) rawPath = "viewer.html";
-
-                    string decodedPath = Uri.UnescapeDataString(rawPath);
-                    string relPath = decodedPath.Replace('/', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar);
-
-                    string fullAssetsDir = Path.GetFullPath(assetsDir ?? string.Empty);
-                    string fullLocalPath = Path.GetFullPath(Path.Combine(fullAssetsDir, relPath));
-                    string baseDirWithSep = fullAssetsDir.EndsWith(Path.DirectorySeparatorChar.ToString())
-                        ? fullAssetsDir
-                        : fullAssetsDir + Path.DirectorySeparatorChar;
-
-                    string resolvedPath = null;
-                    if (fullLocalPath.StartsWith(baseDirWithSep, StringComparison.OrdinalIgnoreCase) && File.Exists(fullLocalPath))
+                    if (TryResolveAssetFilePath(assetsDir, uri, out string resolvedPath))
                     {
-                        resolvedPath = fullLocalPath;
-                    }
-                    else
-                    {
-                        // Fallback: check flat in assetsDir using filename only
-                        string fallbackPath = Path.Combine(fullAssetsDir, Path.GetFileName(decodedPath));
-                        if (File.Exists(fallbackPath))
-                        {
-                            resolvedPath = fallbackPath;
-                        }
-                    }
-
-                    if (resolvedPath != null)
-                    {
-                        string ext = Path.GetExtension(resolvedPath).ToLowerInvariant();
-                        string contentType = "application/octet-stream";
-                        switch (ext)
-                        {
-                            case ".html": contentType = "text/html; charset=utf-8"; break;
-                            case ".js": contentType = "application/javascript; charset=utf-8"; break;
-                            case ".wasm": contentType = "application/wasm"; break;
-                            case ".css": contentType = "text/css; charset=utf-8"; break;
-                            case ".png": contentType = "image/png"; break;
-                            case ".svg": contentType = "image/svg+xml"; break;
-                            case ".json": contentType = "application/json; charset=utf-8"; break;
-                            case ".woff2": contentType = "font/woff2"; break;
-                        }
-
+                        string contentType = GetContentTypeForExtension(Path.GetExtension(resolvedPath));
                         var fs = new FileStream(resolvedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                        string headers = $"Content-Type: {contentType}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\n";
+                        string headers = BuildStaticAssetHeaders(contentType);
                         e.Response = webView.Environment.CreateWebResourceResponse(fs, 200, "OK", headers);
                         return;
                     }
@@ -242,15 +382,17 @@ namespace QuickLook.Plugin.StepViewer
 
                 var nfBytes = Encoding.UTF8.GetBytes("Asset Not Found");
                 var nfMs = new MemoryStream(nfBytes);
-                e.Response = webView.Environment.CreateWebResourceResponse(nfMs, 404, "Not Found", "Content-Type: text/plain\r\n");
+                e.Response = webView.Environment.CreateWebResourceResponse(nfMs, 404, "Not Found", BuildErrorHeaders());
                 return;
             }
 
-            // 2. Intercept CAD file binary streaming
+            // 2. Intercept CAD file binary streaming (strictly resolved via request token ID)
             if (uri.StartsWith("https://cad-stream.local/cad-file", StringComparison.OrdinalIgnoreCase))
             {
                 if (HandleCorsPreflight(webView, e)) return;
-                StreamCadFileResponse(webView, e, currentFilePath, "CAD File Not Found");
+
+                TryResolveStreamTokenPath(streamTokens, uri, out string tokenFilePath);
+                StreamCadFileResponse(webView, e, tokenFilePath, "CAD File Not Found");
                 return;
             }
 
@@ -259,8 +401,16 @@ namespace QuickLook.Plugin.StepViewer
             {
                 if (HandleCorsPreflight(webView, e)) return;
 
+                string baseFilePath = null;
+                if (!TryResolveStreamTokenPath(streamTokens, uri, out baseFilePath) &&
+                    !string.IsNullOrEmpty(activeTokenId) &&
+                    streamTokens != null)
+                {
+                    streamTokens.TryGetValue(activeTokenId, out baseFilePath);
+                }
+
                 string requestedName = ExtractQueryParam(uri, "name");
-                if (!TryResolveSiblingCadPath(currentFilePath, requestedName, out string targetPath))
+                if (!TryResolveSiblingCadPath(baseFilePath, requestedName, out string targetPath))
                 {
                     var forbiddenBytes = Encoding.UTF8.GetBytes("Forbidden Sibling CAD Path");
                     var forbiddenStream = new MemoryStream(forbiddenBytes);
@@ -268,12 +418,31 @@ namespace QuickLook.Plugin.StepViewer
                         forbiddenStream,
                         403,
                         "Forbidden",
-                        "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+                        BuildErrorHeaders()
                     );
                     return;
                 }
 
                 StreamCadFileResponse(webView, e, targetPath, "Sibling CAD File Not Found");
+            }
+        }
+
+        internal static string GetContentTypeForExtension(string ext)
+        {
+            switch ((ext ?? string.Empty).ToLowerInvariant())
+            {
+                case ".html": return "text/html; charset=utf-8";
+                case ".js": return "application/javascript; charset=utf-8";
+                case ".wasm": return "application/wasm";
+                case ".css": return "text/css; charset=utf-8";
+                case ".png": return "image/png";
+                case ".webp": return "image/webp";
+                case ".jpg":
+                case ".jpeg": return "image/jpeg";
+                case ".svg": return "image/svg+xml";
+                case ".json": return "application/json; charset=utf-8";
+                case ".woff2": return "font/woff2";
+                default: return "application/octet-stream";
             }
         }
 
@@ -292,8 +461,8 @@ namespace QuickLook.Plugin.StepViewer
                 trimmed.Contains("..") ||
                 trimmed.Contains(":") ||
                 trimmed.Contains("\\\\") ||
-                trimmed.StartsWith("/") ||
-                trimmed.StartsWith("\\"))
+                trimmed.StartsWith("/", StringComparison.Ordinal) ||
+                trimmed.StartsWith("\\", StringComparison.Ordinal))
             {
                 return false;
             }
@@ -316,7 +485,7 @@ namespace QuickLook.Plugin.StepViewer
                     return false;
 
                 string fullBaseDir = Path.GetFullPath(baseDir);
-                string baseDirWithSep = fullBaseDir.EndsWith(Path.DirectorySeparatorChar.ToString())
+                string baseDirWithSep = fullBaseDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
                     ? fullBaseDir
                     : fullBaseDir + Path.DirectorySeparatorChar;
 
@@ -327,8 +496,9 @@ namespace QuickLook.Plugin.StepViewer
                 resolvedPath = candidate;
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                StepViewerControl.Log($"Sibling CAD path resolution failed: {ex.Message}");
                 return false;
             }
         }
@@ -338,22 +508,28 @@ namespace QuickLook.Plugin.StepViewer
             if (!string.Equals(e.Request.Method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                 return false;
 
-            var emptyMs = new MemoryStream(new byte[0]);
+            var emptyMs = new MemoryStream(Array.Empty<byte>());
             e.Response = webView.Environment.CreateWebResourceResponse(
                 emptyMs,
                 200,
                 "OK",
-                "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n"
+                BuildCorsPreflightHeaders()
             );
             return true;
         }
 
-        private static string ExtractQueryParam(string uri, string paramName)
+        public static string ExtractQueryParam(string uri, string paramName)
         {
+            if (string.IsNullOrWhiteSpace(uri) || string.IsNullOrWhiteSpace(paramName))
+                return null;
+
             try
             {
                 var uriObj = new Uri(uri);
                 string query = uriObj.Query.TrimStart('?');
+                if (string.IsNullOrEmpty(query))
+                    return null;
+
                 foreach (string part in query.Split('&'))
                 {
                     int eqIdx = part.IndexOf('=');
@@ -367,7 +543,10 @@ namespace QuickLook.Plugin.StepViewer
                     }
                 }
             }
-            catch { }
+            catch (UriFormatException ex)
+            {
+                StepViewerControl.Log($"Malformed URI query parse ({uri}): {ex.Message}");
+            }
             return null;
         }
 
@@ -386,7 +565,7 @@ namespace QuickLook.Plugin.StepViewer
                         fs,
                         200,
                         "OK",
-                        "Content-Type: application/octet-stream\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nCache-Control: no-cache, no-store\r\n"
+                        BuildDynamicStreamHeaders()
                     );
                     return;
                 }
@@ -398,7 +577,7 @@ namespace QuickLook.Plugin.StepViewer
                         ms,
                         500,
                         "Internal Error",
-                        "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+                        BuildErrorHeaders()
                     );
                     return;
                 }
@@ -410,7 +589,7 @@ namespace QuickLook.Plugin.StepViewer
                 notFoundStream,
                 404,
                 "Not Found",
-                "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n"
+                BuildErrorHeaders()
             );
         }
     }
