@@ -311,5 +311,209 @@ runTest('Test 4: Minimum Clearance Distance between two separated boxes (5mm gap
   assert.strictEqual(sb.MeasureEngine.toggleClearanceMode(false), false, 'toggleClearanceMode(false) should disable mode');
 });
 
+runTest('Test 5 (Wave 3): toggleMeasureMode(false) stays false & setupToolbar is removed from measureEngine', () => {
+  const sb = createSandbox(true);
+  assert.strictEqual(typeof sb.setupToolbar, 'undefined', 'Unrelated setupToolbar must not exist in measureEngine');
+  assert.strictEqual(typeof sb.MeasureEngine.initMeasureEngine, 'function', 'initMeasureEngine must be exported');
+
+  sb.MeasureEngine.toggleMeasureMode(true);
+  assert.strictEqual(sb.isMeasureActive, true);
+  sb.MeasureEngine.toggleMeasureMode(false);
+  assert.strictEqual(sb.isMeasureActive, false, 'toggleMeasureMode(false) must NOT be reset to true by clearActiveMeasurement');
+  assert.strictEqual(sb._domElements['btn-measure'].classList.contains('active'), false, '#btn-measure must not stay active');
+});
+
+runTest('Test 6 (Wave 3): Single-entity click (edge, hole, face) populates lastActiveMeasurement and can be pinned', () => {
+  const sb = createSandbox(true);
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'line',
+    feature: { type: 'line', start: [0, 0, 0], end: [15, 0, 0], length: 15 }
+  });
+  const edgePin = sb.MeasureEngine.pinMeasurement();
+  assert.ok(edgePin && Math.abs(edgePin.distanceMm - 15) < 1e-4, 'Single-click edge must be pinnable');
+
+  sb.MeasureEngine.clearActiveMeasurement(false);
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'circle',
+    feature: { type: 'circle', center: [5, 5, 0], radius: 4, diameter: 8, normal: [0, 0, 1], isHole: true }
+  });
+  const holePin = sb.MeasureEngine.pinMeasurement();
+  assert.ok(holePin && holePin.valueText.includes('8.00'), 'Single-click hole must be pinnable');
+
+  sb.MeasureEngine.clearActiveMeasurement(false);
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'surface',
+    subType: 'surface',
+    point: new THREE.Vector3(0, 0, 5),
+    normal: new THREE.Vector3(0, 0, 1),
+    areaMm2: 200
+  });
+  const facePin = sb.MeasureEngine.pinMeasurement();
+  assert.ok(facePin && facePin.valueText.includes('200'), 'Single-click planar face must be pinnable');
+});
+
+runTest('Test 7 (Wave 3): Parallel face-to-face dimension line spans perpendicular gap (proj2 -> e2.point)', () => {
+  const sb = createSandbox(true);
+  // Two parallel planes at z=0 and z=10, clicked at laterally offset points (0,0,0) and (20,0,10)
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'surface', subType: 'surface',
+    point: new THREE.Vector3(0, 0, 0),
+    normal: new THREE.Vector3(0, 0, 1),
+    areaMm2: 100
+  });
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'surface', subType: 'surface',
+    point: new THREE.Vector3(20, 0, 10),
+    normal: new THREE.Vector3(0, 0, -1),
+    areaMm2: 100
+  });
+  const pin = sb.MeasureEngine.pinMeasurement();
+  assert.ok(pin && pin.points.length === 2, 'Parallel face measurement must store 2 gap endpoints');
+  // proj2 should be (20, 0, 0) and e2.point is (20, 0, 10) -> perpendicular across gap = 10mm!
+  assert.ok(Math.abs(pin.points[0].x - 20) < 1e-4 && Math.abs(pin.points[0].z - 0) < 1e-4, `Expected proj2=(20,0,0), got ${pin.points[0].toArray()}`);
+  assert.ok(Math.abs(pin.points[1].x - 20) < 1e-4 && Math.abs(pin.points[1].z - 10) < 1e-4, `Expected e2=(20,0,10), got ${pin.points[1].toArray()}`);
+  assert.ok(Math.abs(pin.distanceMm - 10) < 1e-4, `Expected gap 10mm, got ${pin.distanceMm}`);
+});
+
+runTest('Test 8 (Wave 3): Connected-component BFS coplanar area respects cos(7 deg) & world scale; rubberband & pin geometry reused', () => {
+  const sb = createSandbox(true);
+  const box = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  box.scale.set(2, 2, 2); // 20x20x20 world box -> each face is 400 mm^2
+  box.updateMatrixWorld(true);
+  const area = sb.MeasureEngine.computeCoplanarArea(box, 0, new THREE.Vector3(1, 0, 0), new THREE.Vector3(10, 0, 0));
+  assert.ok(Math.abs(area - 400) < 0.5, `Expected scaled face area ~400 mm^2, got ${area}`);
+
+  // Rubberband reuse (zero GC churn)
+  sb.MeasureEngine.updateRubberband(new THREE.Vector3(0, 0, 0), new THREE.Vector3(5, 0, 0));
+  const rb1 = sb.rubberbandLine;
+  const geom1 = rb1.geometry;
+  sb.MeasureEngine.updateRubberband(new THREE.Vector3(0, 0, 0), new THREE.Vector3(10, 5, 0));
+  assert.strictEqual(sb.rubberbandLine, rb1, 'Rubberband Line must be reused');
+  assert.strictEqual(sb.rubberbandLine.geometry, geom1, 'Rubberband BufferGeometry must be reused');
+  sb.MeasureEngine.removeRubberband();
+  assert.strictEqual(sb.rubberbandLine.visible, false, 'removeRubberband must hide without disposing');
+
+  // Shared pin SphereGeometry
+  const p1 = sb.MeasureEngine.drawPointPin(new THREE.Vector3(0, 0, 0));
+  const p2 = sb.MeasureEngine.drawPointPin(new THREE.Vector3(5, 0, 0));
+  assert.strictEqual(p1.geometry, p2.geometry, 'Pins must share a single SphereGeometry');
+});
+
+runTest('Test 9 (Wave 3): Geometric fixes — hole planar pitch, clamped point-to-edge, skew line distance, wall normal guard, BVH overlap point', () => {
+  const sb = createSandbox(true);
+
+  // 9a. Parallel hole planar pitch along X-axis (offset in X=10 axial, Y=20 radial -> planar pitch MUST be 20, not hypot(10,20)=22.36!)
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'circle',
+    feature: { type: 'circle', center: [0, 0, 0], radius: 3, diameter: 6, normal: [1, 0, 0], isHole: true }
+  });
+  sb.MeasureEngine.handleUnifiedClick({
+    type: 'circle',
+    feature: { type: 'circle', center: [10, 20, 0], radius: 3, diameter: 6, normal: [1, 0, 0], isHole: true }
+  });
+  assert.ok(sb._domElements['measure-extra'].innerHTML.includes('Planar Pitch: <strong>20.00 mm</strong>'),
+    `Expected Planar Pitch 20.00 mm (radialOffset), got: ${sb._domElements['measure-extra'].innerHTML}`);
+
+  // 9b. Point-to-Edge clamped to segment endpoints [0, 1]
+  sb.MeasureEngine.clearActiveMeasurement(false);
+  sb.MeasureEngine.handleUnifiedClick({ type: 'point', subType: 'corner', point: new THREE.Vector3(15, 4, 0) });
+  sb.MeasureEngine.handleUnifiedClick({ type: 'line', feature: { type: 'line', start: [0, 0, 0], end: [10, 0, 0], length: 10 } });
+  const clampedPin = sb.MeasureEngine.pinMeasurement();
+  // Clamped endpoint is (10,0,0), dist to (15,4,0) is hypot(5,4) = 6.4031 (NOT unclamped 4.0!)
+  assert.ok(Math.abs(clampedPin.distanceMm - Math.hypot(5, 4)) < 1e-3, `Expected clamped dist ~6.403, got ${clampedPin.distanceMm}`);
+
+  // 9c. True 3D skew line-to-line minimum distance + angle
+  sb.MeasureEngine.clearActiveMeasurement(false);
+  sb.MeasureEngine.handleUnifiedClick({ type: 'line', feature: { type: 'line', start: [0, 0, 0], end: [10, 0, 0], length: 10 } });
+  sb.MeasureEngine.handleUnifiedClick({ type: 'line', feature: { type: 'line', start: [5, -5, 7], end: [5, 5, 7], length: 10 } });
+  const skewPin = sb.MeasureEngine.pinMeasurement();
+  assert.ok(Math.abs(skewPin.distanceMm - 7.0) < 1e-3, `Expected skew min distance 7.0mm, got ${skewPin.distanceMm}`);
+  assert.ok(skewPin.valueText.includes('90.0°'), `Expected 90.0 deg angle, got ${skewPin.valueText}`);
+
+  // 9d. Wall thickness rejects vertex/edge with no face normal cleanly
+  sb.MeasureEngine.toggleWallThicknessMode(true);
+  sb.MeasureEngine.clearActiveMeasurement(false);
+  sb.MeasureEngine.handleUnifiedClick({ type: 'point', subType: 'corner', point: new THREE.Vector3(0, 0, 0) });
+  assert.ok(sb._domElements['measure-dist'].innerText.includes('Select a surface face'), 'Wall thickness must reject clicks without face normal');
+  sb.MeasureEngine.toggleWallThicknessMode(false);
+
+  // 9e. measureMinClearance on intersecting meshes returns a point INSIDE the overlap region (not distant vertsA[0]!)
+  const boxA = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial()); // [-10,10]^3
+  const boxB = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial()); // [8,28] x [-10,10]^2
+  boxA.position.set(0, 0, 0);
+  boxB.position.set(18, 0, 0);
+  boxA.updateMatrixWorld(true);
+  boxB.updateMatrixWorld(true);
+  const overlapRes = sb.MeasureEngine.measureMinClearance(boxA, boxB);
+  assert.strictEqual(overlapRes.distanceMm, 0, 'Intersecting meshes must return distanceMm === 0');
+  assert.ok(overlapRes.pointA.x >= 7.9 && overlapRes.pointA.x <= 10.1,
+    `Intersection pointA.x must lie in overlap region [8, 10], got ${overlapRes.pointA.x}`);
+});
+
+runTest('Test 10 (Wave 3): Live CadStore unit refresh on pins, section-plane clipping & Pro Inspection Tools (3-Pt Angle, Arc Radius, Bounding Envelope)', () => {
+  const sb = createSandbox(true);
+  const listeners = {};
+  sb.CadStore = {
+    _unit: 'mm',
+    on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+    off(ev, fn) { if (listeners[ev]) listeners[ev] = listeners[ev].filter(f => f !== fn); },
+    emit(ev, payload) { (listeners[ev] || []).forEach(fn => fn(payload)); },
+    get(k) { return k === 'unit' ? this._unit : undefined; },
+    formatDimension(mm) {
+      return this._unit === 'in' ? `${(mm / 25.4).toFixed(3)} in` : `${Number(mm).toFixed(2)} mm`;
+    },
+    convertFromMm(mm) { return this._unit === 'in' ? mm / 25.4 : mm; }
+  };
+  sb.MeasureEngine.initMeasureEngine();
+
+  // Pin a 25.4 mm measurement, then emit unitChanged -> must refresh to 1.000 in!
+  const p = sb.MeasureEngine.pinMeasurement({
+    title: 'Exact Inch',
+    distanceMm: 25.4,
+    points: [new THREE.Vector3(0, 0, 0), new THREE.Vector3(25.4, 0, 0)]
+  });
+  assert.strictEqual(p.valueText, '25.40 mm');
+  sb.CadStore._unit = 'in';
+  sb.CadStore.emit('unitChanged', 'in');
+  const refreshed = sb.MeasureEngine.getPinnedMeasurements().find(x => x.id === p.id);
+  assert.strictEqual(refreshed.valueText, '1.000 in', `Expected live pin refresh to 1.000 in, got ${refreshed.valueText}`);
+  sb.CadStore._unit = 'mm';
+
+  // Section-plane awareness: point behind sectionPlane (x > 0 clipped by normal (-1,0,0), constant 0) is clipped!
+  sb.isSectionActive = true;
+  sb.sectionPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0); // keeps x <= 0
+  const box = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial());
+  box.updateMatrixWorld(true);
+  sb.modelGroup.add(box);
+  assert.strictEqual(sb.MeasureEngine.isPointOccluded(new THREE.Vector3(5, 0, 0)), true, 'Clipped point (x=5) must be rejected by section plane');
+  sb.isSectionActive = false;
+
+  // Pro Tool 1: 3-Point Angle (exact 90 deg)
+  const ang = sb.MeasureEngine.measureThreePointAngle(
+    new THREE.Vector3(10, 0, 0),
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0, 10, 0)
+  );
+  assert.ok(ang && Math.abs(ang.angleDeg - 90.0) < 1e-4, `Expected 90 deg, got ${ang && ang.angleDeg}`);
+
+  // Pro Tool 2: Partial Arc / Fillet Radius (3 points on R=10 circle centered at (5,5,0))
+  const arc = sb.MeasureEngine.measureThreePointArc(
+    new THREE.Vector3(15, 5, 0),
+    new THREE.Vector3(5 + 10 * Math.cos(Math.PI / 4), 5 + 10 * Math.sin(Math.PI / 4), 0),
+    new THREE.Vector3(5, 15, 0)
+  );
+  assert.ok(arc && Math.abs(arc.radiusMm - 10.0) < 1e-3, `Expected R=10.0mm, got ${arc && arc.radiusMm}`);
+  assert.ok(Math.abs(arc.center.x - 5.0) < 1e-3 && Math.abs(arc.center.y - 5.0) < 1e-3, 'Arc center must be (5, 5, 0)');
+
+  // Pro Tool 3: 3D Bounding Envelope toggle
+  const envOn = sb.MeasureEngine.toggleBoundingEnvelope(true);
+  assert.strictEqual(envOn.active, true);
+  assert.ok(Math.abs(envOn.sizeMm.x - 20) < 1e-3 && Math.abs(envOn.sizeMm.y - 20) < 1e-3);
+  assert.ok(sb.measureGroup.getObjectByName('bounding_envelope_group'), 'Bounding envelope group must be added');
+  const envOff = sb.MeasureEngine.toggleBoundingEnvelope(false);
+  assert.strictEqual(envOff.active, false);
+  assert.strictEqual(sb.measureGroup.getObjectByName('bounding_envelope_group'), undefined, 'Bounding envelope must be disposed on off');
+});
+
 console.log(`\nResults: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

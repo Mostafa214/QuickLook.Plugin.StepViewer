@@ -167,6 +167,130 @@ runTest('Test 3: Asymmetric L-shaped mesh CoM matches analytical volumetric cent
   assert.ok(Math.abs(com.totalMassKg - expectedMassKg) < 1e-7, `Mass mismatch: ${com.totalMassKg} vs ${expectedMassKg}`);
 });
 
+runTest('Test 4 (Wave 3): Unified Material Stack restores original PBR material regardless of toggle order', () => {
+  const origMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6 });
+  const box = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), origMat);
+  box.updateMatrixWorld(true);
+  sandbox.modelBodies = [{ id: 1, name: 'StackBox', mesh: box }];
+
+  const realViewMat = new THREE.MeshStandardMaterial({ color: 0x999999 });
+  sandbox.CadAnalysis.pushMaterialOverride('realview', box, realViewMat);
+  assert.strictEqual(box.material, realViewMat);
+
+  sandbox.CadAnalysis.toggleDraftHeatmap(true);
+  assert.strictEqual(box.material.isShaderMaterial, true, 'Draft shader should sit on top');
+
+  sandbox.CadAnalysis.toggleOverhangHeatmap(true);
+  const overhangMat = box.material;
+  assert.strictEqual(overhangMat.isShaderMaterial, true, 'Overhang shader should sit on top');
+
+  // Toggle OFF out-of-order: Draft first -> Overhang stays active
+  sandbox.CadAnalysis.toggleDraftHeatmap(false);
+  assert.strictEqual(box.material, overhangMat, 'Overhang should remain active after Draft pops underneath');
+
+  // Pop realview underneath -> Overhang still stays active
+  sandbox.CadAnalysis.popMaterialOverride('realview');
+  assert.strictEqual(box.material, overhangMat, 'Overhang should remain active after RealView pops underneath');
+
+  // Toggle Overhang OFF -> exact original PBR material restored
+  sandbox.CadAnalysis.toggleOverhangHeatmap(false);
+  assert.strictEqual(box.material, origMat, 'Exact original PBR material must be restored after all modes pop');
+  realViewMat.dispose();
+});
+
+runTest('Test 5 (Wave 3): Draft shader evaluates flat faces before undercut, handles gl_FrontFacing & USE_INSTANCING', () => {
+  const frag = sandbox.CadAnalysis._shaders.DRAFT_FRAGMENT_SHADER;
+  const vert = sandbox.CadAnalysis._shaders.DRAFT_VERTEX_SHADER;
+  const flatIdx = frag.indexOf('abs(cosAlpha) > 0.98');
+  const undercutIdx = frag.indexOf('cosAlpha < -0.01');
+  assert.ok(flatIdx !== -1 && undercutIdx !== -1 && flatIdx < undercutIdx, 'Flat face check must precede negative cosAlpha undercut check');
+  assert.ok(frag.includes('gl_FrontFacing'), 'Draft fragment shader must handle gl_FrontFacing');
+  assert.ok(vert.includes('USE_INSTANCING'), 'Draft vertex shader must support InstancedMesh');
+  assert.ok(vert.includes('computeCofactor3'), 'Draft vertex shader must use inverse-transpose cofactor normal matrix');
+});
+
+runTest('Test 6 (Wave 3): Zero-clearance surface mate returns 0 collisions; thin overlap (< 0.05 mm3) is detected; true volume < AABB volume', () => {
+  // 6a. Exact zero-clearance flush surface mate (x=5 plane)
+  const mA = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  const mB = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  mA.position.set(0, 0, 0);   // x in [-5, 5]
+  mB.position.set(10, 0, 0);  // x in [5, 15] -> touching flush at x = 5.0
+  mA.updateMatrixWorld(true);
+  mB.updateMatrixWorld(true);
+  sandbox.modelBodies = [{ id: 1, name: 'MateA', mesh: mA }, { id: 2, name: 'MateB', mesh: mB }];
+  const mateRes = sandbox.CadAnalysis.checkCollisions();
+  assert.strictEqual(mateRes.length, 0, `Exact surface mate must return 0 collisions, got ${mateRes.length}`);
+
+  // 6b. Thin genuine overlap: 0.02 x 2.0 x 0.5 = 0.02 mm^3 (< old 0.05 mm^3 skip threshold!)
+  const tA = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), new THREE.MeshStandardMaterial());
+  const tB = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), new THREE.MeshStandardMaterial());
+  tA.position.set(0, 0, 0);
+  tB.position.set(1.98, 0, 0); // 0.02 mm overlap -> 0.02 mm^3
+  tA.updateMatrixWorld(true);
+  tB.updateMatrixWorld(true);
+  sandbox.modelBodies = [{ id: 1, name: 'ThinA', mesh: tA }, { id: 2, name: 'ThinB', mesh: tB }];
+  const thinRes = sandbox.CadAnalysis.checkCollisions();
+  assert.strictEqual(thinRes.length, 1, 'Thin genuine overlap (< 0.05 mm^3) must be detected');
+  sandbox.CadAnalysis.clearCollisions();
+
+  // 6c. True overlap volume vs inflated AABB volume (L-bracket vs box intersecting only one corner)
+  const lMesh = new THREE.Mesh(createClosedLBracketGeometry(), new THREE.MeshStandardMaterial());
+  const cornerBox = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  // Box spans [2,12]x[2,12]x[0,10]. Inside L-bracket: [2,12]x[2,5]x[0,10] (300) + [2,5]x[5,12]x[0,10] (210) = 510 mm^3
+  // Overlap AABB is [2,12]x[2,12]x[0,10] = 1000 mm^3. True volume (~510) must be substantially less than 1000!
+  cornerBox.position.set(7, 7, 5);
+  lMesh.updateMatrixWorld(true);
+  cornerBox.updateMatrixWorld(true);
+  sandbox.modelBodies = [{ id: 1, name: 'L', mesh: lMesh }, { id: 2, name: 'Box', mesh: cornerBox }];
+  const volRes = sandbox.CadAnalysis.checkCollisions();
+  assert.strictEqual(volRes.length, 1);
+  assert.ok(volRes[0].overlapVolMm3 > 400 && volRes[0].overlapVolMm3 < 650,
+    `Expected true voxel overlap ~510 mm^3 (not 1000 mm^3 AABB), got ${volRes[0].overlapVolMm3.toFixed(1)}`);
+  sandbox.CadAnalysis.clearCollisions();
+});
+
+runTest('Test 7 (Wave 3): CoM skips hidden bodies, unifies density units, returns 0 mass if all hidden, and syncs gizmo on refreshCoM', () => {
+  const b1 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  const b2 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  b1.position.set(0, 0, 0);
+  b2.position.set(100, 0, 0);
+  b2.visible = false; // Hidden!
+  b1.updateMatrixWorld(true);
+  b2.updateMatrixWorld(true);
+
+  // Return g/cm^3 from getBodyDensity (tests unit normalization!)
+  sandbox.MaterialsEngine = {
+    getSelectedMaterial: () => ({ name: 'Steel', density: 7.85 }),
+    getBodyDensity: () => 2.70 // g/cm^3 -> must normalize to 2.70e-6 kg/mm^3!
+  };
+  sandbox.modelBodies = [
+    { id: 1, name: 'VisibleBox', mesh: b1 },
+    { id: 2, name: 'HiddenBox', mesh: b2 }
+  ];
+
+  const com = sandbox.CadAnalysis.computeCoM();
+  assert.ok(Math.abs(com.x - 0) < 1e-4, `Hidden body must not pull CoM X, got ${com.x}`);
+  assert.ok(Math.abs(com.totalMassKg - 1000 * 2.70e-6) < 1e-7, `Expected 0.0027 kg, got ${com.totalMassKg}`);
+
+  // Activate gizmo, then make b2 visible and call refreshCoM -> gizmo position must sync to X=50!
+  sandbox.CadAnalysis.toggleCoM(true);
+  const gizmo = sandbox.scene.getObjectByName('centerOfMassGizmoGroup');
+  assert.ok(gizmo && Math.abs(gizmo.position.x - 0) < 1e-4, 'Initial gizmo at X=0');
+  b2.visible = true;
+  sandbox.CadAnalysis.refreshCoM();
+  assert.ok(Math.abs(gizmo.position.x - 50) < 1e-4, `Gizmo must sync to X=50 on refreshCoM, got ${gizmo.position.x}`);
+
+  // Hide all bodies -> totalMassKg must be 0 (not fabricated 1.0!)
+  b1.visible = false;
+  b2.visible = false;
+  const emptyCom = sandbox.CadAnalysis.computeCoM();
+  assert.strictEqual(emptyCom.totalMassKg, 0, 'Hidden-all CoM must return totalMassKg === 0 (not fake 1.0)');
+
+  // Toggle CoM off -> gizmo removed and disposed
+  sandbox.CadAnalysis.toggleCoM(false);
+  assert.strictEqual(sandbox.scene.getObjectByName('centerOfMassGizmoGroup'), undefined, 'Gizmo must be removed on toggle off');
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed`);
 if (failed > 0) {
   process.exit(1);

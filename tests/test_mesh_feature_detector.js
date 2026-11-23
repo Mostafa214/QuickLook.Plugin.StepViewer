@@ -573,6 +573,76 @@ runTest('Fixture 6: Branched Crease Graph (Fan Cap) DFS Step Limit & Combinatori
 });
 
 // ===========================================================================
+// Wave 3 Regression Tests: Polygon Rejection, Hole vs Shaft, Canonical Cycles,
+// Int32 Overflow Protection & Analytic Cylinder/Cone/Sphere Classification
+// ===========================================================================
+
+runTest('Wave 3 Reg 1: Reject regular polygons (hex/octagon) as circles', () => {
+  const hexRes = MeshFeatureDetector.detectFeatures(new THREE.CylinderGeometry(10, 10, 20, 6));
+  const octRes = MeshFeatureDetector.detectFeatures(new THREE.CylinderGeometry(10, 10, 20, 8));
+  assert.strictEqual(hexRes.edgeFeatures.filter(f => f.type === 'circle').length, 0, 'Hexagon must NOT be classified as circle');
+  assert.strictEqual(octRes.edgeFeatures.filter(f => f.type === 'circle').length, 0, 'Octagon must NOT be classified as circle');
+});
+
+runTest('Wave 3 Reg 2: Classify internal holes vs external shafts using adjacent face normals', () => {
+  const bushing = createHollowCylinderGeometry(15.0, 5.0, 20.0, 32);
+  const res = MeshFeatureDetector.detectFeatures(bushing);
+  const circles = res.edgeFeatures.filter(f => f.type === 'circle');
+  const outerRims = circles.filter(c => Math.abs(c.diameter - 30.0) < 0.1);
+  const innerRims = circles.filter(c => Math.abs(c.diameter - 10.0) < 0.1);
+  assert.strictEqual(outerRims.length, 2);
+  assert.strictEqual(innerRims.length, 2);
+  outerRims.forEach(c => assert.strictEqual(c.isHole, false, 'Outer shaft rim must have isHole === false'));
+  innerRims.forEach(c => assert.strictEqual(c.isHole, true, 'Inner bore rim must have isHole === true'));
+});
+
+runTest('Wave 3 Reg 3: Undirected cycle canonicalization (CW === CCW)', () => {
+  const cw = [5, 8, 12, 3, 9];
+  const ccw = [5, 9, 3, 12, 8];
+  assert.strictEqual(
+    MeshFeatureDetector.canonicalCycleKey(cw),
+    MeshFeatureDetector.canonicalCycleKey(ccw),
+    'CW and CCW cycle keys must match'
+  );
+});
+
+runTest('Wave 3 Reg 4: Large coordinates (> Int32 max / 1000) avoid quantization overflow', () => {
+  // 3,000,000 mm * 1000 = 3e9 > 2^31 - 1; shift a cube there and verify all 6 faces & 12 edges remain intact
+  const cube = createCubeGeometry(20.0);
+  const arr = cube.attributes.position.array;
+  const BIG = 3000000.0;
+  const shifted = new Float64Array(arr.length);
+  for (let i = 0; i < arr.length; i += 3) {
+    shifted[i] = arr[i] + BIG;
+    shifted[i + 1] = arr[i + 1] - BIG;
+    shifted[i + 2] = arr[i + 2] + BIG * 2;
+  }
+  const res = MeshFeatureDetector.detectFeatures({ position: { array: shifted } });
+  assert.strictEqual(res.brepFaces.length, 6, `Expected 6 planar faces at large coords, got ${res.brepFaces.length}`);
+  assert.strictEqual(res.edgeFeatures.filter(f => f.type === 'line').length, 12, 'Expected 12 crease edges at large coords');
+});
+
+runTest('Wave 3 Reg 5: Analytic cylinder, sphere, and cone surface classification on meshes', () => {
+  const cylRes = MeshFeatureDetector.detectFeatures(new THREE.CylinderGeometry(10, 10, 30, 32));
+  const cylFace = cylRes.brepFaces.find(f => f.surfaceType === 'cylinder');
+  assert(cylFace && cylFace.cylinder, 'Cylinder mantle must be classified as surfaceType "cylinder"');
+  assert(Math.abs(cylFace.cylinder.radius - 10.0) < 0.05, `Expected cylinder radius ~10, got ${cylFace.cylinder.radius}`);
+  assert(Math.abs(cylFace.cylinder.depth - 30.0) < 0.05, `Expected cylinder depth ~30, got ${cylFace.cylinder.depth}`);
+  assert.strictEqual(cylFace.cylinder.isHole, false, 'Solid cylinder must have isHole === false');
+
+  const sphRes = MeshFeatureDetector.detectFeatures(new THREE.SphereGeometry(15, 24, 16));
+  const sphFace = sphRes.brepFaces.find(f => f.surfaceType === 'sphere');
+  assert(sphFace && sphFace.sphere, 'Sphere must be classified as surfaceType "sphere"');
+  assert(Math.abs(sphFace.sphere.radius - 15.0) < 0.05, `Expected sphere radius ~15, got ${sphFace.sphere.radius}`);
+
+  const coneRes = MeshFeatureDetector.detectFeatures(new THREE.ConeGeometry(10, 25, 32));
+  const coneFace = coneRes.brepFaces.find(f => f.surfaceType === 'cone');
+  assert(coneFace && coneFace.cone, 'Cone must be classified as surfaceType "cone"');
+  assert(Math.abs(coneFace.cone.radiusMax - 10.0) < 0.05, `Expected cone max radius ~10, got ${coneFace.cone.radiusMax}`);
+  assert(Math.abs(coneFace.cone.height - 25.0) < 0.05, `Expected cone height ~25, got ${coneFace.cone.height}`);
+});
+
+// ===========================================================================
 // Summary
 // ===========================================================================
 console.log('\n---------------------------------------------------------------');

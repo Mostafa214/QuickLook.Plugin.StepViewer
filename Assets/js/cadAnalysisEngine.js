@@ -1,14 +1,119 @@
 /**
- * QuickLook CAD Studio - Advanced CAD Analysis Engine (v2.0.0)
- * Wave 2 Engineering Tools:
- * - V2-05: Interference & Collision Detection
- * - V2-06: 3D Center of Mass (CoM) Gizmo & Weight Barycenter
- * - V2-07: Draft Angle & Surface Curvature Heatmap Shader
- * - V2-09: Ambient Crevice Shading & Rim Lighting Enhancements
+ * QuickLook CAD Studio - Advanced CAD Analysis Engine (v3.0.0)
+ * Wave 3 Industrial Engineering Overhaul:
+ * - Unified Material Stack Manager (Draft / Overhang / Collision / RealView compose & restore in any order)
+ * - Draft Angle Heatmap Shader (flat faces evaluated before undercut, inverse-transpose cofactor normals, gl_FrontFacing, InstancedMesh, full disposal)
+ * - Zero-Copy GPU Overhang Heatmap Shader (instant slider updates, build-plate contact exclusion, area-weighted overhang %)
+ * - O(N) Precomputed AABB + BVH Interference Detection with Mate Epsilon & Voxel Interior Volume Estimation
+ * - Volumetric Tetrahedron Center of Mass (hidden-body skipping, unified kg/mm^3 density, synced gizmo & full disposal)
+ * - Zero-String-Key TypedArray Manifold & Boundary Edge Analyzer
  */
 (function () {
   'use strict';
 
+  // =========================================================================
+  // CadStore Bridge (Safe Fallback in Standalone Node Tests)
+  // =========================================================================
+  function _getCadStore() {
+    if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.emit === 'function') {
+      return window.CadStore;
+    }
+    return null;
+  }
+
+  function _emitAnalysisChange(mode, active) {
+    const store = _getCadStore();
+    if (store) {
+      store.emit('analysisModeChanged', { mode, active });
+      store.emit('renderRequested');
+    }
+    if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+      window.requestRender();
+    }
+  }
+
+  // =========================================================================
+  // Unified Material Stack Manager
+  // Guarantees Draft, Overhang, Collision, and RealView toggled in ANY order
+  // always restore the exact original PBR material cleanly.
+  // =========================================================================
+  const materialStacks = new WeakMap(); // mesh -> { baseMaterial, stack: Array<{ mode, material }> }
+  const activeModeMeshes = new Map();   // mode -> Set<mesh>
+
+  function _resolveMesh(bodyOrMesh) {
+    if (!bodyOrMesh) return null;
+    if (bodyOrMesh.isMesh) return bodyOrMesh;
+    if (bodyOrMesh.mesh && bodyOrMesh.mesh.isMesh) return bodyOrMesh.mesh;
+    return null;
+  }
+
+  function pushMaterialOverride(mode, bodyOrMesh, mat) {
+    const mesh = _resolveMesh(bodyOrMesh);
+    if (!mode || !mesh || !mat) return false;
+
+    let entry = materialStacks.get(mesh);
+    if (!entry) {
+      entry = { baseMaterial: mesh.material, stack: [] };
+      materialStacks.set(mesh, entry);
+    }
+
+    const existingIdx = entry.stack.findIndex(item => item.mode === mode);
+    if (existingIdx !== -1) {
+      entry.stack[existingIdx].material = mat;
+    } else {
+      entry.stack.push({ mode, material: mat });
+    }
+
+    mesh.material = entry.stack[entry.stack.length - 1].material;
+
+    let modeSet = activeModeMeshes.get(mode);
+    if (!modeSet) {
+      modeSet = new Set();
+      activeModeMeshes.set(mode, modeSet);
+    }
+    modeSet.add(mesh);
+    return true;
+  }
+
+  function popMaterialOverride(mode, optionalBodyOrMesh) {
+    if (!mode) return;
+    const singleMesh = _resolveMesh(optionalBodyOrMesh);
+    const modeSet = activeModeMeshes.get(mode);
+    const targets = singleMesh ? [singleMesh] : (modeSet ? Array.from(modeSet) : []);
+
+    for (let i = 0; i < targets.length; i++) {
+      const mesh = targets[i];
+      const entry = materialStacks.get(mesh);
+      if (entry) {
+        const idx = entry.stack.findIndex(item => item.mode === mode);
+        if (idx !== -1) {
+          entry.stack.splice(idx, 1);
+        }
+        if (entry.stack.length > 0) {
+          mesh.material = entry.stack[entry.stack.length - 1].material;
+        } else {
+          mesh.material = entry.baseMaterial;
+          materialStacks.delete(mesh);
+        }
+      }
+      if (modeSet) modeSet.delete(mesh);
+    }
+
+    if (!singleMesh || (modeSet && modeSet.size === 0)) {
+      activeModeMeshes.delete(mode);
+    }
+  }
+
+  function getOriginalMaterial(bodyOrMesh) {
+    const mesh = _resolveMesh(bodyOrMesh);
+    if (!mesh) return null;
+    const entry = materialStacks.get(mesh);
+    return entry ? entry.baseMaterial : mesh.material;
+  }
+
+  // =========================================================================
+  // Shared Module State
+  // =========================================================================
   let isCollisionActive = false;
   let collisionResults = [];
   let collisionHighlightMeshes = [];
@@ -19,8 +124,7 @@
   let comCoords = { x: 0, y: 0, z: 0, totalMassKg: 0 };
 
   let isDraftAngleActive = false;
-  let originalMaterialsMap = new Map();
-  let currentPullVector = new THREE.Vector3(0, 0, 1); // Default +Z (XY plane normal)
+  let currentPullVector = new THREE.Vector3(0, 0, 1);
   let currentPullReference = 'XY';
   let isPullFlipped = false;
   let draftThresholdDeg = 3.0;
@@ -34,9 +138,122 @@
     'ZX': new THREE.Vector3(0, 1, 0)
   };
 
-  // ---------------------------------------------------------------------------
-  // 1. Interference & Collision Detection (V2-05)
-  // ---------------------------------------------------------------------------
+  // =========================================================================
+  // 1. Interference & Collision Detection (O(N) AABBs, Mate Epsilon, True Volume)
+  // =========================================================================
+  const SURFACE_MATE_EPS = 1e-3; // 1 micron clearance epsilon to ignore flush zero-clearance assembly mates
+
+  function _isPointInsideClosedMesh(worldPt, mesh, bvh, invMatrixWorld) {
+    const localPt = worldPt.clone().applyMatrix4(invMatrixWorld);
+    // Cast a ray in local space along a slightly tilted direction to minimize vertex/edge grazing
+    const rayDir = new THREE.Vector3(0.976187, 0.195237, 0.097619).normalize();
+    const ray = new THREE.Ray(localPt, rayDir);
+
+    if (bvh && typeof bvh.raycast === 'function') {
+      const hits = bvh.raycast(ray, THREE.DoubleSide);
+      if (!hits || hits.length === 0) return false;
+      // Count distinct positive-distance crossings (deduplicate shared triangle edges within 1e-5)
+      hits.sort((a, b) => a.distance - b.distance);
+      let crossings = 0;
+      let lastDist = -1;
+      for (let i = 0; i < hits.length; i++) {
+        const d = hits[i].distance;
+        if (d > 1e-5 && Math.abs(d - lastDist) > 1e-4) {
+          crossings++;
+          lastDist = d;
+        }
+      }
+      return (crossings & 1) === 1;
+    }
+
+    const rc = new THREE.Raycaster(worldPt, rayDir, 1e-5, Infinity);
+    const origSide = mesh.material ? mesh.material.side : THREE.FrontSide;
+    if (mesh.material) mesh.material.side = THREE.DoubleSide;
+    const hits = rc.intersectObject(mesh, false);
+    if (mesh.material) mesh.material.side = origSide;
+    if (!hits || hits.length === 0) return false;
+    let crossings = 0;
+    let lastDist = -1;
+    for (let i = 0; i < hits.length; i++) {
+      if (Math.abs(hits[i].distance - lastDist) > 1e-4) {
+        crossings++;
+        lastDist = hits[i].distance;
+      }
+    }
+    return (crossings & 1) === 1;
+  }
+
+  /**
+   * Estimates true volumetric intersection inside overlapBox via 3D interior grid sampling.
+   * Returns { volumeMm3, interiorHits, aabbVolMm3 }.
+   */
+  function estimateTrueOverlapVolume(ctxA, ctxB, overlapBox) {
+    const size = overlapBox.getSize(new THREE.Vector3());
+    const aabbVol = size.x * size.y * size.z;
+    if (aabbVol <= 0) {
+      return { volumeMm3: 0, interiorHits: 0, aabbVolMm3: 0 };
+    }
+
+    const N = 8; // 8x8x8 = 512 interior cell centers
+    const dx = size.x / N;
+    const dy = size.y / N;
+    const dz = size.z / N;
+    const cellVol = dx * dy * dz;
+    const pt = new THREE.Vector3();
+    let hits = 0;
+
+    for (let ix = 0; ix < N; ix++) {
+      const px = overlapBox.min.x + (ix + 0.5) * dx;
+      for (let iy = 0; iy < N; iy++) {
+        const py = overlapBox.min.y + (iy + 0.5) * dy;
+        for (let iz = 0; iz < N; iz++) {
+          const pz = overlapBox.min.z + (iz + 0.5) * dz;
+          pt.set(px, py, pz);
+          if (_isPointInsideClosedMesh(pt, ctxA.mesh, ctxA.bvh, ctxA.invMatrixWorld) &&
+              _isPointInsideClosedMesh(pt, ctxB.mesh, ctxB.bvh, ctxB.invMatrixWorld)) {
+            hits++;
+          }
+        }
+      }
+    }
+
+    return {
+      volumeMm3: hits * cellVol,
+      interiorHits: hits,
+      aabbVolMm3: aabbVol
+    };
+  }
+
+  /**
+   * Checks whether two meshes with intersecting geometry truly penetrate (vs exact zero-clearance surface mate).
+   */
+  function _hasTrueSolidPenetration(ctxA, ctxB, overlapBox, volEst) {
+    if (volEst.interiorHits > 0) return true;
+
+    // For ultra-thin genuine overlaps smaller than 1 voxel cell, test slightly eroded transform
+    // (pulling meshB vertices 2*SURFACE_MATE_EPS toward meshB's centroid):
+    // A flush mate separates immediately, whereas a genuine solid penetration still intersects.
+    if (ctxA.bvh && ctxB.geom) {
+      const sizeB = ctxB.box.getSize(new THREE.Vector3());
+      const minDimB = Math.min(sizeB.x, sizeB.y, sizeB.z);
+      if (minDimB > SURFACE_MATE_EPS * 4) {
+        const centerBWorld = ctxB.box.getCenter(new THREE.Vector3());
+        const shrinkX = Math.max(0.95, 1.0 - (SURFACE_MATE_EPS * 2) / Math.max(sizeB.x, 1e-3));
+        const shrinkY = Math.max(0.95, 1.0 - (SURFACE_MATE_EPS * 2) / Math.max(sizeB.y, 1e-3));
+        const shrinkZ = Math.max(0.95, 1.0 - (SURFACE_MATE_EPS * 2) / Math.max(sizeB.z, 1e-3));
+
+        const tNeg = new THREE.Matrix4().makeTranslation(-centerBWorld.x, -centerBWorld.y, -centerBWorld.z);
+        const sMat = new THREE.Matrix4().makeScale(shrinkX, shrinkY, shrinkZ);
+        const tPos = new THREE.Matrix4().makeTranslation(centerBWorld.x, centerBWorld.y, centerBWorld.z);
+        const erodedWorldB = new THREE.Matrix4().multiplyMatrices(tPos, sMat).multiply(tNeg).multiply(ctxB.mesh.matrixWorld);
+        const erodedAtoB = new THREE.Matrix4().multiplyMatrices(ctxA.invMatrixWorld, erodedWorldB);
+        return ctxA.bvh.intersectsGeometry(ctxB.geom, erodedAtoB);
+      }
+    }
+
+    return false;
+  }
+
   function checkAssemblyInterferences() {
     clearCollisionHighlights();
     collisionResults = [];
@@ -49,66 +266,91 @@
       return [];
     }
 
-    const bodies = window.modelBodies.filter(b => b.mesh && b.mesh.visible);
+    const bodies = window.modelBodies.filter(b => b && b.mesh && b.mesh.visible);
     const n = bodies.length;
+    if (n < 2) {
+      renderCollisionResultsUI();
+      return [];
+    }
+
+    const hasBvhLib = !!(window.MeshBVHLib && typeof window.MeshBVHLib.MeshBVH === 'function');
+
+    // Precompute N AABBs, world inverses, and BVHs ONCE in O(N) (not O(N^2)!)
+    const bodyCtxs = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const b = bodies[i];
+      b.mesh.updateMatrixWorld(true);
+      const geom = b.mesh.geometry;
+      let bvh = null;
+      if (hasBvhLib && geom && geom.attributes && geom.attributes.position && geom.attributes.position.count > 0) {
+        if (!geom.boundsTree) {
+          geom.boundsTree = new window.MeshBVHLib.MeshBVH(geom);
+        }
+        bvh = geom.boundsTree;
+      }
+      bodyCtxs[i] = {
+        body: b,
+        index: i,
+        mesh: b.mesh,
+        geom: geom,
+        bvh: bvh,
+        box: new THREE.Box3().setFromObject(b.mesh),
+        invMatrixWorld: new THREE.Matrix4().copy(b.mesh.matrixWorld).invert()
+      };
+    }
+
+    const overlapSize = new THREE.Vector3();
+    const matAtoB = new THREE.Matrix4();
 
     for (let i = 0; i < n; i++) {
-      const bA = bodies[i];
-      const boxA = new THREE.Box3().setFromObject(bA.mesh);
+      const ctxA = bodyCtxs[i];
 
       for (let j = i + 1; j < n; j++) {
-        const bB = bodies[j];
-        const boxB = new THREE.Box3().setFromObject(bB.mesh);
+        const ctxB = bodyCtxs[j];
 
-        // AABB test
-        if (boxA.intersectsBox(boxB)) {
-          const overlapBox = boxA.clone().intersect(boxB);
-          const overlapSize = new THREE.Vector3();
-          overlapBox.getSize(overlapSize);
-          const approxOverlapVolMm3 = overlapSize.x * overlapSize.y * overlapSize.z;
+        // Broad-phase AABB test
+        if (!ctxA.box.intersectsBox(ctxB.box)) continue;
 
-          // If overlap volume is non-negligible (> 0.05 mm^3)
-          if (approxOverlapVolMm3 > 0.05) {
-            // Narrow-phase BVH triangle-triangle intersection test
-            if (window.MeshBVHLib && typeof window.MeshBVHLib.MeshBVH === 'function') {
-              const geomA = bA.mesh.geometry;
-              const geomB = bB.mesh.geometry;
-              const posA = geomA && geomA.attributes && geomA.attributes.position;
-              const posB = geomB && geomB.attributes && geomB.attributes.position;
+        const overlapBox = ctxA.box.clone().intersect(ctxB.box);
+        overlapBox.getSize(overlapSize);
 
-              if (posA && posB && posA.count > 0 && posB.count > 0) {
-                if (!geomA.boundsTree) {
-                  geomA.boundsTree = new window.MeshBVHLib.MeshBVH(geomA);
-                }
-                if (!geomB.boundsTree) {
-                  geomB.boundsTree = new window.MeshBVHLib.MeshBVH(geomB);
-                }
+        // Ignore zero-clearance flush surface mates (<= 1 micron thickness on any axis)
+        // Note: NO arbitrary 0.05 mm^3 volume skip — thin genuine sheet overlaps are preserved!
+        if (overlapSize.x <= SURFACE_MATE_EPS ||
+            overlapSize.y <= SURFACE_MATE_EPS ||
+            overlapSize.z <= SURFACE_MATE_EPS) {
+          continue;
+        }
 
-                bA.mesh.updateMatrixWorld(true);
-                bB.mesh.updateMatrixWorld(true);
-
-                const matAtoB = new THREE.Matrix4()
-                  .copy(bA.mesh.matrixWorld)
-                  .invert()
-                  .multiply(bB.mesh.matrixWorld);
-
-                if (!geomA.boundsTree.intersectsGeometry(geomB, matAtoB)) {
-                  continue;
-                }
-              }
-            }
-
-            collisionResults.push({
-              bodyIndexA: bA.id !== undefined ? bA.id : (bA.bodyId !== undefined ? bA.bodyId : i),
-              bodyIndexB: bB.id !== undefined ? bB.id : (bB.bodyId !== undefined ? bB.bodyId : j),
-              nameA: bA.name || `Body ${i + 1}`,
-              nameB: bB.name || `Body ${j + 1}`,
-              overlapBox: overlapBox,
-              overlapCenter: overlapBox.getCenter(new THREE.Vector3()),
-              overlapVolMm3: approxOverlapVolMm3
-            });
+        // Narrow-phase BVH triangle-triangle intersection test
+        if (ctxA.bvh && ctxB.geom) {
+          matAtoB.multiplyMatrices(ctxA.invMatrixWorld, ctxB.mesh.matrixWorld);
+          if (!ctxA.bvh.intersectsGeometry(ctxB.geom, matAtoB)) {
+            continue;
           }
         }
+
+        // True volumetric overlap estimation via interior voxel sampling + mate verification
+        const volEst = estimateTrueOverlapVolume(ctxA, ctxB, overlapBox);
+        if (!_hasTrueSolidPenetration(ctxA, ctxB, overlapBox, volEst)) {
+          continue;
+        }
+
+        const bA = ctxA.body;
+        const bB = ctxB.body;
+        // Use true estimated volume; if thin genuine penetration < 1 voxel, report minimal positive estimate
+        const reportedVolMm3 = volEst.volumeMm3 > 0 ? volEst.volumeMm3 : Math.min(volEst.aabbVolMm3, volEst.aabbVolMm3 * 0.25);
+
+        collisionResults.push({
+          bodyIndexA: bA.id !== undefined ? bA.id : (bA.bodyId !== undefined ? bA.bodyId : i),
+          bodyIndexB: bB.id !== undefined ? bB.id : (bB.bodyId !== undefined ? bB.bodyId : j),
+          nameA: bA.name || `Body ${i + 1}`,
+          nameB: bB.name || `Body ${j + 1}`,
+          overlapBox: overlapBox,
+          overlapCenter: overlapBox.getCenter(new THREE.Vector3()),
+          overlapVolMm3: reportedVolMm3,
+          aabbOverlapVolMm3: volEst.aabbVolMm3
+        });
       }
     }
 
@@ -126,12 +368,12 @@
     }
 
     renderCollisionResultsUI();
+    _emitAnalysisChange('collision', isCollisionActive);
     return collisionResults;
   }
 
   function highlightCollisions() {
     clearCollisionHighlights();
-
     if (!window.scene) return;
 
     activeCollisionMat = new THREE.MeshStandardMaterial({
@@ -149,45 +391,37 @@
       affectedBodyIds.add(res.bodyIndexA);
       affectedBodyIds.add(res.bodyIndexB);
 
-      // Add glowing red wireframe box around intersection volume
       const boxGeom = new THREE.BoxGeometry(
         Math.max(res.overlapBox.max.x - res.overlapBox.min.x, 0.5),
         Math.max(res.overlapBox.max.y - res.overlapBox.min.y, 0.5),
         Math.max(res.overlapBox.max.z - res.overlapBox.min.z, 0.5)
       );
       const boxEdges = new THREE.EdgesGeometry(boxGeom);
+      boxGeom.dispose(); // Dispose temporary source BoxGeometry immediately!
+
       const wireMesh = new THREE.LineSegments(
         boxEdges,
         new THREE.LineBasicMaterial({ color: 0xff0000, linewidth: 2 })
       );
       wireMesh.position.copy(res.overlapCenter);
+      wireMesh.userData._isAnalysisOverlay = true;
       window.scene.add(wireMesh);
       collisionHighlightMeshes.push(wireMesh);
     });
 
-    // Pulse or tint colliding bodies
     if (window.modelBodies) {
-      window.modelBodies.forEach(b => {
-        const bId = b.id !== undefined ? b.id : b.bodyId;
+      window.modelBodies.forEach((b, idx) => {
+        if (!b || !b.mesh) return;
+        const bId = b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : idx);
         if (affectedBodyIds.has(bId) || (b.bodyId !== undefined && affectedBodyIds.has(b.bodyId))) {
-          if (!b.mesh.userData._preCollisionMat) {
-            b.mesh.userData._preCollisionMat = b.mesh.material;
-          }
-          b.mesh.material = activeCollisionMat;
+          pushMaterialOverride('collision', b.mesh, activeCollisionMat);
         }
       });
     }
   }
 
   function clearCollisionHighlights() {
-    if (window.modelBodies) {
-      window.modelBodies.forEach(b => {
-        if (b.mesh && b.mesh.userData._preCollisionMat) {
-          b.mesh.material = b.mesh.userData._preCollisionMat;
-          delete b.mesh.userData._preCollisionMat;
-        }
-      });
-    }
+    popMaterialOverride('collision');
 
     if (activeCollisionMat) {
       activeCollisionMat.dispose();
@@ -201,6 +435,7 @@
     });
     collisionHighlightMeshes = [];
     isCollisionActive = false;
+    _emitAnalysisChange('collision', false);
   }
 
   function renderCollisionResultsUI() {
@@ -239,24 +474,31 @@
     container.innerHTML = html;
   }
 
-  // ---------------------------------------------------------------------------
-  // 2. 3D Center of Mass (CoM) Coordinate Gizmo (V2-06)
-  // ---------------------------------------------------------------------------
+  // =========================================================================
+  // 2. 3D Center of Mass (CoM) Coordinate Gizmo
+  // =========================================================================
+  /**
+   * Normalizes density to kg/mm^3.
+   * Inputs in g/cm^3 (e.g. Steel 7.85, Al 2.70, PLA 1.24) are converted via * 1e-6.
+   * Inputs already in kg/mm^3 (e.g. 7.85e-6) are preserved directly.
+   */
+  function normalizeDensityToKgPerMm3(val) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    // Physical solid densities in g/cm^3 lie in [0.05, 25]; in kg/mm^3 they lie in [5e-8, 2.5e-5].
+    return num > 0.01 ? (num * 1e-6) : num;
+  }
+
   function computeGeometryCentroidAndVolume(mesh) {
     const geom = mesh && mesh.geometry;
     const pos = geom && geom.attributes && geom.attributes.position;
-    if (!pos || pos.count < 3) {
-      return null;
-    }
+    if (!pos || pos.count < 3) return null;
 
     mesh.updateMatrixWorld(true);
     const index = geom.index;
     const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
-    if (triCount <= 0) {
-      return null;
-    }
+    if (triCount <= 0) return null;
 
-    // Shift coordinates relative to first vertex to preserve floating-point precision
     const refIdx = index ? index.getX(0) : 0;
     const p0x = pos.getX(refIdx);
     const p0y = pos.getY(refIdx);
@@ -284,7 +526,6 @@
       const cy = pos.getY(i2) - p0y;
       const cz = pos.getZ(i2) - p0z;
 
-      // Signed volume * 6 = a . (b x c)
       const bxcx = by * cz - bz * cy;
       const bxcy = bz * cx - bx * cz;
       const bxcz = bx * cy - by * cx;
@@ -295,7 +536,6 @@
       sumVy += v6 * (ay + by + cy) * 0.25;
       sumVz += v6 * (az + bz + cz) * 0.25;
 
-      // Area-weighted fallback: 2 * Area = |(b - a) x (c - a)|
       const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
       const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
       const nx = e1y * e2z - e1z * e2y;
@@ -340,40 +580,43 @@
 
   function computeCenterOfMass() {
     if (!window.modelBodies || window.modelBodies.length === 0) {
-      return { x: 0, y: 0, z: 0, totalMassKg: 0 };
+      comCoords = { x: 0, y: 0, z: 0, totalMassKg: 0 };
+      return comCoords;
     }
 
     let sumMx = 0, sumMy = 0, sumMz = 0;
     let totalMass = 0;
 
-    const selectedMatDensity = window.MaterialsEngine && typeof window.MaterialsEngine.getSelectedMaterial === 'function'
-      ? window.MaterialsEngine.getSelectedMaterial()?.density
+    const selectedMat = window.MaterialsEngine && typeof window.MaterialsEngine.getSelectedMaterial === 'function'
+      ? window.MaterialsEngine.getSelectedMaterial()
       : null;
+    const selectedMatDensityKgMm3 = selectedMat ? normalizeDensityToKgPerMm3(selectedMat.density) : null;
 
     window.modelBodies.forEach((b, idx) => {
-      if (!b.mesh) return;
+      // Skip hidden bodies!
+      if (!b || !b.mesh || !b.mesh.visible) return;
 
       const box = new THREE.Box3().setFromObject(b.mesh);
       const size = box.getSize(new THREE.Vector3());
       const geomProps = computeGeometryCentroidAndVolume(b.mesh);
       const center = geomProps ? geomProps.centroidWorld : box.getCenter(new THREE.Vector3());
 
-      let estVolMm3;
+      let estVolMm3 = 0;
       if (b.data && typeof b.data.volumeMm3 === 'number' && b.data.volumeMm3 > 0) {
         estVolMm3 = Math.abs(b.data.volumeMm3);
       } else if (geomProps && geomProps.volumeMm3 > 0) {
         estVolMm3 = geomProps.volumeMm3;
       } else {
-        estVolMm3 = Math.max(size.x * size.y * size.z * 0.45, 1.0);
+        estVolMm3 = Math.max(size.x * size.y * size.z * 0.45, 0);
       }
+      if (estVolMm3 <= 0) return;
 
-      // Material density (default to selected material or Steel ~7.85 g/cm3 = 7.85e-6 kg/mm3)
-      let densityKgMm3 = (b.materialDensity && b.materialDensity > 0)
-        ? (b.materialDensity * 1e-6)
-        : ((selectedMatDensity && selectedMatDensity > 0) ? (selectedMatDensity * 1e-6) : 7.85e-6);
+      // Unified kg/mm^3 density resolution (Steel default 7.85 g/cm^3 = 7.85e-6 kg/mm^3)
+      let densityKgMm3 = normalizeDensityToKgPerMm3(b.materialDensity) || selectedMatDensityKgMm3 || 7.85e-6;
       if (window.MaterialsEngine && typeof window.MaterialsEngine.getBodyDensity === 'function') {
-        const d = window.MaterialsEngine.getBodyDensity(b.id !== undefined ? b.id : (b.bodyId || idx));
-        if (d && d > 0) densityKgMm3 = d;
+        const dRaw = window.MaterialsEngine.getBodyDensity(b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : idx));
+        const dNorm = normalizeDensityToKgPerMm3(dRaw);
+        if (dNorm !== null) densityKgMm3 = dNorm;
       }
 
       const bodyMassKg = estVolMm3 * densityKgMm3;
@@ -383,7 +626,11 @@
       sumMz += center.z * bodyMassKg;
     });
 
-    if (totalMass <= 0) totalMass = 1.0;
+    // No fake totalMass = 1.0 fabrication when no visible mass exists
+    if (totalMass <= 0) {
+      comCoords = { x: 0, y: 0, z: 0, totalMassKg: 0 };
+      return comCoords;
+    }
 
     comCoords = {
       x: sumMx / totalMass,
@@ -401,7 +648,6 @@
     canvas.height = 128;
     const ctx = canvas.getContext('2d');
 
-    // 4 alternating quadrants: Yellow (#eab308) and Black (#0f172a)
     ctx.fillStyle = '#eab308';
     ctx.fillRect(0, 0, 128, 128);
 
@@ -409,7 +655,6 @@
     ctx.fillRect(0, 0, 64, 64);
     ctx.fillRect(64, 64, 64, 64);
 
-    // Crosshair lines
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 4;
     ctx.beginPath();
@@ -417,23 +662,43 @@
     ctx.moveTo(0, 64); ctx.lineTo(128, 64);
     ctx.stroke();
 
-    const tex = new THREE.CanvasTexture(canvas);
-    return tex;
+    return new THREE.CanvasTexture(canvas);
+  }
+
+  function disposeComGizmo() {
+    if (!comGizmoGroup) return;
+    if (comGizmoGroup.parent) {
+      comGizmoGroup.parent.remove(comGizmoGroup);
+    } else if (window.scene) {
+      window.scene.remove(comGizmoGroup);
+    }
+    comGizmoGroup.traverse(child => {
+      if (child.geometry && typeof child.geometry.dispose === 'function') {
+        child.geometry.dispose();
+      }
+      if (child.material) {
+        const mats = Array.isArray(child.material) ? child.material : [child.material];
+        mats.forEach(m => {
+          if (m && m.map && typeof m.map.dispose === 'function') m.map.dispose();
+          if (m && typeof m.dispose === 'function') m.dispose();
+        });
+      }
+    });
+    comGizmoGroup = null;
   }
 
   function toggleCenterOfMassGizmo(forceState) {
     if (forceState !== undefined) {
-      isComGizmoActive = forceState;
+      isComGizmoActive = Boolean(forceState);
     } else {
       isComGizmoActive = !isComGizmoActive;
     }
 
     if (!isComGizmoActive) {
-      if (comGizmoGroup && window.scene) {
-        window.scene.remove(comGizmoGroup);
-      }
+      disposeComGizmo();
       const readout = document.getElementById('com-coords-readout');
       if (readout) readout.innerText = 'Disabled';
+      _emitAnalysisChange('com', false);
       return;
     }
 
@@ -443,8 +708,8 @@
     if (!comGizmoGroup) {
       comGizmoGroup = new THREE.Group();
       comGizmoGroup.name = 'centerOfMassGizmoGroup';
+      comGizmoGroup.userData._isAnalysisOverlay = true;
 
-      // 1. Classic Quartered CoM Sphere
       const sphereGeom = new THREE.SphereGeometry(1.5, 32, 16);
       const sphereMat = new THREE.MeshBasicMaterial({
         map: createComQuadrantTexture(),
@@ -453,9 +718,9 @@
       });
       const sphere = new THREE.Mesh(sphereGeom, sphereMat);
       sphere.renderOrder = 9999;
+      sphere.userData._isAnalysisOverlay = true;
       comGizmoGroup.add(sphere);
 
-      // 2. Orthogonal Axis Reticles (X: Red, Y: Green, Z: Blue)
       const axesGeom = new THREE.BufferGeometry();
       const pos = [
         -6, 0, 0,  6, 0, 0,
@@ -464,9 +729,9 @@
       ];
       axesGeom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
       const colors = [
-        1,0,0, 1,0,0,
-        0,1,0, 0,1,0,
-        0,0.5,1, 0,0.5,1
+        1, 0, 0,   1, 0, 0,
+        0, 1, 0,   0, 1, 0,
+        0, 0.5, 1, 0, 0.5, 1
       ];
       axesGeom.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
       const axisLines = new THREE.LineSegments(axesGeom, new THREE.LineBasicMaterial({
@@ -476,6 +741,7 @@
         depthWrite: false
       }));
       axisLines.renderOrder = 9999;
+      axisLines.userData._isAnalysisOverlay = true;
       comGizmoGroup.add(axisLines);
     }
 
@@ -484,16 +750,17 @@
       window.scene.add(comGizmoGroup);
     }
 
-    // Scale gizmo adaptively relative to scene size
     if (window.modelGroup) {
       const box = new THREE.Box3().setFromObject(window.modelGroup);
-      const diag = box.min.distanceTo(box.max);
-      const scale = Math.max(diag * 0.04, 0.4);
-      comGizmoGroup.scale.set(scale, scale, scale);
+      if (!box.isEmpty()) {
+        const diag = box.min.distanceTo(box.max);
+        const scale = Math.max(diag * 0.04, 0.4);
+        comGizmoGroup.scale.set(scale, scale, scale);
+      }
     }
 
-    // Update UI readout
     updateComReadout(com);
+    _emitAnalysisChange('com', true);
 
     if (typeof window.showToast === 'function') {
       window.showToast(`CoM: X:${com.x.toFixed(1)}, Y:${com.y.toFixed(1)}, Z:${com.z.toFixed(1)} mm`);
@@ -532,19 +799,43 @@
   function refreshComReadout() {
     if (!isComGizmoActive) return;
     const com = computeCenterOfMass();
+    if (comGizmoGroup) {
+      comGizmoGroup.position.set(com.x, com.y, com.z);
+    }
     updateComReadout(com);
+    _emitAnalysisChange('com', true);
   }
 
-  // ---------------------------------------------------------------------------
-  // 3. Draft Angle & Surface Curvature Heatmap Shader (V2-07)
-  // ---------------------------------------------------------------------------
+  // =========================================================================
+  // 3. Draft Angle Heatmap Shader (Inverse-Transpose Cofactor Normals,
+  //    gl_FrontFacing, InstancedMesh, Flat Face Ordered BEFORE Undercut)
+  // =========================================================================
+  const WORLD_NORMAL_GLSL_HELPERS = `
+    mat3 computeCofactor3(mat3 m) {
+      return mat3(
+        cross(m[1], m[2]),
+        cross(m[2], m[0]),
+        cross(m[0], m[1])
+      );
+    }
+  `;
+
   const DRAFT_VERTEX_SHADER = `
+    ${WORLD_NORMAL_GLSL_HELPERS}
     varying vec3 vNormalWorld;
     varying vec3 vPositionWorld;
 
     void main() {
-      vNormalWorld = normalize(mat3(modelMatrix) * normal);
-      vec4 worldPos = modelMatrix * vec4(position, 1.0);
+      mat4 worldMat = modelMatrix;
+      #ifdef USE_INSTANCING
+        worldMat = modelMatrix * instanceMatrix;
+      #endif
+      mat3 upper = mat3(worldMat);
+      mat3 worldNormalMat = computeCofactor3(upper);
+      float detSign = dot(upper[0], cross(upper[1], upper[2])) < 0.0 ? -1.0 : 1.0;
+      vNormalWorld = normalize(worldNormalMat * normal * detSign);
+
+      vec4 worldPos = worldMat * vec4(position, 1.0);
       vPositionWorld = worldPos.xyz;
       gl_Position = projectionMatrix * viewMatrix * worldPos;
     }
@@ -558,34 +849,30 @@
 
     void main() {
       vec3 N = normalize(vNormalWorld);
+      if (!gl_FrontFacing) N = -N;
       vec3 D = normalize(uPullAxis);
 
-      // Dot product: cos(angle to pull axis)
       float cosAlpha = dot(N, D);
-      // Draft angle in degrees relative to the side wall (90 - alpha)
       float draftAngleDeg = 90.0 - degrees(acos(clamp(abs(cosAlpha), 0.0, 1.0)));
 
       vec3 color = vec3(0.15, 0.75, 0.25); // Green (Safe draft)
 
-      if (cosAlpha < -0.01) {
-        // Undercut / Negative draft
-        color = vec3(0.93, 0.27, 0.27); // Warning Red
+      // Flat top/bottom faces MUST be evaluated BEFORE negative cosAlpha undercut check
+      if (abs(cosAlpha) > 0.98) {
+        color = vec3(0.2, 0.55, 0.9); // Blue (Flat Top/Bottom Face)
+      } else if (cosAlpha < -0.01) {
+        color = vec3(0.93, 0.27, 0.27); // Warning Red (Undercut / Negative Draft)
       } else if (draftAngleDeg < uThresholdDeg) {
-        // Marginal draft (0 to threshold deg)
-        color = vec3(0.95, 0.75, 0.1); // Yellow
-      } else if (abs(cosAlpha) > 0.98) {
-        // Top/Bottom flat face
-        color = vec3(0.2, 0.55, 0.9); // Blue
+        color = vec3(0.95, 0.75, 0.1); // Yellow (Marginal Draft)
       }
 
-      // Add basic directional diffuse shading for 3D depth
-      float diffuse = max(dot(N, vec3(0.5, 0.8, 0.6)), 0.25) * 0.5 + 0.5;
+      float diffuse = max(dot(N, normalize(vec3(0.5, 0.8, 0.6))), 0.25) * 0.5 + 0.5;
       gl_FragColor = vec4(color * diffuse, 1.0);
     }
   `;
 
   function resolvePlaneNormal(planeName, isFlipped = false) {
-    let vec = new THREE.Vector3();
+    const vec = new THREE.Vector3();
     if (planeName === 'XY') vec.set(0, 0, 1);
     else if (planeName === 'YZ') vec.set(1, 0, 0);
     else if (planeName === 'ZX') vec.set(0, 1, 0);
@@ -601,9 +888,7 @@
     if (!REFERENCE_PLANES[planeKey]) return;
     currentPullReference = planeKey;
     currentPullVector.copy(REFERENCE_PLANES[planeKey]);
-    if (isPullFlipped) {
-      currentPullVector.negate();
-    }
+    if (isPullFlipped) currentPullVector.negate();
     onPullDirectionChanged();
   }
 
@@ -622,22 +907,16 @@
   }
 
   function onPullDirectionChanged() {
-    // 1. In-place shader uniform mutation if active
     if (isDraftAngleActive && activeDraftShaderMat) {
       activeDraftShaderMat.uniforms.uPullAxis.value.copy(currentPullVector);
       activeDraftShaderMat.uniformsNeedUpdate = true;
     }
-
-    // 2. Update 3D Arrow indicator
     updateDraftPullArrow();
-
-    // 3. Update DOM UI controls and vector readout
     updateDraftUI();
-
-    // 4. Update on-screen legend
     if (isDraftAngleActive) {
       updateDraftLegendThreshold(draftThresholdDeg);
     }
+    _emitAnalysisChange('draft', isDraftAngleActive);
   }
 
   function setDraftThreshold(deg) {
@@ -650,6 +929,7 @@
     if (isDraftAngleActive) {
       updateDraftLegendThreshold(draftThresholdDeg);
     }
+    _emitAnalysisChange('draft', isDraftAngleActive);
   }
 
   function extractWorldNormalFromIntersection(hit) {
@@ -661,8 +941,7 @@
       worldMatrix = new THREE.Matrix4().multiplyMatrices(hit.object.matrixWorld, instMatrix);
     }
     const normalMatrix = new THREE.Matrix3().getNormalMatrix(worldMatrix);
-    const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
-    return worldNormal;
+    return hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
   }
 
   function startFacePicking() {
@@ -758,13 +1037,14 @@
 
     if (window.modelGroup) {
       const box = new THREE.Box3().setFromObject(window.modelGroup);
-      const size = box.getSize(new THREE.Vector3());
-      const maxDim = Math.max(size.x, size.y, size.z);
-      arrowLength = Math.max(maxDim * 0.25, 10.0);
-      if (!origin) origin = box.getCenter(new THREE.Vector3());
-    } else if (!origin) {
-      origin = new THREE.Vector3(0, 0, 0);
+      if (!box.isEmpty()) {
+        const size = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z);
+        arrowLength = Math.max(maxDim * 0.25, 10.0);
+        if (!origin) origin = box.getCenter(new THREE.Vector3());
+      }
     }
+    if (!origin) origin = new THREE.Vector3(0, 0, 0);
 
     const headLength = arrowLength * 0.28;
     const headWidth = arrowLength * 0.16;
@@ -774,23 +1054,20 @@
         currentPullVector.clone().normalize(),
         origin,
         arrowLength,
-        0x06b6d4, // Cyan
+        0x06b6d4,
         headLength,
         headWidth
       );
       draftPullArrow.name = 'draftPullArrowIndicator';
-      if (draftPullArrow.line && draftPullArrow.line.material) {
-        draftPullArrow.line.material.depthTest = false;
-      }
-      if (draftPullArrow.cone && draftPullArrow.cone.material) {
-        draftPullArrow.cone.material.depthTest = false;
-      }
+      draftPullArrow.userData._isAnalysisOverlay = true;
+      if (draftPullArrow.line && draftPullArrow.line.material) draftPullArrow.line.material.depthTest = false;
+      if (draftPullArrow.cone && draftPullArrow.cone.material) draftPullArrow.cone.material.depthTest = false;
       draftPullArrow.renderOrder = 9998;
       window.scene.add(draftPullArrow);
     } else {
       draftPullArrow.setDirection(currentPullVector.clone().normalize());
       draftPullArrow.setLength(arrowLength, headLength, headWidth);
-      if (origin) draftPullArrow.position.copy(origin);
+      draftPullArrow.position.copy(origin);
     }
   }
 
@@ -816,18 +1093,14 @@
     }
 
     const slider = document.getElementById('draft-angle-slider') || document.getElementById('draft-threshold-input');
-    if (slider) {
-      slider.value = draftThresholdDeg.toFixed(1);
-    }
+    if (slider) slider.value = draftThresholdDeg.toFixed(1);
     const valBadge = document.getElementById('draft-angle-val');
-    if (valBadge) {
-      valBadge.innerText = `${draftThresholdDeg.toFixed(1)}°`;
-    }
+    if (valBadge) valBadge.innerText = `${draftThresholdDeg.toFixed(1)}°`;
   }
 
   function toggleDraftAngleHeatmap(forceState, axis = 'Z') {
     if (forceState !== undefined) {
-      isDraftAngleActive = forceState;
+      isDraftAngleActive = Boolean(forceState);
     } else {
       isDraftAngleActive = !isDraftAngleActive;
     }
@@ -849,19 +1122,13 @@
 
     const panel = document.getElementById('draft-controls-panel') || document.getElementById('draft-controls-container');
     const toggleBtn = document.getElementById('btn-toggle-draft');
-    const legend = document.getElementById('draft-angle-legend');
 
     if (!isDraftAngleActive) {
-      // Restore original materials
-      if (window.modelBodies) {
-        window.modelBodies.forEach(b => {
-          if (b.mesh && originalMaterialsMap.has(b.mesh)) {
-            b.mesh.material = originalMaterialsMap.get(b.mesh);
-          }
-        });
+      popMaterialOverride('draft');
+      if (activeDraftShaderMat) {
+        activeDraftShaderMat.dispose();
+        activeDraftShaderMat = null;
       }
-      originalMaterialsMap.clear();
-      activeDraftShaderMat = null;
 
       updateDraftPullArrow();
       if (isPickingDraftFace) stopFacePicking();
@@ -872,13 +1139,13 @@
         toggleBtn.innerText = 'Inspect Draft';
       }
       hideDraftLegend();
+      _emitAnalysisChange('draft', false);
       if (typeof window.showToast === 'function') {
         window.showToast('Draft angle heatmap disabled');
       }
       return;
     }
 
-    // Active mode:
     if (panel) panel.style.display = 'flex';
     if (toggleBtn) {
       toggleBtn.classList.add('active');
@@ -886,7 +1153,6 @@
     }
 
     if (activeDraftShaderMat) {
-      // In-place uniform mutation
       activeDraftShaderMat.uniforms.uPullAxis.value.copy(currentPullVector);
       activeDraftShaderMat.uniforms.uThresholdDeg.value = draftThresholdDeg;
       activeDraftShaderMat.uniformsNeedUpdate = true;
@@ -901,31 +1167,25 @@
         side: THREE.DoubleSide
       });
 
-      if (window.modelBodies) {
-        window.modelBodies.forEach(b => {
-          if (b.mesh) {
-            if (!originalMaterialsMap.has(b.mesh)) {
-              originalMaterialsMap.set(b.mesh, b.mesh.material);
-            }
-            b.mesh.material = activeDraftShaderMat;
-          }
-        });
-      }
+      const targetMeshes = collectTargetMeshes();
+      targetMeshes.forEach(mesh => {
+        pushMaterialOverride('draft', mesh, activeDraftShaderMat);
+      });
     }
 
     updateDraftPullArrow();
     updateDraftUI();
     showDraftLegend(draftThresholdDeg);
+    _emitAnalysisChange('draft', true);
 
     if (typeof window.showToast === 'function') {
       window.showToast(`Draft Heatmap Active (Pull: ${currentPullReference}, Limit: ${draftThresholdDeg.toFixed(1)}°)`);
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Milestone M4: Dynamic Draft Angle Graduation Algorithm & Legend HUD
-  // ---------------------------------------------------------------------------
-
+  // =========================================================================
+  // 4. Dynamic Draft Angle Graduation Algorithm & Legend HUD
+  // =========================================================================
   function calculateDraftTicks(thresholdDeg) {
     const T = Math.max(0.1, Math.min(45.0, Number(thresholdDeg) || 3.0));
     let step = 1.0;
@@ -937,20 +1197,10 @@
     else if (T <= 40.0) step = 10.0;
     else step = 15.0;
 
-    const allTicks = [];
+    const allTicks = [{
+      value: 0, angle: 0, label: '0.0°', percent: 50.0, pct: 50.0, isZero: true, isMajor: true
+    }];
 
-    // The 0.0° tick MUST ALWAYS exist at exactly 50%
-    allTicks.push({
-      value: 0,
-      angle: 0,
-      label: '0.0°',
-      percent: 50.0,
-      pct: 50.0,
-      isZero: true,
-      isMajor: true
-    });
-
-    // Step outwards symmetrically
     let k = 1;
     while (k * step < T - (step * 0.2)) {
       const posVal = Math.round(k * step * 100) / 100;
@@ -959,54 +1209,31 @@
 
       const posPct = Math.min(100, Math.max(0, Math.round((50.0 + (posVal / T) * 50.0) * 100) / 100));
       allTicks.push({
-        value: posVal,
-        angle: posVal,
-        label: `+${posVal.toFixed(decimals)}°`,
-        percent: posPct,
-        pct: posPct,
-        isZero: false,
-        isMajor: false
+        value: posVal, angle: posVal, label: `+${posVal.toFixed(decimals)}°`,
+        percent: posPct, pct: posPct, isZero: false, isMajor: false
       });
 
       const negPct = Math.min(100, Math.max(0, Math.round((50.0 + (negVal / T) * 50.0) * 100) / 100));
       allTicks.push({
-        value: negVal,
-        angle: negVal,
-        label: `${negVal.toFixed(decimals)}°`,
-        percent: negPct,
-        pct: negPct,
-        isZero: false,
-        isMajor: false
+        value: negVal, angle: negVal, label: `${negVal.toFixed(decimals)}°`,
+        percent: negPct, pct: negPct, isZero: false, isMajor: false
       });
 
       k++;
     }
 
-    // Boundary ticks at -T and +T
     const boundDecimals = T < 1 ? (step === 0.25 ? 2 : 1) : (T % 1 !== 0 ? 1 : 0);
     allTicks.push({
-      value: -T,
-      angle: -T,
-      label: `-${T.toFixed(boundDecimals)}°`,
-      percent: 0.0,
-      pct: 0.0,
-      isZero: false,
-      isMajor: true
+      value: -T, angle: -T, label: `-${T.toFixed(boundDecimals)}°`,
+      percent: 0.0, pct: 0.0, isZero: false, isMajor: true
     });
     allTicks.push({
-      value: T,
-      angle: T,
-      label: `+${T.toFixed(boundDecimals)}°`,
-      percent: 100.0,
-      pct: 100.0,
-      isZero: false,
-      isMajor: true
+      value: T, angle: T, label: `+${T.toFixed(boundDecimals)}°`,
+      percent: 100.0, pct: 100.0, isZero: false, isMajor: true
     });
 
-    // Sort strictly ascending by angle
     allTicks.sort((a, b) => a.angle - b.angle);
 
-    // Deduplicate any tick within 1e-4 of another
     const uniqueTicks = [];
     for (let i = 0; i < allTicks.length; i++) {
       const cur = allTicks[i];
@@ -1016,15 +1243,12 @@
         const prev = uniqueTicks[uniqueTicks.length - 1];
         if (Math.abs(cur.angle - prev.angle) >= 1e-4) {
           uniqueTicks.push(cur);
-        } else {
-          if (cur.isZero || cur.isMajor) {
-            uniqueTicks[uniqueTicks.length - 1] = cur;
-          }
+        } else if (cur.isZero || cur.isMajor) {
+          uniqueTicks[uniqueTicks.length - 1] = cur;
         }
       }
     }
 
-    // Re-verify exact endpoint and center invariants
     if (uniqueTicks.length > 0) {
       uniqueTicks[0].angle = -T;
       uniqueTicks[0].value = -T;
@@ -1064,10 +1288,12 @@
       legend.id = 'draft-angle-legend';
       legend.className = 'draft-angle-legend';
       const container = document.getElementById('canvas-container') || document.body;
-      container.appendChild(legend);
+      if (container && typeof container.appendChild === 'function') {
+        container.appendChild(legend);
+      }
     }
-    legend.style.display = 'flex';
-    if (typeof legend.setAttribute === 'function') {
+    if (legend && legend.style) legend.style.display = 'flex';
+    if (legend && typeof legend.setAttribute === 'function') {
       legend.setAttribute('aria-hidden', 'false');
     }
     updateDraftLegendThreshold(draftThresholdDeg);
@@ -1077,7 +1303,7 @@
   function hideDraftLegend() {
     const legend = document.getElementById('draft-angle-legend');
     if (legend) {
-      legend.style.display = 'none';
+      if (legend.style) legend.style.display = 'none';
       if (typeof legend.setAttribute === 'function') {
         legend.setAttribute('aria-hidden', 'true');
       }
@@ -1090,12 +1316,10 @@
 
     const badge = document.getElementById('legend-threshold-badge');
     if (badge) badge.innerText = `±${deg.toFixed(1)}°`;
-
     const lblSafe = document.getElementById('legend-lbl-safe');
     if (lblSafe) lblSafe.innerText = deg.toFixed(1);
     const valSafe = document.getElementById('legend-threshold-val');
     if (valSafe) valSafe.innerText = deg.toFixed(1);
-
     const lblWarn = document.getElementById('legend-lbl-warn');
     if (lblWarn) lblWarn.innerText = deg.toFixed(1);
     const valWarn = document.getElementById('legend-threshold-val-warn');
@@ -1125,24 +1349,81 @@
     });
   }
 
-  function createOrShowDraftLegend() {
-    return showDraftLegend(draftThresholdDeg);
-  }
+  // =========================================================================
+  // 5. 3D Printability Diagnostics: Zero-Copy GPU Overhang Shader & Manifold Edges
+  // =========================================================================
+  const OVERHANG_VERTEX_SHADER = `
+    ${WORLD_NORMAL_GLSL_HELPERS}
+    varying vec3 vNormalWorld;
+    varying vec3 vPositionWorld;
 
-  // ---------------------------------------------------------------------------
-  // 5. 3D Printability Diagnostics: Overhang Angle Heatmap & Manifold Edges
-  // ---------------------------------------------------------------------------
+    void main() {
+      mat4 worldMat = modelMatrix;
+      #ifdef USE_INSTANCING
+        worldMat = modelMatrix * instanceMatrix;
+      #endif
+      mat3 upper = mat3(worldMat);
+      mat3 worldNormalMat = computeCofactor3(upper);
+      float detSign = dot(upper[0], cross(upper[1], upper[2])) < 0.0 ? -1.0 : 1.0;
+      vNormalWorld = normalize(worldNormalMat * normal * detSign);
+
+      vec4 worldPos = worldMat * vec4(position, 1.0);
+      vPositionWorld = worldPos.xyz;
+      gl_Position = projectionMatrix * viewMatrix * worldPos;
+    }
+  `;
+
+  const OVERHANG_FRAGMENT_SHADER = `
+    uniform vec3 uUpAxis;
+    uniform float uThresholdDeg;
+    uniform float uWarnDeg;
+    uniform float uMinBedCoord;
+    uniform float uBedTol;
+    uniform vec3 uSafeColor;
+    varying vec3 vNormalWorld;
+    varying vec3 vPositionWorld;
+
+    void main() {
+      vec3 N = normalize(vNormalWorld);
+      if (!gl_FrontFacing) N = -N;
+      vec3 UP = normalize(uUpAxis);
+
+      float bedDist = dot(vPositionWorld, UP) - uMinBedCoord;
+      vec3 color = uSafeColor;
+
+      // Exclude faces resting on the build plate (world coord <= minBed + bedTol)
+      if (bedDist > uBedTol) {
+        float downDot = -dot(N, UP);
+        if (downDot > 0.0) {
+          float overhangDeg = degrees(asin(clamp(downDot, 0.0, 1.0)));
+          if (overhangDeg > uThresholdDeg) {
+            color = vec3(0.937, 0.267, 0.267); // Critical Red (#ef4444)
+          } else if (overhangDeg >= uWarnDeg) {
+            color = vec3(0.961, 0.620, 0.043); // Warning Amber (#f59e0b)
+          }
+        }
+      }
+
+      float diffuse = max(dot(N, normalize(vec3(0.45, 0.8, 0.55))), 0.22) * 0.55 + 0.45;
+      gl_FragColor = vec4(color * diffuse, 1.0);
+    }
+  `;
+
+  const OVERHANG_BED_TOL = 0.25; // mm tolerance for build-plate contact exclusion
+
   let isOverhangActive = false;
   let overhangThresholdDeg = 45;
-  let overhangAxis = 'Y'; // 'Y' (+Y up) or 'Z' (+Z up)
+  let overhangAxis = 'Y';
+  let overhangExplicitGroup = null;
   let overhangStats = {
     overhangTriangles: 0,
     totalTriangles: 0,
+    overhangAreaMm2: 0,
+    totalAreaMm2: 0,
     overhangPercent: 0,
     thresholdDeg: 45,
     axis: 'Y'
   };
-  const overhangOriginalStateMap = new Map();
   let activeOverhangMaterial = null;
 
   let isManifoldActive = false;
@@ -1185,142 +1466,148 @@
       el.textContent = 'Off';
       return;
     }
-    el.textContent = `${overhangStats.overhangTriangles} / ${overhangStats.totalTriangles} faces (${overhangStats.overhangPercent.toFixed(1)}%) | >${overhangStats.thresholdDeg}° (${overhangStats.axis}-up)`;
+    el.textContent = `${overhangStats.overhangTriangles} / ${overhangStats.totalTriangles} faces (${overhangStats.overhangPercent.toFixed(1)}% area) | >${overhangStats.thresholdDeg}° (${overhangStats.axis}-up)`;
   }
 
-  function restoreOverhangMeshes() {
-    overhangOriginalStateMap.forEach((orig, mesh) => {
-      if (!mesh) return;
-      if (orig.nonIndexedGeom) {
-        mesh.geometry = orig.geometry;
-        orig.nonIndexedGeom.dispose();
-      } else if (orig.geometry) {
-        if (orig.colorAttr) {
-          orig.geometry.setAttribute('color', orig.colorAttr);
-        } else {
-          orig.geometry.deleteAttribute('color');
-        }
-      }
-      mesh.material = orig.material;
-    });
-    overhangOriginalStateMap.clear();
-    if (activeOverhangMaterial) {
-      activeOverhangMaterial.dispose();
-      activeOverhangMaterial = null;
+  function computeOverhangStats(meshes, upVec) {
+    let minBedCoord = Infinity;
+    const meshBoxes = new Array(meshes.length);
+    for (let m = 0; m < meshes.length; m++) {
+      meshes[m].updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(meshes[m]);
+      meshBoxes[m] = box;
+      const bedMin = overhangAxis === 'Z' ? box.min.z : box.min.y;
+      if (bedMin < minBedCoord) minBedCoord = bedMin;
     }
-  }
-
-  function applyOverhangHeatmap(explicitGroup) {
-    restoreOverhangMeshes();
-
-    const meshes = collectTargetMeshes(explicitGroup);
-    const upVec = overhangAxis === 'Z' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
-    const warnThreshold = Math.max(0, overhangThresholdDeg - 10);
-
-    activeOverhangMaterial = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.55,
-      metalness: 0.1,
-      side: THREE.DoubleSide
-    });
+    if (!Number.isFinite(minBedCoord)) minBedCoord = 0;
 
     const v0 = new THREE.Vector3();
     const v1 = new THREE.Vector3();
     const v2 = new THREE.Vector3();
     const e1 = new THREE.Vector3();
     const e2 = new THREE.Vector3();
-    const faceNormal = new THREE.Vector3();
-    const normalMatrix = new THREE.Matrix3();
-
-    const colorCritical = new THREE.Color(0xef4444); // Red
-    const colorWarning = new THREE.Color(0xf59e0b);  // Amber
-    const defaultSafeColor = new THREE.Color(0x94a3b8); // Neutral slate
+    const cross = new THREE.Vector3();
 
     let totalTriangles = 0;
     let overhangTriangles = 0;
+    let totalAreaMm2 = 0;
+    let overhangAreaMm2 = 0;
 
-    meshes.forEach(mesh => {
-      mesh.updateMatrixWorld(true);
-      normalMatrix.getNormalMatrix(mesh.matrixWorld);
+    for (let m = 0; m < meshes.length; m++) {
+      const mesh = meshes[m];
+      const geom = mesh.geometry;
+      const pos = geom.attributes.position;
+      const idx = geom.index;
+      const triCount = idx ? Math.floor(idx.count / 3) : Math.floor(pos.count / 3);
+      const matWorld = mesh.matrixWorld;
 
-      const origGeom = mesh.geometry;
-      const origMat = mesh.material;
-      const origColorAttr = origGeom.getAttribute('color') || null;
+      for (let t = 0; t < triCount; t++) {
+        const i0 = idx ? idx.getX(t * 3) : t * 3;
+        const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+        const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
 
-      let safeColor = defaultSafeColor;
-      if (origMat && origMat.color && origMat.color.isColor) {
-        safeColor = origMat.color;
-      }
-
-      let workGeom = origGeom;
-      let nonIndexedGeom = null;
-      if (origGeom.index !== null) {
-        nonIndexedGeom = origGeom.toNonIndexed();
-        workGeom = nonIndexedGeom;
-        mesh.geometry = nonIndexedGeom;
-      }
-
-      overhangOriginalStateMap.set(mesh, {
-        material: origMat,
-        geometry: origGeom,
-        colorAttr: origColorAttr,
-        nonIndexedGeom: nonIndexedGeom
-      });
-
-      const pos = workGeom.getAttribute('position');
-      const vertCount = pos.count;
-      const colors = new Float32Array(vertCount * 3);
-
-      for (let i = 0; i + 2 < vertCount; i += 3) {
-        v0.fromBufferAttribute(pos, i);
-        v1.fromBufferAttribute(pos, i + 1);
-        v2.fromBufferAttribute(pos, i + 2);
+        v0.fromBufferAttribute(pos, i0).applyMatrix4(matWorld);
+        v1.fromBufferAttribute(pos, i1).applyMatrix4(matWorld);
+        v2.fromBufferAttribute(pos, i2).applyMatrix4(matWorld);
 
         e1.subVectors(v1, v0);
         e2.subVectors(v2, v0);
-        faceNormal.crossVectors(e1, e2);
+        cross.crossVectors(e1, e2);
+        const crossLen = cross.length();
+        const triArea = crossLen * 0.5;
+        totalTriangles++;
+        if (triArea <= 1e-12) continue;
+        totalAreaMm2 += triArea;
 
-        let overhangDeg = 0;
-        if (faceNormal.lengthSq() > 1e-16) {
-          faceNormal.applyMatrix3(normalMatrix).normalize();
-          const dot = faceNormal.dot(upVec);
-          if (dot < 0) {
-            const clampedDown = Math.min(1, Math.max(0, -dot));
-            overhangDeg = THREE.MathUtils.radToDeg(Math.asin(clampedDown));
+        // Exclude build-plate contact faces: all 3 vertices sit at <= minBedCoord + bedTol
+        const h0 = v0.dot(upVec);
+        const h1 = v1.dot(upVec);
+        const h2 = v2.dot(upVec);
+        const maxTriHeight = Math.max(h0, h1, h2);
+        if (maxTriHeight <= minBedCoord + OVERHANG_BED_TOL) continue;
+
+        const normalDotUp = (cross.x * upVec.x + cross.y * upVec.y + cross.z * upVec.z) / crossLen;
+        if (normalDotUp < 0) {
+          const clampedDown = Math.min(1, Math.max(0, -normalDotUp));
+          const overhangDeg = THREE.MathUtils.radToDeg(Math.asin(clampedDown));
+          if (overhangDeg > overhangThresholdDeg) {
+            overhangTriangles++;
+            overhangAreaMm2 += triArea;
           }
         }
-
-        totalTriangles++;
-        let c = safeColor;
-        if (overhangDeg > overhangThresholdDeg) {
-          c = colorCritical;
-          overhangTriangles++;
-        } else if (overhangDeg >= warnThreshold) {
-          c = colorWarning;
-        }
-
-        for (let k = 0; k < 3; k++) {
-          const idx = (i + k) * 3;
-          colors[idx] = c.r;
-          colors[idx + 1] = c.g;
-          colors[idx + 2] = c.b;
-        }
       }
+    }
 
-      workGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      mesh.material = activeOverhangMaterial;
-    });
+    return {
+      minBedCoord,
+      overhangTriangles,
+      totalTriangles,
+      overhangAreaMm2,
+      totalAreaMm2,
+      overhangPercent: totalAreaMm2 > 0 ? (overhangAreaMm2 / totalAreaMm2) * 100 : 0,
+      thresholdDeg: overhangThresholdDeg,
+      axis: overhangAxis
+    };
+  }
+
+  function restoreOverhangMeshes() {
+    popMaterialOverride('overhang');
+    if (activeOverhangMaterial) {
+      activeOverhangMaterial.dispose();
+      activeOverhangMaterial = null;
+    }
+    overhangExplicitGroup = null;
+  }
+
+  function applyOverhangHeatmap(explicitGroup) {
+    const groupRef = explicitGroup || overhangExplicitGroup;
+    overhangExplicitGroup = groupRef || null;
+
+    const meshes = collectTargetMeshes(groupRef);
+    const upVec = overhangAxis === 'Z' ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+    const warnThreshold = Math.max(0, overhangThresholdDeg - 10);
+
+    const computed = computeOverhangStats(meshes, upVec);
+
+    // Zero-copy GPU ShaderMaterial: instant uniform updates without mutating or de-indexing geometry!
+    if (activeOverhangMaterial) {
+      activeOverhangMaterial.uniforms.uUpAxis.value.copy(upVec);
+      activeOverhangMaterial.uniforms.uThresholdDeg.value = overhangThresholdDeg;
+      activeOverhangMaterial.uniforms.uWarnDeg.value = warnThreshold;
+      activeOverhangMaterial.uniforms.uMinBedCoord.value = computed.minBedCoord;
+      activeOverhangMaterial.uniformsNeedUpdate = true;
+    } else {
+      activeOverhangMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uUpAxis: { value: upVec.clone() },
+          uThresholdDeg: { value: overhangThresholdDeg },
+          uWarnDeg: { value: warnThreshold },
+          uMinBedCoord: { value: computed.minBedCoord },
+          uBedTol: { value: OVERHANG_BED_TOL },
+          uSafeColor: { value: new THREE.Color(0x94a3b8) }
+        },
+        vertexShader: OVERHANG_VERTEX_SHADER,
+        fragmentShader: OVERHANG_FRAGMENT_SHADER,
+        side: THREE.DoubleSide
+      });
+    }
+
+    for (let i = 0; i < meshes.length; i++) {
+      pushMaterialOverride('overhang', meshes[i], activeOverhangMaterial);
+    }
 
     overhangStats = {
-      overhangTriangles: overhangTriangles,
-      totalTriangles: totalTriangles,
-      overhangPercent: totalTriangles > 0 ? (overhangTriangles / totalTriangles) * 100 : 0,
+      overhangTriangles: computed.overhangTriangles,
+      totalTriangles: computed.totalTriangles,
+      overhangAreaMm2: computed.overhangAreaMm2,
+      totalAreaMm2: computed.totalAreaMm2,
+      overhangPercent: computed.overhangPercent,
       thresholdDeg: overhangThresholdDeg,
       axis: overhangAxis
     };
 
     updateOverhangStatsUI();
-    if (typeof window.requestRender === 'function') window.requestRender();
+    _emitAnalysisChange('overhang', true);
     return Object.assign({}, overhangStats);
   }
 
@@ -1336,12 +1623,14 @@
       overhangStats = {
         overhangTriangles: 0,
         totalTriangles: 0,
+        overhangAreaMm2: 0,
+        totalAreaMm2: 0,
         overhangPercent: 0,
         thresholdDeg: overhangThresholdDeg,
         axis: overhangAxis
       };
       updateOverhangStatsUI();
-      if (typeof window.requestRender === 'function') window.requestRender();
+      _emitAnalysisChange('overhang', false);
       return Object.assign({}, overhangStats);
     }
 
@@ -1369,6 +1658,15 @@
     }
     updateOverhangStatsUI();
     return Object.assign({}, overhangStats);
+  }
+
+  // =========================================================================
+  // 6. Zero-String-Key TypedArray Manifold & Boundary Edge Analyzer
+  // =========================================================================
+  function _nextPow2(v) {
+    let p = 1;
+    while (p < v) p <<= 1;
+    return p;
   }
 
   function updateManifoldStatsUI() {
@@ -1402,7 +1700,6 @@
   function analyzeManifoldEdges(group, renderOverlay) {
     const meshes = collectTargetMeshes(group);
     const QUANT = 1e4;
-    const quantKey = (x, y, z) => `${Math.round(x * QUANT)},${Math.round(y * QUANT)},${Math.round(z * QUANT)}`;
 
     let boundaryEdges = 0;
     let nonManifoldEdges = 0;
@@ -1410,73 +1707,136 @@
 
     const boundaryPositions = [];
     const nonManifoldPositions = [];
+    const tmpV = new THREE.Vector3();
 
-    const pA = new THREE.Vector3();
-    const pB = new THREE.Vector3();
-    const pC = new THREE.Vector3();
-
-    meshes.forEach(mesh => {
+    for (let mi = 0; mi < meshes.length; mi++) {
+      const mesh = meshes[mi];
       mesh.updateMatrixWorld(true);
       const geom = mesh.geometry;
       const pos = geom.attributes.position;
       const index = geom.index;
       const triCount = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+      if (triCount <= 0) continue;
 
-      const edgeMap = new Map();
+      const maxVerts = triCount * 3;
+      const vTableSize = _nextPow2(Math.max(256, maxVerts * 2));
+      const vMask = vTableSize - 1;
+      const vHead = new Int32Array(vTableSize);
+      vHead.fill(-1);
+      const vNext = new Int32Array(maxVerts);
+      const qxArr = new Float64Array(maxVerts);
+      const qyArr = new Float64Array(maxVerts);
+      const qzArr = new Float64Array(maxVerts);
+      const worldCoords = new Float32Array(maxVerts * 3);
+      const triV = new Int32Array(maxVerts);
+      let uniqueVerts = 0;
 
-      const addEdge = (k1, k2, v1, v2) => {
-        if (k1 === k2) return;
-        const key = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
-        let entry = edgeMap.get(key);
-        if (!entry) {
-          entry = {
-            count: 1,
-            p1: v1.clone().applyMatrix4(mesh.matrixWorld),
-            p2: v2.clone().applyMatrix4(mesh.matrixWorld)
-          };
-          edgeMap.set(key, entry);
-        } else {
-          entry.count++;
-        }
-      };
-
+      // Stage A: Weld vertices numerically (zero string allocation)
       for (let t = 0; t < triCount; t++) {
-        const i0 = index ? index.getX(t * 3) : t * 3;
-        const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-        const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+        for (let c = 0; c < 3; c++) {
+          const vi = index ? index.getX(t * 3 + c) : (t * 3 + c);
+          const lx = pos.getX(vi);
+          const ly = pos.getY(vi);
+          const lz = pos.getZ(vi);
+          const qx = Math.round(lx * QUANT);
+          const qy = Math.round(ly * QUANT);
+          const qz = Math.round(lz * QUANT);
 
-        pA.fromBufferAttribute(pos, i0);
-        pB.fromBufferAttribute(pos, i1);
-        pC.fromBufferAttribute(pos, i2);
-
-        const kA = quantKey(pA.x, pA.y, pA.z);
-        const kB = quantKey(pB.x, pB.y, pB.z);
-        const kC = quantKey(pC.x, pC.y, pC.z);
-
-        if (kA === kB || kB === kC || kA === kC) continue;
-
-        addEdge(kA, kB, pA, pB);
-        addEdge(kB, kC, pB, pC);
-        addEdge(kC, kA, pC, pA);
+          const h = (Math.imul(qx | 0, 73856093) ^ Math.imul(qy | 0, 19349663) ^ Math.imul(qz | 0, 83492791)) & vMask;
+          let cur = vHead[h];
+          let wid = -1;
+          while (cur !== -1) {
+            if (qxArr[cur] === qx && qyArr[cur] === qy && qzArr[cur] === qz) {
+              wid = cur;
+              break;
+            }
+            cur = vNext[cur];
+          }
+          if (wid === -1) {
+            wid = uniqueVerts++;
+            qxArr[wid] = qx;
+            qyArr[wid] = qy;
+            qzArr[wid] = qz;
+            tmpV.set(lx, ly, lz).applyMatrix4(mesh.matrixWorld);
+            worldCoords[wid * 3] = tmpV.x;
+            worldCoords[wid * 3 + 1] = tmpV.y;
+            worldCoords[wid * 3 + 2] = tmpV.z;
+            vNext[wid] = vHead[h];
+            vHead[h] = wid;
+          }
+          triV[t * 3 + c] = wid;
+        }
       }
 
-      edgeMap.forEach(entry => {
+      // Stage B: Count undirected edges via flat typed-array hash table
+      const maxEdges = triCount * 3;
+      const eTableSize = _nextPow2(Math.max(256, maxEdges * 2));
+      const eMask = eTableSize - 1;
+      const eHead = new Int32Array(eTableSize);
+      eHead.fill(-1);
+      const eNext = new Int32Array(maxEdges);
+      const eU = new Int32Array(maxEdges);
+      const eV = new Int32Array(maxEdges);
+      const eCount = new Int32Array(maxEdges);
+      let edgeCount = 0;
+
+      for (let t = 0; t < triCount; t++) {
+        const a = triV[t * 3];
+        const b = triV[t * 3 + 1];
+        const c = triV[t * 3 + 2];
+        if (a === b || b === c || a === c) continue;
+
+        for (let s = 0; s < 3; s++) {
+          const va = s === 0 ? a : (s === 1 ? b : c);
+          const vb = s === 0 ? b : (s === 1 ? c : a);
+          const u = va < vb ? va : vb;
+          const v = va < vb ? vb : va;
+
+          const eh = (Math.imul(u, 73856093) ^ Math.imul(v, 19349663)) & eMask;
+          let ec = eHead[eh];
+          let eIdx = -1;
+          while (ec !== -1) {
+            if (eU[ec] === u && eV[ec] === v) {
+              eIdx = ec;
+              break;
+            }
+            ec = eNext[ec];
+          }
+          if (eIdx !== -1) {
+            eCount[eIdx]++;
+          } else {
+            eIdx = edgeCount++;
+            eU[eIdx] = u;
+            eV[eIdx] = v;
+            eCount[eIdx] = 1;
+            eNext[eIdx] = eHead[eh];
+            eHead[eh] = eIdx;
+          }
+        }
+      }
+
+      for (let e = 0; e < edgeCount; e++) {
         totalEdges++;
-        if (entry.count === 1) {
+        const cnt = eCount[e];
+        if (cnt === 1) {
           boundaryEdges++;
+          const u3 = eU[e] * 3;
+          const v3 = eV[e] * 3;
           boundaryPositions.push(
-            entry.p1.x, entry.p1.y, entry.p1.z,
-            entry.p2.x, entry.p2.y, entry.p2.z
+            worldCoords[u3], worldCoords[u3 + 1], worldCoords[u3 + 2],
+            worldCoords[v3], worldCoords[v3 + 1], worldCoords[v3 + 2]
           );
-        } else if (entry.count > 2) {
+        } else if (cnt > 2) {
           nonManifoldEdges++;
+          const u3 = eU[e] * 3;
+          const v3 = eV[e] * 3;
           nonManifoldPositions.push(
-            entry.p1.x, entry.p1.y, entry.p1.z,
-            entry.p2.x, entry.p2.y, entry.p2.z
+            worldCoords[u3], worldCoords[u3 + 1], worldCoords[u3 + 2],
+            worldCoords[v3], worldCoords[v3 + 1], worldCoords[v3 + 2]
           );
         }
-      });
-    });
+      }
+    }
 
     manifoldStats = {
       boundaryEdges: boundaryEdges,
@@ -1533,7 +1893,7 @@
     }
 
     updateManifoldStatsUI();
-    if (typeof window.requestRender === 'function') window.requestRender();
+    _emitAnalysisChange('manifold', isManifoldActive);
     return Object.assign({}, manifoldStats);
   }
 
@@ -1547,7 +1907,7 @@
     if (!isManifoldActive) {
       clearManifoldOverlay();
       updateManifoldStatsUI();
-      if (typeof window.requestRender === 'function') window.requestRender();
+      _emitAnalysisChange('manifold', false);
       return Object.assign({}, manifoldStats);
     }
 
@@ -1560,6 +1920,8 @@
     renderCollisionResultsUI();
     if (isComGizmoActive) {
       toggleCenterOfMassGizmo(false);
+    } else {
+      disposeComGizmo();
     }
     if (isDraftAngleActive) {
       toggleDraftAngleHeatmap(false);
@@ -1576,11 +1938,28 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
+  // Subscribe cleanly to CadStore if present
+  const _store = _getCadStore();
+  if (_store && typeof _store.on === 'function') {
+    _store.on('unitChanged', () => {
+      if (isComGizmoActive) refreshComReadout();
+    });
+    _store.on('visibilityChanged', () => {
+      if (isComGizmoActive) refreshComReadout();
+    });
+    _store.on('explodeChanged', () => {
+      if (isComGizmoActive) refreshComReadout();
+    });
+  }
+
+  // =========================================================================
   // Public Namespace Export
-  // ---------------------------------------------------------------------------
+  // =========================================================================
   window.CadAnalysis = {
     resetAnalysisState: resetAnalysisState,
+    pushMaterialOverride: pushMaterialOverride,
+    popMaterialOverride: popMaterialOverride,
+    getOriginalMaterial: getOriginalMaterial,
     checkCollisions: checkAssemblyInterferences,
     clearCollisions: clearCollisionHighlights,
     toggleCoM: toggleCenterOfMassGizmo,
@@ -1624,7 +2003,13 @@
     toggleManifoldEdges: toggleManifoldEdges,
     analyzeManifoldEdges: analyzeManifoldEdges,
     isManifoldActive: () => isManifoldActive,
-    getManifoldStats: () => Object.assign({}, manifoldStats)
+    getManifoldStats: () => Object.assign({}, manifoldStats),
+    _shaders: {
+      DRAFT_VERTEX_SHADER,
+      DRAFT_FRAGMENT_SHADER,
+      OVERHANG_VERTEX_SHADER,
+      OVERHANG_FRAGMENT_SHADER
+    }
   };
 
   window.checkAssemblyInterferences = checkAssemblyInterferences;

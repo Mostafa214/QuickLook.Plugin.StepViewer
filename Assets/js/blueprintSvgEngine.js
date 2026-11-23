@@ -1,29 +1,46 @@
 /**
- * QuickLook CAD Studio - 2D Vector Blueprint Generator Engine (v3.6.0)
- * Generates ISO 5457 / ISO 128 / ISO 129 standard 4-view engineering blueprints
- * (Front, Top, Right, Isometric) with multi-format export (High-Res PNG, ISO A3 PDF, Vector SVG).
+ * QuickLook CAD Studio - 2D Vector Blueprint Generator Engine (v3.0.0)
+ * Generates ISO 5457 / ISO 128-30 (First-Angle) and ASME Y14.3 (Third-Angle)
+ * 4-view engineering blueprints with off-thread Web Worker HLR offloading
+ * (and synchronous fallback for Node.js tests).
  *
- * Professional Engineering Features:
- * - Multi-Format Export: Crystal-clear 300 DPI PNG, Standard ISO A3 Landscape PDF, and Vector SVG.
- * - Single-Click Idempotency: Debounced native Windows SaveFileDialog dispatch preventing duplicate dialogs.
- * - True Part Filename Resolution: Automatically inherits original STEP/IGES/BREP filename across CAD sessions.
- * - ISO 5457 Engineering Sheet: Double border, grid reference marks (A-D, 1-6), centring marks.
- * - View-Dependent Silhouette & Crease Extraction: Extracts true outer boundary profiles of
- *   cylinders, shafts, cones, fillets, and holes using dihedral crease & silhouette face-normal dot products.
- * - True Assembly Geometry Invariant: Automatically resets bodies from exploded-view state
- *   to assembled home coordinates (0, 0, 0) during projection, preventing flying components.
- * - ISO 7200 Engineering Title Block: Real part name, calculated mass from MaterialsEngine,
- *   standard engineering scale (1:1, 1:2, etc.), bounding box dimensions, and ISO First Angle Projection symbol.
- * - Full XML Entity Sanitization (SEC-04) & Path Traversal Prevention on Export.
+ * Wave 3 Engineering Overhaul:
+ * - Off-thread HLR & SVG path assembly via Assets/blueprintWorker.js
+ * - Exact ISO First-Angle (Top BELOW Front, Right LEFT of Front) vs ASME Third-Angle (Top ABOVE Front, Right RIGHT of Front)
+ * - Segment-splitting HLR with binary-search occlusion refinement (zero > 5000 silent stride bypass)
+ * - True orthonormal Isometric projection ((dx-dz)/sqrt(2), (dx+dz-2*dy)/sqrt(6)) — zero 1.225x vertical stretch
+ * - Physical ISO A3 (420x297 mm) mm/mm scale matching printed scale string
+ * - Full-height vertical centerlines
+ * - Preserves assembled body transforms (subtracts only active explode offset, never zeroes b.mesh.position!)
+ * - Proper JPEG segment-length SOF marker walker in jpegToPdfBytes
+ * - Array.join('') SVG assembly (zero quadratic += string concatenation)
  */
 (function () {
   'use strict';
 
-  /**
-   * XML character entity escaping helper for safe SVG markup generation (SEC-04).
-   * Converts &, <, >, ", ' to their standard predefined XML character entities.
-   * Handles null, undefined, numbers, and non-string inputs safely.
-   */
+  const A3_WIDTH_MM = 420.0;
+  const SVG_WIDTH = 1200;
+  const SVG_HEIGHT = 848;
+  const PX_PER_MM = SVG_WIDTH / A3_WIDTH_MM; // ~2.857142857 px/mm on ISO A3 landscape
+  const INV_SQRT2 = 1.0 / Math.SQRT2;
+  const INV_SQRT6 = 1.0 / Math.sqrt(6.0);
+
+  const STANDARD_SCALES = [
+    { val: 10.0,   str: '10:1' },
+    { val: 5.0,    str: '5:1' },
+    { val: 2.0,    str: '2:1' },
+    { val: 1.0,    str: '1:1' },
+    { val: 0.5,    str: '1:2' },
+    { val: 0.2,    str: '1:5' },
+    { val: 0.1,    str: '1:10' },
+    { val: 0.05,   str: '1:20' },
+    { val: 0.02,   str: '1:50' },
+    { val: 0.01,   str: '1:100' },
+    { val: 0.005,  str: '1:200' },
+    { val: 0.002,  str: '1:500' },
+    { val: 0.001,  str: '1:1000' }
+  ];
+
   function escapeXml(str) {
     if (str === null || str === undefined) return '';
     return String(str)
@@ -40,9 +57,6 @@
     window.SecurityUtils.escapeXml = escapeXml;
   }
 
-  /**
-   * Resolves the true original CAD model filename across all possible host scopes.
-   */
   function getResolvedModelFileName() {
     let raw = '';
     if (typeof window !== 'undefined') {
@@ -54,7 +68,6 @@
     if (!raw && typeof pendingFileName !== 'undefined' && pendingFileName) {
       raw = pendingFileName;
     }
-    // Extract from DOM badge-filename element (e.g. "Bearing_Flange.step (1.2 MB)")
     if (!raw && typeof document !== 'undefined') {
       const badge = document.getElementById('badge-filename');
       if (badge && badge.innerText) {
@@ -74,18 +87,12 @@
     return raw || 'CAD_Model';
   }
 
-  /**
-   * Quantize 3D coordinates for fast topological vertex welding
-   */
-  function hashCoord(v) {
-    return `${Math.round(v.x * 1000)},${Math.round(v.y * 1000)},${Math.round(v.z * 1000)}`;
+  function _nextPow2(v) {
+    let p = 1;
+    while (p < v) p <<= 1;
+    return p;
   }
 
-  /**
-   * View-Dependent Edge Extractor:
-   * Extracts silhouette boundary profile edges for curved surfaces (cylinders, spheres, fillets)
-   * and dihedral crease edges (sharp mechanical steps, chamfers, transitions).
-   */
   function extractViewSilhouetteAndCreaseEdges(mesh, viewDir) {
     const geom = mesh.geometry;
     if (!geom || !geom.attributes || !geom.attributes.position) return [];
@@ -93,164 +100,204 @@
     const matrixWorld = mesh.matrixWorld;
     const posAttr = geom.attributes.position;
     const index = geom.index;
+    const triCount = index ? Math.floor(index.count / 3) : Math.floor(posAttr.count / 3);
+    if (triCount <= 0) return [];
 
-    const pA = new THREE.Vector3();
-    const pB = new THREE.Vector3();
-    const pC = new THREE.Vector3();
-    const faceNormal = new THREE.Vector3();
-    const cb = new THREE.Vector3();
-    const ab = new THREE.Vector3();
+    const QUANT = 1000;
+    const maxVerts = triCount * 3;
+    const vTable = _nextPow2(Math.max(256, maxVerts * 2));
+    const vMask = vTable - 1;
+    const vHead = new Int32Array(vTable);
+    vHead.fill(-1);
+    const vNext = new Int32Array(maxVerts);
+    const qxArr = new Float64Array(maxVerts);
+    const qyArr = new Float64Array(maxVerts);
+    const qzArr = new Float64Array(maxVerts);
+    const wCoords = new Float64Array(maxVerts * 3);
+    const triV = new Int32Array(maxVerts);
+    let uniqueCount = 0;
 
-    const edgeMap = new Map();
-
-    function getVertexWorld(idx, target) {
-      target.set(posAttr.getX(idx), posAttr.getY(idx), posAttr.getZ(idx));
-      target.applyMatrix4(matrixWorld);
-    }
-
-    function addEdge(v0, v1, fNormal, isFront) {
-      const h0 = hashCoord(v0);
-      const h1 = hashCoord(v1);
-      if (h0 === h1) return; // Ignore degenerate zero-length segments
-      const key = h0 < h1 ? `${h0}|${h1}` : `${h1}|${h0}`;
-
-      let entry = edgeMap.get(key);
-      if (!entry) {
-        entry = {
-          v0: v0.clone(),
-          v1: v1.clone(),
-          normals: [fNormal.clone()],
-          front: [isFront]
-        };
-        edgeMap.set(key, entry);
-      } else {
-        entry.normals.push(fNormal.clone());
-        entry.front.push(isFront);
-      }
-    }
-
-    const triCount = index ? index.count / 3 : posAttr.count / 3;
-
+    const pTmp = new THREE.Vector3();
     for (let t = 0; t < triCount; t++) {
-      const i0 = index ? index.getX(t * 3) : t * 3;
-      const i1 = index ? index.getX(t * 3 + 1) : t * 3 + 1;
-      const i2 = index ? index.getX(t * 3 + 2) : t * 3 + 2;
-
-      getVertexWorld(i0, pA);
-      getVertexWorld(i1, pB);
-      getVertexWorld(i2, pC);
-
-      cb.subVectors(pC, pB);
-      ab.subVectors(pA, pB);
-      faceNormal.crossVectors(cb, ab);
-      if (faceNormal.lengthSq() < 1e-10) continue;
-      faceNormal.normalize();
-
-      const dot = faceNormal.dot(viewDir);
-      const isFront = dot > 0.0001;
-
-      addEdge(pA, pB, faceNormal, isFront);
-      addEdge(pB, pC, faceNormal, isFront);
-      addEdge(pC, pA, faceNormal, isFront);
-    }
-
-    const resultEdges = [];
-    const CREASE_THRESHOLD = Math.cos(25 * (Math.PI / 180)); // 25 degrees threshold
-
-    for (const entry of edgeMap.values()) {
-      // 1. Boundary edges (single-sided open surface)
-      if (entry.normals.length === 1) {
-        resultEdges.push([entry.v0, entry.v1]);
-        continue;
-      }
-
-      // 2. Dihedral crease feature edges (sharp mechanical edges)
-      let isCrease = false;
-      for (let i = 0; i < entry.normals.length - 1; i++) {
-        for (let j = i + 1; j < entry.normals.length; j++) {
-          if (entry.normals[i].dot(entry.normals[j]) < CREASE_THRESHOLD) {
-            isCrease = true;
+      for (let c = 0; c < 3; c++) {
+        const vi = index ? index.getX(t * 3 + c) : (t * 3 + c);
+        pTmp.set(posAttr.getX(vi), posAttr.getY(vi), posAttr.getZ(vi)).applyMatrix4(matrixWorld);
+        const qx = Math.round(pTmp.x * QUANT);
+        const qy = Math.round(pTmp.y * QUANT);
+        const qz = Math.round(pTmp.z * QUANT);
+        const h = (Math.imul(qx | 0, 73856093) ^ Math.imul(qy | 0, 19349663) ^ Math.imul(qz | 0, 83492791)) & vMask;
+        let cur = vHead[h];
+        let wid = -1;
+        while (cur !== -1) {
+          if (qxArr[cur] === qx && qyArr[cur] === qy && qzArr[cur] === qz) {
+            wid = cur;
             break;
           }
+          cur = vNext[cur];
         }
-        if (isCrease) break;
-      }
-
-      if (isCrease) {
-        resultEdges.push([entry.v0, entry.v1]);
-        continue;
-      }
-
-      // 3. View-dependent silhouette profile edges (cylinders, cones, fillets, tori)
-      let hasFront = false;
-      let hasBack = false;
-      for (let k = 0; k < entry.front.length; k++) {
-        if (entry.front[k]) hasFront = true;
-        else hasBack = true;
-      }
-
-      if (hasFront && hasBack) {
-        resultEdges.push([entry.v0, entry.v1]);
+        if (wid === -1) {
+          wid = uniqueCount++;
+          qxArr[wid] = qx;
+          qyArr[wid] = qy;
+          qzArr[wid] = qz;
+          wCoords[wid * 3] = pTmp.x;
+          wCoords[wid * 3 + 1] = pTmp.y;
+          wCoords[wid * 3 + 2] = pTmp.z;
+          vNext[wid] = vHead[h];
+          vHead[h] = wid;
+        }
+        triV[t * 3 + c] = wid;
       }
     }
 
+    const faceNormals = new Float32Array(triCount * 3);
+    const faceFront = new Uint8Array(triCount);
+    const faceValid = new Uint8Array(triCount);
+
+    for (let t = 0; t < triCount; t++) {
+      const a = triV[t * 3], b = triV[t * 3 + 1], c = triV[t * 3 + 2];
+      if (a === b || b === c || a === c) continue;
+
+      const ax = wCoords[a * 3], ay = wCoords[a * 3 + 1], az = wCoords[a * 3 + 2];
+      const bx = wCoords[b * 3], by = wCoords[b * 3 + 1], bz = wCoords[b * 3 + 2];
+      const cx = wCoords[c * 3], cy = wCoords[c * 3 + 1], cz = wCoords[c * 3 + 2];
+
+      const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+      const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (len < 1e-10) continue;
+
+      const inv = 1.0 / len;
+      const fnx = nx * inv, fny = ny * inv, fnz = nz * inv;
+      faceNormals[t * 3] = fnx;
+      faceNormals[t * 3 + 1] = fny;
+      faceNormals[t * 3 + 2] = fnz;
+      faceFront[t] = (fnx * viewDir.x + fny * viewDir.y + fnz * viewDir.z) > 0.0001 ? 1 : 0;
+      faceValid[t] = 1;
+    }
+
+    const maxEdges = triCount * 3;
+    const eTable = _nextPow2(Math.max(256, maxEdges * 2));
+    const eMask = eTable - 1;
+    const eHead = new Int32Array(eTable);
+    eHead.fill(-1);
+    const eNext = new Int32Array(maxEdges);
+    const eU = new Int32Array(maxEdges);
+    const eV = new Int32Array(maxEdges);
+    const eT1 = new Int32Array(maxEdges);
+    const eT2 = new Int32Array(maxEdges);
+    const eCount = new Int32Array(maxEdges);
+    eT1.fill(-1);
+    eT2.fill(-1);
+    let edgeCount = 0;
+
+    for (let t = 0; t < triCount; t++) {
+      if (!faceValid[t]) continue;
+      const v0 = triV[t * 3], v1 = triV[t * 3 + 1], v2 = triV[t * 3 + 2];
+      for (let s = 0; s < 3; s++) {
+        const va = s === 0 ? v0 : (s === 1 ? v1 : v2);
+        const vb = s === 0 ? v1 : (s === 1 ? v2 : v0);
+        const u = va < vb ? va : vb;
+        const v = va < vb ? vb : va;
+        const eh = (Math.imul(u, 73856093) ^ Math.imul(v, 19349663)) & eMask;
+        let ec = eHead[eh];
+        let eIdx = -1;
+        while (ec !== -1) {
+          if (eU[ec] === u && eV[ec] === v) {
+            eIdx = ec;
+            break;
+          }
+          ec = eNext[ec];
+        }
+        if (eIdx !== -1) {
+          eCount[eIdx]++;
+          if (eCount[eIdx] === 2) eT2[eIdx] = t;
+        } else {
+          eIdx = edgeCount++;
+          eU[eIdx] = u;
+          eV[eIdx] = v;
+          eT1[eIdx] = t;
+          eCount[eIdx] = 1;
+          eNext[eIdx] = eHead[eh];
+          eHead[eh] = eIdx;
+        }
+      }
+    }
+
+    const CREASE_THRESHOLD = Math.cos(25 * (Math.PI / 180));
+    const resultEdges = [];
+
+    for (let e = 0; e < edgeCount; e++) {
+      let keep = false;
+      const cnt = eCount[e];
+      if (cnt === 1 || cnt > 2) {
+        keep = true;
+      } else if (cnt === 2) {
+        const t1 = eT1[e], t2 = eT2[e];
+        const dot = faceNormals[t1 * 3] * faceNormals[t2 * 3] +
+                    faceNormals[t1 * 3 + 1] * faceNormals[t2 * 3 + 1] +
+                    faceNormals[t1 * 3 + 2] * faceNormals[t2 * 3 + 2];
+        if (dot < CREASE_THRESHOLD || faceFront[t1] !== faceFront[t2]) {
+          keep = true;
+        }
+      }
+      if (keep) {
+        const u3 = eU[e] * 3;
+        const v3 = eV[e] * 3;
+        resultEdges.push([
+          new THREE.Vector3(wCoords[u3], wCoords[u3 + 1], wCoords[u3 + 2]),
+          new THREE.Vector3(wCoords[v3], wCoords[v3 + 1], wCoords[v3 + 2])
+        ]);
+      }
+    }
     return resultEdges;
   }
 
-  /**
-   * Builds or retrieves a cached MeshBVH on a geometry for fast HLR raycasting.
-   * Returns null if MeshBVHLib is unavailable (triggers THREE.Raycaster fallback).
-   */
   function getOrBuildMeshBVH(geometry) {
     if (!geometry) return null;
     if (geometry.boundsTree) return geometry.boundsTree;
-    if (typeof MeshBVHLib !== 'undefined' && typeof MeshBVHLib.MeshBVH === 'function') {
-      try {
-        geometry.boundsTree = new MeshBVHLib.MeshBVH(geometry);
-        return geometry.boundsTree;
-      } catch (e) {
-        return null;
-      }
+    const bvhLib = (typeof MeshBVHLib !== 'undefined' && MeshBVHLib) ||
+      (typeof window !== 'undefined' && window.MeshBVHLib) || null;
+    if (bvhLib && typeof bvhLib.MeshBVH === 'function') {
+      geometry.boundsTree = new bvhLib.MeshBVH(geometry);
+      return geometry.boundsTree;
     }
     return null;
   }
 
-  /**
-   * Tests whether a 3D edge is occluded along viewDir by any body in the scene.
-   * Uses MeshBVH when available, falling back to THREE.Raycaster.
-   */
-  function isEdgeHidden(v0, v1, viewDir, bodyContexts, eps, maxDist, fallbackRaycaster) {
-    const midX = (v0.x + v1.x) * 0.5 + viewDir.x * eps;
-    const midY = (v0.y + v1.y) * 0.5 + viewDir.y * eps;
-    const midZ = (v0.z + v1.z) * 0.5 + viewDir.z * eps;
-
-    const worldOrigin = new THREE.Vector3(midX, midY, midZ);
-    const localRay = new THREE.Ray();
+  function isPointHidden(pt, viewDir, bodyContexts, eps, maxDist, fallbackRaycaster, scratch) {
+    scratch.worldOrigin.set(
+      pt.x + viewDir.x * eps,
+      pt.y + viewDir.y * eps,
+      pt.z + viewDir.z * eps
+    );
 
     for (let i = 0; i < bodyContexts.length; i++) {
       const ctx = bodyContexts[i];
       if (ctx.bvh) {
-        localRay.origin.copy(worldOrigin).applyMatrix4(ctx.invMatrixWorld);
-        localRay.direction.copy(viewDir).transformDirection(ctx.invMatrixWorld).normalize();
-        const hit = ctx.bvh.raycastFirst(localRay, THREE.DoubleSide);
+        scratch.localRay.origin.copy(scratch.worldOrigin).applyMatrix4(ctx.invMatrixWorld);
+        scratch.localRay.direction.copy(viewDir).transformDirection(ctx.invMatrixWorld).normalize();
+        const hit = ctx.bvh.raycastFirst(scratch.localRay, THREE.DoubleSide);
         if (hit && hit.distance > eps * 0.25 && hit.distance < maxDist) {
-          // Ignore grazing self-intersections nearly parallel to the view ray
           if (hit.face && hit.face.normal) {
-            const worldNormal = hit.face.normal.clone().transformDirection(ctx.mesh.matrixWorld);
-            if (Math.abs(worldNormal.dot(viewDir)) < 0.02) continue;
+            scratch.worldNormal.copy(hit.face.normal).transformDirection(ctx.mesh.matrixWorld);
+            if (Math.abs(scratch.worldNormal.dot(viewDir)) < 0.02) continue;
           }
           return true;
         }
       } else if (fallbackRaycaster) {
-        fallbackRaycaster.set(worldOrigin, viewDir);
+        fallbackRaycaster.set(scratch.worldOrigin, viewDir);
         fallbackRaycaster.near = eps * 0.25;
         fallbackRaycaster.far = maxDist;
         const hits = fallbackRaycaster.intersectObject(ctx.mesh, false);
         if (hits && hits.length > 0) {
           const hit = hits[0];
           if (hit.face && hit.face.normal) {
-            const worldNormal = hit.face.normal.clone().transformDirection(ctx.mesh.matrixWorld);
-            if (Math.abs(worldNormal.dot(viewDir)) < 0.02) continue;
+            scratch.worldNormal.copy(hit.face.normal).transformDirection(ctx.mesh.matrixWorld);
+            if (Math.abs(scratch.worldNormal.dot(viewDir)) < 0.02) continue;
           }
           return true;
         }
@@ -260,33 +307,76 @@
   }
 
   /**
-   * Selects standard ISO engineering scale ratio
+   * Segment-Splitting HLR: splits partially occluded edges at exact binary-searched occlusion transitions.
    */
-  function determineStandardScale(rawScale) {
-    const standardScales = [
-      { val: 10.0, str: '10:1' },
-      { val: 5.0,  str: '5:1' },
-      { val: 2.0,  str: '2:1' },
-      { val: 1.0,  str: '1:1' },
-      { val: 0.5,  str: '1:2' },
-      { val: 0.2,  str: '1:5' },
-      { val: 0.1,  str: '1:10' },
-      { val: 0.05, str: '1:20' },
-      { val: 0.02, str: '1:50' },
-      { val: 0.01, str: '1:100' }
-    ];
+  function splitEdgeByVisibility(v0, v1, len2D, viewDir, bodyContexts, eps, maxDist, fallbackRaycaster, scratch) {
+    if (!bodyContexts || bodyContexts.length === 0) {
+      return { visible: [[0, 1]], hidden: [] };
+    }
 
-    let chosen = standardScales[standardScales.length - 1];
-    for (let i = 0; i < standardScales.length; i++) {
-      if (rawScale >= standardScales[i].val * 0.75) {
-        chosen = standardScales[i];
-        break;
+    const samples = Math.max(2, Math.min(24, Math.ceil(len2D / 8)));
+    const pt = scratch.samplePt;
+
+    function testAt(t) {
+      pt.set(
+        v0.x + (v1.x - v0.x) * t,
+        v0.y + (v1.y - v0.y) * t,
+        v0.z + (v1.z - v0.z) * t
+      );
+      return isPointHidden(pt, viewDir, bodyContexts, eps, maxDist, fallbackRaycaster, scratch);
+    }
+
+    const states = new Uint8Array(samples);
+    let anyHidden = false;
+    let anyVisible = false;
+    for (let k = 0; k < samples; k++) {
+      const hid = testAt((k + 0.5) / samples);
+      states[k] = hid ? 1 : 0;
+      if (hid) anyHidden = true;
+      else anyVisible = true;
+    }
+
+    if (!anyHidden) return { visible: [[0, 1]], hidden: [] };
+    if (!anyVisible) return { visible: [], hidden: [[0, 1]] };
+
+    const visible = [];
+    const hidden = [];
+    let segStart = 0.0;
+    let curState = states[0];
+
+    for (let k = 1; k < samples; k++) {
+      if (states[k] !== curState) {
+        let lo = (k - 0.5) / samples;
+        let hi = (k + 0.5) / samples;
+        for (let iter = 0; iter < 5; iter++) {
+          const mid = 0.5 * (lo + hi);
+          const midHid = testAt(mid) ? 1 : 0;
+          if (midHid === curState) lo = mid;
+          else hi = mid;
+        }
+        const splitT = 0.5 * (lo + hi);
+        if (curState === 1) hidden.push([segStart, splitT]);
+        else visible.push([segStart, splitT]);
+        segStart = splitT;
+        curState = states[k];
       }
     }
-    return chosen;
+
+    if (curState === 1) hidden.push([segStart, 1.0]);
+    else visible.push([segStart, 1.0]);
+
+    return { visible, hidden };
   }
 
-  // Studio preview state (persists active toggles while modal is open)
+  function determineStandardScale(maxPhysicalRatio) {
+    for (let i = 0; i < STANDARD_SCALES.length; i++) {
+      if (STANDARD_SCALES[i].val <= maxPhysicalRatio) {
+        return STANDARD_SCALES[i];
+      }
+    }
+    return STANDARD_SCALES[STANDARD_SCALES.length - 1];
+  }
+
   const studioState = {
     projection: 'first',
     showHiddenLines: true
@@ -295,15 +385,19 @@
   const _BP_UNIT_FALLBACK = {
     mm: { id: 'mm', label: 'mm', fullName: 'MILLIMETERS', factor: 1, decimals: 2 },
     cm: { id: 'cm', label: 'cm', fullName: 'CENTIMETERS', factor: 0.1, decimals: 2 },
-    m: { id: 'm', label: 'm', fullName: 'METERS', factor: 0.001, decimals: 4 },
-    in: { id: 'in', label: 'in', fullName: 'INCHES', factor: 1 / 25.4, decimals: 3 },
-    ft: { id: 'ft', label: 'ft', fullName: 'FEET', factor: 1 / 304.8, decimals: 4 }
+    m:  { id: 'm',  label: 'm',  fullName: 'METERS',      factor: 0.001, decimals: 4 },
+    in: { id: 'in', label: 'in', fullName: 'INCHES',      factor: 1 / 25.4, decimals: 3 },
+    ft: { id: 'ft', label: 'ft', fullName: 'FEET',        factor: 1 / 304.8, decimals: 4 }
   };
 
   function resolveActiveUnit(explicitUnit) {
     const normalize = (u) => (typeof u === 'string' ? u.trim().toLowerCase() : '');
     const exp = normalize(explicitUnit);
     if (_BP_UNIT_FALLBACK[exp]) return exp;
+    if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.get === 'function') {
+      const su = normalize(window.CadStore.get('unit') || window.CadStore.get('currentUnit'));
+      if (_BP_UNIT_FALLBACK[su]) return su;
+    }
     if (typeof window !== 'undefined') {
       const wu = normalize(window.currentUnit);
       if (_BP_UNIT_FALLBACK[wu]) return wu;
@@ -331,6 +425,78 @@
     return `${(mmValue * meta.factor).toFixed(meta.decimals)} ${meta.label}`;
   }
 
+  function _resolveTitleBlockMetadata(unit) {
+    let rawPartName = getResolvedModelFileName();
+    rawPartName = String(rawPartName).replace(/^.*[\\\/]/, '').replace(/\.[^/.]+$/, '').trim();
+    if (!rawPartName || rawPartName.toLowerCase() === 'cad model' || rawPartName.toLowerCase() === 'cad_model') {
+      if (window.modelBodies && window.modelBodies.length === 1 && window.modelBodies[0].name) {
+        rawPartName = window.modelBodies[0].name;
+      } else if (window.modelBodies && window.modelBodies.length > 1) {
+        rawPartName = `Assembly (${window.modelBodies.length} Bodies)`;
+      } else {
+        rawPartName = 'CAD Component';
+      }
+    }
+
+    let rawMassText = '0.000 kg';
+    if (typeof window.MaterialsEngine !== 'undefined' && typeof window.MaterialsEngine.getTotalMassKg === 'function') {
+      const massVal = window.MaterialsEngine.getTotalMassKg();
+      if (typeof massVal === 'number' && !isNaN(massVal) && massVal > 0) {
+        rawMassText = `${massVal.toFixed(3)} kg`;
+      }
+    }
+
+    let rawMatName = 'Structural Steel / As-Machined';
+    if (typeof window.MaterialsEngine !== 'undefined' && typeof window.MaterialsEngine.getSelectedMaterialName === 'function') {
+      rawMatName = window.MaterialsEngine.getSelectedMaterialName();
+    }
+
+    return {
+      partName: rawPartName,
+      totalMassText: rawMassText,
+      materialText: rawMatName,
+      dateStr: new Date().toISOString().split('T')[0],
+      unitMeta: getBlueprintUnitMeta(unit)
+    };
+  }
+
+  /**
+   * Temporarily subtracts ONLY the active explode offset from exploded bodies
+   * (NEVER zeroes out assembled body positions!), invoking fn() and restoring cleanly.
+   */
+  function _withAssembledBodyTransforms(fn) {
+    const saved = [];
+    const explodePct = (typeof window !== 'undefined' && typeof window.currentExplodePercent === 'number')
+      ? window.currentExplodePercent
+      : (typeof currentExplodePercent === 'number' ? currentExplodePercent : 0);
+    const explodeFactor = explodePct > 0 ? (explodePct / 100.0) : 0;
+
+    if (window.modelBodies) {
+      for (let i = 0; i < window.modelBodies.length; i++) {
+        const b = window.modelBodies[i];
+        if (!b || !b.mesh) continue;
+        if (explodeFactor > 0 && b.explodeOffset && typeof b.explodeOffset.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.set(
+            b.mesh.position.x - b.explodeOffset.x * explodeFactor,
+            b.mesh.position.y - b.explodeOffset.y * explodeFactor,
+            b.mesh.position.z - b.explodeOffset.z * explodeFactor
+          );
+        }
+        b.mesh.updateMatrixWorld(true);
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      for (let i = 0; i < saved.length; i++) {
+        saved[i].mesh.position.copy(saved[i].pos);
+        saved[i].mesh.updateMatrixWorld(true);
+      }
+    }
+  }
+
   function generateBlueprintSvg(options) {
     if (!window.modelBodies || window.modelBodies.length === 0) {
       if (typeof window.showToast === 'function') {
@@ -341,28 +507,17 @@
 
     const opts = options && typeof options === 'object' ? options : {};
     const projection = opts.projection === 'third' ? 'third' : 'first';
+    const isThirdAngle = projection === 'third';
     const showHiddenLines = opts.showHiddenLines !== false;
     const unit = resolveActiveUnit(opts.unit);
+    const meta = _resolveTitleBlockMetadata(unit);
 
-    // 1. Temporarily restore all bodies to assembled state (home position 0,0,0)
-    const savedPositions = [];
-    window.modelBodies.forEach(b => {
-      if (b.mesh) {
-        savedPositions.push({
-          mesh: b.mesh,
-          pos: b.mesh.position.clone()
-        });
-        b.mesh.position.set(0, 0, 0);
-        b.mesh.updateMatrixWorld(true);
-      }
-    });
-
-    try {
-      // 2. Calculate overall model bounding box in assembled coordinates
+    return _withAssembledBodyTransforms(() => {
       const totalBox = new THREE.Box3();
       const bodyContexts = [];
-      window.modelBodies.forEach(b => {
-        if (b.mesh && b.mesh.geometry) {
+      for (let i = 0; i < window.modelBodies.length; i++) {
+        const b = window.modelBodies[i];
+        if (b && b.mesh && b.mesh.geometry && b.mesh.visible !== false) {
           totalBox.union(new THREE.Box3().setFromObject(b.mesh));
           const invMatrixWorld = new THREE.Matrix4().copy(b.mesh.matrixWorld).invert();
           bodyContexts.push({
@@ -371,47 +526,53 @@
             invMatrixWorld
           });
         }
-      });
+      }
+
+      if (bodyContexts.length === 0 || totalBox.isEmpty()) return null;
 
       const center = totalBox.getCenter(new THREE.Vector3());
       const size = totalBox.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 1.0);
+      const isoSpan = Math.max(
+        (size.x + size.z) * INV_SQRT2,
+        (size.x + size.z + 2.0 * size.y) * INV_SQRT6,
+        maxDim
+      );
       const hlrEps = Math.max(maxDim * 0.002, 1e-3);
       const hlrMaxDist = maxDim * 10;
       const fallbackRaycaster = typeof THREE.Raycaster === 'function' ? new THREE.Raycaster() : null;
 
-      // Standard A3 Landscape sheet dimensions (1200 x 848 px)
-      const svgWidth = 1200;
-      const svgHeight = 848;
-
-      const rawScale = 125 / maxDim;
-      const standardScaleInfo = determineStandardScale(rawScale);
-      const viewScale = standardScaleInfo.val <= rawScale ? standardScaleInfo.val : rawScale;
+      // Exact physical A3 mm/mm scale matching printed scale string
+      const maxViewSpanPx = 205;
+      const maxViewSpanMm = maxViewSpanPx / PX_PER_MM;
+      const maxPhysicalRatio = maxViewSpanMm / Math.max(isoSpan, 1e-3);
+      const standardScaleInfo = determineStandardScale(maxPhysicalRatio);
+      const viewScale = standardScaleInfo.val * PX_PER_MM;
       const displayScaleStr = standardScaleInfo.str;
 
-      // 4 Orthographic Views (ISO First-Angle vs ASME Third-Angle)
-      const isThirdAngle = projection === 'third';
+      // Strict ISO First-Angle vs ASME Third-Angle view layout
+      const frontPos = isThirdAngle ? { cx: 260, cy: 575 } : { cx: 590, cy: 225 };
+      const topPos   = isThirdAngle ? { cx: 260, cy: 220 } : { cx: 590, cy: 575 };
+      const rightPos = isThirdAngle ? { cx: 615, cy: 575 } : { cx: 230, cy: 225 };
+      const isoPos   = isThirdAngle ? { cx: 615, cy: 220 } : { cx: 230, cy: 575 };
+
       const views = [
         {
           id: 'top',
           title: 'TOP VIEW (X-Z)',
-          cx: 280,
-          cy: 220,
-          w: 430,
-          h: 310,
+          cx: topPos.cx,
+          cy: topPos.cy,
           dimXLabel: formatDimension(size.x, unit),
           dimYLabel: formatDimension(size.z, unit),
           hasDimensions: true,
           viewDir: new THREE.Vector3(0, 1, 0),
-          proj: (p) => ({ x: p.x - center.x, y: -(p.z - center.z) })
+          proj: (p) => ({ x: p.x - center.x, y: p.z - center.z })
         },
         {
           id: 'front',
           title: 'FRONT VIEW (X-Y)',
-          cx: 280,
-          cy: 575,
-          w: 430,
-          h: 310,
+          cx: frontPos.cx,
+          cy: frontPos.cy,
           dimXLabel: formatDimension(size.x, unit),
           dimYLabel: formatDimension(size.y, unit),
           hasDimensions: true,
@@ -421,41 +582,43 @@
         {
           id: 'right',
           title: isThirdAngle ? 'RIGHT SIDE VIEW (Z-Y)' : 'RIGHT VIEW (Z-Y)',
-          cx: 700,
-          cy: 575,
-          w: 380,
-          h: 310,
+          cx: rightPos.cx,
+          cy: rightPos.cy,
           dimXLabel: formatDimension(size.z, unit),
           dimYLabel: formatDimension(size.y, unit),
           hasDimensions: true,
           viewDir: new THREE.Vector3(1, 0, 0),
-          proj: isThirdAngle
-            ? (p) => ({ x: -(p.z - center.z), y: -(p.y - center.y) })
-            : (p) => ({ x: p.z - center.z, y: -(p.y - center.y) })
+          proj: (p) => ({ x: -(p.z - center.z), y: -(p.y - center.y) })
         },
         {
           id: 'iso',
           title: 'ISOMETRIC (3D)',
-          cx: 710,
-          cy: 220,
-          w: 400,
-          h: 310,
+          cx: isoPos.cx,
+          cy: isoPos.cy,
           hasDimensions: false,
           viewDir: new THREE.Vector3(1, 1, 1).normalize(),
           proj: (p) => {
             const dx = p.x - center.x;
             const dy = p.y - center.y;
             const dz = p.z - center.z;
-            const isoX = (dx - dz) * 0.8660254;
-            const isoY = -dy + (dx + dz) * 0.5;
-            return { x: isoX, y: isoY };
+            return {
+              x: (dx - dz) * INV_SQRT2,
+              y: (dx + dz - 2.0 * dy) * INV_SQRT6
+            };
           }
         }
       ];
 
-      // Build Sheet Header & Definitions
-      let svgContent = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgWidth} ${svgHeight}" width="${svgWidth}" height="${svgHeight}" style="background:#ffffff; font-family:'Segoe UI',Roboto,-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;">
+      const scratch = {
+        worldOrigin: new THREE.Vector3(),
+        localRay: new THREE.Ray(),
+        worldNormal: new THREE.Vector3(),
+        samplePt: new THREE.Vector3()
+      };
+
+      const svgParts = [];
+      svgParts.push(`<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" width="${SVG_WIDTH}" height="${SVG_HEIGHT}" data-paper="A3" data-px-per-mm="${PX_PER_MM.toFixed(6)}" data-scale="${escapeXml(displayScaleStr)}" data-scale-ratio="${standardScaleInfo.val}" style="background:#ffffff; font-family:'Segoe UI',Roboto,-apple-system,BlinkMacSystemFont,Helvetica,Arial,sans-serif;">
   <defs>
     <!-- ISO Dimension Arrowheads -->
     <marker id="arrow-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -467,52 +630,45 @@
   </defs>
 
   <!-- Clean Drawing Sheet Background -->
-  <rect width="${svgWidth}" height="${svgHeight}" fill="#ffffff" />
+  <rect width="${SVG_WIDTH}" height="${SVG_HEIGHT}" fill="#ffffff" />
 
   <!-- ISO 5457 Outer Border -->
-  <rect x="20" y="20" width="${svgWidth - 40}" height="${svgHeight - 40}" fill="none" stroke="#0f172a" stroke-width="2.4" />
+  <rect x="20" y="20" width="${SVG_WIDTH - 40}" height="${SVG_HEIGHT - 40}" fill="none" stroke="#0f172a" stroke-width="2.4" />
   <!-- ISO 5457 Inner Drawing Frame -->
-  <rect x="25" y="25" width="${svgWidth - 50}" height="${svgHeight - 50}" fill="none" stroke="#475569" stroke-width="0.8" />
+  <rect x="25" y="25" width="${SVG_WIDTH - 50}" height="${SVG_HEIGHT - 50}" fill="none" stroke="#475569" stroke-width="0.8" />
 
   <!-- Sheet Zone Coordinates (A-D, 1-6) -->
   <g font-size="9" font-weight="700" fill="#64748b" text-anchor="middle" dominant-baseline="middle">
-    <!-- Horizontal Zones (Top and Bottom) -->
     <text x="145" y="22.5">1</text><text x="350" y="22.5">2</text><text x="555" y="22.5">3</text>
     <text x="760" y="22.5">4</text><text x="965" y="22.5">5</text><text x="1145" y="22.5">6</text>
-    <text x="145" y="${svgHeight - 22.5}">1</text><text x="350" y="${svgHeight - 22.5}">2</text><text x="555" y="${svgHeight - 22.5}">3</text>
-    <text x="760" y="${svgHeight - 22.5}">4</text><text x="965" y="${svgHeight - 22.5}">5</text><text x="1145" y="${svgHeight - 22.5}">6</text>
-    <!-- Vertical Zones (Left and Right) -->
+    <text x="145" y="${SVG_HEIGHT - 22.5}">1</text><text x="350" y="${SVG_HEIGHT - 22.5}">2</text><text x="555" y="${SVG_HEIGHT - 22.5}">3</text>
+    <text x="760" y="${SVG_HEIGHT - 22.5}">4</text><text x="965" y="${SVG_HEIGHT - 22.5}">5</text><text x="1145" y="${SVG_HEIGHT - 22.5}">6</text>
     <text x="22.5" y="125">A</text><text x="22.5" y="325">B</text><text x="22.5" y="525">C</text><text x="22.5" y="725">D</text>
-    <text x="${svgWidth - 22.5}" y="125">A</text><text x="${svgWidth - 22.5}" y="325">B</text><text x="${svgWidth - 22.5}" y="525">C</text><text x="${svgWidth - 22.5}" y="725">D</text>
+    <text x="${SVG_WIDTH - 22.5}" y="125">A</text><text x="${SVG_WIDTH - 22.5}" y="325">B</text><text x="${SVG_WIDTH - 22.5}" y="525">C</text><text x="${SVG_WIDTH - 22.5}" y="725">D</text>
   </g>
 
   <!-- Centring Marks (ISO 5457 Standard) -->
-  <line x1="${svgWidth / 2}" y1="15" x2="${svgWidth / 2}" y2="35" stroke="#0f172a" stroke-width="1.5" />
-  <line x1="${svgWidth / 2}" y1="${svgHeight - 35}" x2="${svgWidth / 2}" y2="${svgHeight - 15}" stroke="#0f172a" stroke-width="1.5" />
-  <line x1="15" y1="${svgHeight / 2}" x2="35" y2="${svgHeight / 2}" stroke="#0f172a" stroke-width="1.5" />
-  <line x1="${svgWidth - 35}" y1="${svgHeight / 2}" x2="${svgWidth - 15}" y2="${svgHeight / 2}" stroke="#0f172a" stroke-width="1.5" />
-`;
+  <line x1="${SVG_WIDTH / 2}" y1="15" x2="${SVG_WIDTH / 2}" y2="35" stroke="#0f172a" stroke-width="1.5" />
+  <line x1="${SVG_WIDTH / 2}" y1="${SVG_HEIGHT - 35}" x2="${SVG_WIDTH / 2}" y2="${SVG_HEIGHT - 15}" stroke="#0f172a" stroke-width="1.5" />
+  <line x1="15" y1="${SVG_HEIGHT / 2}" x2="35" y2="${SVG_HEIGHT / 2}" stroke="#0f172a" stroke-width="1.5" />
+  <line x1="${SVG_WIDTH - 35}" y1="${SVG_HEIGHT / 2}" x2="${SVG_WIDTH - 15}" y2="${SVG_HEIGHT / 2}" stroke="#0f172a" stroke-width="1.5" />
+`);
 
-      // Render Each Orthographic View
-      const MAX_HLR_EDGES_PER_VIEW = 5000;
-      views.forEach(v => {
+      for (let vi = 0; vi < views.length; vi++) {
+        const v = views[vi];
         let minPx = Infinity, maxPx = -Infinity, minPy = Infinity, maxPy = -Infinity;
-        let visibleEdgesSvg = '';
-        let hiddenEdgesSvg = '';
+        const visibleParts = [];
+        const hiddenParts = [];
 
         const viewEdges = [];
-        window.modelBodies.forEach(b => {
-          if (!b.mesh || !b.mesh.geometry) return;
-          const edges = extractViewSilhouetteAndCreaseEdges(b.mesh, v.viewDir);
-          for (let i = 0; i < edges.length; i++) {
-            viewEdges.push(edges[i]);
+        for (let bi = 0; bi < bodyContexts.length; bi++) {
+          const edges = extractViewSilhouetteAndCreaseEdges(bodyContexts[bi].mesh, v.viewDir);
+          for (let ei = 0; ei < edges.length; ei++) {
+            viewEdges.push(edges[ei]);
           }
-        });
+        }
 
-        const hlrStride = viewEdges.length > MAX_HLR_EDGES_PER_VIEW
-          ? Math.ceil(viewEdges.length / MAX_HLR_EDGES_PER_VIEW)
-          : 1;
-
+        // Segment-splitting HLR on EVERY edge (no > 5000 silent stride bypass!)
         for (let i = 0; i < viewEdges.length; i++) {
           const edge = viewEdges[i];
           const p0 = v.proj(edge[0]);
@@ -531,69 +687,78 @@
           if (y1 > maxPy) maxPy = y1;
           if (y2 > maxPy) maxPy = y2;
 
-          // Skip zero-length projected edges (parallel to viewDir)
-          if (Math.hypot(x2 - x1, y2 - y1) < 0.05) continue;
+          const len2D = Math.hypot(x2 - x1, y2 - y1);
+          if (len2D < 0.05) continue;
 
-          const shouldTestHlr = bodyContexts.length > 0 && (hlrStride === 1 || (i % hlrStride) === 0);
-          const hidden = shouldTestHlr
-            ? isEdgeHidden(edge[0], edge[1], v.viewDir, bodyContexts, hlrEps, hlrMaxDist, fallbackRaycaster)
-            : false;
+          const split = splitEdgeByVisibility(
+            edge[0], edge[1], len2D, v.viewDir, bodyContexts, hlrEps, hlrMaxDist, fallbackRaycaster, scratch
+          );
 
-          const lineMarkup = `      <line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" />\n`;
-          if (hidden) {
-            if (showHiddenLines) {
-              hiddenEdgesSvg += lineMarkup;
+          const dx = x2 - x1;
+          const dy = y2 - y1;
+          for (let k = 0; k < split.visible.length; k++) {
+            const [tA, tB] = split.visible[k];
+            const sx1 = x1 + dx * tA, sy1 = y1 + dy * tA;
+            const sx2 = x1 + dx * tB, sy2 = y1 + dy * tB;
+            if (Math.hypot(sx2 - sx1, sy2 - sy1) < 0.05) continue;
+            visibleParts.push(`      <line x1="${sx1.toFixed(1)}" y1="${sy1.toFixed(1)}" x2="${sx2.toFixed(1)}" y2="${sy2.toFixed(1)}" />\n`);
+          }
+          if (showHiddenLines) {
+            for (let k = 0; k < split.hidden.length; k++) {
+              const [tA, tB] = split.hidden[k];
+              const sx1 = x1 + dx * tA, sy1 = y1 + dy * tA;
+              const sx2 = x1 + dx * tB, sy2 = y1 + dy * tB;
+              if (Math.hypot(sx2 - sx1, sy2 - sy1) < 0.05) continue;
+              hiddenParts.push(`      <line x1="${sx1.toFixed(1)}" y1="${sy1.toFixed(1)}" x2="${sx2.toFixed(1)}" y2="${sy2.toFixed(1)}" />\n`);
             }
-          } else {
-            visibleEdgesSvg += lineMarkup;
           }
         }
 
         const hasGeom = isFinite(minPx) && isFinite(maxPx) && minPx < maxPx;
         const geomMidX = hasGeom ? (minPx + maxPx) / 2 : v.cx;
         const geomMidY = hasGeom ? (minPy + maxPy) / 2 : v.cy;
-        const clSpanX = hasGeom ? Math.max((maxPx - minPx) / 2 + 25, 45) : 80;
-        const clSpanY = hasGeom ? Math.max((maxPy - minPy) / 2 + 25, 45) : 80;
+        const clSpanX = hasGeom ? Math.max((maxPx - minPx) / 2 + 22, 42) : 70;
+        const clSpanY = hasGeom ? Math.max((maxPy - minPy) / 2 + 22, 42) : 70;
 
-        svgContent += `
+        svgParts.push(`
   <!-- ================= ${escapeXml(v.title)} ================= -->
-  <g id="view-${v.id}">
+  <g id="view-${v.id}" data-cx="${v.cx}" data-cy="${v.cy}">
     <!-- View Title and Scale Designation -->
-    <text x="${v.cx}" y="${v.cy - 145}" font-size="11" font-weight="700" fill="#0f172a" text-anchor="middle" letter-spacing="1">${escapeXml(v.title)}</text>
-    <text x="${v.cx}" y="${v.cy - 132}" font-size="9" font-weight="600" fill="#64748b" text-anchor="middle">SCALE ${displayScaleStr}</text>
+    <text x="${v.cx}" y="${v.cy - 140}" font-size="11" font-weight="700" fill="#0f172a" text-anchor="middle" letter-spacing="1">${escapeXml(v.title)}</text>
+    <text x="${v.cx}" y="${v.cy - 127}" font-size="9" font-weight="600" fill="#64748b" text-anchor="middle">SCALE ${escapeXml(displayScaleStr)}</text>
 
-    <!-- ISO 128 Symmetry Centerlines -->
-    <g stroke="#94a3b8" stroke-width="0.75" stroke-dasharray="14,3,3,3">
+    <!-- ISO 128 Full-Span Symmetry Centerlines -->
+    <g class="bp-centerlines" stroke="#94a3b8" stroke-width="0.75" stroke-dasharray="14,3,3,3">
       <line x1="${(geomMidX - clSpanX).toFixed(1)}" y1="${geomMidY.toFixed(1)}" x2="${(geomMidX + clSpanX).toFixed(1)}" y2="${geomMidY.toFixed(1)}" />
-      <line x1="${geomMidX.toFixed(1)}" y1="${(geomMidY - clSpanY).toFixed(1)}" x2="${geomMidX.toFixed(1)}" y2="${geomMidY.toFixed(1)}" />
+      <line x1="${geomMidX.toFixed(1)}" y1="${(geomMidY - clSpanY).toFixed(1)}" x2="${geomMidX.toFixed(1)}" y2="${(geomMidY + clSpanY).toFixed(1)}" />
     </g>
-`;
+`);
 
-        if (showHiddenLines && hiddenEdgesSvg) {
-          svgContent += `
+        if (showHiddenLines && hiddenParts.length > 0) {
+          svgParts.push(`
     <!-- Occluded / Hidden CAD Edges (ISO 128 Dashed 0.18mm / 0.65px) -->
     <g class="bp-hidden-edges" stroke="#94a3b8" stroke-width="0.65" stroke-dasharray="4,3" stroke-linecap="round" stroke-linejoin="round">
-${hiddenEdgesSvg}    </g>
-`;
+${hiddenParts.join('')}    </g>
+`);
         }
 
-        svgContent += `
+        svgParts.push(`
     <!-- Projected Visible CAD Contours (ISO Standard 0.35mm / 1.3px stroke) -->
     <g class="bp-visible-edges" stroke="#0f172a" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-${visibleEdgesSvg}    </g>
-`;
+${visibleParts.join('')}    </g>
+`);
 
         if (v.hasDimensions && hasGeom) {
           const xSpan = maxPx - minPx;
           const ySpan = maxPy - minPy;
 
           if (xSpan > 5 && ySpan > 5) {
-            const dimY = Math.min(maxPy + 24, v.cy + 138);
+            const dimY = Math.min(maxPy + 22, v.cy + 135);
             const extTop = maxPy + 3;
             const extBot = dimY + 6;
             const midX = (minPx + maxPx) / 2;
 
-            svgContent += `
+            svgParts.push(`
     <!-- Horizontal Dimension: ${escapeXml(v.dimXLabel)} -->
     <g class="dim-callout" stroke="#0f172a" stroke-width="0.9">
       <line x1="${minPx.toFixed(1)}" y1="${extTop.toFixed(1)}" x2="${minPx.toFixed(1)}" y2="${extBot.toFixed(1)}" stroke="#64748b" stroke-width="0.7"/>
@@ -602,14 +767,14 @@ ${visibleEdgesSvg}    </g>
     </g>
     <rect x="${(midX - 32).toFixed(1)}" y="${(dimY - 8).toFixed(1)}" width="64" height="15" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.6" rx="2"/>
     <text x="${midX.toFixed(1)}" y="${(dimY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="#0f172a" text-anchor="middle">${escapeXml(v.dimXLabel)}</text>
-`;
+`);
 
-            const dimX = Math.min(maxPx + 24, v.cx + 140);
+            const dimX = Math.min(maxPx + 24, v.cx + 145);
             const extLeft = maxPx + 3;
             const extRight = dimX + 6;
             const midY = (minPy + maxPy) / 2;
 
-            svgContent += `
+            svgParts.push(`
     <!-- Vertical Dimension: ${escapeXml(v.dimYLabel)} -->
     <g class="dim-callout" stroke="#0f172a" stroke-width="0.9">
       <line x1="${extLeft.toFixed(1)}" y1="${minPy.toFixed(1)}" x2="${extRight.toFixed(1)}" y2="${minPy.toFixed(1)}" stroke="#64748b" stroke-width="0.7"/>
@@ -618,49 +783,25 @@ ${visibleEdgesSvg}    </g>
     </g>
     <rect x="${(dimX - 32).toFixed(1)}" y="${(midY - 8).toFixed(1)}" width="64" height="15" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.6" rx="2"/>
     <text x="${dimX.toFixed(1)}" y="${(midY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="#0f172a" text-anchor="middle">${escapeXml(v.dimYLabel)}</text>
-`;
+`);
           }
         }
 
-        svgContent += `  </g>\n`;
-      });
-
-      // 4. ISO 7200 Engineering Title Block
-      let rawPartName = getResolvedModelFileName();
-      rawPartName = String(rawPartName).replace(/^.*[\\\/]/, '').replace(/\.[^/.]+$/, '').trim();
-      if (!rawPartName || rawPartName.toLowerCase() === 'cad model' || rawPartName.toLowerCase() === 'cad_model') {
-        if (window.modelBodies && window.modelBodies.length === 1 && window.modelBodies[0].name) {
-          rawPartName = window.modelBodies[0].name;
-        } else if (window.modelBodies && window.modelBodies.length > 1) {
-          rawPartName = `Assembly (${window.modelBodies.length} Bodies)`;
-        } else {
-          rawPartName = 'CAD Component';
-        }
+        svgParts.push('  </g>\n');
       }
+
+      const rawPartName = meta.partName;
+      const rawMassText = meta.totalMassText;
       const partName = escapeXml(rawPartName);
-
-      let rawMassText = '0.000 kg';
-      if (typeof window.MaterialsEngine !== 'undefined' && typeof window.MaterialsEngine.getTotalMassKg === 'function') {
-        const massVal = window.MaterialsEngine.getTotalMassKg();
-        if (typeof massVal === 'number' && !isNaN(massVal) && massVal > 0) {
-          rawMassText = `${massVal.toFixed(3)} kg`;
-        }
-      }
       const totalMassText = escapeXml(rawMassText);
-
-      let rawMatName = 'Structural Steel / As-Machined';
-      if (typeof window.MaterialsEngine !== 'undefined' && typeof window.MaterialsEngine.getSelectedMaterialName === 'function') {
-        rawMatName = window.MaterialsEngine.getSelectedMaterialName();
-      }
-      const materialText = escapeXml(rawMatName);
-
-      const rawDate = new Date().toISOString().split('T')[0];
-      const curDate = escapeXml(rawDate);
+      const materialText = escapeXml(meta.materialText);
+      const curDate = escapeXml(meta.dateStr);
+      const bpMeta = meta.unitMeta;
 
       const tbWidth = 390;
       const tbHeight = 140;
-      const tbX = svgWidth - 25 - tbWidth;
-      const tbY = svgHeight - 25 - tbHeight;
+      const tbX = SVG_WIDTH - 25 - tbWidth;
+      const tbY = SVG_HEIGHT - 25 - tbHeight;
 
       const projectionLabel = isThirdAngle ? '3rd ANGLE' : '1st ANGLE';
       const projectionSymbolSvg = isThirdAngle
@@ -683,14 +824,13 @@ ${visibleEdgesSvg}    </g>
       <line x1="28" y1="4" x2="28" y2="24" stroke="#94a3b8" stroke-width="0.5" stroke-dasharray="3,1.5"/>
     </g>`;
 
-      const bpMeta = getBlueprintUnitMeta(unit);
       const bx = (size.x * bpMeta.factor).toFixed(bpMeta.decimals);
       const by = (size.y * bpMeta.factor).toFixed(bpMeta.decimals);
       const bz = (size.z * bpMeta.factor).toFixed(bpMeta.decimals);
       const boundsText = `${bx} × ${by} × ${bz} ${bpMeta.label}`;
-      const unitsLabelText = bpMeta.fullName;
+      const unitsLabelText = escapeXml(bpMeta.fullName);
 
-      svgContent += `
+      svgParts.push(`
   <!-- ================= ISO 7200 Engineering Title Block ================= -->
   <g id="iso-title-block" transform="translate(${tbX}, ${tbY})">
     <rect width="${tbWidth}" height="${tbHeight}" fill="#f8fafc" stroke="#0f172a" stroke-width="1.8" />
@@ -723,10 +863,10 @@ ${visibleEdgesSvg}    </g>
     <text x="220" y="98" font-size="10" font-weight="700" fill="#0f172a">${totalMassText}</text>
 
     <text x="310" y="85" font-size="8.5" font-weight="700" fill="#64748b">SCALE:</text>
-    <text x="310" y="98" font-size="10" font-weight="700" fill="#0f172a">${displayScaleStr}</text>
+    <text x="310" y="98" font-size="10" font-weight="700" fill="#0f172a">${escapeXml(displayScaleStr)}</text>
 
     <text x="12" y="119" font-size="8.5" font-weight="700" fill="#64748b">DATE / REV:</text>
-    <text x="12" y="131" font-size="9.5" font-weight="600" fill="#0f172a">${curDate} / REV 3.6</text>
+    <text x="12" y="131" font-size="9.5" font-weight="600" fill="#0f172a">${curDate} / REV 3.0</text>
 
     <text x="150" y="119" font-size="8.5" font-weight="700" fill="#64748b">STATUS:</text>
     <text x="150" y="131" font-size="9.5" font-weight="800" fill="#15803d">VERIFIED CAD</text>
@@ -735,20 +875,126 @@ ${visibleEdgesSvg}    </g>
     <text x="270" y="131" font-size="9.5" font-weight="700" fill="#0f172a">${unitsLabelText}</text>
   </g>
 </svg>
-`;
+`);
 
-      return svgContent;
-    } finally {
-      savedPositions.forEach(item => {
-        item.mesh.position.copy(item.pos);
-        item.mesh.updateMatrixWorld(true);
-      });
+      return svgParts.join('');
+    });
+  }
+
+  // =========================================================================
+  // Off-Thread Web Worker Offloading (with Synchronous Fallback for Node.js)
+  // =========================================================================
+  let bpWorker = null;
+  let bpWorkerFailed = false;
+  let bpReqCounter = 0;
+  const bpPendingRequests = new Map();
+
+  function _getBlueprintWorker() {
+    if (bpWorkerFailed || typeof Worker !== 'function') return null;
+    if (bpWorker) return bpWorker;
+    try {
+      bpWorker = new Worker('blueprintWorker.js');
+      bpWorker.onmessage = function (ev) {
+        const msg = ev && ev.data;
+        if (!msg || typeof msg.id !== 'number') return;
+        const pending = bpPendingRequests.get(msg.id);
+        if (!pending) return;
+        bpPendingRequests.delete(msg.id);
+        if (msg.ok) pending.resolve(msg.svg);
+        else pending.reject(new Error(msg.error || 'Blueprint worker failed'));
+      };
+      bpWorker.onerror = function (err) {
+        bpWorkerFailed = true;
+        bpPendingRequests.forEach(p => p.reject(err));
+        bpPendingRequests.clear();
+        if (bpWorker) {
+          bpWorker.terminate();
+          bpWorker = null;
+        }
+      };
+      return bpWorker;
+    } catch (err) {
+      bpWorkerFailed = true;
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('BlueprintEngine: Web Worker unavailable, falling back to main thread:', err && err.message ? err.message : err);
+      }
+      return null;
     }
   }
 
-  /**
-   * Converts SVG vector string into 300 DPI high-resolution PNG data URL
-   */
+  function _serializeBodiesForWorker() {
+    return _withAssembledBodyTransforms(() => {
+      const serialized = [];
+      const transferables = [];
+      if (!window.modelBodies) return { serialized, transferables };
+
+      for (let i = 0; i < window.modelBodies.length; i++) {
+        const b = window.modelBodies[i];
+        if (!b || !b.mesh || !b.mesh.geometry || b.mesh.visible === false) continue;
+        const posAttr = b.mesh.geometry.attributes && b.mesh.geometry.attributes.position;
+        if (!posAttr || posAttr.count < 3) continue;
+
+        const posCopy = new Float32Array(posAttr.array.length);
+        posCopy.set(posAttr.array);
+        transferables.push(posCopy.buffer);
+
+        let idxCopy = null;
+        if (b.mesh.geometry.index && b.mesh.geometry.index.array) {
+          const srcIdx = b.mesh.geometry.index.array;
+          idxCopy = new Uint32Array(srcIdx.length);
+          idxCopy.set(srcIdx);
+          transferables.push(idxCopy.buffer);
+        }
+
+        serialized.push({
+          positions: posCopy,
+          indices: idxCopy,
+          matrixWorld: Array.from(b.mesh.matrixWorld.elements)
+        });
+      }
+      return { serialized, transferables };
+    });
+  }
+
+  function generateBlueprintSvgAsync(options) {
+    if (!window.modelBodies || window.modelBodies.length === 0) {
+      if (typeof window.showToast === 'function') {
+        window.showToast('No CAD model loaded to generate blueprint');
+      }
+      return Promise.resolve(null);
+    }
+
+    const opts = options && typeof options === 'object' ? options : {};
+    const worker = _getBlueprintWorker();
+    if (!worker) {
+      return Promise.resolve(generateBlueprintSvg(opts));
+    }
+
+    const unit = resolveActiveUnit(opts.unit);
+    const meta = _resolveTitleBlockMetadata(unit);
+    meta.projection = opts.projection === 'third' ? 'third' : 'first';
+    meta.showHiddenLines = opts.showHiddenLines !== false;
+
+    const { serialized, transferables } = _serializeBodiesForWorker();
+    if (serialized.length === 0) return Promise.resolve(null);
+
+    return new Promise((resolve) => {
+      const id = ++bpReqCounter;
+      bpPendingRequests.set(id, {
+        resolve,
+        reject: () => resolve(generateBlueprintSvg(opts))
+      });
+      worker.postMessage({
+        type: 'GENERATE_BLUEPRINT',
+        id,
+        payload: { bodies: serialized, meta }
+      }, transferables);
+    });
+  }
+
+  // =========================================================================
+  // Raster / PDF Export with Proper JPEG SOF Marker Walker
+  // =========================================================================
   function convertSvgToPngDataUrl(svgString, scale = 2) {
     return new Promise((resolve, reject) => {
       if (typeof Image === 'undefined' || typeof document === 'undefined') {
@@ -756,8 +1002,8 @@ ${visibleEdgesSvg}    </g>
         return;
       }
       try {
-        const width = 1200 * scale;
-        const height = 848 * scale;
+        const width = SVG_WIDTH * scale;
+        const height = SVG_HEIGHT * scale;
         const img = new Image();
         const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -789,71 +1035,61 @@ ${visibleEdgesSvg}    </g>
   }
 
   /**
-   * Generates a self-contained ISO A3 Landscape PDF Document wrapping the drawing
+   * Properly walks JPEG segments using 16-bit segment lengths to find true SOF dimensions
+   * without being fooled by 0xFF 0xC0 byte patterns inside EXIF/APP/DQT payloads.
    */
-  function convertSvgToPdfDataUrl(svgString, scale = 2) {
-    return new Promise((resolve, reject) => {
-      if (typeof Image === 'undefined' || typeof document === 'undefined') {
-        resolve('data:application/pdf;base64,' + (typeof Buffer !== 'undefined' ? Buffer.from('%PDF-1.4\n').toString('base64') : ''));
-        return;
+  function parseJpegDimensions(jpegBytes) {
+    if (!jpegBytes || jpegBytes.length < 4 || jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) {
+      return null;
+    }
+    let i = 2;
+    while (i < jpegBytes.length - 1) {
+      if (jpegBytes[i] !== 0xFF) {
+        i++;
+        continue;
       }
-      try {
-        const width = 1200 * scale;
-        const height = 848 * scale;
-        const img = new Image();
-        const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        img.onload = () => {
-          try {
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, width, height);
-            ctx.drawImage(img, 0, 0, width, height);
-            URL.revokeObjectURL(url);
+      // Skip consecutive 0xFF fill bytes
+      while (i < jpegBytes.length && jpegBytes[i] === 0xFF) i++;
+      if (i >= jpegBytes.length) break;
 
-            const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.95);
-            const pdfBytes = jpegToPdfBytes(jpegDataUrl, 1191, 842);
-            let binary = '';
-            for (let i = 0; i < pdfBytes.length; i++) {
-              binary += String.fromCharCode(pdfBytes[i]);
-            }
-            const pdfDataUrl = 'data:application/pdf;base64,' + btoa(binary);
-            resolve(pdfDataUrl);
-          } catch (e) {
-            URL.revokeObjectURL(url);
-            reject(e);
-          }
-        };
-        img.onerror = (e) => {
-          URL.revokeObjectURL(url);
-          reject(e);
-        };
-        img.src = url;
-      } catch (err) {
-        reject(err);
+      const marker = jpegBytes[i++];
+      // Stop at Start-of-Scan (0xDA) or End-of-Image (0xD9)
+      if (marker === 0xDA || marker === 0xD9) break;
+      // Standalone markers without payload length (RST0..RST7, SOI, TEM)
+      if ((marker >= 0xD0 && marker <= 0xD8) || marker === 0x01 || marker === 0x00) continue;
+
+      if (i + 1 >= jpegBytes.length) break;
+      const segLen = (jpegBytes[i] << 8) | jpegBytes[i + 1];
+      if (segLen < 2 || i + segLen > jpegBytes.length) break;
+
+      // SOF markers (Baseline 0xC0 .. Differential Progressive 0xCF, excluding DHT 0xC4, JPG 0xC8, DAC 0xCC)
+      const isSof = (marker >= 0xC0 && marker <= 0xCF) &&
+        marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC;
+      if (isSof && segLen >= 7) {
+        const imgH = (jpegBytes[i + 3] << 8) | jpegBytes[i + 4];
+        const imgW = (jpegBytes[i + 5] << 8) | jpegBytes[i + 6];
+        return { width: imgW, height: imgH };
       }
-    });
+
+      // Skip entire segment payload cleanly
+      i += segLen;
+    }
+    return null;
   }
 
   function jpegToPdfBytes(jpegDataUrl, widthPt, heightPt) {
     const base64 = jpegDataUrl.replace(/^data:image\/jpeg;base64,/, '');
-    const binaryString = atob(base64);
+    const binaryString = typeof atob === 'function'
+      ? atob(base64)
+      : Buffer.from(base64, 'base64').toString('binary');
     const jpegBytes = new Uint8Array(binaryString.length);
     for (let i = 0; i < binaryString.length; i++) {
       jpegBytes[i] = binaryString.charCodeAt(i);
     }
 
-    let imgW = 2400, imgH = 1696;
-    for (let i = 0; i < jpegBytes.length - 8; i++) {
-      if (jpegBytes[i] === 0xFF && (jpegBytes[i + 1] === 0xC0 || jpegBytes[i + 1] === 0xC2)) {
-        imgH = (jpegBytes[i + 5] << 8) | jpegBytes[i + 6];
-        imgW = (jpegBytes[i + 7] << 8) | jpegBytes[i + 8];
-        break;
-      }
-    }
+    const dims = parseJpegDimensions(jpegBytes);
+    const imgW = dims ? dims.width : 2400;
+    const imgH = dims ? dims.height : 1696;
 
     const enc = new TextEncoder();
     const chunks = [];
@@ -904,14 +1140,61 @@ ${visibleEdgesSvg}    </g>
     const totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
     const result = new Uint8Array(totalLength);
     let pos = 0;
-    for (const c of chunks) {
-      result.set(c, pos);
-      pos += c.length;
+    for (let i = 0; i < chunks.length; i++) {
+      result.set(chunks[i], pos);
+      pos += chunks[i].length;
     }
     return result;
   }
 
-  // Idempotency lock to strictly guarantee that SaveFileDialog opens only ONCE
+  function convertSvgToPdfDataUrl(svgString, scale = 2) {
+    return new Promise((resolve, reject) => {
+      if (typeof Image === 'undefined' || typeof document === 'undefined') {
+        resolve('data:application/pdf;base64,' + (typeof Buffer !== 'undefined' ? Buffer.from('%PDF-1.4\n').toString('base64') : ''));
+        return;
+      }
+      try {
+        const width = SVG_WIDTH * scale;
+        const height = SVG_HEIGHT * scale;
+        const img = new Image();
+        const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            URL.revokeObjectURL(url);
+
+            const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.95);
+            const pdfBytes = jpegToPdfBytes(jpegDataUrl, 1191, 842);
+            const chunkParts = [];
+            for (let i = 0; i < pdfBytes.length; i++) {
+              chunkParts.push(String.fromCharCode(pdfBytes[i]));
+            }
+            const pdfDataUrl = 'data:application/pdf;base64,' + btoa(chunkParts.join(''));
+            resolve(pdfDataUrl);
+          } catch (e) {
+            URL.revokeObjectURL(url);
+            reject(e);
+          }
+        };
+        img.onerror = (e) => {
+          URL.revokeObjectURL(url);
+          reject(e);
+        };
+        img.src = url;
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  // Idempotency lock to guarantee SaveFileDialog opens only once per click
   let isExportInProgress = false;
 
   async function downloadBlueprint(format = 'png', filename = null, options = null) {
@@ -922,15 +1205,14 @@ ${visibleEdgesSvg}    </g>
     const svgOptions = options && typeof options === 'object'
       ? options
       : { projection: studioState.projection, showHiddenLines: studioState.showHiddenLines };
-    const svgData = generateBlueprintSvg(svgOptions);
+    const svgData = typeof Worker === 'function'
+      ? await generateBlueprintSvgAsync(svgOptions)
+      : generateBlueprintSvg(svgOptions);
     if (!svgData) return;
 
     const rawInput = window.pendingFileName || window.currentLoadedModelName || getResolvedModelFileName();
-    // Strip directory paths (both / and \) to prevent path traversal
     const rawFileName = String(rawInput).replace(/^.*[\\\/]/, '');
-    // Strip model extension
     const rawBaseName = rawFileName.replace(/\.[^/.]+$/, '').trim() || 'CAD_Model';
-    // Replace invalid filesystem characters (< > : " / \ | ? * and control chars) with '_'
     const safeBaseName = rawBaseName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
     const dateStr = new Date().toISOString().slice(0, 10);
     const ext = (format || 'png').toLowerCase();
@@ -953,7 +1235,6 @@ ${visibleEdgesSvg}    </g>
       payloadDataUrl = 'data:image/svg+xml;base64,' + btoa(unescape(encodeURIComponent(svgData)));
     }
 
-    // 1. Native Windows SaveFileDialog via WebView2 IPC
     if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
       window.chrome.webview.postMessage({
         type: 'SAVE_SNAPSHOT',
@@ -964,7 +1245,6 @@ ${visibleEdgesSvg}    </g>
       return;
     }
 
-    // 2. Browser fallback for testing
     const link = document.createElement('a');
     link.href = payloadDataUrl;
     link.download = safeFilename;
@@ -1015,6 +1295,8 @@ ${visibleEdgesSvg}    </g>
     }
   }
 
+  let previewSeq = 0;
+
   function refreshBlueprintPreview(overrides) {
     if (overrides && typeof overrides === 'object') {
       if (overrides.projection === 'first' || overrides.projection === 'third') {
@@ -1027,10 +1309,24 @@ ${visibleEdgesSvg}    </g>
 
     syncStudioControls();
 
-    const svg = generateBlueprintSvg({
+    const opts = {
       projection: studioState.projection,
       showHiddenLines: studioState.showHiddenLines
-    });
+    };
+
+    // Offload to blueprintWorker.js in browser when Web Workers are available
+    if (typeof Worker === 'function' && !bpWorkerFailed) {
+      const seq = ++previewSeq;
+      const stage = typeof document !== 'undefined' ? document.getElementById('blueprint-preview-stage') : null;
+      return generateBlueprintSvgAsync(opts).then((svg) => {
+        if (seq === previewSeq && svg && stage) {
+          stage.innerHTML = svg;
+        }
+        return svg;
+      });
+    }
+
+    const svg = generateBlueprintSvg(opts);
     if (!svg || typeof document === 'undefined') return svg;
 
     const stage = document.getElementById('blueprint-preview-stage');
@@ -1069,10 +1365,23 @@ ${visibleEdgesSvg}    </g>
     }
   }
 
+  // Subscribe to CadStore unitChanged to refresh open blueprint studio live
+  if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.on === 'function') {
+    window.CadStore.on('unitChanged', () => {
+      if (typeof document !== 'undefined') {
+        const modal = document.getElementById('blueprint-preview-modal');
+        if (modal && modal.classList && modal.classList.contains('is-open')) {
+          refreshBlueprintPreview();
+        }
+      }
+    });
+  }
+
   if (typeof window !== 'undefined') {
     window.BlueprintSvg = {
       generateAndDownload: () => downloadBlueprint('png'),
       generateSvg: generateBlueprintSvg,
+      generateSvgAsync: generateBlueprintSvgAsync,
       downloadSvg: downloadBlueprintSvg,
       downloadPng: downloadBlueprintPng,
       downloadPdf: downloadBlueprintPdf,
@@ -1083,11 +1392,14 @@ ${visibleEdgesSvg}    </g>
       openPreview: openBlueprintPreview,
       closePreview: closeBlueprintPreview,
       refreshPreview: refreshBlueprintPreview,
+      parseJpegDimensions: parseJpegDimensions,
+      jpegToPdfBytes: jpegToPdfBytes,
       escapeXml: escapeXml
     };
     window.BlueprintEngine = window.BlueprintSvg;
 
     window.generateBlueprintSvg = generateBlueprintSvg;
+    window.generateBlueprintSvgAsync = generateBlueprintSvgAsync;
     window.downloadBlueprintSvg = downloadBlueprintSvg;
     window.downloadBlueprintPng = downloadBlueprintPng;
     window.downloadBlueprintPdf = downloadBlueprintPdf;
@@ -1096,18 +1408,20 @@ ${visibleEdgesSvg}    </g>
     window.refreshBlueprintPreview = refreshBlueprintPreview;
   }
 
-  // CommonJS export for automated Node.js unit tests
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       escapeXml,
       generateBlueprintSvg,
+      generateBlueprintSvgAsync,
       downloadBlueprintSvg,
       downloadBlueprintPng,
       downloadBlueprintPdf,
       downloadBlueprint,
       openBlueprintPreview,
       closeBlueprintPreview,
-      refreshBlueprintPreview
+      refreshBlueprintPreview,
+      parseJpegDimensions,
+      jpegToPdfBytes
     };
   }
 })();
