@@ -40,8 +40,19 @@
 
       syncExplodeUI(0);
 
+      const btnToolbar = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById('btn-explode')
+        : null;
       if (!modelBodies || modelBodies.length <= 1) {
+        if (btnToolbar) {
+          btnToolbar.style.opacity = '0.45';
+          btnToolbar.title = 'Exploded View (Requires Assembly with 2+ parts)';
+        }
         return;
+      }
+      if (btnToolbar) {
+        btnToolbar.style.opacity = '1';
+        btnToolbar.title = 'Exploded Assembly View [X]';
       }
 
       // 1. Calculate overall assembly bounding box and center
@@ -134,7 +145,6 @@
           color: 0x38bdf8,
           dashSize: dashSize,
           gapSize: gapSize,
-          linewidth: 1,
           transparent: true,
           opacity: 0.8,
           depthTest: true
@@ -215,11 +225,16 @@
 
     function setExplodeProgress(percent, updateUI = true, adaptCamera = true) {
       currentExplodePercent = Math.max(0, Math.min(100, percent));
+      if (typeof window !== 'undefined') {
+        if (!window.cadState) window.cadState = {};
+        window.cadState.explodedPercent = currentExplodePercent;
+      }
       const factor = currentExplodePercent / 100.0;
 
       modelBodies.forEach(b => {
         if (!b.explodeOffset || b.id === explodeAnchorBodyId) {
           b.mesh.position.set(0, 0, 0);
+          b.mesh.updateMatrixWorld(true);
           return;
         }
         b.mesh.position.copy(b.explodeOffset).multiplyScalar(factor);
@@ -252,7 +267,7 @@
       }
 
       // Dynamic camera auto-centering & adaptive zoom (Zero-Clipping Invariant)
-      if (adaptCamera && explodeFrameState) {
+      if (adaptCamera && explodeFrameState && camera && controls) {
         const curCenter = explodeFrameState.unexplodedCenter.clone().lerp(explodeFrameState.fullExplodedCenter, factor);
         const curDist = explodeFrameState.baseCamDist + (explodeFrameState.fullCamDist - explodeFrameState.baseCamDist) * factor;
 
@@ -279,17 +294,40 @@
           viewDir.normalize();
           camera.position.copy(controls.target).add(viewDir.multiplyScalar(curDist));
         }
-        camera.near = curDist / 100;
-        camera.far = curDist * 100;
+        if (camera.isOrthographicCamera) {
+          const clipDist = Math.max(curDist * 10, 50000, Math.abs(camera.far || 50000));
+          camera.near = -clipDist;
+          camera.far = clipDist;
+        } else {
+          camera.near = curDist / 100;
+          camera.far = curDist * 100;
+        }
         camera.updateProjectionMatrix();
         controls.update();
       }
 
+      if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.emit === 'function') {
+        window.CadStore.emit('explodeChanged', {
+          percent: currentExplodePercent,
+          mode: currentExplodeMode
+        });
+      }
+
       if (isSectionActive && isSectionCappingActive) {
-        rebuildSectionStencilMeshes();
+        if (typeof window !== 'undefined' && typeof window.syncSectionStencilTransforms === 'function') {
+          window.syncSectionStencilTransforms();
+        } else if (typeof rebuildSectionStencilMeshes === 'function') {
+          rebuildSectionStencilMeshes();
+        }
       }
       if (typeof window.updateGroundContactShadow === 'function') {
         window.updateGroundContactShadow();
+      }
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
       }
     }
 

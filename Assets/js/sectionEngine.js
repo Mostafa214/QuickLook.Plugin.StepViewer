@@ -117,6 +117,12 @@
 
       // Fast update of cap and helper transforms (60 FPS hardware accelerated)
       updateSectionGizmos();
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
+      }
     }
 
     function applySectionOffsetInput(rawVal, commit) {
@@ -315,17 +321,129 @@
     }
 
     function disposeSectionGroup() {
-      sectionStencilGroup.traverse((child) => {
-        if (child.geometry && !child.userData?.sharedBodyGeometry) {
-          const isShared = Array.isArray(modelBodies) && modelBodies.some(b => b.mesh && b.mesh.geometry === child.geometry);
-          if (!isShared) child.geometry.dispose();
+      if (sectionStencilGroup && typeof sectionStencilGroup.traverse === 'function') {
+        sectionStencilGroup.traverse((child) => {
+          if (child.geometry && !child.userData?.sharedBodyGeometry) {
+            const isShared = Array.isArray(modelBodies) && modelBodies.some(b => b.mesh && b.mesh.geometry === child.geometry);
+            if (!isShared && typeof child.geometry.dispose === 'function') child.geometry.dispose();
+          }
+          if (child.material) {
+            if (Array.isArray(child.material)) {
+              child.material.forEach(m => { if (m && typeof m.dispose === 'function') m.dispose(); });
+            } else if (typeof child.material.dispose === 'function') {
+              child.material.dispose();
+            }
+          }
+        });
+        sectionStencilGroup.clear();
+      }
+      if (typeof sectionGizmoMatNormal !== 'undefined' && sectionGizmoMatNormal) {
+        if (typeof sectionGizmoMatNormal.dispose === 'function') sectionGizmoMatNormal.dispose();
+        sectionGizmoMatNormal = null;
+      }
+      if (typeof sectionGizmoMatHover !== 'undefined' && sectionGizmoMatHover) {
+        if (typeof sectionGizmoMatHover.dispose === 'function') sectionGizmoMatHover.dispose();
+        sectionGizmoMatHover = null;
+      }
+    }
+
+    function isBodyGhostedOrTransparent(b) {
+      if (!b || !b.mesh) return false;
+      if (b.isGhosted || (b.mesh.userData && b.mesh.userData.isGhosted)) return true;
+      const mat = b.mesh.material;
+      if (!mat) return false;
+      if (Array.isArray(mat)) {
+        return mat.some(m => m && (m.transparent === true || (typeof m.opacity === 'number' && m.opacity < 0.999)));
+      }
+      return mat.transparent === true || (typeof mat.opacity === 'number' && mat.opacity < 0.999);
+    }
+
+    function createSectionHatchCapMaterial(maxDim) {
+      const stencilOpts = {
+        stencilWrite: true,
+        stencilRef: 0,
+        stencilFunc: THREE.NotEqualStencilFunc,
+        stencilFail: THREE.ReplaceStencilOp,
+        stencilZFail: THREE.ReplaceStencilOp,
+        stencilZPass: THREE.ReplaceStencilOp,
+        side: THREE.DoubleSide
+      };
+
+      const spacing = Math.max((maxDim || 100) * 0.025, 1.5);
+
+      if (typeof THREE !== 'undefined' && typeof THREE.ShaderMaterial === 'function') {
+        const shaderMat = new THREE.ShaderMaterial(Object.assign({
+          uniforms: {
+            uBaseColor: { value: new THREE.Color(0x1e293b) },
+            uHatchColor: { value: new THREE.Color(0xea580c) },
+            uAccentColor: { value: new THREE.Color(0xf97316) },
+            uHatchSpacing: { value: spacing },
+            uHatchWidth: { value: 0.24 }
+          },
+          vertexShader: [
+            'varying vec3 vWorldPos;',
+            'varying vec2 vUv;',
+            'void main() {',
+            '  vUv = uv;',
+            '  vec4 worldPosition = modelMatrix * vec4(position, 1.0);',
+            '  vWorldPos = worldPosition.xyz;',
+            '  gl_Position = projectionMatrix * viewMatrix * worldPosition;',
+            '}'
+          ].join('\n'),
+          fragmentShader: [
+            'uniform vec3 uBaseColor;',
+            'uniform vec3 uHatchColor;',
+            'uniform vec3 uAccentColor;',
+            'uniform float uHatchSpacing;',
+            'uniform float uHatchWidth;',
+            'varying vec3 vWorldPos;',
+            'varying vec2 vUv;',
+            'void main() {',
+            '  float pitch = max(uHatchSpacing, 0.001);',
+            '  float diagPrimary = (vWorldPos.x + vWorldPos.y + vWorldPos.z) * 0.70710678 / pitch;',
+            '  float fracPrimary = fract(diagPrimary);',
+            '  float edgeSmooth = 0.04;',
+            '  float line1 = smoothstep(0.0, edgeSmooth, fracPrimary) * (1.0 - smoothstep(uHatchWidth, uHatchWidth + edgeSmooth, fracPrimary));',
+            '  float fracSecondary = fract(diagPrimary + 0.5);',
+            '  float line2 = smoothstep(0.0, edgeSmooth, fracSecondary) * (1.0 - smoothstep(uHatchWidth * 0.45, uHatchWidth * 0.45 + edgeSmooth, fracSecondary)) * 0.45;',
+            '  vec3 col = mix(uBaseColor, uHatchColor, line1);',
+            '  col = mix(col, uAccentColor, line2);',
+            '  gl_FragColor = vec4(col, 1.0);',
+            '}'
+          ].join('\n')
+        }, stencilOpts));
+        shaderMat.color = new THREE.Color(0xea580c);
+        shaderMat.isSectionHatchShader = true;
+        return shaderMat;
+      }
+
+      return new THREE.MeshStandardMaterial(Object.assign({
+        color: 0xea580c,
+        roughness: 0.35,
+        metalness: 0.1
+      }, stencilOpts));
+    }
+
+    function syncSectionStencilTransforms() {
+      if (!isSectionActive || !sectionStencilGroup || !Array.isArray(sectionStencilGroup.children)) return;
+      for (let i = 0; i < sectionStencilGroup.children.length; i++) {
+        const child = sectionStencilGroup.children[i];
+        const srcMesh = child && child.userData ? child.userData.sourceMesh : null;
+        if (srcMesh) {
+          child.position.copy(srcMesh.position);
+          child.rotation.copy(srcMesh.rotation);
+          child.scale.copy(srcMesh.scale);
+          if (typeof child.updateMatrixWorld === 'function') {
+            child.updateMatrixWorld(true);
+          }
         }
-        if (child.material) {
-          if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
-          else child.material.dispose();
-        }
-      });
-      sectionStencilGroup.clear();
+      }
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
+      }
     }
 
     function rebuildSectionStencilMeshes() {
@@ -340,7 +458,7 @@
       const boxSize = sectionBox.getSize(new THREE.Vector3());
       const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 50);
 
-      // 1. Build Stencil Shadow Meshes for each visible body if capping is active
+      // 1. Build Stencil Shadow Meshes for each visible, non-ghosted body if capping is active
       if (isSectionCappingActive) {
         const baseStencilMat = new THREE.MeshBasicMaterial({
           depthWrite: false,
@@ -352,6 +470,13 @@
 
         modelBodies.forEach(b => {
           if (!b.mesh || !b.mesh.geometry || !b.mesh.visible) return;
+          const edgeLines = b.edgeLines || b.edgeMesh || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
+
+          if (isBodyGhostedOrTransparent(b)) {
+            b.mesh.renderOrder = b.isGhosted ? 10 : 2;
+            if (edgeLines) edgeLines.renderOrder = 3;
+            return;
+          }
 
           // Back faces: Increment stencil buffer where clipped by plane
           const matBack = baseStencilMat.clone();
@@ -363,6 +488,8 @@
 
           const meshBack = new THREE.Mesh(b.mesh.geometry, matBack);
           meshBack.userData.sharedBodyGeometry = true;
+          meshBack.userData.sourceMesh = b.mesh;
+          meshBack.userData.sourceBodyId = b.id;
           meshBack.position.copy(b.mesh.position);
           meshBack.rotation.copy(b.mesh.rotation);
           meshBack.scale.copy(b.mesh.scale);
@@ -379,6 +506,8 @@
 
           const meshFront = new THREE.Mesh(b.mesh.geometry, matFront);
           meshFront.userData.sharedBodyGeometry = true;
+          meshFront.userData.sourceMesh = b.mesh;
+          meshFront.userData.sourceBodyId = b.id;
           meshFront.position.copy(b.mesh.position);
           meshFront.rotation.copy(b.mesh.rotation);
           meshFront.scale.copy(b.mesh.scale);
@@ -386,26 +515,25 @@
           sectionStencilGroup.add(meshFront);
 
           b.mesh.renderOrder = 2;
+          if (edgeLines) {
+            edgeLines.renderOrder = 3;
+          }
         });
         baseStencilMat.dispose();
 
-        // 2. SolidWorks-Style Solid Cut Cap Plane Mesh
+        // 2. Procedural 45-Degree ANSI/ISO Diagonal Cross-Hatch Cut Cap Plane Mesh
         const capGeom = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
-        const capMat = new THREE.MeshStandardMaterial({
-          color: 0xea580c, // Technical SolidWorks cut amber/orange
-          roughness: 0.35,
-          metalness: 0.1,
-          stencilWrite: true,
-          stencilRef: 0,
-          stencilFunc: THREE.NotEqualStencilFunc,
-          stencilFail: THREE.ReplaceStencilOp,
-          stencilZFail: THREE.ReplaceStencilOp,
-          stencilZPass: THREE.ReplaceStencilOp,
-          side: THREE.DoubleSide
-        });
+        const capMat = createSectionHatchCapMaterial(maxDim);
         sectionCapMesh = new THREE.Mesh(capGeom, capMat);
         sectionCapMesh.renderOrder = 1.1;
         sectionStencilGroup.add(sectionCapMesh);
+      } else if (Array.isArray(modelBodies)) {
+        modelBodies.forEach(b => {
+          if (!b || !b.mesh) return;
+          b.mesh.renderOrder = b.isGhosted ? 10 : 2;
+          const edgeLines = b.edgeLines || b.edgeMesh || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
+          if (edgeLines) edgeLines.renderOrder = 3;
+        });
       }
 
       // 3. 3D Glass Cutting Plane Helper with Luminous Outer Border
@@ -435,7 +563,6 @@
         const edgeGeom = new THREE.EdgesGeometry(helperGeom);
         const edgeMat = new THREE.LineBasicMaterial({
           color: 0x38bdf8,
-          linewidth: 2,
           transparent: true,
           opacity: 0.85
         });
@@ -450,6 +577,12 @@
       }
 
       updateSectionGizmos();
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
+      }
     }
 
     function toggleSectionView(enable) {
@@ -472,14 +605,45 @@
         isDraggingSectionGizmo = false;
         highlightSectionGizmo(false);
         if (controls) controls.enabled = true;
+
+        // Restore renderOrder on all bodies and edges so back-edges never bleed through solid faces
+        if (Array.isArray(modelBodies)) {
+          modelBodies.forEach(b => {
+            if (!b || !b.mesh) return;
+            b.mesh.renderOrder = b.isGhosted ? 10 : 0;
+            const edgeLines = b.edgeLines || b.edgeMesh || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
+            if (edgeLines) {
+              edgeLines.renderOrder = 1;
+            }
+          });
+        }
       }
 
-      modelGroup.traverse((child) => {
-        if (child.material) {
-          child.material.clippingPlanes = isSectionActive ? [sectionPlane] : [];
-          child.material.needsUpdate = true;
-        }
-      });
+      if (modelGroup && typeof modelGroup.traverse === 'function') {
+        modelGroup.traverse((child) => {
+          if (!isSectionActive && child.isMesh && !child.userData?.isGhosted) {
+            child.renderOrder = 0;
+          }
+          if (!isSectionActive && child.name === 'solidworks_edges') {
+            child.renderOrder = 1;
+          }
+          if (child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach(m => {
+              if (!m) return;
+              m.clippingPlanes = isSectionActive ? [sectionPlane] : [];
+              m.needsUpdate = true;
+            });
+          }
+        });
+      }
+
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
+      }
     }
 
     // =============================================================
@@ -553,14 +717,51 @@ function setupSectionListeners() {
           if (sectionPlaneHelperMesh) {
             sectionPlaneHelperMesh.visible = isSectionPlaneHelperActive;
             if (sectionGizmoMesh) sectionGizmoMesh.visible = isSectionPlaneHelperActive;
+            if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+              window.requestRender();
+            }
           } else {
             rebuildSectionStencilMeshes();
           }
         });
       }
 
-      // Smart Measurement Controls
+      subscribeSectionCadStoreEvents();
 }
+
+let _sectionCadStoreSubscribed = false;
+function subscribeSectionCadStoreEvents() {
+  if (_sectionCadStoreSubscribed) return;
+  const store = (typeof window !== 'undefined' && window.CadStore) ? window.CadStore : null;
+  if (!store || typeof store.on !== 'function') return;
+  _sectionCadStoreSubscribed = true;
+
+  store.on('visibilityChanged', () => {
+    if (isSectionActive) {
+      rebuildSectionStencilMeshes();
+    }
+  });
+
+  store.on('ghostChanged', () => {
+    if (isSectionActive) {
+      rebuildSectionStencilMeshes();
+    }
+  });
+
+  store.on('explodeChanged', () => {
+    if (isSectionActive) {
+      syncSectionStencilTransforms();
+    }
+  });
+
+  store.on('unitChanged', () => {
+    if (isSectionActive) {
+      updateSectionPlane();
+    }
+  });
+}
+
+subscribeSectionCadStoreEvents();
 
 // Window exports
 window.updateSectionPlane = updateSectionPlane;
@@ -569,6 +770,10 @@ window.updateSectionGizmos = updateSectionGizmos;
 window.createSectionGizmoMesh = createSectionGizmoMesh;
 window.highlightSectionGizmo = highlightSectionGizmo;
 window.dragSectionGizmoWithRay = dragSectionGizmoWithRay;
+window.disposeSectionGroup = disposeSectionGroup;
+window.createSectionHatchCapMaterial = createSectionHatchCapMaterial;
+window.syncSectionStencilTransforms = syncSectionStencilTransforms;
 window.rebuildSectionStencilMeshes = rebuildSectionStencilMeshes;
 window.toggleSectionView = toggleSectionView;
 window.setupSectionListeners = setupSectionListeners;
+window.subscribeSectionCadStoreEvents = subscribeSectionCadStoreEvents;

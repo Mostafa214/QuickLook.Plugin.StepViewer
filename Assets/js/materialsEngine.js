@@ -75,53 +75,64 @@
     // =============================================================
     const standardMaterials = [
       // 3D Printing Filaments & Resins
-      { id: 'pla', name: 'PLA (Polylactic Acid)', std: 'Polylactic Acid (3D Printing Plastic / FDM)', density: 1.24, category: '3D Printing' },
-      { id: 'petg', name: 'PETG Copolyester', std: 'PETG Glycol Copolyester (3D Printing / FDM)', density: 1.27, category: '3D Printing' },
-      { id: 'abs', name: 'ABS Polymer', std: 'Acrylonitrile Butadiene Styrene (3D Printing / ISO 2580)', density: 1.04, category: '3D Printing' },
-      { id: 'tpu', name: 'TPU 95A Flexible', std: 'Thermoplastic Polyurethane (3D Printing / Shore 95A)', density: 1.21, category: '3D Printing' },
-      { id: 'resin', name: 'Photopolymer Resin', std: 'Standard Photopolymer Resin (SLA / DLP / MSLA)', density: 1.15, category: '3D Printing' },
+      { id: 'pla', name: 'PLA (Polylactic Acid)', aliases: ['PLA'], std: 'Polylactic Acid (3D Printing Plastic / FDM)', density: 1.24, category: '3D Printing', color: '#38bdf8', metalness: 0.04, roughness: 0.42, clearcoat: 0.15, clearcoatRoughness: 0.35, opacity: 1.0, transparent: false },
+      { id: 'petg', name: 'PETG Copolyester', aliases: ['PETG'], std: 'PETG Glycol Copolyester (3D Printing / FDM)', density: 1.27, category: '3D Printing', color: '#0ea5e9', metalness: 0.05, roughness: 0.26, clearcoat: 0.40, clearcoatRoughness: 0.18, opacity: 1.0, transparent: false },
+      { id: 'abs', name: 'ABS Polymer', aliases: ['ABS'], std: 'Acrylonitrile Butadiene Styrene (3D Printing / ISO 2580)', density: 1.04, category: '3D Printing', color: '#f97316', metalness: 0.03, roughness: 0.48, clearcoat: 0.08, clearcoatRoughness: 0.45, opacity: 1.0, transparent: false },
+      { id: 'tpu', name: 'TPU 95A Flexible', aliases: ['TPU'], std: 'Thermoplastic Polyurethane (3D Printing / Shore 95A)', density: 1.21, category: '3D Printing', color: '#a855f7', metalness: 0.02, roughness: 0.65, clearcoat: 0.05, clearcoatRoughness: 0.60, opacity: 1.0, transparent: false },
+      { id: 'resin', name: 'Photopolymer Resin', aliases: ['UV Resin', 'SLA Resin'], std: 'Standard Photopolymer Resin (SLA / DLP / MSLA)', density: 1.15, category: '3D Printing', color: '#10b981', metalness: 0.04, roughness: 0.16, clearcoat: 0.70, clearcoatRoughness: 0.10, opacity: 0.86, transparent: true },
 
       // Steels & Ferrous Metals (ASTM / AISI / ISO verified)
-      { id: 'steel_1018', name: 'Carbon Steel 1018', std: 'AISI 1018 / ASTM A108', density: 7.85, category: 'Steel' },
-      { id: 'steel_a36', name: 'Structural Steel A36', std: 'ASTM A36', density: 7.85, category: 'Steel' },
-      { id: 'steel_4140', name: 'Alloy Steel 4140', std: 'AISI 4140 (Cr-Mo)', density: 7.85, category: 'Steel' },
-      { id: 'ss_304', name: 'Stainless Steel 304', std: 'AISI 304 / 1.4301', density: 8.00, category: 'Steel' },
-      { id: 'ss_316', name: 'Stainless Steel 316L', std: 'AISI 316L / 1.4404', density: 8.00, category: 'Steel' },
-      { id: 'tool_d2', name: 'Tool Steel D2', std: 'ASTM A681', density: 7.70, category: 'Steel' },
-      { id: 'cast_iron_gray', name: 'Gray Cast Iron', std: 'ASTM A48 Class 30', density: 7.15, category: 'Steel' },
-      { id: 'cast_iron_ductile', name: 'Ductile Iron', std: 'ASTM A536 65-45-12', density: 7.10, category: 'Steel' },
+      { id: 'steel_1018', name: 'Carbon Steel 1018', aliases: ['Machined Steel', 'Steel'], std: 'AISI 1018 / ASTM A108', density: 7.85, category: 'Steel', color: '#94a3b8', metalness: 0.86, roughness: 0.24, clearcoat: 0.10, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false },
+      { id: 'steel_a36', name: 'Structural Steel A36', aliases: [], std: 'ASTM A36', density: 7.85, category: 'Steel', color: '#7c8798', metalness: 0.82, roughness: 0.34, clearcoat: 0.05, clearcoatRoughness: 0.35, opacity: 1.0, transparent: false },
+      { id: 'steel_4140', name: 'Alloy Steel 4140', aliases: [], std: 'AISI 4140 (Cr-Mo)', density: 7.85, category: 'Steel', color: '#8893a4', metalness: 0.86, roughness: 0.24, clearcoat: 0.12, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false },
+      { id: 'ss_304', name: 'Stainless Steel 304', aliases: ['Stainless Steel'], std: 'AISI 304 / 1.4301', density: 8.00, category: 'Steel', color: '#cbd5e1', metalness: 0.90, roughness: 0.18, clearcoat: 0.15, clearcoatRoughness: 0.15, opacity: 1.0, transparent: false },
+      { id: 'ss_316', name: 'Stainless Steel 316L', aliases: [], std: 'AISI 316L / 1.4404', density: 8.00, category: 'Steel', color: '#d4dde8', metalness: 0.92, roughness: 0.16, clearcoat: 0.18, clearcoatRoughness: 0.14, opacity: 1.0, transparent: false },
+      { id: 'tool_d2', name: 'Tool Steel D2', aliases: [], std: 'ASTM A681', density: 7.70, category: 'Steel', color: '#6e7785', metalness: 0.84, roughness: 0.28, clearcoat: 0.08, clearcoatRoughness: 0.30, opacity: 1.0, transparent: false },
+      { id: 'cast_iron_gray', name: 'Gray Cast Iron', aliases: ['Cast Iron'], std: 'ASTM A48 Class 30', density: 7.15, category: 'Steel', color: '#475569', metalness: 0.72, roughness: 0.62, clearcoat: 0.0, clearcoatRoughness: 0.80, opacity: 1.0, transparent: false },
+      { id: 'cast_iron_ductile', name: 'Ductile Iron', aliases: [], std: 'ASTM A536 65-45-12', density: 7.10, category: 'Steel', color: '#526071', metalness: 0.74, roughness: 0.56, clearcoat: 0.0, clearcoatRoughness: 0.75, opacity: 1.0, transparent: false },
 
       // Aluminum & Light Alloys
-      { id: 'al_6061', name: 'Aluminum 6061-T6', std: 'ASTM B221', density: 2.70, category: 'Aluminum' },
-      { id: 'al_7075', name: 'Aluminum 7075-T6', std: 'ASTM B209 (Aerospace)', density: 2.81, category: 'Aluminum' },
-      { id: 'al_5052', name: 'Aluminum 5052-H32', std: 'ASTM B209 (Marine)', density: 2.68, category: 'Aluminum' },
-      { id: 'al_2024', name: 'Aluminum 2024-T3', std: 'ASTM B209', density: 2.78, category: 'Aluminum' },
-      { id: 'al_cast_a380', name: 'Cast Aluminum A380', std: 'ASTM B85', density: 2.71, category: 'Aluminum' },
-      { id: 'ti_gr5', name: 'Titanium Ti-6Al-4V', std: 'Grade 5 / ASTM B348', density: 4.43, category: 'Light Alloy' },
-      { id: 'ti_gr2', name: 'Titanium Pure Gr 2', std: 'Grade 2 / ASTM B348', density: 4.51, category: 'Light Alloy' },
-      { id: 'mg_az31b', name: 'Magnesium AZ31B', std: 'ASTM B107', density: 1.77, category: 'Light Alloy' },
+      { id: 'al_6061', name: 'Aluminum 6061-T6', aliases: ['Brushed Aluminum', 'Aluminum'], std: 'ASTM B221', density: 2.70, category: 'Aluminum', color: '#d8dee9', metalness: 0.88, roughness: 0.26, clearcoat: 0.12, clearcoatRoughness: 0.24, opacity: 1.0, transparent: false },
+      { id: 'al_7075', name: 'Aluminum 7075-T6', aliases: [], std: 'ASTM B209 (Aerospace)', density: 2.81, category: 'Aluminum', color: '#cfd8e3', metalness: 0.89, roughness: 0.22, clearcoat: 0.15, clearcoatRoughness: 0.20, opacity: 1.0, transparent: false },
+      { id: 'al_5052', name: 'Aluminum 5052-H32', aliases: [], std: 'ASTM B209 (Marine)', density: 2.68, category: 'Aluminum', color: '#d5dce6', metalness: 0.86, roughness: 0.30, clearcoat: 0.10, clearcoatRoughness: 0.28, opacity: 1.0, transparent: false },
+      { id: 'al_2024', name: 'Aluminum 2024-T3', aliases: [], std: 'ASTM B209', density: 2.78, category: 'Aluminum', color: '#cdd6e0', metalness: 0.87, roughness: 0.25, clearcoat: 0.12, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false },
+      { id: 'al_cast_a380', name: 'Cast Aluminum A380', aliases: [], std: 'ASTM B85', density: 2.71, category: 'Aluminum', color: '#b8c2cc', metalness: 0.78, roughness: 0.45, clearcoat: 0.04, clearcoatRoughness: 0.50, opacity: 1.0, transparent: false },
+      { id: 'ti_gr5', name: 'Titanium Ti-6Al-4V', aliases: ['Titanium'], std: 'Grade 5 / ASTM B348', density: 4.43, category: 'Light Alloy', color: '#9aa3ad', metalness: 0.86, roughness: 0.28, clearcoat: 0.14, clearcoatRoughness: 0.24, opacity: 1.0, transparent: false },
+      { id: 'ti_gr2', name: 'Titanium Pure Gr 2', aliases: [], std: 'Grade 2 / ASTM B348', density: 4.51, category: 'Light Alloy', color: '#a3acb6', metalness: 0.85, roughness: 0.30, clearcoat: 0.12, clearcoatRoughness: 0.26, opacity: 1.0, transparent: false },
+      { id: 'mg_az31b', name: 'Magnesium AZ31B', aliases: [], std: 'ASTM B107', density: 1.77, category: 'Light Alloy', color: '#c2c9d1', metalness: 0.80, roughness: 0.35, clearcoat: 0.08, clearcoatRoughness: 0.32, opacity: 1.0, transparent: false },
 
       // Copper & Brass
-      { id: 'cu_c11000', name: 'Copper Pure C11000', std: 'ASTM B152 (ETP)', density: 8.96, category: 'Copper/Brass' },
-      { id: 'brass_c360', name: 'Free-Cutting Brass', std: 'C36000 / ASTM B16', density: 8.50, category: 'Copper/Brass' },
-      { id: 'bronze_c510', name: 'Phosphor Bronze C510', std: 'ASTM B103', density: 8.80, category: 'Copper/Brass' },
+      { id: 'cu_c11000', name: 'Copper Pure C11000', aliases: ['Copper'], std: 'ASTM B152 (ETP)', density: 8.96, category: 'Copper/Brass', color: '#d97757', metalness: 0.94, roughness: 0.20, clearcoat: 0.18, clearcoatRoughness: 0.16, opacity: 1.0, transparent: false },
+      { id: 'brass_c360', name: 'Free-Cutting Brass', aliases: ['Brass'], std: 'C36000 / ASTM B16', density: 8.50, category: 'Copper/Brass', color: '#e2b857', metalness: 0.92, roughness: 0.22, clearcoat: 0.16, clearcoatRoughness: 0.18, opacity: 1.0, transparent: false },
+      { id: 'bronze_c510', name: 'Phosphor Bronze C510', aliases: ['Bronze'], std: 'ASTM B103', density: 8.80, category: 'Copper/Brass', color: '#c68b59', metalness: 0.90, roughness: 0.26, clearcoat: 0.14, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false },
 
       // Engineering Plastics & Polymers
-      { id: 'nylon_pa6', name: 'Nylon 6 (PA 6)', std: 'ISO 1874', density: 1.14, category: 'Plastic' },
-      { id: 'pom_delrin', name: 'POM / Delrin / Acetal', std: 'ISO 9988', density: 1.41, category: 'Plastic' },
-      { id: 'pc_lexan', name: 'Polycarbonate (PC)', std: 'Lexan / ISO 7391', density: 1.20, category: 'Plastic' },
-      { id: 'peek', name: 'PEEK (High-Temp)', std: 'Polyether ether ketone', density: 1.30, category: 'Plastic' },
-      { id: 'ptfe_teflon', name: 'PTFE / Teflon', std: 'ASTM D4894', density: 2.20, category: 'Plastic' },
-      { id: 'pp', name: 'Polypropylene (PP)', std: 'ISO 19069', density: 0.90, category: 'Plastic' },
-      { id: 'hdpe', name: 'HDPE Polyethylene', std: 'ASTM D4976', density: 0.95, category: 'Plastic' },
-      { id: 'pmma_acrylic', name: 'Acrylic / PMMA', std: 'Plexiglass / ISO 8257', density: 1.18, category: 'Plastic' },
+      { id: 'nylon_pa6', name: 'Nylon 6 (PA 6)', aliases: ['Nylon'], std: 'ISO 1874', density: 1.14, category: 'Plastic', color: '#f1f5f9', metalness: 0.02, roughness: 0.52, clearcoat: 0.06, clearcoatRoughness: 0.45, opacity: 1.0, transparent: false },
+      { id: 'pom_delrin', name: 'POM / Delrin / Acetal', aliases: ['Delrin', 'POM', 'Acetal'], std: 'ISO 9988', density: 1.41, category: 'Plastic', color: '#f8fafc', metalness: 0.03, roughness: 0.26, clearcoat: 0.30, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false },
+      { id: 'pc_lexan', name: 'Polycarbonate (PC)', aliases: ['Polycarbonate'], std: 'Lexan / ISO 7391', density: 1.20, category: 'Plastic', color: '#e0f2fe', metalness: 0.04, roughness: 0.14, clearcoat: 0.70, clearcoatRoughness: 0.10, opacity: 0.72, transparent: true },
+      { id: 'peek', name: 'PEEK (High-Temp)', aliases: ['PEEK'], std: 'Polyether ether ketone', density: 1.30, category: 'Plastic', color: '#c2a878', metalness: 0.04, roughness: 0.36, clearcoat: 0.18, clearcoatRoughness: 0.30, opacity: 1.0, transparent: false },
+      { id: 'ptfe_teflon', name: 'PTFE / Teflon', aliases: ['PTFE', 'Teflon'], std: 'ASTM D4894', density: 2.20, category: 'Plastic', color: '#ffffff', metalness: 0.02, roughness: 0.32, clearcoat: 0.22, clearcoatRoughness: 0.25, opacity: 1.0, transparent: false },
+      { id: 'pp', name: 'Polypropylene (PP)', aliases: [], std: 'ISO 19069', density: 0.90, category: 'Plastic', color: '#e2e8f0', metalness: 0.02, roughness: 0.48, clearcoat: 0.10, clearcoatRoughness: 0.40, opacity: 1.0, transparent: false },
+      { id: 'hdpe', name: 'HDPE Polyethylene', aliases: ['HDPE'], std: 'ASTM D4976', density: 0.95, category: 'Plastic', color: '#f1f5f9', metalness: 0.02, roughness: 0.45, clearcoat: 0.12, clearcoatRoughness: 0.38, opacity: 1.0, transparent: false },
+      { id: 'pmma_acrylic', name: 'Acrylic / PMMA', aliases: ['Acrylic/PMMA', 'Acrylic', 'PMMA'], std: 'Plexiglass / ISO 8257', density: 1.18, category: 'Plastic', color: '#bae6fd', metalness: 0.04, roughness: 0.08, clearcoat: 0.90, clearcoatRoughness: 0.05, opacity: 0.62, transparent: true },
 
       // Composites & Elastomers
-      { id: 'cfrp', name: 'Carbon Fiber (CFRP)', std: 'Quasi-isotropic laminate', density: 1.55, category: 'Composite' },
-      { id: 'fiberglass_g10', name: 'Fiberglass G10 / FR4', std: 'NEMA G10', density: 1.85, category: 'Composite' },
-      { id: 'nbr_rubber', name: 'Nitrile Rubber (NBR)', std: 'ASTM D2000', density: 1.20, category: 'Elastomer' },
-      { id: 'silicone', name: 'Silicone Rubber', std: 'FDA 21 CFR 177.2600', density: 1.25, category: 'Elastomer' }
+      { id: 'cfrp', name: 'Carbon Fiber (CFRP)', aliases: ['Carbon Fiber', 'CFRP'], std: 'Quasi-isotropic laminate', density: 1.55, category: 'Composite', color: '#1e293b', metalness: 0.35, roughness: 0.28, clearcoat: 0.75, clearcoatRoughness: 0.14, opacity: 1.0, transparent: false },
+      { id: 'fiberglass_g10', name: 'Fiberglass G10 / FR4', aliases: ['G10'], std: 'NEMA G10', density: 1.85, category: 'Composite', color: '#4ade80', metalness: 0.06, roughness: 0.38, clearcoat: 0.25, clearcoatRoughness: 0.30, opacity: 1.0, transparent: false },
+      { id: 'nbr_rubber', name: 'Nitrile Rubber (NBR)', aliases: [], std: 'ASTM D2000', density: 1.20, category: 'Elastomer', color: '#1f2937', metalness: 0.01, roughness: 0.78, clearcoat: 0.0, clearcoatRoughness: 0.90, opacity: 1.0, transparent: false },
+      { id: 'silicone', name: 'Silicone Rubber', aliases: [], std: 'FDA 21 CFR 177.2600', density: 1.25, category: 'Elastomer', color: '#fb7185', metalness: 0.02, roughness: 0.65, clearcoat: 0.08, clearcoatRoughness: 0.55, opacity: 0.92, transparent: true }
     ];
+    standardMaterials.forEach(m => {
+      m.pbr = {
+        color: m.color,
+        metalness: m.metalness,
+        roughness: m.roughness,
+        clearcoat: m.clearcoat,
+        clearcoatRoughness: m.clearcoatRoughness,
+        opacity: m.opacity,
+        transparent: m.transparent
+      };
+    });
 
     let selectedMaterialId = 'al_6061';
     let customMaterials = [];
@@ -138,11 +149,21 @@
       return currentInfillPercent;
     }
 
+    function safeStorageSetItem(key, val) {
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage) {
+          localStorage.setItem(key, val);
+        }
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[MaterialsEngine] Storage write skipped:', err && err.message ? err.message : err);
+        }
+      }
+    }
+
     function setInfill(percentage) {
       currentInfillPercent = clampInfill(percentage);
-      try {
-        localStorage.setItem('stepviewer_infill_percent', currentInfillPercent);
-      } catch (e) {}
+      safeStorageSetItem('stepviewer_infill_percent', currentInfillPercent);
 
       // Sync slider & value label
       const slider = document.getElementById('infill-slider');
@@ -320,18 +341,30 @@
             name: name,
             std: 'Custom User Defined',
             density: dens,
-            isCustom: true
+            isCustom: true,
+            color: '#94a3b8',
+            metalness: 0.45,
+            roughness: 0.35,
+            clearcoat: 0.10,
+            clearcoatRoughness: 0.30,
+            opacity: 1.0,
+            transparent: false
+          };
+          newMat.pbr = {
+            color: newMat.color,
+            metalness: newMat.metalness,
+            roughness: newMat.roughness,
+            clearcoat: newMat.clearcoat,
+            clearcoatRoughness: newMat.clearcoatRoughness,
+            opacity: newMat.opacity,
+            transparent: newMat.transparent
           };
 
           customMaterials.unshift(newMat);
-          try {
-            localStorage.setItem('stepviewer_custom_materials', JSON.stringify(customMaterials));
-          } catch(e) {}
+          safeStorageSetItem('stepviewer_custom_materials', JSON.stringify(customMaterials));
 
           selectedMaterialId = newMat.id;
-          try {
-            localStorage.setItem('stepviewer_selected_material', newMat.id);
-          } catch(e) {}
+          safeStorageSetItem('stepviewer_selected_material', newMat.id);
 
           if (nameInput) nameInput.value = '';
           if (densInput) densInput.value = '';
@@ -348,9 +381,86 @@
       return [...customMaterials, ...standardMaterials];
     }
 
+    function findMaterialByIdOrName(query) {
+      const all = getAllMaterials();
+      if (!query) return null;
+      const q = String(query).trim().toLowerCase();
+      return all.find(m =>
+        m.id.toLowerCase() === q ||
+        m.name.toLowerCase() === q ||
+        (Array.isArray(m.aliases) && m.aliases.some(a => a.toLowerCase() === q))
+      ) || null;
+    }
+
     function getSelectedMaterial() {
       const all = getAllMaterials();
-      return all.find(m => m.id === selectedMaterialId) || all[0];
+      return findMaterialByIdOrName(selectedMaterialId) || all[0];
+    }
+
+    function applyMaterialVisualsToBody(bodyOrId, matDef) {
+      const matInfo = (typeof matDef === 'string') ? findMaterialByIdOrName(matDef) : (matDef || getSelectedMaterial());
+      if (!matInfo) return false;
+      const bodies = (typeof window !== 'undefined' && Array.isArray(window.modelBodies)) ? window.modelBodies : (typeof modelBodies !== 'undefined' && Array.isArray(modelBodies) ? modelBodies : []);
+      const b = (bodyOrId && typeof bodyOrId === 'object' && bodyOrId.mesh)
+        ? bodyOrId
+        : bodies.find(item => item && item.id === bodyOrId);
+      if (!b || !b.mesh || !b.mesh.material) return false;
+
+      const pbr = matInfo.pbr || matInfo;
+      const mats = Array.isArray(b.mesh.material) ? b.mesh.material : [b.mesh.material];
+      mats.forEach(m => {
+        if (!m) return;
+        m.vertexColors = false;
+        if (pbr.color && m.color && typeof m.color.set === 'function') {
+          m.color.set(pbr.color);
+          if (typeof m.color.convertSRGBToLinear === 'function') {
+            m.color.convertSRGBToLinear();
+          }
+        }
+        if (typeof pbr.metalness === 'number') m.metalness = pbr.metalness;
+        if (typeof pbr.roughness === 'number') m.roughness = pbr.roughness;
+        if (typeof pbr.clearcoat === 'number') m.clearcoat = pbr.clearcoat;
+        if (typeof pbr.clearcoatRoughness === 'number') m.clearcoatRoughness = pbr.clearcoatRoughness;
+        if (typeof pbr.opacity === 'number') {
+          m.opacity = pbr.opacity;
+          m.transparent = Boolean(pbr.transparent || pbr.opacity < 0.999);
+          m.depthWrite = m.opacity > 0.85;
+        } else if (typeof pbr.transparent === 'boolean') {
+          m.transparent = pbr.transparent;
+          m.opacity = pbr.transparent ? 0.75 : 1.0;
+          m.depthWrite = !pbr.transparent;
+        }
+        m.needsUpdate = true;
+      });
+
+      if (b.mesh.userData) {
+        b.mesh.userData.hasCustomMaterial = true;
+      }
+      b.materialPreset = matInfo.name;
+      b.materialDensity = matInfo.density;
+      if (pbr.color) {
+        b.customColor = pbr.color;
+      }
+      if (typeof updateTreeItemState === 'function') {
+        updateTreeItemState(b.id);
+      } else if (typeof window !== 'undefined' && typeof window.updateTreeItemState === 'function') {
+        window.updateTreeItemState(b.id);
+      }
+      if (typeof window !== 'undefined' && typeof window.requestRender === 'function') {
+        window.requestRender();
+      }
+      return true;
+    }
+
+    function applyMaterialVisualsToSelection(matInfo) {
+      const bodies = (typeof window !== 'undefined' && Array.isArray(window.modelBodies)) ? window.modelBodies : (typeof modelBodies !== 'undefined' && Array.isArray(modelBodies) ? modelBodies : []);
+      if (!bodies || bodies.length === 0) return;
+      const targetBodyId = (typeof selectedBodyForProps !== 'undefined') ? selectedBodyForProps : -1;
+      if (targetBodyId >= 0) {
+        applyMaterialVisualsToBody(targetBodyId, matInfo);
+      } else {
+        bodies.forEach(b => applyMaterialVisualsToBody(b, matInfo));
+      }
     }
 
     function formatWeightValue(grams) {
@@ -453,8 +563,13 @@
     }
 
     function selectMaterial(id) {
-      selectedMaterialId = id;
-      try { localStorage.setItem('stepviewer_selected_material', id); } catch(e) {}
+      const matched = findMaterialByIdOrName(id);
+      selectedMaterialId = matched ? matched.id : id;
+      safeStorageSetItem('stepviewer_selected_material', selectedMaterialId);
+      const activeMat = getSelectedMaterial();
+      if (matched) {
+        applyMaterialVisualsToSelection(activeMat);
+      }
       if (modelPhysicalProps) {
         const volMm3 = (selectedBodyForProps >= 0 && window.modelBodies)
           ? ((window.modelBodies.find(b => b.id === selectedBodyForProps)?.data?.volumeMm3) || modelPhysicalProps.volumeMm3 || 0)
@@ -465,11 +580,12 @@
       }
     }
     window.selectMaterial = selectMaterial;
+    window.applyMaterialVisualsToBody = applyMaterialVisualsToBody;
 
     function deleteCustomMaterial(id, e) {
       if (e) e.stopPropagation();
       customMaterials = customMaterials.filter(m => m.id !== id);
-      try { localStorage.setItem('stepviewer_custom_materials', JSON.stringify(customMaterials)); } catch(e) {}
+      safeStorageSetItem('stepviewer_custom_materials', JSON.stringify(customMaterials));
       if (selectedMaterialId === id) {
         selectedMaterialId = 'al_6061';
       }
@@ -731,6 +847,8 @@ window.MaterialsEngine = {
   getAllMaterials: function() {
     return (typeof getAllMaterials === 'function') ? getAllMaterials() : standardMaterials;
   },
+  findMaterial: findMaterialByIdOrName,
+  applyMaterialVisualsToBody: applyMaterialVisualsToBody,
   selectMaterial: selectMaterial,
   setInfill: setInfill,
   getInfill: getInfill,

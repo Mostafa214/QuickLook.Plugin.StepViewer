@@ -850,12 +850,25 @@ function createCadEnvironment(options = {}) {
 
   function syncGlobals() {
     for (const key of Object.keys(sandbox)) {
-      if (key !== 'window' && sandbox.window[key] === undefined) {
+      if (key !== 'window' && key !== 'self' && key !== 'global' && key !== 'globalThis' && sandbox.window[key] === undefined) {
         sandbox.window[key] = sandbox[key];
       }
     }
     for (const key of Object.keys(sandbox.window)) {
-      if (sandbox[key] === undefined) {
+      if (key === 'window' || key === 'self' || key === 'global' || key === 'globalThis') continue;
+      const winDesc = Object.getOwnPropertyDescriptor(sandbox.window, key);
+      if (winDesc && (typeof winDesc.get === 'function' || typeof winDesc.set === 'function')) {
+        // Mirror reactive CadStore accessor descriptors directly onto the VM global sandbox
+        const boxDesc = Object.getOwnPropertyDescriptor(sandbox, key);
+        if (!boxDesc || boxDesc.configurable !== false) {
+          Object.defineProperty(sandbox, key, {
+            get: winDesc.get,
+            set: winDesc.set,
+            enumerable: winDesc.enumerable !== false,
+            configurable: true
+          });
+        }
+      } else if (sandbox[key] === undefined) {
         sandbox[key] = sandbox.window[key];
       }
     }

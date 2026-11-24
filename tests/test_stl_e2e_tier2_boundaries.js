@@ -102,12 +102,19 @@ describe('F1 Boundaries: Header & Length Limits', () => {
     }, /Invalid STL file/, 'Parsing truncated facet stream throws');
   });
 
-  test('T2.F1.6: Count mismatch extra trailing garbage (500 bytes vs 134 expected) rejected', () => {
-    const malformed = generateMalformedStl('count_mismatch_extra_garbage');
-    assertEqual(StlLoader.detectType(malformed.arrayBuffer), 'invalid', 'Trailing garbage buffer detected as invalid');
+  test('T2.F1.6: Binary STL trailing padding tolerance (<= 512B accepted, > 512B rejected)', () => {
+    // 1. <= 512B trailing metadata/padding (fixture has 366B extra: 500 vs 134 expected) is tolerated as binary
+    const padded = generateMalformedStl('count_mismatch_extra_garbage');
+    assertEqual(StlLoader.detectType(padded.arrayBuffer), 'binary', 'Trailing padding <= 512B tolerated as binary');
+
+    // 2. > 512B trailing garbage (e.g. 600 extra bytes beyond 134 expected) is rejected as invalid
+    const oversized = Buffer.alloc(134 + 600);
+    oversized.writeUInt32LE(1, 80); // 1 triangle => expected 134 bytes
+    const oversizedBuf = oversized.buffer.slice(oversized.byteOffset, oversized.byteOffset + oversized.byteLength);
+    assertEqual(StlLoader.detectType(oversizedBuf), 'invalid', 'Trailing garbage > 512B detected as invalid');
     assertThrows(() => {
-      StlLoader.parse(malformed.arrayBuffer, 'mismatch_garbage.stl');
-    }, /Invalid STL file/, 'Parsing trailing garbage buffer throws');
+      StlLoader.parse(oversizedBuf, 'mismatch_garbage_oversized.stl');
+    }, /Invalid STL file/, 'Parsing trailing garbage > 512B throws');
   });
 });
 
@@ -132,23 +139,32 @@ describe('F2 Boundaries: Binary Parser Extreme Numerical & Geometric Limits', ()
     assertCloseTo(parsed.volumeMm3, 1000, 1.0, 'Volume is 1000 mm³');
   });
 
-  test('T2.F2.3: Trailing garbage rejection: buffer with 3 extra non-facet bytes rejected', () => {
+  test('T2.F2.3: Trailing padding vs garbage: <= 512B tolerated, > 512B rejected', () => {
     const cube = generateCube({ size: 10, format: 'binary' });
-    const bufWithGarbage = Buffer.concat([cube.buffer, Buffer.from([0xAA, 0xBB, 0xCC])]);
-    const arrayBuf = bufWithGarbage.buffer.slice(bufWithGarbage.byteOffset, bufWithGarbage.byteOffset + bufWithGarbage.byteLength);
+    const bufWithSmallPad = Buffer.concat([cube.buffer, Buffer.from([0xAA, 0xBB, 0xCC])]);
+    const smallPadBuf = bufWithSmallPad.buffer.slice(bufWithSmallPad.byteOffset, bufWithSmallPad.byteOffset + bufWithSmallPad.byteLength);
+    assertEqual(StlLoader.detectType(smallPadBuf), 'binary', 'Extra 3 trailing padding bytes tolerated as binary');
+    const parsedPad = StlLoader.parse(smallPadBuf, 'padded.stl');
+    assertEqual(parsedPad.totalTriangles, 12, '12 triangles parsed despite 3-byte trailing padding');
 
-    const detected = StlLoader.detectType(arrayBuf);
-    assertEqual(detected, 'invalid', 'Extra 3 trailing bytes make size non-matching');
+    const bufWithLargeGarbage = Buffer.concat([cube.buffer, Buffer.alloc(600, 0xAA)]);
+    const largeGarbageBuf = bufWithLargeGarbage.buffer.slice(bufWithLargeGarbage.byteOffset, bufWithLargeGarbage.byteOffset + bufWithLargeGarbage.byteLength);
+    assertEqual(StlLoader.detectType(largeGarbageBuf), 'invalid', 'Extra 600 trailing bytes (> 512B) rejected as invalid');
     assertThrows(() => {
-      StlLoader.parse(arrayBuf, 'garbage.stl');
-    }, /Invalid STL file/, 'Parsing non-matching size throws');
+      StlLoader.parse(largeGarbageBuf, 'garbage.stl');
+    }, /Invalid STL file/, 'Parsing oversized trailing garbage throws');
   });
 
-  test('T2.F2.4: Non-multiple of 50 bytes (137 bytes instead of 134) rejected', () => {
-    const buf = Buffer.alloc(137);
-    buf.writeUInt32LE(1, 80); // claims 1 triangle = 84 + 50 = 134 bytes
-    const arrayBuf = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    assertEqual(StlLoader.detectType(arrayBuf), 'invalid', '137 bytes detected as invalid');
+  test('T2.F2.4: Non-multiple of 50 bytes: <= 512B padding accepted, > 512B rejected', () => {
+    const bufSmallPad = Buffer.alloc(137);
+    bufSmallPad.writeUInt32LE(1, 80); // claims 1 triangle = 84 + 50 = 134 bytes (+3B padding <= 512B)
+    const arrayBufSmall = bufSmallPad.buffer.slice(bufSmallPad.byteOffset, bufSmallPad.byteOffset + bufSmallPad.byteLength);
+    assertEqual(StlLoader.detectType(arrayBufSmall), 'binary', '137 bytes (+3B padding) tolerated as binary');
+
+    const bufLargePad = Buffer.alloc(134 + 513);
+    bufLargePad.writeUInt32LE(1, 80); // +513B > 512B max trailing padding
+    const arrayBufLarge = bufLargePad.buffer.slice(bufLargePad.byteOffset, bufLargePad.byteOffset + bufLargePad.byteLength);
+    assertEqual(StlLoader.detectType(arrayBufLarge), 'invalid', '647 bytes (+513B excess) detected as invalid');
   });
 
   test('T2.F2.5: Max coordinate boundaries (10^6 mm displacement) parsed accurately', () => {
@@ -370,20 +386,34 @@ describe('F6 Boundaries: Circular Hole Loop Boundary Limits', () => {
     assertEqual(fit, null, 'r < 0.20 mm rejected by fitCircleToLoop');
   });
 
-  test('T2.F6.2: Coarse polygon (8 segments vs 32 segments) circle recovery', () => {
-    const N = 8, r = 5.0;
-    const pts = new Float32Array(N * 3);
-    const loop = [];
-    for (let i = 0; i < N; i++) {
-      loop.push(i);
-      const a = (i * 2 * Math.PI) / N;
-      pts[i * 3] = r * Math.cos(a);
-      pts[i * 3 + 1] = r * Math.sin(a);
-      pts[i * 3 + 2] = 0;
+  test('T2.F6.2: Coarse polygon (8-segment octagon rejected vs 12-segment circle recovered)', () => {
+    const r = 5.0;
+    // 8-segment octagon is rejected as a polygon (MIN_LOOP_VERTICES = 12), while 12-segment coarse circle is recovered
+    const N8 = 8;
+    const pts8 = new Float32Array(N8 * 3);
+    const loop8 = [];
+    for (let i = 0; i < N8; i++) {
+      loop8.push(i);
+      const a = (i * 2 * Math.PI) / N8;
+      pts8[i * 3] = r * Math.cos(a);
+      pts8[i * 3 + 1] = r * Math.sin(a);
+      pts8[i * 3 + 2] = 0;
     }
-    const fit = MeshFeatureDetector.fitCircleToLoop(loop, pts);
-    assertTrue(fit !== null, '8-segment polygon accepted by fitCircleToLoop');
-    assertCloseTo(fit.diameter, 10.0, 1e-4, '8-segment polygon fit calculates Ø 10.0 mm');
+    assertEqual(MeshFeatureDetector.fitCircleToLoop(loop8, pts8), null, '8-segment octagon rejected as non-circular polygon');
+
+    const N12 = 12;
+    const pts12 = new Float32Array(N12 * 3);
+    const loop12 = [];
+    for (let i = 0; i < N12; i++) {
+      loop12.push(i);
+      const a = (i * 2 * Math.PI) / N12;
+      pts12[i * 3] = r * Math.cos(a);
+      pts12[i * 3 + 1] = r * Math.sin(a);
+      pts12[i * 3 + 2] = 0;
+    }
+    const fit = MeshFeatureDetector.fitCircleToLoop(loop12, pts12);
+    assertTrue(fit !== null, '12-segment coarse circle accepted by fitCircleToLoop');
+    assertCloseTo(fit.diameter, 10.0, 1e-4, '12-segment coarse circle fit calculates Ø 10.0 mm');
     assertCloseTo(fit.center[0], 0.0, 1e-4, 'Center X is 0.0');
     assertCloseTo(fit.center[1], 0.0, 1e-4, 'Center Y is 0.0');
   });
@@ -798,7 +828,8 @@ describe('F9 Boundaries: UI Adaptations Transitions & Idempotency', () => {
     const btnApply = env.document.getElementById('btn-apply-custom-color');
     btnApply.click();
 
-    assertEqual(mesh.material.color.getHexString(), '38bdf8', 'Mesh material color updated to #38bdf8 via popover');
+    const appliedSrgbHex = mesh.material.color.clone().convertLinearToSRGB().getHexString();
+    assertEqual(appliedSrgbHex, '38bdf8', 'Mesh material linear color converts back to sRGB #38bdf8 via popover');
     assertEqual(body.customColor, '#38bdf8', 'Body customColor recorded in body state');
 
     // Also verify reset original color restores 0x888888

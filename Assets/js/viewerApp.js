@@ -9,14 +9,71 @@
     let currentWorker = null;
     let stlWorker = null;
     let solidworksWorker = null;
+    let meshWorker = null;
     let workerReady = false;
+    let stepWorkerBusy = false;
+    let stlWorkerBusy = false;
+    let solidworksWorkerBusy = false;
+    let meshWorkerBusy = false;
     let workerIdleTimer = null;
+    const STEP_WORKER_IDLE_TIMEOUT_MS = 45000;
     let pendingFileBuffer = null;
     let pendingFileName = '';
     let activeCadFormat = 'STEP';
     let activeLoadId = 0;
     let workerDispatchedLoadId = 0;
     let animFrameId = null;
+
+    // On-Demand Rendering Dirty Flag State
+    let renderDirtyFrames = 4;
+    const _lastCameraPos = typeof THREE !== 'undefined' ? new THREE.Vector3(Infinity, Infinity, Infinity) : null;
+    const _lastCameraQuat = typeof THREE !== 'undefined' ? new THREE.Quaternion() : null;
+    let _lastCameraZoom = -1;
+
+    function requestRender(frames = 2) {
+      const count = (typeof frames === 'number' && frames > 0) ? Math.ceil(frames) : 2;
+      if (count > renderDirtyFrames) {
+        renderDirtyFrames = count;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.requestRender = requestRender;
+    }
+
+    function patchMeshBvhRaycast() {
+      if (typeof THREE === 'undefined' || !THREE.Mesh || !THREE.Mesh.prototype) return false;
+      const bvhLib = (typeof window !== 'undefined' && window.MeshBVHLib)
+        ? window.MeshBVHLib
+        : (typeof MeshBVHLib !== 'undefined' ? MeshBVHLib : null);
+      if (bvhLib && typeof bvhLib.acceleratedRaycast === 'function') {
+        THREE.Mesh.prototype.raycast = bvhLib.acceleratedRaycast;
+        if (THREE.BufferGeometry && THREE.BufferGeometry.prototype) {
+          if (typeof bvhLib.computeBoundsTree === 'function') {
+            THREE.BufferGeometry.prototype.computeBoundsTree = bvhLib.computeBoundsTree;
+          }
+          if (typeof bvhLib.disposeBoundsTree === 'function') {
+            THREE.BufferGeometry.prototype.disposeBoundsTree = bvhLib.disposeBoundsTree;
+          }
+        }
+        return true;
+      }
+      return false;
+    }
+    patchMeshBvhRaycast();
+
+    function applyAgXToneMappingShader() {
+      if (typeof THREE === 'undefined' || !THREE.ShaderChunk || THREE._agxPatched) return;
+      if (typeof THREE.ShaderChunk.tonemapping_pars_fragment === 'string') {
+        // Refine ACESFilmicToneMapping with AgX-inspired chroma-preserving highlight rolloff
+        // so saturated safety oranges (#ea580c / #f97316) and specular metals retain hue fidelity
+        THREE.ShaderChunk.tonemapping_pars_fragment = THREE.ShaderChunk.tonemapping_pars_fragment.replace(
+          'return saturate( ( color * ( 2.51 * color + 0.03 ) ) / ( color * ( 2.43 * color + 0.59 ) + 0.14 ) );',
+          'vec3 agxIn = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051, 0.0784335999999992, 0.878468636469772, 0.0784336, 0.0792237451477643, 0.0791661274605434, 0.879142973793104) * max(color, vec3(0.0)); vec3 mapped = saturate((agxIn * (2.51 * agxIn + 0.03)) / (agxIn * (2.43 * agxIn + 0.59) + 0.14)); return saturate(mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438, -0.0980208811401368, 1.15190312990417, -0.0980434501171241, -0.0990297440797205, -0.0989611768448433, 1.15107367264116) * mapped);'
+        );
+        THREE._agxPatched = true;
+      }
+    }
+    applyAgXToneMappingShader();
 
     function detectCadFormat(name) {
       if (!name) return 'STEP';
@@ -121,33 +178,58 @@
       if (groundShadowPlane) {
         if (scene) scene.remove(groundShadowPlane);
         if (groundShadowPlane.geometry) groundShadowPlane.geometry.dispose();
-        if (groundShadowPlane.material) groundShadowPlane.material.dispose();
+        if (groundShadowPlane.material) {
+          if (Array.isArray(groundShadowPlane.material)) {
+            groundShadowPlane.material.forEach(m => { if (m && typeof m.dispose === 'function') m.dispose(); });
+          } else if (typeof groundShadowPlane.material.dispose === 'function') {
+            groundShadowPlane.material.dispose();
+          }
+        }
         groundShadowPlane = null;
       }
       if (realViewFloorDisc) {
         if (scene) scene.remove(realViewFloorDisc);
         if (realViewFloorDisc.geometry) realViewFloorDisc.geometry.dispose();
         if (realViewFloorDisc.material) {
-          if (realViewFloorDisc.material.map) realViewFloorDisc.material.map.dispose();
-          realViewFloorDisc.material.dispose();
+          if (Array.isArray(realViewFloorDisc.material)) {
+            realViewFloorDisc.material.forEach(m => {
+              if (m && m.map && typeof m.map.dispose === 'function') m.map.dispose();
+              if (m && typeof m.dispose === 'function') m.dispose();
+            });
+          } else {
+            if (realViewFloorDisc.material.map && typeof realViewFloorDisc.material.map.dispose === 'function') {
+              realViewFloorDisc.material.map.dispose();
+            }
+            if (typeof realViewFloorDisc.material.dispose === 'function') {
+              realViewFloorDisc.material.dispose();
+            }
+          }
         }
         realViewFloorDisc = null;
       }
       if (realViewReflector) {
         if (scene) scene.remove(realViewReflector);
         if (realViewReflector.geometry) realViewReflector.geometry.dispose();
-        if (realViewReflector.material) realViewReflector.material.dispose();
-        if (typeof realViewReflector.dispose === 'function') realViewReflector.dispose();
+        if (typeof realViewReflector.dispose === 'function') {
+          realViewReflector.dispose();
+        } else if (realViewReflector.material && typeof realViewReflector.material.dispose === 'function') {
+          realViewReflector.material.dispose();
+        }
         realViewReflector = null;
       }
+    }
+    if (typeof window !== 'undefined') {
+      window.disposeRealViewFloor = disposeRealViewFloor;
     }
 
     function updateRealViewFloor(active) {
       if (!scene || typeof THREE === 'undefined') return;
       if (!active) {
-        if (groundShadowPlane) groundShadowPlane.visible = false;
-        if (realViewFloorDisc) realViewFloorDisc.visible = false;
-        if (realViewReflector) realViewReflector.visible = false;
+        disposeRealViewFloor();
+        if (typeof contactShadowMesh !== 'undefined' && contactShadowMesh) {
+          contactShadowMesh.visible = (typeof snapExportIncludeShadow !== 'undefined') ? Boolean(snapExportIncludeShadow) : true;
+        }
+        requestRender();
         return;
       }
       if (!modelGroup || modelGroup.children.length === 0) return;
@@ -162,9 +244,14 @@
 
       disposeRealViewFloor();
 
+      // Prevent duplicate stacked shadow planes / Z-fighting when RealView is active
+      if (typeof contactShadowMesh !== 'undefined' && contactShadowMesh) {
+        contactShadowMesh.visible = false;
+      }
+
       const floorRadius = Math.max(maxDim * 5.5, 60);
 
-      // 1. Real-Time Planar Floor Reflection (SolidWorks RealView signature mirror floor)
+      // 1. Real-Time Planar Floor Reflection (SolidWorks RealView signature mirror floor, Orthographic-safe)
       if (typeof THREE.Reflector === 'function') {
         try {
           const refGeom = new THREE.CircleGeometry(floorRadius, 64);
@@ -178,7 +265,10 @@
           realViewReflector.position.set(center.x, box.min.y - 0.015, center.z);
           realViewReflector.name = 'realview_floor_reflector';
           scene.add(realViewReflector);
-        } catch (e) {
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('Reflector creation skipped:', err && err.message ? err.message : err);
+          }
           realViewReflector = null;
         }
       }
@@ -197,7 +287,7 @@
       realViewFloorDisc.name = 'realview_floor_disc';
       scene.add(realViewFloorDisc);
 
-      // 3. Soft Ground Contact Shadow receiving directional keyLight
+      // 3. Unified Ground Contact Shadow receiving directional keyLight
       const planeGeom = new THREE.PlaneGeometry(floorRadius * 1.8, floorRadius * 1.8);
       planeGeom.rotateX(-Math.PI / 2);
       const planeMat = new THREE.ShadowMaterial({
@@ -210,6 +300,10 @@
       groundShadowPlane.receiveShadow = true;
       groundShadowPlane.name = 'realview_ground_shadow_plane';
       scene.add(groundShadowPlane);
+      if (renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      requestRender();
     }
 
     function toggleRealViewMode(forceState) {
@@ -244,18 +338,18 @@
         }
 
         if (typeof gridHelper !== 'undefined' && gridHelper) {
-          gridHelper.visible = !isRealViewActive;
+          gridHelper.visible = !isRealViewActive && currentDisplayMode !== 'hlr';
         }
 
         if (renderer) {
-          renderer.toneMappingExposure = isRealViewActive ? 1.24 : 1.05;
+          renderer.toneMappingExposure = isRealViewActive ? 1.24 : (isLight ? 0.98 : 1.08);
         }
 
         if (isRealViewActive) {
           if (!realViewSavedLights) {
             realViewSavedLights = {
-              key: keyLight ? keyLight.intensity : 0.95,
-              rim: rimLight ? rimLight.intensity : 0.30
+              key: keyLight ? keyLight.intensity : (isLight ? 0.92 : 1.05),
+              rim: rimLight ? rimLight.intensity : (isLight ? 0.32 : 0.38)
             };
           }
           if (keyLight) keyLight.intensity = realViewSavedLights.key * 1.45;
@@ -274,7 +368,7 @@
             const mats = Array.isArray(child.material) ? child.material : [child.material];
             const isCustom = !!child.userData?.hasCustomMaterial;
             mats.forEach((mat) => {
-              if (!mat) return;
+              if (!mat || mat.isShaderMaterial) return;
               if (isRealViewActive) {
                 mat.envMapIntensity = isCustom ? 2.2 : 2.5;
                 if (!isCustom) {
@@ -304,13 +398,16 @@
         rvBtn.classList.toggle('active', Boolean(isRealViewActive));
         rvBtn.setAttribute('aria-pressed', isRealViewActive ? 'true' : 'false');
       }
+      requestRender(3);
       return Boolean(isRealViewActive);
     }
     if (typeof window !== 'undefined') {
       window.toggleRealViewMode = toggleRealViewMode;
     }
+
     let isAutoRotateActive = false;
     let isEdgesActive = true; // SolidWorks Shaded with Edges (Default ON)
+    let currentDisplayMode = 'shaded_edges'; // 'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra'
     let currentModelCenter = new THREE.Vector3();
     let currentModelDistance = 100;
     let initialCameraState = { position: new THREE.Vector3(), target: new THREE.Vector3() };
@@ -321,43 +418,400 @@
     let keyLight = null;
     let fillLight = null;
     let rimLight = null;
-    let topLight = null;
-    let bottomBounceLight = null;
+
+    // Shared procedural shaders for Matcap / Clay and Zebra Continuity Display Modes
+    let _matcapDisplayMaterial = null;
+    let _zebraDisplayMaterial = null;
+    let _hlrDisplayMaterial = null;
+
+    function getMatcapDisplayMaterial() {
+      if (_matcapDisplayMaterial) return _matcapDisplayMaterial;
+      if (typeof THREE.ShaderMaterial !== 'function') {
+        _matcapDisplayMaterial = new THREE.MeshStandardMaterial({ color: 0xc29b7a, roughness: 0.45, metalness: 0.05 });
+        return _matcapDisplayMaterial;
+      }
+      _matcapDisplayMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uClayBase: { value: new THREE.Color(0x9a7b62) },
+          uClayHighlight: { value: new THREE.Color(0xf5e6d8) },
+          uClayShadow: { value: new THREE.Color(0x2d2420) },
+          uRimColor: { value: new THREE.Color(0xe2c7b0) }
+        },
+        vertexShader: [
+          '#include <common>',
+          '#include <clipping_planes_pars_vertex>',
+          'varying vec3 vViewNormal;',
+          'varying vec3 vViewPosition;',
+          'void main() {',
+          '  #include <beginnormal_vertex>',
+          '  #include <defaultnormal_vertex>',
+          '  vViewNormal = normalize(transformedNormal);',
+          '  #include <begin_vertex>',
+          '  #include <project_vertex>',
+          '  vViewPosition = -mvPosition.xyz;',
+          '  #include <clipping_planes_vertex>',
+          '}'
+        ].join('\n'),
+        fragmentShader: [
+          '#include <common>',
+          '#include <clipping_planes_pars_fragment>',
+          'uniform vec3 uClayBase;',
+          'uniform vec3 uClayHighlight;',
+          'uniform vec3 uClayShadow;',
+          'uniform vec3 uRimColor;',
+          'varying vec3 vViewNormal;',
+          'varying vec3 vViewPosition;',
+          'void main() {',
+          '  #include <clipping_planes_fragment>',
+          '  vec3 n = normalize(vViewNormal);',
+          '  if (!gl_FrontFacing) n = -n;',
+          '  vec3 v = normalize(vViewPosition);',
+          '  vec3 keyDir = normalize(vec3(0.45, 0.72, 0.52));',
+          '  vec3 fillDir = normalize(vec3(-0.6, -0.35, 0.72));',
+          '  float keyDiff = max(dot(n, keyDir), 0.0);',
+          '  float fillDiff = max(dot(n, fillDir), 0.0) * 0.35;',
+          '  vec3 halfVec = normalize(keyDir + v);',
+          '  float spec = pow(max(dot(n, halfVec), 0.0), 28.0) * 0.38;',
+          '  float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.45;',
+          '  float hemi = n.y * 0.5 + 0.5;',
+          '  vec3 col = mix(uClayShadow, uClayBase, smoothstep(0.0, 0.85, keyDiff + fillDiff + hemi * 0.25));',
+          '  col = mix(col, uClayHighlight, clamp(spec + keyDiff * 0.28, 0.0, 1.0));',
+          '  col += uRimColor * fresnel;',
+          '  gl_FragColor = vec4(col, 1.0);',
+          '}'
+        ].join('\n'),
+        side: THREE.DoubleSide,
+        clipping: true,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+      });
+      _matcapDisplayMaterial.isMatcapDisplayShader = true;
+      return _matcapDisplayMaterial;
+    }
+
+    function getZebraDisplayMaterial() {
+      if (_zebraDisplayMaterial) return _zebraDisplayMaterial;
+      if (typeof THREE.ShaderMaterial !== 'function') {
+        _zebraDisplayMaterial = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.1, metalness: 0.9 });
+        return _zebraDisplayMaterial;
+      }
+      _zebraDisplayMaterial = new THREE.ShaderMaterial({
+        uniforms: {
+          uStripeFreq: { value: 22.0 },
+          uLightColor: { value: new THREE.Color(0xf8fafc) },
+          uDarkColor: { value: new THREE.Color(0x0f172a) },
+          uAccentColor: { value: new THREE.Color(0x38bdf8) }
+        },
+        vertexShader: [
+          '#include <common>',
+          '#include <clipping_planes_pars_vertex>',
+          'varying vec3 vViewNormal;',
+          'varying vec3 vViewPosition;',
+          'void main() {',
+          '  #include <beginnormal_vertex>',
+          '  #include <defaultnormal_vertex>',
+          '  vViewNormal = normalize(transformedNormal);',
+          '  #include <begin_vertex>',
+          '  #include <project_vertex>',
+          '  vViewPosition = -mvPosition.xyz;',
+          '  #include <clipping_planes_vertex>',
+          '}'
+        ].join('\n'),
+        fragmentShader: [
+          '#include <common>',
+          '#include <clipping_planes_pars_fragment>',
+          'uniform float uStripeFreq;',
+          'uniform vec3 uLightColor;',
+          'uniform vec3 uDarkColor;',
+          'uniform vec3 uAccentColor;',
+          'varying vec3 vViewNormal;',
+          'varying vec3 vViewPosition;',
+          'void main() {',
+          '  #include <clipping_planes_fragment>',
+          '  vec3 n = normalize(vViewNormal);',
+          '  if (!gl_FrontFacing) n = -n;',
+          '  vec3 v = normalize(vViewPosition);',
+          '  vec3 r = reflect(-v, n);',
+          '  float wave = sin((r.y + r.x * 0.35) * uStripeFreq);',
+          '  float stripe = smoothstep(-0.15, 0.15, wave);',
+          '  float fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.5);',
+          '  vec3 col = mix(uDarkColor, uLightColor, stripe);',
+          '  col = mix(col, uAccentColor, fresnel * 0.28);',
+          '  gl_FragColor = vec4(col, 1.0);',
+          '}'
+        ].join('\n'),
+        side: THREE.DoubleSide,
+        clipping: true,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+      });
+      _zebraDisplayMaterial.isZebraDisplayShader = true;
+      return _zebraDisplayMaterial;
+    }
+
+    function getHlrDisplayMaterial(isLight) {
+      const bgHex = isLight ? 0xf8fafc : 0x191c22;
+      if (!_hlrDisplayMaterial) {
+        _hlrDisplayMaterial = new THREE.MeshBasicMaterial({
+          color: bgHex,
+          side: THREE.DoubleSide,
+          polygonOffset: true,
+          polygonOffsetFactor: 1,
+          polygonOffsetUnits: 1
+        });
+        _hlrDisplayMaterial.isHlrDisplayMaterial = true;
+      } else if (_hlrDisplayMaterial.color && typeof _hlrDisplayMaterial.color.setHex === 'function') {
+        _hlrDisplayMaterial.color.setHex(bgHex);
+      }
+      return _hlrDisplayMaterial;
+    }
+
+    function setDisplayMode(mode) {
+      const validModes = ['shaded_edges', 'shaded', 'wireframe', 'hlr', 'matcap', 'zebra'];
+      const targetMode = validModes.includes(String(mode || '').toLowerCase())
+        ? String(mode).toLowerCase()
+        : 'shaded_edges';
+
+      currentDisplayMode = targetMode;
+      isWireframeActive = (targetMode === 'wireframe');
+      isEdgesActive = (targetMode === 'shaded_edges' || targetMode === 'hlr');
+
+      const isLight = typeof document !== 'undefined' &&
+        (document.documentElement.getAttribute('data-theme') === 'light' ||
+         (document.body && document.body.classList && document.body.classList.contains('theme-light')));
+
+      const activeClips = (typeof isSectionActive !== 'undefined' && isSectionActive && typeof sectionPlane !== 'undefined' && sectionPlane)
+        ? [sectionPlane]
+        : [];
+
+      if (Array.isArray(modelBodies)) {
+        modelBodies.forEach((b) => {
+          if (!b || !b.mesh) return;
+          const baseMat = b.material;
+          const edgeLines = b.edgeMesh || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
+          const edgesMat = b.edgesMat || (edgeLines && edgeLines.material) || null;
+
+          if (targetMode === 'matcap' && !b.isGhosted) {
+            const matcapMat = getMatcapDisplayMaterial();
+            matcapMat.clippingPlanes = activeClips;
+            b.mesh.material = matcapMat;
+          } else if (targetMode === 'zebra' && !b.isGhosted) {
+            const zebraMat = getZebraDisplayMaterial();
+            zebraMat.clippingPlanes = activeClips;
+            b.mesh.material = zebraMat;
+          } else if (targetMode === 'hlr' && !b.isGhosted) {
+            const hlrMat = getHlrDisplayMaterial(isLight);
+            hlrMat.clippingPlanes = activeClips;
+            b.mesh.material = hlrMat;
+          } else if (baseMat) {
+            baseMat.wireframe = isWireframeActive;
+            baseMat.clippingPlanes = activeClips;
+            baseMat.needsUpdate = true;
+            b.mesh.material = baseMat;
+          }
+
+          if (edgeLines) {
+            edgeLines.visible = isEdgesActive && !isWireframeActive;
+          }
+          if (edgesMat) {
+            if (targetMode === 'hlr') {
+              if (edgesMat.color && typeof edgesMat.color.setHex === 'function') {
+                edgesMat.color.setHex(isLight ? 0x0f172a : 0xe2e8f0);
+              }
+              edgesMat.opacity = b.isGhosted ? 0.45 : 1.0;
+            } else {
+              if (edgesMat.color && typeof edgesMat.color.setHex === 'function') {
+                edgesMat.color.setHex(0x0f172a);
+              }
+              edgesMat.opacity = b.isGhosted ? 0.45 : 0.85;
+            }
+            edgesMat.clippingPlanes = activeClips;
+            edgesMat.needsUpdate = true;
+          }
+        });
+      }
+
+      if (typeof gridHelper !== 'undefined' && gridHelper) {
+        gridHelper.visible = !isRealViewActive && targetMode !== 'hlr';
+      }
+      if (typeof contactShadowMesh !== 'undefined' && contactShadowMesh && !isRealViewActive) {
+        contactShadowMesh.visible = targetMode !== 'hlr' && ((typeof snapExportIncludeShadow !== 'undefined') ? Boolean(snapExportIncludeShadow) : true);
+      }
+
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const btnEdges = document.getElementById('btn-edges');
+        if (btnEdges) btnEdges.classList.toggle('active', isEdgesActive);
+        const btnWire = document.getElementById('btn-wireframe');
+        if (btnWire) btnWire.classList.toggle('active', isWireframeActive);
+      }
+
+      if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.set === 'function') {
+        window.CadStore.set('displayMode', targetMode);
+      }
+      if (typeof renderer !== 'undefined' && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      requestRender(3);
+      return currentDisplayMode;
+    }
+
+    function getDisplayMode() {
+      return currentDisplayMode;
+    }
+
+    if (typeof window !== 'undefined') {
+      window.setDisplayMode = setDisplayMode;
+      window.getDisplayMode = getDisplayMode;
+    }
+
+    function buildProceduralHdrEquirectData(width, height, isRealView) {
+      const floatData = new Float32Array(width * height * 4);
+      const byteData = new Uint8Array(width * height * 4);
+
+      const softboxes = isRealView
+        ? [
+            { u0: 0.21, v0: 0.82, su: 0.14, sv: 0.10, r: 3.4, g: 3.3, b: 3.15 },
+            { u0: 0.69, v0: 0.82, su: 0.14, sv: 0.10, r: 3.2, g: 3.3, b: 3.45 },
+            { u0: 0.16, v0: 0.66, su: 0.05, sv: 0.14, r: 2.8, g: 2.6, b: 2.35 },
+            { u0: 0.63, v0: 0.68, su: 0.05, sv: 0.15, r: 2.3, g: 2.75, b: 3.25 },
+            { u0: 0.87, v0: 0.65, su: 0.04, sv: 0.10, r: 2.1, g: 2.3, b: 2.6 }
+          ]
+        : [
+            { u0: 0.25, v0: 0.80, su: 0.18, sv: 0.13, r: 2.2, g: 2.18, b: 2.12 },
+            { u0: 0.72, v0: 0.76, su: 0.16, sv: 0.12, r: 1.75, g: 1.85, b: 2.05 },
+            { u0: 0.12, v0: 0.58, su: 0.08, sv: 0.14, r: 1.45, g: 1.40, b: 1.32 }
+          ];
+
+      for (let y = 0; y < height; y++) {
+        const v = y / (height - 1); // 0 = nadir (floor), 1 = zenith (ceiling)
+        for (let x = 0; x < width; x++) {
+          const u = x / (width - 1);
+          const phi = u * Math.PI * 2;
+
+          let r = 0.055;
+          let g = 0.068;
+          let b = 0.095;
+
+          if (v < 0.44) {
+            const t = Math.pow(v / 0.44, 2.0);
+            r = 0.04 + t * 0.09;
+            g = 0.05 + t * 0.105;
+            b = 0.07 + t * 0.135;
+          } else if (v <= 0.58) {
+            const band = Math.max(0, 1.0 - Math.abs((v - 0.50) / 0.08));
+            const smoothBand = 0.5 - 0.5 * Math.cos(band * Math.PI);
+            const warmFactor = 0.5 + 0.5 * Math.cos(phi - 0.6);
+            const hr = 0.32 + (0.58 - 0.32) * warmFactor;
+            const hg = 0.48 + (0.46 - 0.48) * warmFactor;
+            const hb = 0.65 + (0.36 - 0.65) * warmFactor;
+            r = 0.09 + hr * smoothBand * 0.75;
+            g = 0.105 + hg * smoothBand * 0.75;
+            b = 0.14 + hb * smoothBand * 0.75;
+          } else {
+            const domeT = (v - 0.58) / 0.42;
+            r = 0.09 + domeT * 0.08;
+            g = 0.105 + domeT * 0.09;
+            b = 0.14 + domeT * 0.12;
+          }
+
+          // Smooth cosine falloff HDR studio softboxes
+          for (let s = 0; s < softboxes.length; s++) {
+            const sb = softboxes[s];
+            let du = Math.abs(u - sb.u0);
+            if (du > 0.5) du = 1.0 - du;
+            const dv = Math.abs(v - sb.v0);
+            const normDist = Math.hypot(du / sb.su, dv / sb.sv);
+            if (normDist < 1.0) {
+              const falloff = 0.5 + 0.5 * Math.cos(normDist * Math.PI);
+              const w = falloff * falloff;
+              r += sb.r * w;
+              g += sb.g * w;
+              b += sb.b * w;
+            }
+          }
+
+          const idx = (y * width + x) * 4;
+          floatData[idx] = r;
+          floatData[idx + 1] = g;
+          floatData[idx + 2] = b;
+          floatData[idx + 3] = 1.0;
+
+          // Reinhard-mapped LDR fallback bytes for contexts without float linear filtering
+          const mapByte = (c) => Math.max(0, Math.min(255, Math.round(Math.pow(c / (1.0 + c * 0.35), 1.0 / 2.2) * 255)));
+          byteData[idx] = mapByte(r);
+          byteData[idx + 1] = mapByte(g);
+          byteData[idx + 2] = mapByte(b);
+          byteData[idx + 3] = 255;
+        }
+      }
+
+      return { floatData, byteData };
+    }
+
+    function generatePmremFromProceduralDome(renderer, isRealView) {
+      if (!renderer || typeof THREE.PMREMGenerator !== 'function') return null;
+      const width = 256;
+      const height = 128;
+      const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, isRealView);
+
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      pmrem.compileEquirectangularShader();
+
+      // 1. Try FloatType HDR DataTexture first for true >1.0 dynamic range specular reflections
+      const canUseFloat = Boolean(
+        THREE.FloatType &&
+        renderer.capabilities &&
+        (renderer.capabilities.isWebGL2 || (renderer.extensions && renderer.extensions.get && renderer.extensions.get('OES_texture_float')))
+      );
+
+      if (canUseFloat) {
+        try {
+          const hdrTex = new THREE.DataTexture(floatData, width, height, THREE.RGBAFormat, THREE.FloatType);
+          hdrTex.mapping = THREE.EquirectangularReflectionMapping;
+          hdrTex.magFilter = THREE.LinearFilter;
+          hdrTex.minFilter = THREE.LinearFilter;
+          hdrTex.encoding = THREE.LinearEncoding;
+          hdrTex.needsUpdate = true;
+          const target = pmrem.fromEquirectangular(hdrTex);
+          hdrTex.dispose();
+          pmrem.dispose();
+          if (target && target.texture) {
+            target.texture.userData = { isHdrFloatDome: true };
+            return target.texture;
+          }
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('HDR FloatType PMREM fallback to UnsignedByteType:', err && err.message ? err.message : err);
+          }
+        }
+      }
+
+      // 2. Fallback to high-contrast smooth cosine-falloff UnsignedByteType DataTexture
+      const ldrTex = new THREE.DataTexture(byteData, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
+      ldrTex.mapping = THREE.EquirectangularReflectionMapping;
+      ldrTex.magFilter = THREE.LinearFilter;
+      ldrTex.minFilter = THREE.LinearFilter;
+      ldrTex.encoding = THREE.sRGBEncoding;
+      ldrTex.needsUpdate = true;
+      const target = pmrem.fromEquirectangular(ldrTex);
+      ldrTex.dispose();
+      pmrem.dispose();
+      return target ? target.texture : null;
+    }
 
     function initStudioEnvironment(renderer) {
       try {
         if (typeof THREE.PMREMGenerator !== 'function') return;
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        pmrem.compileEquirectangularShader();
-
-        const envScene = new THREE.Scene();
-        envScene.background = new THREE.Color(0x181c24);
-
-        const p1 = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-        p1.position.set(0, 40, 20);
-        p1.rotation.x = Math.PI / 2.5;
-        envScene.add(p1);
-
-        const p2 = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), new THREE.MeshBasicMaterial({ color: 0xe2e8f0 }));
-        p2.position.set(-30, 20, -20);
-        p2.lookAt(0, 0, 0);
-        envScene.add(p2);
-
-        const p3 = new THREE.Mesh(new THREE.PlaneGeometry(50, 50), new THREE.MeshBasicMaterial({ color: 0xcfd8dc }));
-        p3.position.set(30, 10, -30);
-        p3.lookAt(0, 0, 0);
-        envScene.add(p3);
-
-        const target = pmrem.fromScene(envScene, 0.04);
-        studioEnvTexture = target.texture;
-        scene.environment = studioEnvTexture;
-        p1.geometry.dispose();
-        p1.material.dispose();
-        p2.geometry.dispose();
-        p2.material.dispose();
-        p3.geometry.dispose();
-        p3.material.dispose();
-        pmrem.dispose();
+        const tex = generatePmremFromProceduralDome(renderer, false);
+        if (tex) {
+          if (studioEnvTexture && typeof studioEnvTexture.dispose === 'function') {
+            studioEnvTexture.dispose();
+          }
+          studioEnvTexture = tex;
+          if (scene) scene.environment = studioEnvTexture;
+        }
       } catch (e) {
         console.warn('Studio PMREM environment fallback:', e);
       }
@@ -366,108 +820,25 @@
     function initRealViewEnvironment(renderer) {
       try {
         if (!renderer || typeof THREE.PMREMGenerator !== 'function') return;
-        const width = 256;
-        const height = 128;
-        const data = new Uint8Array(width * height * 4);
-
-        for (let y = 0; y < height; y++) {
-          const v = y / (height - 1); // 0 = nadir (floor), 1 = zenith (ceiling)
-          for (let x = 0; x < width; x++) {
-            const u = x / (width - 1);
-            const phi = u * Math.PI * 2;
-
-            // Base dark floor contrast -> warm-cool horizon gradient -> dark studio dome
-            let r = 14;
-            let g = 17;
-            let b = 24;
-
-            if (v < 0.44) {
-              // Dark floor contrast with subtle radial sheen near horizon
-              const t = Math.pow(v / 0.44, 2.0);
-              r = 10 + t * 22;
-              g = 12 + t * 26;
-              b = 18 + t * 34;
-            } else if (v <= 0.58) {
-              // Warm-cool horizon gradient band
-              const band = 1.0 - Math.abs((v - 0.50) / 0.08);
-              const warmFactor = 0.5 + 0.5 * Math.cos(phi - 0.6);
-              const warmR = 145, warmG = 118, warmB = 92;
-              const coolR = 82, coolG = 122, coolB = 165;
-              const hr = coolR + (warmR - coolR) * warmFactor;
-              const hg = coolG + (warmG - coolG) * warmFactor;
-              const hb = coolB + (warmB - coolB) * warmFactor;
-              r = 22 + hr * band * 0.72;
-              g = 26 + hg * band * 0.72;
-              b = 36 + hb * band * 0.72;
-            } else {
-              // Upper studio dome
-              const domeT = (v - 0.58) / 0.42;
-              r = 22 + domeT * 16;
-              g = 26 + domeT * 18;
-              b = 36 + domeT * 24;
-            }
-
-            // Bright overhead softbox panels
-            if (v > 0.74 && v < 0.92 && ((u > 0.08 && u < 0.34) || (u > 0.56 && u < 0.82))) {
-              r = 255;
-              g = 252;
-              b = 246;
-            }
-
-            // Crisp key studio light strip (warm-white)
-            if (v > 0.54 && v < 0.82 && u > 0.13 && u < 0.19) {
-              r = 255;
-              g = 248;
-              b = 238;
-            }
-
-            // Crisp rim studio light strip (cool ice-blue)
-            if (v > 0.56 && v < 0.85 && u > 0.61 && u < 0.66) {
-              r = 222;
-              g = 242;
-              b = 255;
-            }
-
-            // Secondary specular accent strip
-            if (v > 0.58 && v < 0.76 && u > 0.85 && u < 0.89) {
-              r = 242;
-              g = 248;
-              b = 255;
-            }
-
-            const idx = (y * width + x) * 4;
-            data[idx] = Math.max(0, Math.min(255, Math.round(r)));
-            data[idx + 1] = Math.max(0, Math.min(255, Math.round(g)));
-            data[idx + 2] = Math.max(0, Math.min(255, Math.round(b)));
-            data[idx + 3] = 255;
+        const tex = generatePmremFromProceduralDome(renderer, true);
+        if (tex) {
+          if (realViewEnvTexture && typeof realViewEnvTexture.dispose === 'function') {
+            realViewEnvTexture.dispose();
           }
+          realViewEnvTexture = tex;
         }
-
-        const tex = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
-        tex.mapping = THREE.EquirectangularReflectionMapping;
-        tex.magFilter = THREE.LinearFilter;
-        tex.minFilter = THREE.LinearFilter;
-        tex.encoding = THREE.sRGBEncoding;
-        tex.needsUpdate = true;
-
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        pmrem.compileEquirectangularShader();
-        const target = pmrem.fromEquirectangular(tex);
-        if (realViewEnvTexture) {
-          realViewEnvTexture.dispose();
-        }
-        realViewEnvTexture = target.texture;
-        tex.dispose();
-        pmrem.dispose();
       } catch (e) {
         console.warn('RealView PMREM environment fallback:', e);
       }
     }
 
 function initViewport() {
+      patchMeshBvhRaycast();
+      applyAgXToneMappingShader();
+
       const container = document.getElementById('canvas-container');
       scene = new THREE.Scene();
-      scene.background = new THREE.Color(0x191c22); // Option 3 Deep Matte Slate CAD Background
+      scene.background = new THREE.Color(0x191c22); // Deep Matte Slate CAD Background
       scene.add(modelGroup);
       scene.add(measureGroup);
       scene.add(explodeTrailsGroup);
@@ -481,15 +852,17 @@ function initViewport() {
       perspCamera = camera;
 
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, stencil: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.outputEncoding = THREE.sRGBEncoding;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.05;
+      renderer.toneMappingExposure = 1.08;
       renderer.localClippingEnabled = true; // Enable Hardware GPU Cross-Section Cutting
       if (!renderer.shadowMap) renderer.shadowMap = {};
       renderer.shadowMap.enabled = true;
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
       container.appendChild(renderer.domElement);
       initStudioEnvironment(renderer);
       initRealViewEnvironment(renderer);
@@ -506,7 +879,6 @@ function initViewport() {
       const hoverGeom = new THREE.BufferGeometry();
       const hoverMat = new THREE.LineBasicMaterial({
         color: 0xf59e0b,
-        linewidth: 3,
         depthTest: false,
         transparent: true,
         opacity: 0.95
@@ -520,6 +892,9 @@ function initViewport() {
       controls.enableDamping = true;
       controls.dampingFactor = 0.08;
       controls.screenSpacePanning = true;
+      if (typeof controls.addEventListener === 'function') {
+        controls.addEventListener('change', () => requestRender(3));
+      }
 
       // Assign global graphics handles to window
       window.camera = camera;
@@ -537,43 +912,39 @@ function initViewport() {
       // Prevent browser context menu on right-click pan
       window.addEventListener('contextmenu', (e) => e.preventDefault());
 
-      // Technical Studio 5-Point Neutral CAD Lighting
-      ambientLight = new THREE.AmbientLight(0xffffff, 0.75);
+      // Balanced Studio Lighting Rig: HemisphereLight (0.35) + Calibrated Key, Fill, and Rim Directional Lights
+      ambientLight = (typeof THREE.HemisphereLight === 'function')
+        ? new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.35)
+        : new THREE.AmbientLight(0xffffff, 0.35);
       scene.add(ambientLight);
 
-      keyLight = new THREE.DirectionalLight(0xf8fafc, 0.95);
+      keyLight = new THREE.DirectionalLight(0xfffbeb, 1.05);
       keyLight.position.set(1.2, 2.0, 1.5).normalize();
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.width = 2048;
       keyLight.shadow.mapSize.height = 2048;
-      keyLight.shadow.bias = -0.0001;
+      keyLight.shadow.bias = -0.00015;
+      keyLight.shadow.normalBias = 0.02;
       scene.add(keyLight);
       scene.add(keyLight.target);
 
-      fillLight = new THREE.DirectionalLight(0x94a3b8, 0.45);
+      fillLight = new THREE.DirectionalLight(0x93c5fd, 0.42);
       fillLight.position.set(-1.5, -0.6, -1.2).normalize();
       scene.add(fillLight);
 
-      rimLight = new THREE.DirectionalLight(0xe2e8f0, 0.30);
+      rimLight = new THREE.DirectionalLight(0xe2e8f0, 0.38);
       rimLight.position.set(-1.0, 1.5, -2.0).normalize();
       scene.add(rimLight);
 
-      topLight = new THREE.DirectionalLight(0xffffff, 0.25);
-      topLight.position.set(0, 1, 0);
-      scene.add(topLight);
-
-      bottomBounceLight = new THREE.DirectionalLight(0x64748b, 0.20);
-      bottomBounceLight.position.set(0, -1, 0);
-      scene.add(bottomBounceLight);
-
       // Global export for lighting inspection & subsystems
       window.ambientLight = ambientLight;
+      window.hemiLight = ambientLight;
       window.keyLight = keyLight;
       window.fillLight = fillLight;
       window.rimLight = rimLight;
 
       window.addEventListener('resize', onResize);
-      // Precision Trackpad Gestures (Pinch-to-zoom & Smooth Pan)
+      // Precision Trackpad Gestures (Pinch-to-zoom & Smooth Pan) — scoped strictly to 3D canvas so UI drawers scroll freely
       const handlePrecisionWheel = (e) => {
         if (e.ctrlKey && controls) {
           if (typeof e.preventDefault === 'function') e.preventDefault();
@@ -594,13 +965,25 @@ function initViewport() {
             }
           }
           controls.update();
+          requestRender(3);
         }
       };
 
       if (renderer && renderer.domElement) {
         renderer.domElement.addEventListener('wheel', handlePrecisionWheel, { capture: true, passive: false });
       }
-      window.addEventListener('wheel', handlePrecisionWheel, { capture: true, passive: false });
+
+      if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.on === 'function') {
+        ['change', 'renderRequested', 'modelLoaded', 'selectionChanged', 'unitChanged', 'themeChanged', 'displayModeChanged', 'analysisModeChanged'].forEach(evt => {
+          window.CadStore.on(evt, () => requestRender(3));
+        });
+        ['visibilityChanged', 'ghostChanged', 'explodeChanged', 'sectionChanged'].forEach(evt => {
+          window.CadStore.on(evt, () => {
+            if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+            requestRender(3);
+          });
+        });
+      }
 
       if (typeof setupToolbar === 'function') setupToolbar();
       // Lazy worker initialization: OpenCASCADE WASM worker is NOT started eagerly.
@@ -613,16 +996,16 @@ function initViewport() {
       if (typeof window.initViewCube === "function") window.initViewCube();
       if (typeof window.initWorkbenchUI === "function") window.initWorkbenchUI();
 
-      // Phase 1: Wire restored dead listener setup functions
+      // Wire listener setup functions
       if (typeof window.setupSectionListeners === 'function') window.setupSectionListeners();
       if (typeof window.setupSnapshotListeners === 'function') window.setupSnapshotListeners();
       if (typeof window.setupAppearanceListeners === 'function') window.setupAppearanceListeners();
       if (typeof window.setupExplodedViewListeners === 'function') window.setupExplodedViewListeners();
       if (typeof window.setupMaterialsListeners === 'function') window.setupMaterialsListeners();
-      if (typeof window.setupCachePurgeButton === 'function') {
+      if (window.ModelCache && typeof window.ModelCache.setupCachePurgeButton === 'function') {
+        window.ModelCache.setupCachePurgeButton();
+      } else if (typeof window.setupCachePurgeButton === 'function') {
         window.setupCachePurgeButton();
-      } else if (window.AdminTwin && typeof window.AdminTwin.setupCachePurgeButton === 'function') {
-        window.AdminTwin.setupCachePurgeButton();
       }
 
       if (typeof notifyHost === 'function') notifyHost({ type: 'VIEWPORT_READY' });
@@ -635,7 +1018,7 @@ function initViewport() {
 
     let activeCameraTween = null;
 
-    // Smooth CAD View Interpolation (Spherical Geodesic Quaternion Slerp - Constant Orbit Radius)
+    // Smooth CAD View Interpolation (Spherical Geodesic Quaternion Slerp - Constant Orbit Radius, Zero OrbitControls Roll)
     function tweenCamera(targetPos, targetLookAt, targetUp = new THREE.Vector3(0, 1, 0), duration = 350, targetZoom = null) {
       if (!camera || !controls) return;
 
@@ -657,15 +1040,23 @@ function initViewport() {
       const startZoom = hasTargetZoom ? (camera.zoom || 1) : 1;
 
       const endTarget = (targetLookAt ? targetLookAt.clone() : startTarget.clone());
-      const endDist = Math.max(targetPos.distanceTo(endTarget), 0.001);
+      const adjustedTargetPos = targetPos.clone();
+      const endDist = Math.max(adjustedTargetPos.distanceTo(endTarget), 0.001);
 
-      const upVec = (targetUp && targetUp.lengthSq() > 0.001) ? targetUp.clone() : new THREE.Vector3(0, 1, 0);
-      const m = new THREE.Matrix4().lookAt(targetPos, endTarget, upVec);
+      // Prevent OrbitControls polar singularity & roll on TOP / BOTTOM views by using a micro Z-offset with world Y-up (0, 1, 0)
+      const horizDist = Math.hypot(adjustedTargetPos.x - endTarget.x, adjustedTargetPos.z - endTarget.z);
+      const worldUp = new THREE.Vector3(0, 1, 0);
+      if (horizDist < Math.max(endDist * 1e-4, 1e-5)) {
+        const signY = (adjustedTargetPos.y >= endTarget.y) ? 1 : -1;
+        adjustedTargetPos.z = endTarget.z + signY * Math.max(endDist * 1e-4, 1e-4);
+      }
+
+      const m = new THREE.Matrix4().lookAt(adjustedTargetPos, endTarget, worldUp);
       const targetQuat = new THREE.Quaternion().setFromRotationMatrix(m);
 
       let startQuat = camera.quaternion.clone();
       if (isNaN(startQuat.x) || startQuat.lengthSq() < 1e-4) {
-        const mStart = new THREE.Matrix4().lookAt(startPos, startTarget, camera.up || new THREE.Vector3(0, 1, 0));
+        const mStart = new THREE.Matrix4().lookAt(startPos, startTarget, worldUp);
         startQuat.setFromRotationMatrix(mStart);
       }
 
@@ -689,15 +1080,11 @@ function initViewport() {
         // Spherical geodesic camera position: P(t) = C(t) + q(t) * (0, 0, R(t))
         const camDir = new THREE.Vector3(0, 0, 1).applyQuaternion(curQuat);
         const newPos = curTarget.clone().addScaledVector(camDir, curDist);
-        const newUp = new THREE.Vector3(0, 1, 0).applyQuaternion(curQuat);
 
+        // Always maintain world Y-up (0, 1, 0) so OrbitControls spherical frame never rolls on the next drag
+        camera.up.set(0, 1, 0);
         camera.position.copy(newPos);
         camera.quaternion.copy(curQuat);
-        if (newUp.lengthSq() > 0.001) {
-          camera.up.copy(newUp).normalize();
-        } else if (upVec) {
-          camera.up.copy(upVec);
-        }
         controls.target.copy(curTarget);
         controls.update();
         camera.quaternion.copy(curQuat);
@@ -707,6 +1094,7 @@ function initViewport() {
           camera.updateProjectionMatrix();
         }
 
+        requestRender(2);
         if (typeof window.updateViewCube === 'function') {
           window.updateViewCube();
         }
@@ -714,8 +1102,11 @@ function initViewport() {
         if (progress < 1.0) {
           activeCameraTween = { reqId: requestAnimationFrame(step), prevDamping };
         } else {
+          camera.up.set(0, 1, 0);
           controls.enableDamping = prevDamping;
+          controls.update();
           activeCameraTween = null;
+          requestRender(2);
         }
       }
 
@@ -847,6 +1238,7 @@ function initViewport() {
           window.showToast('Switched to Perspective Camera');
         }
       }
+      requestRender(3);
     }
 
     function toggleOrthoPersp() {
@@ -869,8 +1261,9 @@ function initViewport() {
         camera.aspect = aspect;
         camera.updateProjectionMatrix();
       }
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
       renderer.setSize(window.innerWidth, window.innerHeight);
+      requestRender(3);
     }
 
     function updateScreenSpaceAnnotations() {
@@ -910,6 +1303,21 @@ function initViewport() {
       }
     }
 
+    function hasCameraChanged() {
+      if (!camera || !_lastCameraPos || !_lastCameraQuat) return true;
+      const posDiff = camera.position.distanceToSquared(_lastCameraPos);
+      const quatDot = Math.abs(camera.quaternion.dot(_lastCameraQuat));
+      const curZoom = camera.zoom || 1;
+      const zoomDiff = Math.abs(curZoom - _lastCameraZoom);
+      if (posDiff > 1e-8 || (1.0 - quatDot) > 1e-7 || zoomDiff > 1e-6) {
+        _lastCameraPos.copy(camera.position);
+        _lastCameraQuat.copy(camera.quaternion);
+        _lastCameraZoom = curZoom;
+        return true;
+      }
+      return false;
+    }
+
     function animate() {
       animFrameId = requestAnimationFrame(animate);
       if (isAutoRotateActive && controls) {
@@ -918,36 +1326,64 @@ function initViewport() {
       } else if (controls) {
         controls.autoRotate = false;
       }
-      if (controls) controls.update();
+      const controlsChanged = controls ? Boolean(controls.update()) : false;
+      const camMoved = hasCameraChanged();
+      const hasActiveAnimations = Boolean(
+        isAutoRotateActive ||
+        activeCameraTween !== null ||
+        (typeof explodeAnimId !== 'undefined' && explodeAnimId !== null) ||
+        (typeof isDraggingSectionGizmo !== 'undefined' && isDraggingSectionGizmo)
+      );
+
+      if (!controlsChanged && !camMoved && !hasActiveAnimations && renderDirtyFrames <= 0) {
+        return;
+      }
+
+      if (renderDirtyFrames > 0) {
+        renderDirtyFrames--;
+      }
+
       updateScreenSpaceAnnotations();
       renderer.render(scene, camera);
-      if (window.AdminTwin && typeof window.AdminTwin.recordRenderFrame === 'function') {
-        window.AdminTwin.recordRenderFrame();
-      }
       drawTriad();
       if (typeof window.updateViewCube === "function") window.updateViewCube();
     }
 
+    // Pre-allocated Triad vectors, matrix, and cached DOM context (zero per-frame heap allocations)
+    let _triadCanvas = null;
+    let _triadCtx = null;
+    const _triadRotMatrix = typeof THREE !== 'undefined' ? new THREE.Matrix4() : null;
+    const _triadAxes = typeof THREE !== 'undefined' ? [
+      { dir: new THREE.Vector3(1, 0, 0), proj: new THREE.Vector3(), label: 'X', color: '#e05656' },
+      { dir: new THREE.Vector3(0, 1, 0), proj: new THREE.Vector3(), label: 'Y', color: '#3eb86f' },
+      { dir: new THREE.Vector3(0, 0, 1), proj: new THREE.Vector3(), label: 'Z', color: '#4a9eed' }
+    ] : [];
+    const _triadOrder = [0, 1, 2];
+
     // 3D Triad Orientation Indicator in Corner
     function drawTriad() {
-      const canvas = document.getElementById('triad-canvas');
-      if (!canvas || !camera) return;
-      const ctx = canvas.getContext('2d');
+      if (!camera || !_triadRotMatrix) return;
+      if (!_triadCanvas && typeof document !== 'undefined') {
+        _triadCanvas = document.getElementById('triad-canvas');
+        if (_triadCanvas && typeof _triadCanvas.getContext === 'function') {
+          _triadCtx = _triadCanvas.getContext('2d');
+        }
+      }
+      if (!_triadCanvas || !_triadCtx) return;
+      const ctx = _triadCtx;
       ctx.clearRect(0, 0, 70, 70);
       const cx = 35, cy = 35, r = 22;
 
-      const rotMatrix = new THREE.Matrix4().extractRotation(camera.matrixWorldInverse);
+      _triadRotMatrix.extractRotation(camera.matrixWorldInverse);
 
-      const axes = [
-        { dir: new THREE.Vector3(1, 0, 0), label: 'X', color: '#e05656' },
-        { dir: new THREE.Vector3(0, 1, 0), label: 'Y', color: '#3eb86f' },
-        { dir: new THREE.Vector3(0, 0, 1), label: 'Z', color: '#4a9eed' }
-      ];
+      for (let i = 0; i < 3; i++) {
+        _triadAxes[i].proj.copy(_triadAxes[i].dir).applyMatrix4(_triadRotMatrix);
+        _triadOrder[i] = i;
+      }
+      _triadOrder.sort((ia, ib) => _triadAxes[ia].proj.z - _triadAxes[ib].proj.z);
 
-      axes.forEach(a => { a.proj = a.dir.clone().applyMatrix4(rotMatrix); });
-      axes.sort((a, b) => a.proj.z - b.proj.z);
-
-      axes.forEach(a => {
+      for (let i = 0; i < 3; i++) {
+        const a = _triadAxes[_triadOrder[i]];
         const px = cx + a.proj.x * r;
         const py = cy - a.proj.y * r;
 
@@ -969,10 +1405,45 @@ function initViewport() {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(a.label, px, py);
-      });
+      }
     }
 
-    // 2. Web Worker Management
+    // 2. Web Worker Management (with loadId correlation & busy worker termination on rapid file switch)
+    function terminateBusyWorkers() {
+      if (currentWorker && stepWorkerBusy) {
+        currentWorker.terminate();
+        currentWorker = null;
+        workerReady = false;
+        stepWorkerBusy = false;
+      }
+      if (stlWorker && stlWorkerBusy) {
+        stlWorker.terminate();
+        stlWorker = null;
+        stlWorkerBusy = false;
+      }
+      if (solidworksWorker && solidworksWorkerBusy) {
+        solidworksWorker.terminate();
+        solidworksWorker = null;
+        solidworksWorkerBusy = false;
+      }
+      if (meshWorker && meshWorkerBusy) {
+        meshWorker.terminate();
+        meshWorker = null;
+        meshWorkerBusy = false;
+      }
+    }
+
+    function saveModelToCache(cacheKey, modelData, bufferSize) {
+      if (!cacheKey || !modelData || !Array.isArray(modelData.meshes) || modelData.meshes.length === 0) return;
+      if (typeof window !== 'undefined' && window.ModelCache && typeof window.ModelCache.saveCachedModel === 'function') {
+        window.ModelCache.saveCachedModel(cacheKey, modelData, {
+          format: modelData.format || activeCadFormat,
+          fileName: modelData.fileName || pendingFileName,
+          bufferSize: bufferSize || 0
+        });
+      }
+    }
+
     function initWorker() {
       if (currentWorker) {
         currentWorker.terminate();
@@ -980,6 +1451,7 @@ function initViewport() {
 
       currentWorker = new Worker('stepWorker.js');
       workerReady = false;
+      stepWorkerBusy = false;
 
       currentWorker.onmessage = function (e) {
         const msg = e.data;
@@ -987,6 +1459,7 @@ function initViewport() {
 
         if (msg.type === 'READY') {
           workerReady = true;
+          stepWorkerBusy = false;
           window._workerReadyInfo = msg;
 
           if (pendingFileBuffer) {
@@ -994,7 +1467,7 @@ function initViewport() {
             const fn = pendingFileName;
             pendingFileBuffer = null;
             startTessellation(buf, fn);
-          } else if (activeCadFormat !== 'STL' && !isSolidWorksFormat(activeCadFormat)) {
+          } else if (activeCadFormat !== 'STL' && !isSolidWorksFormat(activeCadFormat) && !isDirectMeshFormat(activeCadFormat)) {
             const stEl = document.getElementById('status-text');
             if (stEl && (stEl.innerText === 'Initializing OpenCASCADE engine...' || !stEl.innerText)) {
               stEl.innerText = 'Ready for CAD files';
@@ -1003,22 +1476,25 @@ function initViewport() {
             if (spEl) spEl.style.display = 'none';
           }
         } else if (msg.type === 'PARSE_SUCCESS') {
+          stepWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
-          if (workerDispatchedLoadId !== activeLoadId || activeCadFormat === 'STL' || isSolidWorksFormat(activeCadFormat)) return;
+          if (workerDispatchedLoadId !== activeLoadId || activeCadFormat === 'STL' || isSolidWorksFormat(activeCadFormat) || isDirectMeshFormat(activeCadFormat)) return;
           window._lastTessellationElapsed = msg.elapsedMs;
           window._lastWasmSource = msg.wasmSource;
           onTessellationComplete(msg);
-          if (msg.cacheKey && msg.meshes && window.AdminTwin && typeof window.AdminTwin.saveCachedModel === 'function') {
-            window.AdminTwin.saveCachedModel(msg.cacheKey, msg, msg.bufferSize || 0);
+          if (msg.cacheKey && msg.meshes) {
+            saveModelToCache(msg.cacheKey, msg, msg.bufferSize || 0);
           }
         } else if (msg.type === 'PARSE_ERROR') {
+          stepWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
-          if (workerDispatchedLoadId !== activeLoadId || activeCadFormat === 'STL' || isSolidWorksFormat(activeCadFormat)) return;
+          if (workerDispatchedLoadId !== activeLoadId || activeCadFormat === 'STL' || isSolidWorksFormat(activeCadFormat) || isDirectMeshFormat(activeCadFormat)) return;
           showError('CAD Parse Error: ' + (msg.message || 'Unknown error'));
         }
       };
 
       currentWorker.onerror = function (err) {
+        stepWorkerBusy = false;
         showError('Worker Error: ' + (err.message || 'Failed to execute worker'));
       };
 
@@ -1031,18 +1507,24 @@ function initViewport() {
       }
 
       stlWorker = new Worker('stlWorker.js');
+      stlWorkerBusy = false;
 
       stlWorker.onmessage = function (e) {
         const msg = e.data;
         if (!msg) return;
 
         if (msg.type === 'STL_PARSE_SUCCESS') {
+          stlWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
           if (activeCadFormat !== 'STL') return;
           const res = msg.result;
           if (res && msg.loadId && !res.loadId) res.loadId = msg.loadId;
+          if (res && res._cacheKey) {
+            saveModelToCache(res._cacheKey, res, 0);
+          }
           onTessellationComplete(res);
         } else if (msg.type === 'STL_PARSE_ERROR') {
+          stlWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
           if (activeCadFormat !== 'STL') return;
           showError('STL Parse Error: ' + (msg.message || 'Failed to parse STL file'));
@@ -1054,6 +1536,7 @@ function initViewport() {
       };
 
       stlWorker.onerror = function (err) {
+        stlWorkerBusy = false;
         showError('STL Worker Error: ' + ((err && err.message) || 'Failed to execute STL worker'));
         const stEl = document.getElementById('status-text');
         if (stEl) stEl.innerText = 'STL Worker Error';
@@ -1068,18 +1551,21 @@ function initViewport() {
       }
 
       solidworksWorker = new Worker('solidworksWorker.js');
+      solidworksWorkerBusy = false;
 
       solidworksWorker.onmessage = function (e) {
         const msg = e.data;
         if (!msg) return;
 
         if (msg.type === 'SOLIDWORKS_PARSE_SUCCESS') {
+          solidworksWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
           if (!isSolidWorksFormat(activeCadFormat)) return;
           const res = msg.result;
           if (res && msg.loadId && !res.loadId) res.loadId = msg.loadId;
           onTessellationComplete(res);
         } else if (msg.type === 'SOLIDWORKS_PARSE_ERROR') {
+          solidworksWorkerBusy = false;
           if (msg.loadId && msg.loadId !== activeLoadId) return;
           if (!isSolidWorksFormat(activeCadFormat)) return;
           showError('SolidWorks Parse Error: ' + (msg.message || 'Failed to parse SolidWorks file'));
@@ -1091,6 +1577,7 @@ function initViewport() {
       };
 
       solidworksWorker.onerror = function (err) {
+        solidworksWorkerBusy = false;
         showError('SolidWorks Worker Error: ' + ((err && err.message) || 'Failed to execute SolidWorks worker'));
         const stEl = document.getElementById('status-text');
         if (stEl) stEl.innerText = 'SolidWorks Worker Error';
@@ -1099,9 +1586,48 @@ function initViewport() {
       };
     }
 
-    // IndexedDB LRU Cache is owned by window.AdminTwin (adminTwin.js)
+    function initMeshWorker() {
+      if (meshWorker) {
+        meshWorker.terminate();
+      }
 
-    // 3. Start CAD Tessellation (With Instant Cache & Live Progress Feedback)
+      meshWorker = new Worker('meshWorker.js');
+      meshWorkerBusy = false;
+
+      meshWorker.onmessage = function (e) {
+        const msg = e.data;
+        if (!msg) return;
+
+        if (msg.type === 'MESH_PARSE_SUCCESS') {
+          meshWorkerBusy = false;
+          if (msg.loadId && msg.loadId !== activeLoadId) return;
+          if (!isDirectMeshFormat(activeCadFormat)) return;
+          const res = msg.result;
+          if (res && msg.loadId && !res.loadId) res.loadId = msg.loadId;
+          onTessellationComplete(res);
+        } else if (msg.type === 'MESH_PARSE_ERROR') {
+          meshWorkerBusy = false;
+          if (msg.loadId && msg.loadId !== activeLoadId) return;
+          if (!isDirectMeshFormat(activeCadFormat)) return;
+          showError(`${activeCadFormat} Parse Error: ` + (msg.message || `Failed to parse ${activeCadFormat} file`));
+          const stEl = document.getElementById('status-text');
+          if (stEl) stEl.innerText = `${activeCadFormat} Parse Error`;
+          const spEl = document.getElementById('spinner');
+          if (spEl) spEl.style.display = 'none';
+        }
+      };
+
+      meshWorker.onerror = function (err) {
+        meshWorkerBusy = false;
+        showError(`${activeCadFormat} Worker Error: ` + ((err && err.message) || 'Failed to execute mesh worker'));
+        const stEl = document.getElementById('status-text');
+        if (stEl) stEl.innerText = `${activeCadFormat} Worker Error`;
+        const spEl = document.getElementById('spinner');
+        if (spEl) spEl.style.display = 'none';
+      };
+    }
+
+    // 3. Start CAD Tessellation (With Split-Store ModelCache & Off-Thread Workers)
     async function startTessellation(buffer, fileName) {
       if (fileName) {
         pendingFileName = fileName;
@@ -1134,8 +1660,12 @@ function initViewport() {
         loadTimer = null;
       }
 
-      const bufferMB = buffer.byteLength / (1024 * 1024);
-      const sizeFormatted = bufferMB >= 1 ? `${bufferMB.toFixed(1)} MB` : `${Math.round(buffer.byteLength / 1024)} KB`;
+      // Immediately terminate any busy workers from an earlier file load on rapid file switch
+      terminateBusyWorkers();
+
+      const byteLength = (buffer && typeof buffer.byteLength === 'number') ? buffer.byteLength : 0;
+      const bufferMB = byteLength / (1024 * 1024);
+      const sizeFormatted = bufferMB >= 1 ? `${bufferMB.toFixed(1)} MB` : `${Math.round(byteLength / 1024)} KB`;
       const fnEl = document.getElementById('badge-filename');
       if (fnEl) fnEl.innerText = `${pendingFileName} (${sizeFormatted})`;
       const spEl = document.getElementById('spinner');
@@ -1144,6 +1674,36 @@ function initViewport() {
 
       // Clear previous models
       clearModel();
+
+      const cacheEngine = (typeof window !== 'undefined' && window.ModelCache) ? window.ModelCache : null;
+      const cacheKey = (cacheEngine && typeof cacheEngine.computeCacheKey === 'function')
+        ? cacheEngine.computeCacheKey(pendingFileName, buffer)
+        : ((pendingFileName || 'model') + '_' + byteLength + '_v8');
+
+      // 1. Check instant ModelCache first (<15ms) across formats
+      if (cacheEngine && typeof cacheEngine.getCachedModel === 'function') {
+        try {
+          const cached = await cacheEngine.getCachedModel(cacheKey);
+          if (loadId !== activeLoadId) return;
+          if (cached && cached.meshes && cached.meshes.length > 0) {
+            onTessellationComplete({
+              format: cached.format || activeCadFormat,
+              fileName: pendingFileName,
+              meshes: cached.meshes,
+              assemblyTree: cached.assemblyTree || null,
+              meshCount: cached.meshCount || cached.meshes.length,
+              elapsedMs: 12,
+              isCached: true,
+              loadId: loadId
+            });
+            return;
+          }
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[ModelCache] Cache read skipped:', err && err.message ? err.message : err);
+          }
+        }
+      }
 
       // Native Pure JS STL fast-path: 100% bypass of OpenCASCADE WASM worker
       if (activeCadFormat === 'STL') {
@@ -1161,6 +1721,7 @@ function initViewport() {
           if (!stlWorker) {
             initStlWorker();
           }
+          stlWorkerBusy = true;
           const transferables = (buffer instanceof ArrayBuffer) ? [buffer] : [];
           stlWorker.postMessage({
             type: 'PARSE_STL',
@@ -1182,7 +1743,6 @@ function initViewport() {
           result.elapsedMs = Math.round(performance.now() - t0);
           result.loadId = loadId;
 
-          // Smart Mesh Feature Detection (creases, circular holes, coplanar B-Rep faces)
           const detector = (typeof window !== 'undefined' && window.MeshFeatureDetector) ? window.MeshFeatureDetector : (typeof MeshFeatureDetector !== 'undefined' ? MeshFeatureDetector : null);
           if (detector && typeof detector.detectFeatures === 'function' && result.meshes) {
             for (let i = 0; i < result.meshes.length; i++) {
@@ -1229,6 +1789,7 @@ function initViewport() {
           if (!solidworksWorker) {
             initSolidWorksWorker();
           }
+          solidworksWorkerBusy = true;
           const transferables = (buffer instanceof ArrayBuffer) ? [buffer] : [];
           solidworksWorker.postMessage({
             type: 'PARSE_SOLIDWORKS',
@@ -1257,7 +1818,10 @@ function initViewport() {
                 const res = await fetch('https://cad-stream.local/cad-sibling?name=' + encodeURIComponent(sibName));
                 if (!res.ok) return null;
                 return await res.arrayBuffer();
-              } catch (e) {
+              } catch (err) {
+                if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+                  console.warn('[SolidWorksLoader] Sibling fetch failed:', err && err.message ? err.message : err);
+                }
                 return null;
               }
             }
@@ -1299,7 +1863,7 @@ function initViewport() {
         return;
       }
 
-      // Native Pure JS Mesh fast-path (3MF, OBJ, PLY, GLB, GLTF): bypass OpenCASCADE WASM worker
+      // Off-Thread Mesh Worker fast-path (3MF, OBJ, PLY, GLB, GLTF) with fallback to MeshFormatLoader
       if (isDirectMeshFormat(activeCadFormat)) {
         pendingFileBuffer = null;
         if (loadTimer) {
@@ -1311,6 +1875,29 @@ function initViewport() {
 
         const stEl = document.getElementById('status-text');
         if (stEl) stEl.innerText = `Parsing ${activeCadFormat} mesh...`;
+
+        if (typeof Worker !== 'undefined') {
+          try {
+            if (!meshWorker) {
+              initMeshWorker();
+            }
+            meshWorkerBusy = true;
+            const transferables = (buffer instanceof ArrayBuffer) ? [buffer] : [];
+            meshWorker.postMessage({
+              type: 'PARSE_MESH',
+              format: activeCadFormat,
+              buffer: buffer,
+              fileName: pendingFileName,
+              loadId: loadId
+            }, transferables);
+            return;
+          } catch (workerErr) {
+            meshWorkerBusy = false;
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+              console.warn('[MeshWorker] Falling back to main-thread MeshFormatLoader:', workerErr && workerErr.message ? workerErr.message : workerErr);
+            }
+          }
+        }
 
         const meshLoader = (typeof window !== 'undefined' && window.MeshFormatLoader) ? window.MeshFormatLoader : (typeof MeshFormatLoader !== 'undefined' ? MeshFormatLoader : null);
         if (!meshLoader || typeof meshLoader.parse !== 'function') {
@@ -1332,36 +1919,15 @@ function initViewport() {
         return;
       }
 
-      const cacheKey = (pendingFileName || 'model') + '_' + buffer.byteLength + '_v7';
-
-      // 1. Check instant cache first (<15ms)
-      try {
-        const cached = (window.AdminTwin && typeof window.AdminTwin.getCachedModel === 'function')
-          ? await window.AdminTwin.getCachedModel(cacheKey)
-          : null;
-        if (loadId !== activeLoadId) return;
-        if (cached && cached.meshes && cached.meshes.length > 0) {
-          onTessellationComplete({
-            format: activeCadFormat,
-            fileName: pendingFileName,
-            meshes: cached.meshes,
-            meshCount: cached.meshCount,
-            elapsedMs: 12,
-            isCached: true,
-            loadId: loadId
-          });
-          return;
-        }
-      } catch (e) {}
-
       const statusEl = document.getElementById('status-text');
       const progressBar = document.getElementById('loading-progress-bar');
       if (progressBar) progressBar.style.display = 'block';
 
       let elapsedSec = 0;
-      statusEl.innerText = `Processing ${activeCadFormat} geometry... (0s)`;
+      if (statusEl) statusEl.innerText = `Processing ${activeCadFormat} geometry... (0s)`;
       loadTimer = setInterval(() => {
         elapsedSec++;
+        if (!statusEl) return;
         if (elapsedSec < 3) {
           statusEl.innerText = `Reading ${activeCadFormat} entity stream... (${elapsedSec}s)`;
         } else if (elapsedSec < 15) {
@@ -1385,18 +1951,21 @@ function initViewport() {
       // Default null params for optimal Open CASCADE internal fast-path (skips bounding box pass)
       pendingFileBuffer = null;
       workerDispatchedLoadId = loadId;
+      stepWorkerBusy = true;
+      const transferables = (buffer instanceof ArrayBuffer) ? [buffer] : [];
       currentWorker.postMessage({
         type: 'PARSE',
         buffer: buffer,
         fileName: pendingFileName,
         cacheKey: cacheKey,
-        bufferSize: buffer.byteLength,
+        bufferSize: byteLength,
         params: null,
         loadId: loadId
-      }, [buffer]);
+      }, transferables);
     }
 
     function onTessellationComplete(data) {
+      if (!data) return;
       if (data.loadId && data.loadId !== activeLoadId) return;
       pendingFileBuffer = null;
       if (loadTimer) {
@@ -1426,9 +1995,10 @@ function initViewport() {
         window.activeCadFormat = activeCadFormat;
       }
 
-      const speedLabel = data.isCached ? '⚡ Instant Cache (12ms)' : `Parsed in ${(data.elapsedMs / 1000).toFixed(1)}s`;
+      const elapsedMsVal = typeof data.elapsedMs === 'number' ? data.elapsedMs : 0;
+      const speedLabel = data.isCached ? 'Instant Cache (12ms)' : `Parsed in ${(elapsedMsVal / 1000).toFixed(1)}s`;
       const stEl = document.getElementById('status-text');
-      if (stEl) stEl.innerText = `${speedLabel} (${data.meshCount} solids)`;
+      if (stEl) stEl.innerText = `${speedLabel} (${data.meshCount || (data.meshes ? data.meshes.length : 0)} solids)`;
       const spDone = document.getElementById('spinner');
       if (spDone) spDone.style.display = 'none';
 
@@ -1472,7 +2042,8 @@ function initViewport() {
             stEl.innerHTML = `<span style="color:#94a3b8;">✓</span> ${fmtLabel} Preview Thumbnail${timeDisplay ? ' • ' + timeDisplay : ''}`;
           }
           notifyHost({
-            type: 'LOADED',
+            type: 'MODEL_READY',
+            action: 'LOADED',
             meshCount: 0,
             triangles: 0,
             elapsedMs: data.elapsedMs || 0
@@ -1480,7 +2051,8 @@ function initViewport() {
           return;
         }
         showError(`This ${activeCadFormat} file was successfully parsed, but contains only 2D wireframe curves/sketches (no 3D solid or surface geometry).`);
-        document.getElementById('status-text').innerText = '2D Wireframe Sketch (No 3D Solids)';
+        const errStEl = document.getElementById('status-text');
+        if (errStEl) errStEl.innerText = '2D Wireframe Sketch (No 3D Solids)';
         return;
       }
 
@@ -1492,21 +2064,47 @@ function initViewport() {
         const m = data.meshes[i];
         const geometry = new THREE.BufferGeometry();
 
-        geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(m.position), 3));
+        // Zero-copy BufferAttribute creation when worker transfers TypedArrays directly (eliminates 2x RAM duplication)
+        const posTyped = (m.position instanceof Float32Array) ? m.position : new Float32Array(m.position || []);
+        geometry.setAttribute('position', new THREE.BufferAttribute(posTyped, 3));
+        m.position = posTyped;
 
         if (m.normal) {
-          geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(m.normal), 3));
+          const normTyped = (m.normal instanceof Float32Array) ? m.normal : new Float32Array(m.normal);
+          geometry.setAttribute('normal', new THREE.BufferAttribute(normTyped, 3));
+          // Release duplicate normal reference on m after attaching to geometry
+          m.normal = null;
         } else {
           geometry.computeVertexNormals();
         }
 
+        let numTris = 0;
         if (m.index) {
-          geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(m.index), 1));
-          const numTris = m.index.length / 3;
-          totalTriangles += numTris;
+          const idxTyped = (m.index instanceof Uint32Array || m.index instanceof Uint16Array)
+            ? m.index
+            : new Uint32Array(m.index);
+          geometry.setIndex(new THREE.BufferAttribute(idxTyped, 1));
+          m.index = idxTyped;
+          numTris = idxTyped.length / 3;
+        } else {
+          numTris = posTyped.length / 9;
+        }
+        totalTriangles += numTris;
 
-          // Compute surface area and signed tetrahedron volume
-          const pos = m.position;
+        const precomputedArea = (typeof m.areaMm2 === 'number' && !isNaN(m.areaMm2))
+          ? m.areaMm2
+          : ((typeof m.surfaceAreaMm2 === 'number' && !isNaN(m.surfaceAreaMm2)) ? m.surfaceAreaMm2 : null);
+        const precomputedVol = (typeof m.volumeMm3 === 'number' && !isNaN(m.volumeMm3)) ? m.volumeMm3 : null;
+
+        if (precomputedArea !== null && precomputedVol !== null && (precomputedArea > 0 || precomputedVol > 0 || numTris === 0)) {
+          totalAreaMm2 += precomputedArea;
+          totalVolMm3 += Math.abs(precomputedVol);
+          m.areaMm2 = precomputedArea;
+          m.volumeMm3 = Math.abs(precomputedVol);
+        } else if (m.index) {
+          let bodyArea = 0;
+          let bodyVol = 0;
+          const pos = posTyped;
           const idx = m.index;
           for (let t = 0; t < numTris; t++) {
             const i0 = idx[t * 3] * 3;
@@ -1522,47 +2120,67 @@ function initViewport() {
             const crossX = aby * acz - abz * acy;
             const crossY = abz * acx - abx * acz;
             const crossZ = abx * acy - aby * acx;
-            totalAreaMm2 += 0.5 * Math.hypot(crossX, crossY, crossZ);
-
-            totalVolMm3 += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
+            bodyArea += 0.5 * Math.hypot(crossX, crossY, crossZ);
+            bodyVol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
           }
+          m.areaMm2 = bodyArea;
+          m.volumeMm3 = Math.abs(bodyVol);
+          totalAreaMm2 += bodyArea;
+          totalVolMm3 += Math.abs(bodyVol);
         } else {
-          const numTris = m.position.length / 9;
-          totalTriangles += numTris;
-          if (typeof m.volumeMm3 === 'number' && typeof m.areaMm2 === 'number') {
-            totalVolMm3 += m.volumeMm3;
-            totalAreaMm2 += m.areaMm2;
-          } else {
-            const pos = m.position;
-            for (let t = 0; t < numTris; t++) {
-              const k = t * 9;
-              const ax = pos[k],     ay = pos[k + 1], az = pos[k + 2];
-              const bx = pos[k + 3], by = pos[k + 4], bz = pos[k + 5];
-              const cx = pos[k + 6], cy = pos[k + 7], cz = pos[k + 8];
+          let bodyArea = 0;
+          let bodyVol = 0;
+          const pos = posTyped;
+          for (let t = 0; t < numTris; t++) {
+            const k = t * 9;
+            const ax = pos[k],     ay = pos[k + 1], az = pos[k + 2];
+            const bx = pos[k + 3], by = pos[k + 4], bz = pos[k + 5];
+            const cx = pos[k + 6], cy = pos[k + 7], cz = pos[k + 8];
 
-              const abx = bx - ax, aby = by - ay, abz = bz - az;
-              const acx = cx - ax, acy = cy - ay, acz = cz - az;
-              const crossX = aby * acz - abz * acy;
-              const crossY = abz * acx - abx * acz;
-              const crossZ = abx * acy - aby * acx;
-              totalAreaMm2 += 0.5 * Math.hypot(crossX, crossY, crossZ);
-
-              totalVolMm3 += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
-            }
+            const abx = bx - ax, aby = by - ay, abz = bz - az;
+            const acx = cx - ax, acy = cy - ay, acz = cz - az;
+            const crossX = aby * acz - abz * acy;
+            const crossY = abz * acx - abx * acz;
+            const crossZ = abx * acy - aby * acx;
+            bodyArea += 0.5 * Math.hypot(crossX, crossY, crossZ);
+            bodyVol += (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6.0;
           }
+          m.areaMm2 = bodyArea;
+          m.volumeMm3 = Math.abs(bodyVol);
+          totalAreaMm2 += bodyArea;
+          totalVolMm3 += Math.abs(bodyVol);
         }
 
-        // Color handling (Body-level + STEP AP214/AP242 per-face brepFaces colors, sRGB -> Linear for outputEncoding=sRGBEncoding)
+        // Color handling (respecting m.colorSpace === 'linear' for GLB/GLTF so colors are never double-converted!)
+        const isLinearColor = (m.colorSpace === 'linear');
         let meshColor = new THREE.Color(0xb8c0cc).convertSRGBToLinear();
         if (m.color && Array.isArray(m.color) && m.color.length >= 3) {
           const r = m.color[0] > 1 ? m.color[0] / 255 : m.color[0];
           const g = m.color[1] > 1 ? m.color[1] / 255 : m.color[1];
           const b = m.color[2] > 1 ? m.color[2] / 255 : m.color[2];
-          meshColor = new THREE.Color(r, g, b).convertSRGBToLinear();
+          meshColor = new THREE.Color(r, g, b);
+          if (!isLinearColor && typeof meshColor.convertSRGBToLinear === 'function') {
+            meshColor.convertSRGBToLinear();
+          }
         }
 
         let hasOriginalFaceColors = false;
-        if (Array.isArray(m.brepFaces) && m.brepFaces.length > 0 && geometry.attributes && geometry.attributes.position) {
+        if (m.vertexColors && m.vertexColors.length >= geometry.attributes.position.count * 3) {
+          const vcTyped = (m.vertexColors instanceof Float32Array) ? m.vertexColors : new Float32Array(m.vertexColors);
+          if (!isLinearColor) {
+            const tmpC = new THREE.Color();
+            for (let v = 0; v < vcTyped.length; v += 3) {
+              tmpC.setRGB(vcTyped[v], vcTyped[v + 1], vcTyped[v + 2]);
+              if (typeof tmpC.convertSRGBToLinear === 'function') tmpC.convertSRGBToLinear();
+              vcTyped[v] = tmpC.r;
+              vcTyped[v + 1] = tmpC.g;
+              vcTyped[v + 2] = tmpC.b;
+            }
+          }
+          geometry.setAttribute('color', new THREE.BufferAttribute(vcTyped, 3));
+          m.vertexColors = null;
+          hasOriginalFaceColors = true;
+        } else if (Array.isArray(m.brepFaces) && m.brepFaces.length > 0 && geometry.attributes && geometry.attributes.position) {
           const coloredFaces = m.brepFaces.filter(bf => bf && Array.isArray(bf.color) && bf.color.length >= 3);
           if (coloredFaces.length > 0) {
             const posCount = geometry.attributes.position.count;
@@ -1579,7 +2197,10 @@ function initViewport() {
               const fr = bf.color[0] > 1 ? bf.color[0] / 255 : bf.color[0];
               const fg = bf.color[1] > 1 ? bf.color[1] / 255 : bf.color[1];
               const fb = bf.color[2] > 1 ? bf.color[2] / 255 : bf.color[2];
-              tmpFaceColor.setRGB(fr, fg, fb).convertSRGBToLinear();
+              tmpFaceColor.setRGB(fr, fg, fb);
+              if (!isLinearColor && typeof tmpFaceColor.convertSRGBToLinear === 'function') {
+                tmpFaceColor.convertSRGBToLinear();
+              }
               const firstTri = Math.max(0, bf.first | 0);
               const lastTri = bf.last | 0;
               for (let t = firstTri; t <= lastTri; t++) {
@@ -1601,9 +2222,9 @@ function initViewport() {
         const material = new THREE.MeshStandardMaterial({
           color: hasOriginalFaceColors ? new THREE.Color(0xffffff) : meshColor,
           vertexColors: hasOriginalFaceColors,
-          metalness: isRealViewActive ? 0.55 : 0.35,
-          roughness: isRealViewActive ? 0.22 : 0.34,
-          envMapIntensity: isRealViewActive ? 1.85 : 1.0,
+          metalness: isRealViewActive ? 0.65 : 0.35,
+          roughness: isRealViewActive ? 0.18 : 0.34,
+          envMapIntensity: isRealViewActive ? 2.5 : 1.0,
           side: THREE.DoubleSide,
           wireframe: isWireframeActive,
           polygonOffset: true,
@@ -1622,7 +2243,7 @@ function initViewport() {
           originalColor: meshColor.clone(),
           hasOriginalFaceColors: hasOriginalFaceColors,
           isGhosted: false,
-          isHidden: false,
+          isHidden: Boolean(m.isHidden),
           brepFaces: m.brepFaces || [],
           edgeIndices: m.edgeIndices || null,
           volumeMm3: m.volumeMm3 || 0,
@@ -1635,7 +2256,6 @@ function initViewport() {
         try {
           edgesMat = new THREE.LineBasicMaterial({
             color: 0x0f172a,
-            linewidth: 1,
             transparent: true,
             opacity: 0.85,
             depthTest: true,
@@ -1644,20 +2264,22 @@ function initViewport() {
           });
 
           if (m.edgeIndices && m.edgeIndices.length > 0) {
-            // True CAD B-Rep boundaries (eliminates internal mesh chord zigzags in fillets/slots)
             const edgesGeom = new THREE.BufferGeometry();
             edgesGeom.setAttribute('position', geometry.attributes.position);
-            edgesGeom.setIndex(new THREE.BufferAttribute(new Uint32Array(m.edgeIndices), 1));
+            const edgeIdxTyped = (m.edgeIndices instanceof Uint32Array || m.edgeIndices instanceof Uint16Array)
+              ? m.edgeIndices
+              : new Uint32Array(m.edgeIndices);
+            edgesGeom.setIndex(new THREE.BufferAttribute(edgeIdxTyped, 1));
+            m.edgeIndices = edgeIdxTyped;
             edgeLines = new THREE.LineSegments(edgesGeom, edgesMat);
           } else {
-            // Fallback dihedral angle if topological data not present (28 deg threshold)
             const edgesGeom = new THREE.EdgesGeometry(geometry, 28);
             edgeLines = new THREE.LineSegments(edgesGeom, edgesMat);
           }
 
           if (edgeLines) {
             edgeLines.name = 'solidworks_edges';
-            edgeLines.renderOrder = 1;
+            edgeLines.renderOrder = isSectionActive ? 3 : 1;
             edgeLines.visible = isEdgesActive && !isWireframeActive;
             mesh.add(edgeLines);
             mesh.userData.edgeLines = edgeLines;
@@ -1675,7 +2297,7 @@ function initViewport() {
           edgeMesh: edgeLines,
           data: m,
           isGhosted: false,
-          isHidden: false,
+          isHidden: Boolean(m.isHidden),
           material: material,
           edgesMat: edgesMat,
           originalColor: meshColor.clone(),
@@ -1685,6 +2307,10 @@ function initViewport() {
         });
       }
       window.modelBodies = modelBodies;
+
+      if (currentDisplayMode !== 'shaded_edges') {
+        setDisplayMode(currentDisplayMode);
+      }
 
       modelPhysicalProps = {
         volumeMm3: Math.abs(totalVolMm3),
@@ -1702,18 +2328,27 @@ function initViewport() {
       autoFitCamera();
 
       // Build Model Tree & Multi-Body Assembly UI
-      if (typeof buildModelTree === 'function') buildModelTree(data.meshes);
+      if (typeof buildModelTree === 'function') buildModelTree(data.meshes, data.assemblyTree || null);
       if (typeof updatePropsBodySelect === 'function') updatePropsBodySelect();
 
+      if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.emit === 'function') {
+        window.CadStore.emit('modelLoaded', {
+          format: activeCadFormat,
+          fileName: pendingFileName,
+          meshCount: data.meshCount || data.meshes.length,
+          triangles: totalTriangles
+        });
+      }
+
       // Reveal tree dock automatically if multi-body
-      if (data.meshCount > 1) {
+      if ((data.meshCount || data.meshes.length) > 1) {
         if (window.WorkbenchUI) window.WorkbenchUI.openDrawer('tree');
         else if (typeof toggleTreePanel === 'function') toggleTreePanel(true);
       } else {
         if (typeof toggleTreePanel === 'function') toggleTreePanel(false);
       }
 
-      const timeDisplay = data.isCached ? '⚡ 12ms (Cache)' : (data.elapsedMs >= 1000 ? `${(data.elapsedMs / 1000).toFixed(1)}s` : `${data.elapsedMs}ms`);
+      const timeDisplay = data.isCached ? '12ms (Cache)' : (elapsedMsVal >= 1000 ? `${(elapsedMsVal / 1000).toFixed(1)}s` : `${elapsedMsVal}ms`);
       const statusTextSpan = document.getElementById('status-text');
       let formattedStatus;
       if (activeCadFormat === 'STL' || data.format === 'STL') {
@@ -1752,11 +2387,17 @@ function initViewport() {
       }
 
       notifyHost({
-        type: 'LOADED',
-        meshCount: data.meshCount,
+        type: 'MODEL_READY',
+        action: 'LOADED',
+        meshCount: data.meshCount || data.meshes.length,
         triangles: totalTriangles,
-        elapsedMs: data.elapsedMs
+        elapsedMs: elapsedMsVal
       });
+
+      if (renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      requestRender(4);
 
       if (workerIdleTimer) {
         clearTimeout(workerIdleTimer);
@@ -1766,12 +2407,12 @@ function initViewport() {
         const scheduledLoadId = activeLoadId;
         workerIdleTimer = setTimeout(() => {
           workerIdleTimer = null;
-          if (currentWorker && activeLoadId === scheduledLoadId) {
+          if (currentWorker && activeLoadId === scheduledLoadId && !stepWorkerBusy) {
             currentWorker.terminate();
             currentWorker = null;
             workerReady = false;
           }
-        }, 2500);
+        }, STEP_WORKER_IDLE_TIMEOUT_MS);
       }
     }
     window.onTessellationComplete = onTessellationComplete;
@@ -1830,9 +2471,8 @@ function initViewport() {
       contactShadowMesh.position.set(center.x, box.min.y - 0.01, center.z);
       contactShadowMesh.receiveShadow = true;
       contactShadowMesh.name = 'ground_contact_shadow';
-      if (typeof snapExportIncludeShadow !== 'undefined') {
-        contactShadowMesh.visible = snapExportIncludeShadow;
-      }
+      const includeShadow = (typeof snapExportIncludeShadow !== 'undefined') ? Boolean(snapExportIncludeShadow) : true;
+      contactShadowMesh.visible = !isRealViewActive && currentDisplayMode !== 'hlr' && includeShadow;
       scene.add(contactShadowMesh);
 
       // Position GridHelper below contact shadow plane to eliminate z-fighting
@@ -1842,6 +2482,7 @@ function initViewport() {
 
       window.contactShadowMesh = contactShadowMesh;
       window.contactShadowMaterial = contactShadowMaterial;
+      if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
     }
     window.updateGroundContactShadow = updateGroundContactShadow;
 
@@ -1909,6 +2550,7 @@ function initViewport() {
 
       const targetPos = targetCenter.clone().add(isoDir.multiplyScalar(cameraDistance));
 
+      camera.up.set(0, 1, 0);
       camera.position.copy(targetPos);
       camera.lookAt(targetCenter);
       controls.target.copy(targetCenter);
@@ -1922,7 +2564,7 @@ function initViewport() {
       const gridSize = Math.max(maxDim * 2.5, 20);
       gridHelper = new THREE.GridHelper(gridSize, 20, 0x2d3340, 0x1f232c);
       gridHelper.position.set(center.x, box.min.y - 0.02, center.z);
-      if (typeof isRealViewActive !== 'undefined' && isRealViewActive) {
+      if ((typeof isRealViewActive !== 'undefined' && isRealViewActive) || currentDisplayMode === 'hlr') {
         gridHelper.visible = false;
       }
       scene.add(gridHelper);
@@ -1935,13 +2577,15 @@ function initViewport() {
         updateGroundContactShadow(box, center, size);
       }
 
-      // KeyLight shadow frustum and adaptive controls limits
+      // KeyLight shadow frustum, scale-aware normalBias, and adaptive controls limits
       if (keyLight && keyLight.shadow) {
         const lightDir = new THREE.Vector3(1.2, 2.0, 1.5).normalize();
         const d = Math.max(maxDim * 1.5, 0.1);
         const shadowDistance = Math.max(maxDim * 2.5, 10.0);
         keyLight.position.copy(center).add(lightDir.clone().multiplyScalar(shadowDistance));
         keyLight.target.position.copy(center);
+        keyLight.shadow.normalBias = Math.max(maxDim * 0.0008, 0.01);
+        keyLight.shadow.bias = -0.00025;
         keyLight.shadow.camera.left = -d;
         keyLight.shadow.camera.right = d;
         keyLight.shadow.camera.top = d;
@@ -1950,27 +2594,58 @@ function initViewport() {
         keyLight.shadow.camera.far = shadowDistance * 2 + d;
         keyLight.shadow.camera.updateProjectionMatrix();
       }
+      if (renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
       if (controls) {
         controls.minDistance = Math.max(maxDim * 0.05, 0.001);
         controls.maxDistance = Math.max(maxDim * 20, cameraDistance * 4);
         controls.minZoom = 0.01;
         controls.maxZoom = 100.0;
       }
+      requestRender(3);
     }
 
     function updateThemeLighting(isLight) {
       if (!renderer) return;
-      if (isLight) {
-        renderer.toneMappingExposure = 0.92;
-        if (ambientLight) ambientLight.intensity = 0.70;
-        if (keyLight) keyLight.intensity = 0.88;
-        if (contactShadowMaterial) contactShadowMaterial.opacity = 0.22;
+      const baseAmbient = isLight ? 0.38 : 0.35;
+      const baseKey = isLight ? 0.92 : 1.05;
+      const baseRim = isLight ? 0.32 : 0.38;
+
+      if (typeof isRealViewActive !== 'undefined' && isRealViewActive) {
+        // Respect RealView exposure & lighting multipliers when switching themes
+        renderer.toneMappingExposure = 1.24;
+        realViewSavedLights = {
+          ambient: baseAmbient,
+          key: baseKey,
+          rim: baseRim
+        };
+        if (ambientLight) ambientLight.intensity = baseAmbient * 1.45;
+        if (keyLight) keyLight.intensity = baseKey * 1.45;
+        if (rimLight) rimLight.intensity = baseRim * 2.2;
+        if (realViewBackdropTex) {
+          realViewBackdropTex.dispose();
+          realViewBackdropTex = null;
+        }
+        if (currentDisplayMode !== 'hlr') {
+          realViewBackdropTex = createRealViewBackdropTexture();
+          if (scene) scene.background = realViewBackdropTex;
+        }
+        updateRealViewFloor(true);
       } else {
-        renderer.toneMappingExposure = 1.05;
-        if (ambientLight) ambientLight.intensity = 0.75;
-        if (keyLight) keyLight.intensity = 0.95;
-        if (contactShadowMaterial) contactShadowMaterial.opacity = 0.30;
+        renderer.toneMappingExposure = isLight ? 0.98 : 1.08;
+        if (ambientLight) ambientLight.intensity = baseAmbient;
+        if (keyLight) keyLight.intensity = baseKey;
+        if (rimLight) rimLight.intensity = baseRim;
+        if (contactShadowMaterial) contactShadowMaterial.opacity = isLight ? 0.22 : 0.30;
       }
+      if (currentDisplayMode === 'hlr' && scene) {
+        scene.background = new THREE.Color(isLight ? 0xf8fafc : 0x0b0f17);
+        if (_hlrDisplayMaterial) {
+          _hlrDisplayMaterial.color.setHex(isLight ? 0xf8fafc : 0x0b0f17);
+        }
+      }
+      requestRender(3);
     }
     window.updateThemeLighting = updateThemeLighting;
 
@@ -1991,24 +2666,7 @@ function initViewport() {
         if (contactShadowMesh.geometry) contactShadowMesh.geometry.dispose();
         contactShadowMesh = null;
       }
-      if (typeof groundShadowPlane !== 'undefined' && groundShadowPlane) {
-        if (scene) scene.remove(groundShadowPlane);
-        if (groundShadowPlane.geometry) groundShadowPlane.geometry.dispose();
-        if (groundShadowPlane.material) {
-          if (Array.isArray(groundShadowPlane.material)) groundShadowPlane.material.forEach(m => m.dispose());
-          else groundShadowPlane.material.dispose();
-        }
-        groundShadowPlane = null;
-      }
-      if (typeof realViewFloorDisc !== 'undefined' && realViewFloorDisc) {
-        if (scene) scene.remove(realViewFloorDisc);
-        if (realViewFloorDisc.geometry) realViewFloorDisc.geometry.dispose();
-        if (realViewFloorDisc.material) {
-          if (Array.isArray(realViewFloorDisc.material)) realViewFloorDisc.material.forEach(m => m.dispose());
-          else realViewFloorDisc.material.dispose();
-        }
-        realViewFloorDisc = null;
-      }
+      disposeRealViewFloor();
       if (typeof deselectFace === 'function') deselectFace();
       if (typeof deselectBody === 'function') deselectBody();
       if (faceHighlightMesh) {
@@ -2068,10 +2726,13 @@ function initViewport() {
         sectionPlaneHelperMesh = null;
       }
       if (typeof resetExplodedView === 'function') resetExplodedView();
-      if (typeof renderer !== 'undefined' && renderer && renderer.renderLists) {
-        renderer.renderLists.dispose();
+      if (typeof renderer !== 'undefined' && renderer) {
+        if (renderer.renderLists) renderer.renderLists.dispose();
+        if (renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
       }
+      requestRender(2);
     }
+    window.clearModel = clearModel;
 
     // =============================================================
 
@@ -2106,8 +2767,8 @@ function initViewport() {
         // 3D Section Manipulator Gizmo Grab
         if (isSectionActive && sectionGizmoMesh && sectionGizmoMesh.visible && e.button === 0) {
           const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
+          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
           raycaster.setFromCamera(mouse, camera);
           const intersects = raycaster.intersectObjects(sectionGizmoMesh.children, true);
           if (intersects.length > 0) {
@@ -2115,6 +2776,7 @@ function initViewport() {
             controls.enabled = false;
             highlightSectionGizmo(true);
             container.style.cursor = 'ew-resize';
+            requestRender(2);
             return;
           }
         }
@@ -2124,27 +2786,30 @@ function initViewport() {
         // 1. Active dragging of 3D Section Manipulator Arrow
         if (isDraggingSectionGizmo) {
           const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
+          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
           raycaster.setFromCamera(mouse, camera);
           dragSectionGizmoWithRay(raycaster);
+          requestRender(2);
           return;
         }
 
         // 2. Hover detection on 3D Section Manipulator Arrow
         if (isSectionActive && sectionGizmoMesh && sectionGizmoMesh.visible && !isMeasureActive) {
           const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
+          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
           raycaster.setFromCamera(mouse, camera);
           const intersects = raycaster.intersectObjects(sectionGizmoMesh.children, true);
           if (intersects.length > 0) {
             highlightSectionGizmo(true);
             container.style.cursor = 'grab';
+            requestRender(2);
             return;
           } else if (isSectionGizmoHovered) {
             highlightSectionGizmo(false);
             container.style.cursor = '';
+            requestRender(2);
           }
         }
 
@@ -2229,6 +2894,7 @@ function initViewport() {
               updateRubberband(origPt, snap.point);
             }
           }
+          requestRender(2);
           return;
         }
 
@@ -2237,6 +2903,7 @@ function initViewport() {
         if (snapIndicator) snapIndicator.visible = false;
         if (tooltip) tooltip.style.display = 'none';
         removeRubberband();
+        requestRender(2);
       });
 
       container.addEventListener('pointerup', (e) => {
@@ -2245,6 +2912,7 @@ function initViewport() {
           controls.enabled = true;
           highlightSectionGizmo(false);
           container.style.cursor = '';
+          requestRender(2);
           return;
         }
 
@@ -2255,10 +2923,12 @@ function initViewport() {
         if (window.CadAnalysis && typeof window.CadAnalysis.isPickingFace === 'function' && window.CadAnalysis.isPickingFace()) {
           if (e.button === 0) {
             if (window.CadAnalysis.handleFacePick(e)) {
+              requestRender(2);
               return;
             }
           } else if (e.button === 2) {
             window.CadAnalysis.stopFacePicking();
+            requestRender(2);
             return;
           }
         }
@@ -2276,6 +2946,7 @@ function initViewport() {
           } else if (selectedBodyId !== null) {
             deselectBody();
           }
+          requestRender(2);
           return;
         }
 
@@ -2288,6 +2959,7 @@ function initViewport() {
           if (selectedBodyId !== null) {
             deselectBody();
           }
+          requestRender(2);
           return;
         }
 
@@ -2295,6 +2967,7 @@ function initViewport() {
         if (!snap) return;
 
         handleUnifiedClick(snap);
+        requestRender(2);
       });
 
       container.addEventListener('pointerleave', () => {
@@ -2303,6 +2976,7 @@ function initViewport() {
         if (tooltip) tooltip.style.display = 'none';
         if (snapIndicator) snapIndicator.visible = false;
         removeRubberband();
+        requestRender(2);
       });
 
       window.addEventListener('pointerup', () => {
@@ -2311,13 +2985,19 @@ function initViewport() {
           controls.enabled = true;
           highlightSectionGizmo(false);
           container.style.cursor = '';
+          requestRender(2);
         }
       });
 
       container.addEventListener('dblclick', (e) => {
         if (isMeasureActive) return;
-        mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
-        mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+        const rect = container.getBoundingClientRect();
+        const rectW = (rect && rect.width > 0) ? rect.width : (window.innerWidth || 1);
+        const rectH = (rect && rect.height > 0) ? rect.height : (window.innerHeight || 1);
+        const rectLeft = (rect && typeof rect.left === 'number') ? rect.left : 0;
+        const rectTop = (rect && typeof rect.top === 'number') ? rect.top : 0;
+        mouse.x = ((e.clientX - rectLeft) / rectW) * 2 - 1;
+        mouse.y = -((e.clientY - rectTop) / rectH) * 2 + 1;
 
         raycaster.setFromCamera(mouse, camera);
         const intersects = raycaster.intersectObjects(modelGroup.children, true);
@@ -2402,10 +3082,12 @@ function initViewport() {
             deselectBody();
             showToast('Body deselected');
           }
+          requestRender(2);
         } else if (key === 'escape') {
           // 0. Cancel Draft Face Picking if engaged (TSK-05)
           if (window.CadAnalysis && typeof window.CadAnalysis.isPickingFace === 'function' && window.CadAnalysis.isPickingFace()) {
             window.CadAnalysis.stopFacePicking();
+            requestRender(2);
             return;
           }
           // Iron Rule #6: Strict hierarchical dismissal
@@ -2431,6 +3113,7 @@ function initViewport() {
           // 3. Isolated body reset
           if (isolatedBodyId !== null) {
             resetBodyIsolation();
+            requestRender(2);
             return;
           }
           // 4. Face / Body / Measurement selection dismissal
@@ -2444,6 +3127,7 @@ function initViewport() {
               faceHighlightMesh = null;
             }
             if (isMeasureActive) clearMeasurement(false);
+            requestRender(2);
             return;
           }
           // 5. Default: Do not consume Escape; allow QuickLook host to close preview window
@@ -2542,17 +3226,22 @@ function initViewport() {
 
     function showError(msg) {
       const container = document.getElementById('error-container');
-      container.innerText = msg;
-      container.style.display = 'block';
+      if (container) {
+        container.innerText = msg;
+        container.style.display = 'block';
+      }
       const spErr = document.getElementById('spinner');
       if (spErr) spErr.style.display = 'none';
       const stErr = document.getElementById('status-text');
       if (stErr) stErr.innerText = 'Failed to load model';
-      notifyHost({ type: 'ERROR', message: msg });
+      notifyHost({ type: 'LOAD_ERROR', action: 'ERROR', message: msg });
+      requestRender(2);
     }
+    window.showError = showError;
 
     function hideError() {
-      document.getElementById('error-container').style.display = 'none';
+      const errEl = document.getElementById('error-container');
+      if (errEl) errEl.style.display = 'none';
       const swFallback = document.getElementById('sw-preview-fallback');
       if (swFallback) swFallback.style.display = 'none';
     }
@@ -2563,54 +3252,97 @@ function initViewport() {
       }
     }
 
+    function terminateAllWorkersAndTimers() {
+      if (workerIdleTimer) {
+        clearTimeout(workerIdleTimer);
+        workerIdleTimer = null;
+      }
+      if (loadTimer) {
+        clearInterval(loadTimer);
+        loadTimer = null;
+      }
+      pendingFileBuffer = null;
+      pendingLoadId = 0;
+      isCurrentWorkerBusy = false;
+      if (currentWorker) {
+        currentWorker.terminate();
+        currentWorker = null;
+        workerReady = false;
+      }
+      if (stlWorker) {
+        stlWorker.terminate();
+        stlWorker = null;
+      }
+      if (solidworksWorker) {
+        solidworksWorker.terminate();
+        solidworksWorker = null;
+      }
+      if (meshWorker) {
+        meshWorker.terminate();
+        meshWorker = null;
+      }
+    }
+
+    function handleHostMessage(msg) {
+      if (!msg) return;
+      const cmd = String(msg.type || msg.action || '').toUpperCase();
+      const payload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : msg;
+
+      if (cmd === 'LOAD_URL') {
+        const targetUrl = payload.url || msg.url;
+        const targetFileName = payload.fileName || msg.fileName || '';
+        if (!targetUrl) {
+          showError('Invalid LOAD_URL payload: missing url');
+          return;
+        }
+        // Fetch raw binary directly from Virtual Host
+        fetch(targetUrl)
+          .then(res => {
+            if (!res.ok) throw new Error('HTTP ' + res.status + ' loading CAD file');
+            return res.arrayBuffer();
+          })
+          .then(buffer => {
+            startTessellation(buffer, targetFileName);
+          })
+          .catch(err => {
+            showError('Failed to fetch file stream: ' + err.message);
+          });
+      } else if (cmd === 'RESET_SCENE') {
+        activeLoadId++;
+        terminateAllWorkersAndTimers();
+        hideError();
+        clearModel();
+        const sp = document.getElementById('spinner');
+        if (sp) sp.style.display = 'none';
+        const st = document.getElementById('status-text');
+        if (st) st.innerText = 'Ready';
+        requestRender(2);
+      } else if (cmd === 'APP_VERSION') {
+        const ver = payload.version || msg.version || '';
+        if (ver) {
+          window.APP_CURRENT_VERSION = String(ver);
+          if (window.CadStore) {
+            window.CadStore.appVersion = String(ver);
+          }
+          const verEl = document.getElementById('app-version-badge');
+          if (verEl) verEl.innerText = 'v' + String(ver);
+        }
+      } else if (cmd === 'CANCEL' || cmd === 'DISPOSE') {
+        activeLoadId++;
+        terminateAllWorkersAndTimers();
+        clearModel();
+      } else if (cmd === 'RESET_VIEW') {
+        document.getElementById('btn-reset')?.click();
+      } else if (cmd === 'TOGGLE_WIREFRAME') {
+        document.getElementById('btn-wireframe')?.click();
+      }
+    }
+    window.handleHostMessage = handleHostMessage;
+
     // 5. Host IPC (WebView2 Message Handler)
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener('message', function (e) {
-        const msg = e.data;
-        if (!msg) return;
-
-        if (msg.action === 'LOAD_URL') {
-          // Fetch raw binary directly from Virtual Host
-          fetch(msg.url)
-            .then(res => {
-              if (!res.ok) throw new Error('HTTP ' + res.status + ' loading CAD file');
-              return res.arrayBuffer();
-            })
-            .then(buffer => {
-              startTessellation(buffer, msg.fileName);
-            })
-            .catch(err => {
-              showError('Failed to fetch file stream: ' + err.message);
-            });
-        } else if (msg.action === 'CANCEL' || msg.action === 'DISPOSE') {
-          if (workerIdleTimer) {
-            clearTimeout(workerIdleTimer);
-            workerIdleTimer = null;
-          }
-          if (loadTimer) {
-            clearInterval(loadTimer);
-            loadTimer = null;
-          }
-          pendingFileBuffer = null;
-          if (currentWorker) {
-            currentWorker.terminate();
-            currentWorker = null;
-            workerReady = false;
-          }
-          if (stlWorker) {
-            stlWorker.terminate();
-            stlWorker = null;
-          }
-          if (solidworksWorker) {
-            solidworksWorker.terminate();
-            solidworksWorker = null;
-          }
-          clearModel();
-        } else if (msg.action === 'RESET_VIEW') {
-          document.getElementById('btn-reset').click();
-        } else if (msg.action === 'TOGGLE_WIREFRAME') {
-          document.getElementById('btn-wireframe').click();
-        }
+        handleHostMessage(e.data);
       });
     }
 
@@ -2634,34 +3366,29 @@ window._getWorkerDispatchedLoadId = () => workerDispatchedLoadId;
 
 // Lifecycle cleanup function to prevent memory leaks on window close
 window.__cleanupViewer = function() {
-  if (workerIdleTimer) {
-    clearTimeout(workerIdleTimer);
-    workerIdleTimer = null;
-  }
-  if (loadTimer) {
-    clearInterval(loadTimer);
-    loadTimer = null;
-  }
-  pendingFileBuffer = null;
-  if (stlWorker) {
-    stlWorker.terminate();
-    stlWorker = null;
-  }
-  if (solidworksWorker) {
-    solidworksWorker.terminate();
-    solidworksWorker = null;
-  }
-  if (currentWorker) {
-    currentWorker.terminate();
-    currentWorker = null;
-    workerReady = false;
-  }
+  terminateAllWorkersAndTimers();
   if (animFrameId) {
     cancelAnimationFrame(animFrameId);
     animFrameId = null;
   }
   if (typeof clearModel === 'function') {
     clearModel();
+  }
+  if (_matcapDisplayMaterial) {
+    _matcapDisplayMaterial.dispose();
+    _matcapDisplayMaterial = null;
+  }
+  if (_matcapDataTexture) {
+    _matcapDataTexture.dispose();
+    _matcapDataTexture = null;
+  }
+  if (_zebraDisplayMaterial) {
+    _zebraDisplayMaterial.dispose();
+    _zebraDisplayMaterial = null;
+  }
+  if (_hlrDisplayMaterial) {
+    _hlrDisplayMaterial.dispose();
+    _hlrDisplayMaterial = null;
   }
   if (typeof studioEnvTexture !== 'undefined' && studioEnvTexture) {
     studioEnvTexture.dispose();
@@ -2670,6 +3397,10 @@ window.__cleanupViewer = function() {
   if (typeof realViewEnvTexture !== 'undefined' && realViewEnvTexture) {
     realViewEnvTexture.dispose();
     realViewEnvTexture = null;
+  }
+  if (typeof realViewBackdropTex !== 'undefined' && realViewBackdropTex) {
+    realViewBackdropTex.dispose();
+    realViewBackdropTex = null;
   }
   if (typeof scene !== 'undefined' && scene) {
     scene.environment = null;

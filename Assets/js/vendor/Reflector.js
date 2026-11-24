@@ -50,6 +50,8 @@
 
 			this.onBeforeRender = function ( renderer, scene, camera ) {
 
+				if ( ! camera || camera.isOrthographicCamera ) return;
+
 				reflectorWorldPosition.setFromMatrixPosition( scope.matrixWorld );
 				cameraWorldPosition.setFromMatrixPosition( camera.matrixWorld );
 				rotationMatrix.extractRotation( scope.matrixWorld );
@@ -77,6 +79,13 @@
 				virtualCamera.updateMatrixWorld();
 				virtualCamera.projectionMatrix.copy( camera.projectionMatrix ); // Update the texture matrix
 
+				const projectionMatrix = virtualCamera.projectionMatrix;
+				if ( Math.abs( projectionMatrix.elements[ 0 ] ) < 1e-8 ||
+				     Math.abs( projectionMatrix.elements[ 5 ] ) < 1e-8 ||
+				     Math.abs( projectionMatrix.elements[ 14 ] ) < 1e-8 ) {
+					return;
+				}
+
 				textureMatrix.set( 0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0 );
 				textureMatrix.multiply( virtualCamera.projectionMatrix );
 				textureMatrix.multiply( virtualCamera.matrixWorldInverse );
@@ -86,13 +95,14 @@
 				reflectorPlane.setFromNormalAndCoplanarPoint( normal, reflectorWorldPosition );
 				reflectorPlane.applyMatrix4( virtualCamera.matrixWorldInverse );
 				clipPlane.set( reflectorPlane.normal.x, reflectorPlane.normal.y, reflectorPlane.normal.z, reflectorPlane.constant );
-				const projectionMatrix = virtualCamera.projectionMatrix;
 				q.x = ( Math.sign( clipPlane.x ) + projectionMatrix.elements[ 8 ] ) / projectionMatrix.elements[ 0 ];
 				q.y = ( Math.sign( clipPlane.y ) + projectionMatrix.elements[ 9 ] ) / projectionMatrix.elements[ 5 ];
 				q.z = - 1.0;
 				q.w = ( 1.0 + projectionMatrix.elements[ 10 ] ) / projectionMatrix.elements[ 14 ]; // Calculate the scaled plane vector
 
-				clipPlane.multiplyScalar( 2.0 / clipPlane.dot( q ) ); // Replacing the third row of the projection matrix
+				const dotQ = clipPlane.dot( q );
+				if ( Math.abs( dotQ ) < 1e-8 ) return;
+				clipPlane.multiplyScalar( 2.0 / dotQ ); // Replacing the third row of the projection matrix
 
 				projectionMatrix.elements[ 2 ] = clipPlane.x;
 				projectionMatrix.elements[ 6 ] = clipPlane.y;
@@ -132,6 +142,17 @@
 			this.getRenderTarget = function () {
 
 				return renderTarget;
+
+			};
+
+			this.dispose = function () {
+
+				if ( renderTarget && typeof renderTarget.dispose === 'function' ) {
+					renderTarget.dispose();
+				}
+				if ( material && typeof material.dispose === 'function' ) {
+					material.dispose();
+				}
 
 			};
 
