@@ -3262,8 +3262,11 @@ function initViewport() {
         loadTimer = null;
       }
       pendingFileBuffer = null;
-      pendingLoadId = 0;
-      isCurrentWorkerBusy = false;
+      workerDispatchedLoadId = 0;
+      stepWorkerBusy = false;
+      stlWorkerBusy = false;
+      solidworksWorkerBusy = false;
+      meshWorkerBusy = false;
       if (currentWorker) {
         currentWorker.terminate();
         currentWorker = null;
