@@ -99,6 +99,122 @@
       return fmt === '3MF' || fmt === 'OBJ' || fmt === 'PLY' || fmt === 'GLB' || fmt === 'GLTF';
     }
 
+    // Active Viewport Framing (Right Inspector Drawer Offset via Camera setViewOffset)
+    const VIEWPORT_INSET_DURATION_MS = 200;
+    let _currentViewportInsetPx = 0;
+    let _targetViewportInsetPx = 0;
+    let _viewportInsetAnimStartPx = 0;
+    let _viewportInsetAnimStartTime = 0;
+    let _viewportInsetAnimActive = false;
+    let _drawerMutationObserver = null;
+
+    function detectActiveDrawerInsetPx() {
+      if (typeof document === 'undefined') return 0;
+      const bodyOpen = Boolean(document.body && document.body.classList && document.body.classList.contains('drawer-open'));
+      const drawerEl = (typeof document.getElementById === 'function') ? document.getElementById('inspector-drawer') : null;
+      const drawerOpen = Boolean(drawerEl && drawerEl.classList && drawerEl.classList.contains('open'));
+      if (!bodyOpen && !drawerOpen) return 0;
+
+      let width = 360;
+      if (drawerEl) {
+        const rectW = (typeof drawerEl.getBoundingClientRect === 'function') ? drawerEl.getBoundingClientRect().width : 0;
+        const offsetW = typeof drawerEl.offsetWidth === 'number' ? drawerEl.offsetWidth : 0;
+        if (rectW > 40) width = Math.round(rectW);
+        else if (offsetW > 40) width = Math.round(offsetW);
+      }
+      const fullW = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
+      return Math.max(0, Math.min(width, Math.max(0, fullW - 240)));
+    }
+
+    function applyViewportInsetToCamera(cam, insetPx) {
+      if (!cam) return;
+      const w = Math.max(1, (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280);
+      const h = Math.max(1, (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800);
+      const clamped = Math.max(0, Math.min(Number(insetPx) || 0, Math.max(0, w - 240)));
+      if (clamped > 0.5) {
+        if (typeof cam.setViewOffset === 'function') {
+          cam.setViewOffset(w, h, Math.round(clamped / 2), 0, w, h);
+        }
+      } else if (typeof cam.clearViewOffset === 'function') {
+        cam.clearViewOffset();
+      }
+      if (typeof cam.updateProjectionMatrix === 'function') {
+        cam.updateProjectionMatrix();
+      }
+    }
+
+    function applyViewportInsetToCameras(insetPx) {
+      if (orthoCamera) applyViewportInsetToCamera(orthoCamera, insetPx);
+      if (perspCamera) applyViewportInsetToCamera(perspCamera, insetPx);
+      if (camera && camera !== orthoCamera && camera !== perspCamera) {
+        applyViewportInsetToCamera(camera, insetPx);
+      }
+    }
+
+    function setActiveViewportInset(drawerPx, immediate = false) {
+      const fullW = Math.max(1, (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280);
+      const clamped = Math.max(0, Math.min(Number(drawerPx) || 0, Math.max(0, fullW - 240)));
+
+      if (immediate === true || animFrameId === null) {
+        _targetViewportInsetPx = clamped;
+        _currentViewportInsetPx = clamped;
+        _viewportInsetAnimActive = false;
+        applyViewportInsetToCameras(_currentViewportInsetPx);
+        requestRender(3);
+        return _currentViewportInsetPx;
+      }
+
+      if (Math.abs(clamped - _targetViewportInsetPx) < 0.5 && (_viewportInsetAnimActive || Math.abs(clamped - _currentViewportInsetPx) < 0.5)) {
+        applyViewportInsetToCameras(_currentViewportInsetPx);
+        return _targetViewportInsetPx;
+      }
+
+      _viewportInsetAnimStartPx = _currentViewportInsetPx;
+      _targetViewportInsetPx = clamped;
+      _viewportInsetAnimStartTime = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+        ? performance.now()
+        : Date.now();
+      _viewportInsetAnimActive = true;
+      requestRender(16);
+      return _targetViewportInsetPx;
+    }
+
+    function getViewportMouseNDC(clientX, clientY, targetVec) {
+      const domEl = (typeof renderer !== 'undefined' && renderer && renderer.domElement)
+        ? renderer.domElement
+        : ((typeof document !== 'undefined' && typeof document.getElementById === 'function') ? document.getElementById('canvas-container') : null);
+      const rect = (domEl && typeof domEl.getBoundingClientRect === 'function')
+        ? domEl.getBoundingClientRect()
+        : {
+            left: 0,
+            top: 0,
+            width: (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1,
+            height: (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 1
+          };
+      const rectW = (rect && rect.width > 0) ? rect.width : ((typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1);
+      const rectH = (rect && rect.height > 0) ? rect.height : ((typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 1);
+      const rectLeft = (rect && typeof rect.left === 'number') ? rect.left : 0;
+      const rectTop = (rect && typeof rect.top === 'number') ? rect.top : 0;
+
+      // Three.js raycaster.setFromCamera(ndc, camera) automatically applies camera.projectionMatrixInverse
+      // which already incorporates camera.setViewOffset(...), so NDC stays strictly relative to container rect.
+      const ndcX = ((clientX - rectLeft) / rectW) * 2 - 1;
+      const ndcY = -((clientY - rectTop) / rectH) * 2 + 1;
+      if (targetVec && typeof targetVec.set === 'function') {
+        targetVec.set(ndcX, ndcY);
+        return targetVec;
+      }
+      return (typeof THREE !== 'undefined' && typeof THREE.Vector2 === 'function')
+        ? new THREE.Vector2(ndcX, ndcY)
+        : { x: ndcX, y: ndcY };
+    }
+
+    if (typeof window !== 'undefined') {
+      window.setActiveViewportInset = setActiveViewportInset;
+      window.getActiveViewportInset = () => _currentViewportInsetPx;
+      window.getViewportMouseNDC = getViewportMouseNDC;
+    }
+
     function computeSafeCameraDistance(targetBox, padding = 1.25) {
       if (!targetBox || targetBox.isEmpty()) return 100;
       const sphere = new THREE.Sphere();
@@ -106,45 +222,153 @@
       const radius = Math.max(sphere.radius, 1.0);
 
       const fov = (camera && camera.isPerspectiveCamera && camera.fov) ? camera.fov : 45;
-      const aspect = (camera && camera.aspect) ? Math.max(camera.aspect, 0.1) : ((window.innerWidth && window.innerHeight) ? Math.max(window.innerWidth / window.innerHeight, 0.1) : 1.0);
+      const fullW = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
+      const fullH = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
+      const activeDrawerPx = _targetViewportInsetPx > 0 ? _targetViewportInsetPx : detectActiveDrawerInsetPx();
+      const visibleWidth = Math.max(240, fullW - activeDrawerPx);
+      const visibleAspect = Math.max(visibleWidth / fullH, 0.1);
       const vFovRad = fov * (Math.PI / 180);
-      const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * aspect);
+      const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * visibleAspect);
 
-      // Exact distance required so bounding sphere fits completely inside BOTH vertical & horizontal frustum planes:
+      // Exact distance required so bounding sphere fits completely inside BOTH vertical & unobstructed horizontal frustum planes:
       const distV = radius / Math.sin(vFovRad / 2);
       const distH = radius / Math.sin(hFovRad / 2);
       return Math.max(distV, distH, 10) * padding;
     }
 
+    // =============================================================
+    // RealView v2 Studio Pipeline: 3 Float16 HDRI Scene Presets + Auto-Threshold SSAO
+    // =============================================================
+    const REALVIEW_SCENE_PRESETS = Object.freeze({
+      sw_studio_light: {
+        id: 'sw_studio_light',
+        label: 'SolidWorks Studio Light',
+        isLight: true,
+        backdropStops: ['#c8d6e8', '#e6edf5', '#f8fafc', '#f8fafc'],
+        floorFadeRgb: '248, 250, 252',
+        reflectorColor: 0xf4f7fb,
+        reflectivity: 0.42,
+        shadowOpacity: 0.26,
+        exposure: 1.22,
+        keyMult: 1.42,
+        rimMult: 2.0,
+        ambientMult: 1.30,
+        horizonTint: { cool: [0.68, 0.76, 0.86], warm: [0.88, 0.85, 0.80] },
+        floorTint: [0.22, 0.24, 0.28],
+        domeTint: [0.30, 0.34, 0.40],
+        softboxes: [
+          { u0: 0.22, v0: 0.84, su: 0.16, sv: 0.11, r: 3.8, g: 3.75, b: 3.65 },
+          { u0: 0.70, v0: 0.83, su: 0.15, sv: 0.11, r: 3.5, g: 3.6, b: 3.75 },
+          { u0: 0.14, v0: 0.66, su: 0.06, sv: 0.15, r: 2.9, g: 2.8, b: 2.65 },
+          { u0: 0.64, v0: 0.68, su: 0.06, sv: 0.15, r: 2.7, g: 2.9, b: 3.25 },
+          { u0: 0.88, v0: 0.72, su: 0.05, sv: 0.12, r: 2.4, g: 2.5, b: 2.7 }
+        ]
+      },
+      industrial_dark: {
+        id: 'industrial_dark',
+        label: 'Industrial Graphite Dark',
+        isLight: false,
+        backdropStops: ['#0a0d14', '#141a26', '#181f2c', '#181f2c'],
+        floorFadeRgb: '24, 31, 44',
+        reflectorColor: 0x64748b,
+        reflectivity: 0.36,
+        shadowOpacity: 0.42,
+        exposure: 1.24,
+        keyMult: 1.48,
+        rimMult: 2.25,
+        ambientMult: 1.18,
+        horizonTint: { cool: [0.32, 0.48, 0.65], warm: [0.58, 0.46, 0.36] },
+        floorTint: [0.04, 0.05, 0.07],
+        domeTint: [0.09, 0.105, 0.14],
+        softboxes: [
+          { u0: 0.21, v0: 0.82, su: 0.14, sv: 0.10, r: 3.4, g: 3.3, b: 3.15 },
+          { u0: 0.69, v0: 0.82, su: 0.14, sv: 0.10, r: 3.2, g: 3.3, b: 3.45 },
+          { u0: 0.16, v0: 0.66, su: 0.05, sv: 0.14, r: 2.8, g: 2.6, b: 2.35 },
+          { u0: 0.63, v0: 0.68, su: 0.05, sv: 0.15, r: 2.3, g: 2.75, b: 3.25 },
+          { u0: 0.87, v0: 0.65, su: 0.04, sv: 0.10, r: 2.1, g: 2.3, b: 2.6 }
+        ]
+      },
+      showroom: {
+        id: 'showroom',
+        label: 'Showroom Dual-Strip',
+        isLight: false,
+        backdropStops: ['#0e1118', '#1b202b', '#242a36', '#1f2531'],
+        floorFadeRgb: '31, 37, 49',
+        reflectorColor: 0xdbe4f0,
+        reflectivity: 0.48,
+        shadowOpacity: 0.36,
+        exposure: 1.28,
+        keyMult: 1.55,
+        rimMult: 2.45,
+        ambientMult: 1.22,
+        horizonTint: { cool: [0.38, 0.56, 0.78], warm: [0.76, 0.56, 0.38] },
+        floorTint: [0.05, 0.06, 0.08],
+        domeTint: [0.07, 0.08, 0.11],
+        softboxes: [
+          // Dual long warm + cool overhead light strips for automotive / anodized highlights
+          { u0: 0.26, v0: 0.86, su: 0.22, sv: 0.055, r: 4.1, g: 3.45, b: 2.65 },
+          { u0: 0.74, v0: 0.86, su: 0.22, sv: 0.055, r: 2.55, g: 3.35, b: 4.25 },
+          { u0: 0.12, v0: 0.62, su: 0.04, sv: 0.18, r: 3.6, g: 2.85, b: 2.0 },
+          { u0: 0.62, v0: 0.62, su: 0.04, sv: 0.18, r: 2.1, g: 3.05, b: 4.0 },
+          { u0: 0.90, v0: 0.72, su: 0.05, sv: 0.14, r: 2.8, g: 2.9, b: 3.2 }
+        ]
+      }
+    });
+
+    const SSAO_AUTO_TRIANGLE_THRESHOLD = 150000;
     let isWireframeActive = false;
     let isRealViewActive = false;
+    let activeRealViewScene = 'industrial_dark';
+    let _userSelectedRealViewScene = false;
     let groundShadowPlane = null;
     let realViewFloorDisc = null;
     let realViewReflector = null;
     let realViewBackdropTex = null;
     let realViewSavedBackground = null;
     let realViewEnvTexture = null;
+    const realViewEnvCache = Object.create(null);
     let realViewSavedLights = null;
 
-    function createRealViewBackdropTexture(isLight) {
+    // Auto-Threshold WebGL2 Screen-Space Ambient Occlusion (SSAO) State
+    let _ssaoManualOverride = null; // null = auto (<150k tris in RealView), true/false = manual override
+    let _ssaoEnabled = false;
+    let _lastModelTriangleCount = 0;
+    let _ssaoHardwareSupported = null;
+    let _ssaoRenderTarget = null;
+    let _ssaoScene = null;
+    let _ssaoCamera = null;
+    let _ssaoMaterial = null;
+    let _ssaoQuadGeom = null;
+
+    function resolveRealViewPreset(presetId) {
+      if (typeof presetId === 'string' && REALVIEW_SCENE_PRESETS[presetId]) {
+        return REALVIEW_SCENE_PRESETS[presetId];
+      }
+      const isLight = typeof document !== 'undefined' &&
+        ((document.documentElement && typeof document.documentElement.getAttribute === 'function' && document.documentElement.getAttribute('data-theme') === 'light') ||
+         (document.body && document.body.classList && document.body.classList.contains('theme-light')));
+      return isLight ? REALVIEW_SCENE_PRESETS.sw_studio_light : REALVIEW_SCENE_PRESETS.industrial_dark;
+    }
+
+    function createRealViewBackdropTexture(presetOrIsLight) {
       if (typeof document === 'undefined') return null;
+      const preset = (typeof presetOrIsLight === 'string' && REALVIEW_SCENE_PRESETS[presetOrIsLight])
+        ? REALVIEW_SCENE_PRESETS[presetOrIsLight]
+        : (typeof presetOrIsLight === 'boolean'
+            ? (presetOrIsLight ? REALVIEW_SCENE_PRESETS.sw_studio_light : REALVIEW_SCENE_PRESETS.industrial_dark)
+            : resolveRealViewPreset(activeRealViewScene));
+
       const canvas = document.createElement('canvas');
       canvas.width = 4;
       canvas.height = 512;
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       const grad = ctx.createLinearGradient(0, 0, 0, 512);
-      if (isLight) {
-        grad.addColorStop(0.0, '#cad7e8');
-        grad.addColorStop(0.50, '#e6edf5');
-        grad.addColorStop(0.80, '#f8fafc');
-        grad.addColorStop(1.0, '#f8fafc');
-      } else {
-        grad.addColorStop(0.0, '#0a0d14');
-        grad.addColorStop(0.50, '#141a26');
-        grad.addColorStop(0.80, '#181f2c');
-        grad.addColorStop(1.0, '#181f2c');
-      }
+      const stops = preset.backdropStops;
+      grad.addColorStop(0.0, stops[0]);
+      grad.addColorStop(0.50, stops[1]);
+      grad.addColorStop(0.80, stops[2]);
+      grad.addColorStop(1.0, stops[3]);
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, 4, 512);
       const tex = new THREE.CanvasTexture(canvas);
@@ -152,26 +376,264 @@
       return tex;
     }
 
-    function createFloorFadeTexture(isLight) {
+    function createFloorFadeTexture(presetOrIsLight) {
       if (typeof document === 'undefined') return null;
+      const preset = (typeof presetOrIsLight === 'string' && REALVIEW_SCENE_PRESETS[presetOrIsLight])
+        ? REALVIEW_SCENE_PRESETS[presetOrIsLight]
+        : (typeof presetOrIsLight === 'boolean'
+            ? (presetOrIsLight ? REALVIEW_SCENE_PRESETS.sw_studio_light : REALVIEW_SCENE_PRESETS.industrial_dark)
+            : resolveRealViewPreset(activeRealViewScene));
+
       const canvas = document.createElement('canvas');
       canvas.width = 512;
       canvas.height = 512;
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       const grad = ctx.createRadialGradient(256, 256, 10, 256, 256, 256);
-      const rgb = isLight ? '248, 250, 252' : '24, 31, 44';
+      const rgb = preset.floorFadeRgb;
       grad.addColorStop(0.0, `rgba(${rgb}, 0.0)`);
-      grad.addColorStop(0.25, `rgba(${rgb}, 0.0)`);
-      grad.addColorStop(0.45, `rgba(${rgb}, 0.15)`);
-      grad.addColorStop(0.65, `rgba(${rgb}, 0.48)`);
-      grad.addColorStop(0.85, `rgba(${rgb}, 0.88)`);
+      grad.addColorStop(0.28, `rgba(${rgb}, 0.0)`);
+      grad.addColorStop(0.50, `rgba(${rgb}, 0.12)`);
+      grad.addColorStop(0.70, `rgba(${rgb}, 0.45)`);
+      grad.addColorStop(0.88, `rgba(${rgb}, 0.85)`);
       grad.addColorStop(1.0, `rgba(${rgb}, 1.0)`);
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, 512, 512);
       const tex = new THREE.CanvasTexture(canvas);
       tex.encoding = THREE.sRGBEncoding;
       return tex;
+    }
+
+    function getSsaoState() {
+      return {
+        enabled: Boolean(_ssaoEnabled),
+        manualOverride: _ssaoManualOverride,
+        mode: _ssaoManualOverride === null ? 'auto' : 'manual',
+        triangleCount: _lastModelTriangleCount,
+        autoThreshold: SSAO_AUTO_TRIANGLE_THRESHOLD,
+        hardwareSupported: _ssaoHardwareSupported !== false
+      };
+    }
+
+    function evaluateAutoSsao(triangleCount) {
+      if (typeof triangleCount === 'number' && isFinite(triangleCount) && triangleCount >= 0) {
+        _lastModelTriangleCount = triangleCount;
+      }
+      const prev = _ssaoEnabled;
+      if (_ssaoManualOverride !== null) {
+        _ssaoEnabled = Boolean(_ssaoManualOverride);
+      } else {
+        _ssaoEnabled = Boolean(
+          isRealViewActive &&
+          _lastModelTriangleCount > 0 &&
+          _lastModelTriangleCount < SSAO_AUTO_TRIANGLE_THRESHOLD
+        );
+      }
+      if (prev !== _ssaoEnabled) {
+        if (typeof window !== 'undefined' && window.CadStore) {
+          if (typeof window.CadStore.set === 'function') window.CadStore.set('ssaoEnabled', _ssaoEnabled, { silent: true });
+          if (typeof window.CadStore.emit === 'function') window.CadStore.emit('ssaoChanged', getSsaoState());
+        }
+        requestRender(3);
+      }
+      return _ssaoEnabled;
+    }
+
+    function setSsaoEnabled(enable) {
+      if (enable === null || enable === 'auto' || enable === undefined) {
+        _ssaoManualOverride = null;
+        return evaluateAutoSsao();
+      }
+      _ssaoManualOverride = Boolean(enable);
+      _ssaoEnabled = Boolean(enable);
+      if (typeof window !== 'undefined' && window.CadStore) {
+        if (typeof window.CadStore.set === 'function') window.CadStore.set('ssaoEnabled', _ssaoEnabled, { silent: true });
+        if (typeof window.CadStore.emit === 'function') window.CadStore.emit('ssaoChanged', getSsaoState());
+      }
+      requestRender(3);
+      return _ssaoEnabled;
+    }
+
+    function canUseWebGL2Ssao() {
+      if (_ssaoHardwareSupported === false) return false;
+      if (typeof THREE === 'undefined' || !renderer || !renderer.capabilities) return false;
+      const supported = Boolean(
+        renderer.capabilities.isWebGL2 &&
+        typeof THREE.DepthTexture === 'function' &&
+        typeof THREE.WebGLRenderTarget === 'function' &&
+        typeof THREE.ShaderMaterial === 'function' &&
+        typeof THREE.DepthStencilFormat !== 'undefined' &&
+        typeof THREE.UnsignedInt248Type !== 'undefined'
+      );
+      _ssaoHardwareSupported = supported;
+      return supported;
+    }
+
+    function ensureSsaoResources() {
+      if (!canUseWebGL2Ssao()) return false;
+      const dpr = (typeof renderer.getPixelRatio === 'function') ? renderer.getPixelRatio() : 1;
+      const w = Math.max(1, Math.round(((typeof window !== 'undefined' && window.innerWidth) || 1280) * dpr));
+      const h = Math.max(1, Math.round(((typeof window !== 'undefined' && window.innerHeight) || 800) * dpr));
+
+      if (!_ssaoRenderTarget) {
+        const depthTex = new THREE.DepthTexture(w, h, THREE.UnsignedInt248Type);
+        depthTex.format = THREE.DepthStencilFormat;
+        depthTex.minFilter = THREE.NearestFilter;
+        depthTex.magFilter = THREE.NearestFilter;
+
+        _ssaoRenderTarget = new THREE.WebGLRenderTarget(w, h, {
+          minFilter: THREE.LinearFilter,
+          magFilter: THREE.LinearFilter,
+          format: THREE.RGBAFormat,
+          stencilBuffer: true,
+          depthBuffer: true,
+          depthTexture: depthTex
+        });
+      } else if (_ssaoRenderTarget.width !== w || _ssaoRenderTarget.height !== h) {
+        _ssaoRenderTarget.setSize(w, h);
+      }
+
+      if (!_ssaoMaterial) {
+        _ssaoMaterial = new THREE.ShaderMaterial({
+          uniforms: {
+            tColor: { value: _ssaoRenderTarget.texture },
+            tDepth: { value: _ssaoRenderTarget.depthTexture },
+            uResolution: { value: new THREE.Vector2(w, h) },
+            uCameraNear: { value: 0.1 },
+            uCameraFar: { value: 50000.0 },
+            uIsOrtho: { value: 1.0 },
+            uAoIntensity: { value: 0.36 },
+            uAoRadiusPx: { value: 6.5 }
+          },
+          vertexShader: [
+            'varying vec2 vUv;',
+            'void main() {',
+            '  vUv = uv;',
+            '  gl_Position = vec4(position.xy, 0.0, 1.0);',
+            '}'
+          ].join('\n'),
+          fragmentShader: [
+            'uniform sampler2D tColor;',
+            'uniform sampler2D tDepth;',
+            'uniform vec2 uResolution;',
+            'uniform float uCameraNear;',
+            'uniform float uCameraFar;',
+            'uniform float uIsOrtho;',
+            'uniform float uAoIntensity;',
+            'uniform float uAoRadiusPx;',
+            'varying vec2 vUv;',
+            'float linearizeDepth(float d) {',
+            '  if (uIsOrtho > 0.5) {',
+            '    return mix(uCameraNear, uCameraFar, d);',
+            '  }',
+            '  float z = d * 2.0 - 1.0;',
+            '  return (2.0 * uCameraNear * uCameraFar) / max(uCameraFar + uCameraNear - z * (uCameraFar - uCameraNear), 1e-4);',
+            '}',
+            'void main() {',
+            '  vec4 baseCol = texture2D(tColor, vUv);',
+            '  float centerRaw = texture2D(tDepth, vUv).r;',
+            '  if (centerRaw >= 0.99995) {',
+            '    gl_FragColor = baseCol;',
+            '    return;',
+            '  }',
+            '  float centerDepth = linearizeDepth(centerRaw);',
+            '  vec2 texel = uAoRadiusPx / max(uResolution, vec2(1.0));',
+            '  float span = max(abs(uCameraFar - uCameraNear), 1.0);',
+            '  float rangeThresh = (uIsOrtho > 0.5) ? (span * 0.00045) : max(centerDepth * 0.045, 0.15);',
+            '  float bias = rangeThresh * 0.04;',
+            '  float occ = 0.0;',
+            '  vec2 taps[8];',
+            '  taps[0] = vec2( 1.0,  0.0);',
+            '  taps[1] = vec2(-1.0,  0.0);',
+            '  taps[2] = vec2( 0.0,  1.0);',
+            '  taps[3] = vec2( 0.0, -1.0);',
+            '  taps[4] = vec2( 0.707,  0.707);',
+            '  taps[5] = vec2(-0.707,  0.707);',
+            '  taps[6] = vec2( 0.707, -0.707);',
+            '  taps[7] = vec2(-0.707, -0.707);',
+            '  for (int i = 0; i < 8; i++) {',
+            '    vec2 sampleUv = clamp(vUv + taps[i] * texel, vec2(0.001), vec2(0.999));',
+            '    float sRaw = texture2D(tDepth, sampleUv).r;',
+            '    if (sRaw >= 0.99995) continue;',
+            '    float sDepth = linearizeDepth(sRaw);',
+            '    float diff = centerDepth - sDepth;',
+            '    if (diff > bias && diff < rangeThresh) {',
+            '      float falloff = 1.0 - (diff / rangeThresh);',
+            '      occ += falloff;',
+            '    }',
+            '  }',
+            '  float ao = 1.0 - clamp((occ / 8.0) * uAoIntensity * 1.65, 0.0, 0.55);',
+            '  gl_FragColor = vec4(baseCol.rgb * ao, baseCol.a);',
+            '}'
+          ].join('\n'),
+          depthTest: false,
+          depthWrite: false
+        });
+        _ssaoQuadGeom = new THREE.PlaneGeometry(2, 2);
+        const quad = new THREE.Mesh(_ssaoQuadGeom, _ssaoMaterial);
+        _ssaoScene = new THREE.Scene();
+        _ssaoScene.add(quad);
+        _ssaoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      }
+
+      _ssaoMaterial.uniforms.tColor.value = _ssaoRenderTarget.texture;
+      _ssaoMaterial.uniforms.tDepth.value = _ssaoRenderTarget.depthTexture;
+      _ssaoMaterial.uniforms.uResolution.value.set(w, h);
+      return true;
+    }
+
+    function disposeSsaoResources() {
+      if (_ssaoRenderTarget) {
+        if (_ssaoRenderTarget.depthTexture && typeof _ssaoRenderTarget.depthTexture.dispose === 'function') {
+          _ssaoRenderTarget.depthTexture.dispose();
+        }
+        if (typeof _ssaoRenderTarget.dispose === 'function') {
+          _ssaoRenderTarget.dispose();
+        }
+        _ssaoRenderTarget = null;
+      }
+      if (_ssaoMaterial && typeof _ssaoMaterial.dispose === 'function') {
+        _ssaoMaterial.dispose();
+        _ssaoMaterial = null;
+      }
+      if (_ssaoQuadGeom && typeof _ssaoQuadGeom.dispose === 'function') {
+        _ssaoQuadGeom.dispose();
+        _ssaoQuadGeom = null;
+      }
+      _ssaoScene = null;
+      _ssaoCamera = null;
+    }
+
+    function renderViewportFrame() {
+      if (!renderer || !scene || !camera) return;
+      if (_ssaoEnabled && ensureSsaoResources()) {
+        try {
+          _ssaoMaterial.uniforms.uCameraNear.value = camera.near;
+          _ssaoMaterial.uniforms.uCameraFar.value = camera.far;
+          _ssaoMaterial.uniforms.uIsOrtho.value = camera.isOrthographicCamera ? 1.0 : 0.0;
+          const prevTarget = renderer.getRenderTarget();
+          renderer.setRenderTarget(_ssaoRenderTarget);
+          renderer.render(scene, camera);
+          renderer.setRenderTarget(prevTarget);
+          renderer.render(_ssaoScene, _ssaoCamera);
+          return;
+        } catch (err) {
+          _ssaoHardwareSupported = false;
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[RealView SSAO] Falling back to direct render:', err && err.message ? err.message : err);
+          }
+          renderer.setRenderTarget(null);
+        }
+      }
+      renderer.render(scene, camera);
+    }
+
+    if (typeof window !== 'undefined') {
+      window.setSsaoEnabled = setSsaoEnabled;
+      window.isSsaoEnabled = () => Boolean(_ssaoEnabled);
+      window.getSsaoState = getSsaoState;
+      window.SSAO_AUTO_TRIANGLE_THRESHOLD = SSAO_AUTO_TRIANGLE_THRESHOLD;
+      window.REALVIEW_SCENE_PRESETS = REALVIEW_SCENE_PRESETS;
     }
 
     function disposeRealViewFloor() {
@@ -240,7 +702,7 @@
       const center = box.getCenter(new THREE.Vector3());
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 10);
-      const isLight = typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light';
+      const preset = resolveRealViewPreset(activeRealViewScene);
 
       disposeRealViewFloor();
 
@@ -251,7 +713,7 @@
 
       const floorRadius = Math.max(maxDim * 5.5, 60);
 
-      // 1. Real-Time Planar Floor Reflection (SolidWorks RealView signature mirror floor, Orthographic-safe)
+      // 1. Real-Time Planar Floor Reflection (SolidWorks RealView v2 mirror floor, Orthographic + Perspective)
       if (typeof THREE.Reflector === 'function') {
         try {
           const refGeom = new THREE.CircleGeometry(floorRadius, 64);
@@ -259,7 +721,10 @@
             clipBias: 0.002,
             textureWidth: 1024,
             textureHeight: 1024,
-            color: isLight ? 0xf4f7fb : 0x4a5568
+            color: preset.reflectorColor,
+            fadeStart: maxDim * 0.25,
+            fadeEnd: floorRadius * 0.82,
+            reflectivity: preset.reflectivity
           });
           realViewReflector.rotation.x = -Math.PI / 2;
           realViewReflector.position.set(center.x, box.min.y - 0.015, center.z);
@@ -276,7 +741,7 @@
       // 2. Soft Radial Studio Fade Overlay above Reflector (seamlessly dissolves reflection into studio floor)
       const discGeom = new THREE.CircleGeometry(floorRadius, 64);
       discGeom.rotateX(-Math.PI / 2);
-      const fadeTex = createFloorFadeTexture(isLight);
+      const fadeTex = createFloorFadeTexture(preset.id);
       const discMat = new THREE.MeshBasicMaterial({
         map: fadeTex,
         transparent: true,
@@ -291,7 +756,7 @@
       const planeGeom = new THREE.PlaneGeometry(floorRadius * 1.8, floorRadius * 1.8);
       planeGeom.rotateX(-Math.PI / 2);
       const planeMat = new THREE.ShadowMaterial({
-        opacity: isLight ? 0.28 : 0.42,
+        opacity: preset.shadowOpacity,
         transparent: true,
         depthWrite: false
       });
@@ -306,15 +771,101 @@
       requestRender();
     }
 
+    function applyRealViewPresetVisuals(presetId) {
+      const preset = resolveRealViewPreset(presetId);
+      activeRealViewScene = preset.id;
+
+      if (renderer) {
+        const envTex = getRealViewPresetEnvTexture(renderer, preset.id);
+        if (envTex) {
+          realViewEnvTexture = envTex;
+        }
+      }
+
+      if (scene && isRealViewActive) {
+        scene.environment = realViewEnvTexture || studioEnvTexture || null;
+        if (!realViewSavedBackground) realViewSavedBackground = scene.background;
+        if (realViewBackdropTex && typeof realViewBackdropTex.dispose === 'function') {
+          realViewBackdropTex.dispose();
+        }
+        realViewBackdropTex = createRealViewBackdropTexture(preset.id);
+        if (realViewBackdropTex && currentDisplayMode !== 'hlr') {
+          scene.background = realViewBackdropTex;
+        }
+      }
+
+      if (renderer && isRealViewActive) {
+        renderer.toneMappingExposure = preset.exposure;
+      }
+
+      if (isRealViewActive && realViewSavedLights) {
+        if (ambientLight && typeof realViewSavedLights.ambient === 'number') {
+          ambientLight.intensity = realViewSavedLights.ambient * preset.ambientMult;
+        }
+        if (keyLight) keyLight.intensity = realViewSavedLights.key * preset.keyMult;
+        if (rimLight) rimLight.intensity = realViewSavedLights.rim * preset.rimMult;
+      }
+
+      if (isRealViewActive) {
+        updateRealViewFloor(true);
+      }
+
+      if (typeof window !== 'undefined') {
+        window.activeRealViewScene = activeRealViewScene;
+        if (window.CadStore) {
+          if (typeof window.CadStore.set === 'function') window.CadStore.set('realViewScene', activeRealViewScene, { silent: true });
+          if (typeof window.CadStore.emit === 'function') window.CadStore.emit('realViewSceneChanged', { presetId: activeRealViewScene, preset });
+        }
+      }
+      requestRender(3);
+      return preset;
+    }
+
+    function setRealViewScene(presetId, options = {}) {
+      const normalized = String(presetId || '').trim().toLowerCase();
+      if (!REALVIEW_SCENE_PRESETS[normalized]) {
+        return null;
+      }
+      activeRealViewScene = normalized;
+      _userSelectedRealViewScene = true;
+
+      if (options && options.enableRealView && !isRealViewActive) {
+        toggleRealViewMode(true);
+      } else {
+        applyRealViewPresetVisuals(activeRealViewScene);
+      }
+
+      return {
+        presetId: activeRealViewScene,
+        preset: REALVIEW_SCENE_PRESETS[activeRealViewScene],
+        active: Boolean(isRealViewActive)
+      };
+    }
+
+    if (typeof window !== 'undefined') {
+      window.setRealViewScene = setRealViewScene;
+      window.getRealViewScene = () => activeRealViewScene;
+    }
+
     function toggleRealViewMode(forceState) {
       try {
         isRealViewActive = (typeof forceState === 'boolean') ? forceState : !isRealViewActive;
 
-        if (isRealViewActive && !realViewEnvTexture && renderer) {
-          initRealViewEnvironment(renderer);
+        const isLight = typeof document !== 'undefined' &&
+          ((document.documentElement && typeof document.documentElement.getAttribute === 'function' && document.documentElement.getAttribute('data-theme') === 'light') ||
+           (document.body && document.body.classList && document.body.classList.contains('theme-light')));
+
+        if (isRealViewActive && !_userSelectedRealViewScene) {
+          activeRealViewScene = isLight ? 'sw_studio_light' : 'industrial_dark';
         }
 
-        const isLight = typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light';
+        const preset = resolveRealViewPreset(activeRealViewScene);
+
+        if (isRealViewActive && renderer) {
+          const envTex = getRealViewPresetEnvTexture(renderer, preset.id);
+          if (envTex) realViewEnvTexture = envTex;
+        }
+
         if (scene) {
           scene.environment = isRealViewActive
             ? (realViewEnvTexture || studioEnvTexture || null)
@@ -323,8 +874,8 @@
           if (isRealViewActive) {
             if (!realViewSavedBackground) realViewSavedBackground = scene.background;
             if (realViewBackdropTex) realViewBackdropTex.dispose();
-            realViewBackdropTex = createRealViewBackdropTexture(isLight);
-            if (realViewBackdropTex) scene.background = realViewBackdropTex;
+            realViewBackdropTex = createRealViewBackdropTexture(preset.id);
+            if (realViewBackdropTex && currentDisplayMode !== 'hlr') scene.background = realViewBackdropTex;
           } else {
             if (realViewSavedBackground) {
               scene.background = realViewSavedBackground;
@@ -342,19 +893,22 @@
         }
 
         if (renderer) {
-          renderer.toneMappingExposure = isRealViewActive ? 1.24 : (isLight ? 0.98 : 1.08);
+          renderer.toneMappingExposure = isRealViewActive ? preset.exposure : (isLight ? 0.98 : 1.08);
         }
 
         if (isRealViewActive) {
           if (!realViewSavedLights) {
             realViewSavedLights = {
+              ambient: ambientLight ? ambientLight.intensity : (isLight ? 0.38 : 0.35),
               key: keyLight ? keyLight.intensity : (isLight ? 0.92 : 1.05),
               rim: rimLight ? rimLight.intensity : (isLight ? 0.32 : 0.38)
             };
           }
-          if (keyLight) keyLight.intensity = realViewSavedLights.key * 1.45;
-          if (rimLight) rimLight.intensity = realViewSavedLights.rim * 2.2;
+          if (ambientLight) ambientLight.intensity = realViewSavedLights.ambient * preset.ambientMult;
+          if (keyLight) keyLight.intensity = realViewSavedLights.key * preset.keyMult;
+          if (rimLight) rimLight.intensity = realViewSavedLights.rim * preset.rimMult;
         } else if (realViewSavedLights) {
+          if (ambientLight && typeof realViewSavedLights.ambient === 'number') ambientLight.intensity = realViewSavedLights.ambient;
           if (keyLight) keyLight.intensity = realViewSavedLights.key;
           if (rimLight) rimLight.intensity = realViewSavedLights.rim;
           realViewSavedLights = null;
@@ -386,12 +940,15 @@
             });
           });
         }
+
+        evaluateAutoSsao();
       } catch (e) {
         console.warn('toggleRealViewMode error:', e);
       }
 
       if (typeof window !== 'undefined') {
         window.isRealViewActive = isRealViewActive;
+        window.activeRealViewScene = activeRealViewScene;
       }
       const rvBtn = document.getElementById('btn-realview');
       if (rvBtn) {
@@ -582,9 +1139,11 @@
         (document.documentElement.getAttribute('data-theme') === 'light' ||
          (document.body && document.body.classList && document.body.classList.contains('theme-light')));
 
-      const activeClips = (typeof isSectionActive !== 'undefined' && isSectionActive && typeof sectionPlane !== 'undefined' && sectionPlane)
-        ? [sectionPlane]
-        : [];
+      const activeClips = (typeof getActiveSectionPlanes === 'function')
+        ? getActiveSectionPlanes()
+        : ((typeof isSectionActive !== 'undefined' && isSectionActive && typeof sectionPlane !== 'undefined' && sectionPlane)
+            ? [sectionPlane]
+            : []);
 
       if (Array.isArray(modelBodies)) {
         modelBodies.forEach((b) => {
@@ -666,23 +1225,26 @@
       window.getDisplayMode = getDisplayMode;
     }
 
-    function buildProceduralHdrEquirectData(width, height, isRealView) {
+    function buildProceduralHdrEquirectData(width, height, isRealViewOrPreset) {
       const floatData = new Float32Array(width * height * 4);
       const byteData = new Uint8Array(width * height * 4);
 
-      const softboxes = isRealView
-        ? [
-            { u0: 0.21, v0: 0.82, su: 0.14, sv: 0.10, r: 3.4, g: 3.3, b: 3.15 },
-            { u0: 0.69, v0: 0.82, su: 0.14, sv: 0.10, r: 3.2, g: 3.3, b: 3.45 },
-            { u0: 0.16, v0: 0.66, su: 0.05, sv: 0.14, r: 2.8, g: 2.6, b: 2.35 },
-            { u0: 0.63, v0: 0.68, su: 0.05, sv: 0.15, r: 2.3, g: 2.75, b: 3.25 },
-            { u0: 0.87, v0: 0.65, su: 0.04, sv: 0.10, r: 2.1, g: 2.3, b: 2.6 }
-          ]
+      const preset = (typeof isRealViewOrPreset === 'string' && REALVIEW_SCENE_PRESETS[isRealViewOrPreset])
+        ? REALVIEW_SCENE_PRESETS[isRealViewOrPreset]
+        : (isRealViewOrPreset === true ? REALVIEW_SCENE_PRESETS.industrial_dark : null);
+
+      const softboxes = preset
+        ? preset.softboxes
         : [
             { u0: 0.25, v0: 0.80, su: 0.18, sv: 0.13, r: 2.2, g: 2.18, b: 2.12 },
             { u0: 0.72, v0: 0.76, su: 0.16, sv: 0.12, r: 1.75, g: 1.85, b: 2.05 },
             { u0: 0.12, v0: 0.58, su: 0.08, sv: 0.14, r: 1.45, g: 1.40, b: 1.32 }
           ];
+
+      const floorTint = preset ? preset.floorTint : [0.04, 0.05, 0.07];
+      const domeTint = preset ? preset.domeTint : [0.09, 0.105, 0.14];
+      const horizonCool = preset ? preset.horizonTint.cool : [0.32, 0.48, 0.65];
+      const horizonWarm = preset ? preset.horizonTint.warm : [0.58, 0.46, 0.36];
 
       for (let y = 0; y < height; y++) {
         const v = y / (height - 1); // 0 = nadir (floor), 1 = zenith (ceiling)
@@ -690,30 +1252,30 @@
           const u = x / (width - 1);
           const phi = u * Math.PI * 2;
 
-          let r = 0.055;
-          let g = 0.068;
-          let b = 0.095;
+          let r = domeTint[0];
+          let g = domeTint[1];
+          let b = domeTint[2];
 
           if (v < 0.44) {
             const t = Math.pow(v / 0.44, 2.0);
-            r = 0.04 + t * 0.09;
-            g = 0.05 + t * 0.105;
-            b = 0.07 + t * 0.135;
+            r = floorTint[0] + t * domeTint[0];
+            g = floorTint[1] + t * domeTint[1];
+            b = floorTint[2] + t * domeTint[2];
           } else if (v <= 0.58) {
             const band = Math.max(0, 1.0 - Math.abs((v - 0.50) / 0.08));
             const smoothBand = 0.5 - 0.5 * Math.cos(band * Math.PI);
             const warmFactor = 0.5 + 0.5 * Math.cos(phi - 0.6);
-            const hr = 0.32 + (0.58 - 0.32) * warmFactor;
-            const hg = 0.48 + (0.46 - 0.48) * warmFactor;
-            const hb = 0.65 + (0.36 - 0.65) * warmFactor;
-            r = 0.09 + hr * smoothBand * 0.75;
-            g = 0.105 + hg * smoothBand * 0.75;
-            b = 0.14 + hb * smoothBand * 0.75;
+            const hr = horizonCool[0] + (horizonWarm[0] - horizonCool[0]) * warmFactor;
+            const hg = horizonCool[1] + (horizonWarm[1] - horizonCool[1]) * warmFactor;
+            const hb = horizonCool[2] + (horizonWarm[2] - horizonCool[2]) * warmFactor;
+            r = domeTint[0] + hr * smoothBand * 0.75;
+            g = domeTint[1] + hg * smoothBand * 0.75;
+            b = domeTint[2] + hb * smoothBand * 0.75;
           } else {
             const domeT = (v - 0.58) / 0.42;
-            r = 0.09 + domeT * 0.08;
-            g = 0.105 + domeT * 0.09;
-            b = 0.14 + domeT * 0.12;
+            r = domeTint[0] + domeT * 0.08;
+            g = domeTint[1] + domeT * 0.09;
+            b = domeTint[2] + domeT * 0.12;
           }
 
           // Smooth cosine falloff HDR studio softboxes
@@ -750,11 +1312,11 @@
       return { floatData, byteData };
     }
 
-    function generatePmremFromProceduralDome(renderer, isRealView) {
-      if (!renderer || typeof THREE.PMREMGenerator !== 'function') return null;
+    function generatePmremFromProceduralDome(renderer, isRealViewOrPreset) {
+      if (!renderer || typeof renderer.compile !== 'function' || typeof THREE.PMREMGenerator !== 'function') return null;
       const width = 256;
       const height = 128;
-      const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, isRealView);
+      const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, isRealViewOrPreset);
 
       const pmrem = new THREE.PMREMGenerator(renderer);
       pmrem.compileEquirectangularShader();
@@ -778,7 +1340,7 @@
           hdrTex.dispose();
           pmrem.dispose();
           if (target && target.texture) {
-            target.texture.userData = { isHdrFloatDome: true };
+            target.texture.userData = { isHdrFloatDome: true, presetId: typeof isRealViewOrPreset === 'string' ? isRealViewOrPreset : (isRealViewOrPreset ? 'industrial_dark' : 'studio') };
             return target.texture;
           }
         } catch (err) {
@@ -801,6 +1363,16 @@
       return target ? target.texture : null;
     }
 
+    function getRealViewPresetEnvTexture(renderer, presetId) {
+      const id = (typeof presetId === 'string' && REALVIEW_SCENE_PRESETS[presetId]) ? presetId : 'industrial_dark';
+      if (realViewEnvCache[id]) return realViewEnvCache[id];
+      const tex = generatePmremFromProceduralDome(renderer, id);
+      if (tex) {
+        realViewEnvCache[id] = tex;
+      }
+      return tex;
+    }
+
     function initStudioEnvironment(renderer) {
       try {
         if (typeof THREE.PMREMGenerator !== 'function') return;
@@ -817,14 +1389,12 @@
       }
     }
 
-    function initRealViewEnvironment(renderer) {
+    function initRealViewEnvironment(renderer, presetId) {
       try {
         if (!renderer || typeof THREE.PMREMGenerator !== 'function') return;
-        const tex = generatePmremFromProceduralDome(renderer, true);
+        const id = (typeof presetId === 'string' && REALVIEW_SCENE_PRESETS[presetId]) ? presetId : activeRealViewScene;
+        const tex = getRealViewPresetEnvTexture(renderer, id);
         if (tex) {
-          if (realViewEnvTexture && typeof realViewEnvTexture.dispose === 'function') {
-            realViewEnvTexture.dispose();
-          }
           realViewEnvTexture = tex;
         }
       } catch (e) {
@@ -974,7 +1544,7 @@ function initViewport() {
       }
 
       if (typeof window !== 'undefined' && window.CadStore && typeof window.CadStore.on === 'function') {
-        ['change', 'renderRequested', 'modelLoaded', 'selectionChanged', 'unitChanged', 'themeChanged', 'displayModeChanged', 'analysisModeChanged'].forEach(evt => {
+        ['change', 'renderRequested', 'modelLoaded', 'selectionChanged', 'unitChanged', 'themeChanged', 'displayModeChanged', 'analysisModeChanged', 'realViewSceneChanged', 'ssaoChanged'].forEach(evt => {
           window.CadStore.on(evt, () => requestRender(3));
         });
         ['visibilityChanged', 'ghostChanged', 'explodeChanged', 'sectionChanged'].forEach(evt => {
@@ -983,6 +1553,17 @@ function initViewport() {
             requestRender(3);
           });
         });
+      }
+
+      // Automatically sync Active Viewport Framing when Right Inspector Drawer opens/closes
+      if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
+        if (_drawerMutationObserver) {
+          _drawerMutationObserver.disconnect();
+        }
+        _drawerMutationObserver = new MutationObserver(() => {
+          setActiveViewportInset(detectActiveDrawerInsetPx());
+        });
+        _drawerMutationObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
       }
 
       if (typeof setupToolbar === 'function') setupToolbar();
@@ -1238,6 +1819,7 @@ function initViewport() {
           window.showToast('Switched to Perspective Camera');
         }
       }
+      applyViewportInsetToCameras(_currentViewportInsetPx);
       requestRender(3);
     }
 
@@ -1247,6 +1829,15 @@ function initViewport() {
 
     function onResize() {
       const aspect = (window.innerWidth && window.innerHeight) ? (window.innerWidth / window.innerHeight) : 1.0;
+      const detectedInset = detectActiveDrawerInsetPx();
+      if (detectedInset > 0 || (typeof document !== 'undefined' && document.body && document.body.classList && !document.body.classList.contains('drawer-open') && _targetViewportInsetPx > 0 && detectedInset === 0)) {
+        // Keep explicitly set inset if drawer DOM isn't mounted, otherwise sync to actual open drawer width
+        if (detectedInset > 0) {
+          _targetViewportInsetPx = detectedInset;
+          _currentViewportInsetPx = detectedInset;
+          _viewportInsetAnimActive = false;
+        }
+      }
       if (camera && camera.isOrthographicCamera) {
         camera.aspect = aspect;
         const halfH = (camera.userData && camera.userData.baseHalfH)
@@ -1261,8 +1852,18 @@ function initViewport() {
         camera.aspect = aspect;
         camera.updateProjectionMatrix();
       }
+      applyViewportInsetToCameras(_currentViewportInsetPx);
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2.0));
       renderer.setSize(window.innerWidth, window.innerHeight);
+      if (_ssaoRenderTarget && renderer) {
+        const dpr = (typeof renderer.getPixelRatio === 'function') ? renderer.getPixelRatio() : 1;
+        const rw = Math.max(1, Math.round(window.innerWidth * dpr));
+        const rh = Math.max(1, Math.round(window.innerHeight * dpr));
+        _ssaoRenderTarget.setSize(rw, rh);
+        if (_ssaoMaterial && _ssaoMaterial.uniforms && _ssaoMaterial.uniforms.uResolution) {
+          _ssaoMaterial.uniforms.uResolution.value.set(rw, rh);
+        }
+      }
       requestRender(3);
     }
 
@@ -1326,11 +1927,25 @@ function initViewport() {
       } else if (controls) {
         controls.autoRotate = false;
       }
+      if (_viewportInsetAnimActive) {
+        const now = (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const t = Math.min(1.0, Math.max(0.0, (now - _viewportInsetAnimStartTime) / VIEWPORT_INSET_DURATION_MS));
+        const ease = 1 - Math.pow(1 - t, 3);
+        _currentViewportInsetPx = _viewportInsetAnimStartPx + (_targetViewportInsetPx - _viewportInsetAnimStartPx) * ease;
+        applyViewportInsetToCameras(_currentViewportInsetPx);
+        if (t >= 1.0) {
+          _currentViewportInsetPx = _targetViewportInsetPx;
+          _viewportInsetAnimActive = false;
+        }
+        requestRender(2);
+      }
+
       const controlsChanged = controls ? Boolean(controls.update()) : false;
       const camMoved = hasCameraChanged();
       const hasActiveAnimations = Boolean(
         isAutoRotateActive ||
         activeCameraTween !== null ||
+        _viewportInsetAnimActive ||
         (typeof explodeAnimId !== 'undefined' && explodeAnimId !== null) ||
         (typeof isDraggingSectionGizmo !== 'undefined' && isDraggingSectionGizmo)
       );
@@ -1344,7 +1959,7 @@ function initViewport() {
       }
 
       updateScreenSpaceAnnotations();
-      renderer.render(scene, camera);
+      renderViewportFrame();
       drawTriad();
       if (typeof window.updateViewCube === "function") window.updateViewCube();
     }
@@ -2219,6 +2834,10 @@ function initViewport() {
           }
         }
 
+        const activeSectionClips = (typeof getActiveSectionPlanes === 'function')
+          ? getActiveSectionPlanes()
+          : (isSectionActive ? [sectionPlane] : []);
+
         const material = new THREE.MeshStandardMaterial({
           color: hasOriginalFaceColors ? new THREE.Color(0xffffff) : meshColor,
           vertexColors: hasOriginalFaceColors,
@@ -2230,7 +2849,7 @@ function initViewport() {
           polygonOffset: true,
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
-          clippingPlanes: isSectionActive ? [sectionPlane] : []
+          clippingPlanes: activeSectionClips
         });
 
         const mesh = new THREE.Mesh(geometry, material);
@@ -2260,7 +2879,7 @@ function initViewport() {
             opacity: 0.85,
             depthTest: true,
             depthWrite: false,
-            clippingPlanes: isSectionActive ? [sectionPlane] : []
+            clippingPlanes: activeSectionClips
           });
 
           if (m.edgeIndices && m.edgeIndices.length > 0) {
@@ -2318,6 +2937,7 @@ function initViewport() {
         bbox: null,
         triangles: totalTriangles
       };
+      evaluateAutoSsao(totalTriangles);
 
       // Default to Orthographic Camera on Model Load (TSK-01: True 1:1 Engineering Scale)
       if (!camera || !camera.isOrthographicCamera) {
@@ -2506,6 +3126,11 @@ function initViewport() {
       }
       if (typeof updateBoundingBoxBadge === 'function') updateBoundingBoxBadge();
 
+      // Auto-detect open Right Inspector drawer width for Active Viewport Framing
+      const detectedDrawerPx = detectActiveDrawerInsetPx();
+      const effectiveInsetPx = detectedDrawerPx > 0 ? detectedDrawerPx : _targetViewportInsetPx;
+      setActiveViewportInset(effectiveInsetPx, true);
+
       const cameraDistance = computeSafeCameraDistance(box, 1.25);
 
       currentModelCenter.copy(center);
@@ -2533,21 +3158,11 @@ function initViewport() {
         camera.far = cameraDistance * 100;
         camera.updateProjectionMatrix();
       }
+      applyViewportInsetToCameras(_currentViewportInsetPx);
 
-      // Normalized Isometric view angle
+      // Normalized Isometric view angle (centered strictly via camera.setViewOffset — zero target shift)
       const isoDir = new THREE.Vector3(1, 0.85, 1).normalize();
-      let targetCenter = center.clone();
-
-      // If Tree panel is open (takes ~280px on the left), offset target slightly so model is centered in visible canvas
-      if (isTreeActive && window.innerWidth > 600) {
-        const fov = (camera && camera.isPerspectiveCamera && camera.fov) ? camera.fov : 45;
-        const vFovRad = fov * (Math.PI / 180);
-        const camRight = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion).normalize();
-        const aspect = (camera && camera.aspect) ? camera.aspect : (window.innerWidth / window.innerHeight || 1.0);
-        const offsetAmt = (cameraDistance * Math.tan(vFovRad / 2) * aspect) * 0.16;
-        targetCenter.sub(camRight.multiplyScalar(offsetAmt));
-      }
-
+      const targetCenter = center.clone();
       const targetPos = targetCenter.clone().add(isoDir.multiplyScalar(cameraDistance));
 
       camera.up.set(0, 1, 0);
@@ -2613,25 +3228,17 @@ function initViewport() {
       const baseRim = isLight ? 0.32 : 0.38;
 
       if (typeof isRealViewActive !== 'undefined' && isRealViewActive) {
-        // Respect RealView exposure & lighting multipliers when switching themes
-        renderer.toneMappingExposure = 1.24;
+        // Respect RealView v2 presets & lighting multipliers when switching themes
+        if (activeRealViewScene !== 'showroom') {
+          activeRealViewScene = isLight ? 'sw_studio_light' : 'industrial_dark';
+        }
+        const preset = resolveRealViewPreset(activeRealViewScene);
         realViewSavedLights = {
           ambient: baseAmbient,
           key: baseKey,
           rim: baseRim
         };
-        if (ambientLight) ambientLight.intensity = baseAmbient * 1.45;
-        if (keyLight) keyLight.intensity = baseKey * 1.45;
-        if (rimLight) rimLight.intensity = baseRim * 2.2;
-        if (realViewBackdropTex) {
-          realViewBackdropTex.dispose();
-          realViewBackdropTex = null;
-        }
-        if (currentDisplayMode !== 'hlr') {
-          realViewBackdropTex = createRealViewBackdropTexture();
-          if (scene) scene.background = realViewBackdropTex;
-        }
-        updateRealViewFloor(true);
+        applyRealViewPresetVisuals(preset.id);
       } else {
         renderer.toneMappingExposure = isLight ? 0.98 : 1.08;
         if (ambientLight) ambientLight.intensity = baseAmbient;
@@ -2694,6 +3301,7 @@ function initViewport() {
       if (bodyRow) bodyRow.style.display = 'none';
 
       modelPhysicalProps = null;
+      evaluateAutoSsao(0);
       if (typeof togglePropsModal === 'function') togglePropsModal(false);
       modelEdgeFeatures = [];
       modelCadVertices = [];
@@ -2766,15 +3374,14 @@ function initViewport() {
 
         // 3D Section Manipulator Gizmo Grab
         if (isSectionActive && sectionGizmoMesh && sectionGizmoMesh.visible && e.button === 0) {
-          const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
+          getViewportMouseNDC(e.clientX, e.clientY, mouse);
           raycaster.setFromCamera(mouse, camera);
           const intersects = raycaster.intersectObjects(sectionGizmoMesh.children, true);
           if (intersects.length > 0) {
             isDraggingSectionGizmo = true;
             controls.enabled = false;
             highlightSectionGizmo(true);
+            if (typeof updateSectionDragHudPill === 'function') updateSectionDragHudPill();
             container.style.cursor = 'ew-resize';
             requestRender(2);
             return;
@@ -2783,22 +3390,18 @@ function initViewport() {
       });
 
       container.addEventListener('pointermove', (e) => {
-        // 1. Active dragging of 3D Section Manipulator Arrow
+        // 1. Active dragging of 3D Section Manipulator Handle
         if (isDraggingSectionGizmo) {
-          const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
+          getViewportMouseNDC(e.clientX, e.clientY, mouse);
           raycaster.setFromCamera(mouse, camera);
           dragSectionGizmoWithRay(raycaster);
           requestRender(2);
           return;
         }
 
-        // 2. Hover detection on 3D Section Manipulator Arrow
+        // 2. Hover detection on 3D Section Manipulator Handle
         if (isSectionActive && sectionGizmoMesh && sectionGizmoMesh.visible && !isMeasureActive) {
-          const rect = container.getBoundingClientRect();
-          mouse.x = ((e.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
-          mouse.y = -((e.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
+          getViewportMouseNDC(e.clientX, e.clientY, mouse);
           raycaster.setFromCamera(mouse, camera);
           const intersects = raycaster.intersectObjects(sectionGizmoMesh.children, true);
           if (intersects.length > 0) {
@@ -2911,6 +3514,7 @@ function initViewport() {
           isDraggingSectionGizmo = false;
           controls.enabled = true;
           highlightSectionGizmo(false);
+          if (typeof hideSectionDragHudPill === 'function') hideSectionDragHudPill();
           container.style.cursor = '';
           requestRender(2);
           return;
@@ -2984,6 +3588,7 @@ function initViewport() {
           isDraggingSectionGizmo = false;
           controls.enabled = true;
           highlightSectionGizmo(false);
+          if (typeof hideSectionDragHudPill === 'function') hideSectionDragHudPill();
           container.style.cursor = '';
           requestRender(2);
         }
@@ -2991,13 +3596,7 @@ function initViewport() {
 
       container.addEventListener('dblclick', (e) => {
         if (isMeasureActive) return;
-        const rect = container.getBoundingClientRect();
-        const rectW = (rect && rect.width > 0) ? rect.width : (window.innerWidth || 1);
-        const rectH = (rect && rect.height > 0) ? rect.height : (window.innerHeight || 1);
-        const rectLeft = (rect && typeof rect.left === 'number') ? rect.left : 0;
-        const rectTop = (rect && typeof rect.top === 'number') ? rect.top : 0;
-        mouse.x = ((e.clientX - rectLeft) / rectW) * 2 - 1;
-        mouse.y = -((e.clientY - rectTop) / rectH) * 2 + 1;
+        getViewportMouseNDC(e.clientX, e.clientY, mouse);
 
         raycaster.setFromCamera(mouse, camera);
         const intersects = raycaster.intersectObjects(modelGroup.children, true);
@@ -3365,12 +3964,18 @@ window.toggleOrthoPersp = toggleOrthoPersp;
 window.onResize = onResize;
 window.autoFitCamera = autoFitCamera;
 window.onTessellationComplete = onTessellationComplete;
+window.evaluateAutoSsao = evaluateAutoSsao;
+window.buildProceduralHdrEquirectData = buildProceduralHdrEquirectData;
 window._getActiveLoadId = () => activeLoadId;
 window._getWorkerDispatchedLoadId = () => workerDispatchedLoadId;
 
 // Lifecycle cleanup function to prevent memory leaks on window close
 window.__cleanupViewer = function() {
   terminateAllWorkersAndTimers();
+  if (_drawerMutationObserver) {
+    _drawerMutationObserver.disconnect();
+    _drawerMutationObserver = null;
+  }
   if (animFrameId) {
     cancelAnimationFrame(animFrameId);
     animFrameId = null;
@@ -3378,11 +3983,15 @@ window.__cleanupViewer = function() {
   if (typeof clearModel === 'function') {
     clearModel();
   }
+  disposeSsaoResources();
+  if (window.MaterialsEngine && typeof window.MaterialsEngine.disposeTriplanarMicroSurfaceCache === 'function') {
+    window.MaterialsEngine.disposeTriplanarMicroSurfaceCache();
+  }
   if (_matcapDisplayMaterial) {
     _matcapDisplayMaterial.dispose();
     _matcapDisplayMaterial = null;
   }
-  if (_matcapDataTexture) {
+  if (typeof _matcapDataTexture !== 'undefined' && _matcapDataTexture) {
     _matcapDataTexture.dispose();
     _matcapDataTexture = null;
   }
@@ -3398,10 +4007,12 @@ window.__cleanupViewer = function() {
     studioEnvTexture.dispose();
     studioEnvTexture = null;
   }
-  if (typeof realViewEnvTexture !== 'undefined' && realViewEnvTexture) {
-    realViewEnvTexture.dispose();
-    realViewEnvTexture = null;
-  }
+  Object.keys(realViewEnvCache).forEach(k => {
+    const tex = realViewEnvCache[k];
+    if (tex && typeof tex.dispose === 'function') tex.dispose();
+    delete realViewEnvCache[k];
+  });
+  realViewEnvTexture = null;
   if (typeof realViewBackdropTex !== 'undefined' && realViewBackdropTex) {
     realViewBackdropTex.dispose();
     realViewBackdropTex = null;

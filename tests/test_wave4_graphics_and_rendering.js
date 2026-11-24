@@ -31,10 +31,10 @@ function readAsset(relPath) {
 }
 
 // ============================================================================
-// 1. RealView Reflector Ortho Safety & Dispose
+// 1. RealView Reflector True Orthographic + Perspective Reflection, Studio Fade & Dispose
 // ============================================================================
-describe('Wave 4.1: Reflector.js Orthographic Safety & FBO Disposal', () => {
-  test('Reflector guards orthographic cameras (no NaN / div-by-zero) and implements .dispose()', () => {
+describe('Wave 4.1: Reflector.js True Orthographic + Perspective Reflection & FBO Disposal', () => {
+  test('Reflector executes mirrored orthographic pass without NaN, clips via renderer.clippingPlanes, exposes fade uniforms, and disposes cleanly', () => {
     const env = createCadEnvironment({ loadCadState: false });
     const reflectorCode = readAsset('Assets/js/vendor/Reflector.js');
     vm.runInContext(reflectorCode, env.context, { filename: 'Reflector.js' });
@@ -42,36 +42,77 @@ describe('Wave 4.1: Reflector.js Orthographic Safety & FBO Disposal', () => {
     const THREE = env.THREE;
     assertTrue(typeof THREE.Reflector === 'function', 'THREE.Reflector is defined');
 
-    const geom = new THREE.PlaneGeometry(10, 10);
-    const reflector = new THREE.Reflector(geom, { textureWidth: 128, textureHeight: 128 });
-    assertTrue(typeof reflector.dispose === 'function', 'Reflector exposes .dispose()');
+    const geom = new THREE.CircleGeometry(100, 32);
+    const reflector = new THREE.Reflector(geom, {
+      textureWidth: 128,
+      textureHeight: 128,
+      fadeStart: 15,
+      fadeEnd: 95,
+      reflectivity: 0.44
+    });
+    reflector.rotation.x = -Math.PI / 2;
+    reflector.position.set(0, -10, 0);
+    reflector.updateMatrixWorld(true);
 
-    let renderCalled = false;
+    assertTrue(typeof reflector.dispose === 'function', 'Reflector exposes .dispose()');
+    assertCloseTo(reflector.material.uniforms.uFadeStart.value, 15, 1e-6, 'uFadeStart uniform initialized');
+    assertCloseTo(reflector.material.uniforms.uFadeEnd.value, 95, 1e-6, 'uFadeEnd uniform initialized');
+    assertCloseTo(reflector.material.uniforms.uReflectivity.value, 0.44, 1e-6, 'uReflectivity uniform initialized');
+    assertEqual(reflector.material.transparent, true, 'Reflector material enables alpha fade blending');
+
+    let renderCalls = 0;
+    let renderedCam = null;
+    let clipPlanesDuringPass = null;
     const mockRenderer = {
       xr: { enabled: false },
-      shadowMap: { autoUpdate: false },
+      shadowMap: { autoUpdate: true },
+      clippingPlanes: [],
+      outputEncoding: THREE.sRGBEncoding,
       getRenderTarget: () => null,
       setRenderTarget: () => {},
       clear: () => {},
-      render: () => { renderCalled = true; },
+      render: (scn, cam) => {
+        renderCalls++;
+        renderedCam = cam;
+        clipPlanesDuringPass = mockRenderer.clippingPlanes ? mockRenderer.clippingPlanes.slice() : [];
+      },
       state: { buffers: { depth: { setMask: () => {} } } }
     };
 
     const orthoCam = new THREE.OrthographicCamera(-100, 100, 100, -100, -1000, 1000);
     orthoCam.position.set(0, 50, 100);
     orthoCam.lookAt(0, 0, 0);
+    orthoCam.setViewOffset(1280, 800, 180, 0, 1280, 800);
     orthoCam.updateMatrixWorld(true);
     orthoCam.updateProjectionMatrix();
 
     // Confirm orthographic projectionMatrix.elements[14] === 0
     assertEqual(orthoCam.projectionMatrix.elements[14], 0, 'Ortho camera has projectionMatrix.elements[14] === 0');
 
-    // Must return safely without throwing or calling renderer.render or producing NaN
+    // Must execute mirrored orthographic reflection pass cleanly without NaN
     reflector.onBeforeRender(mockRenderer, env.scene, orthoCam);
-    assertFalse(renderCalled, 'Reflector bypasses planar render pass in orthographic mode');
+    assertEqual(renderCalls, 1, 'Reflector executes true planar reflection pass in orthographic mode');
+    assertTrue(Boolean(renderedCam && renderedCam.isOrthographicCamera), 'Virtual reflection camera is an OrthographicCamera');
+    // Camera at y = +50 mirrored across floor y = -10 -> y = -70
+    assertCloseTo(renderedCam.position.y, -70, 1e-4, 'Virtual ortho camera mirrored across floorY = -10');
+    assertTrue(Boolean(renderedCam.view && renderedCam.view.enabled && renderedCam.view.offsetX === 180), 'Virtual ortho camera preserves active setViewOffset');
+    assertEqual(clipPlanesDuringPass.length, 1, 'Ortho reflection pass appends world floor clip plane to renderer.clippingPlanes');
+    assertEqual(mockRenderer.clippingPlanes.length, 0, 'renderer.clippingPlanes cleanly restored after ortho reflection pass');
+
     for (let i = 0; i < 16; i++) {
-      assertFalse(Number.isNaN(orthoCam.projectionMatrix.elements[i]), `Ortho projectionMatrix[${i}] is finite`);
+      assertFalse(Number.isNaN(renderedCam.projectionMatrix.elements[i]), `Virtual ortho projectionMatrix[${i}] is finite`);
+      assertFalse(Number.isNaN(reflector.material.uniforms.textureMatrix.value.elements[i]), `textureMatrix[${i}] is finite`);
     }
+
+    // Perspective camera pass also works cleanly
+    const perspCam = new THREE.PerspectiveCamera(45, 1.6, 0.1, 5000);
+    perspCam.position.set(0, 50, 120);
+    perspCam.lookAt(0, 0, 0);
+    perspCam.updateMatrixWorld(true);
+    perspCam.updateProjectionMatrix();
+    reflector.onBeforeRender(mockRenderer, env.scene, perspCam);
+    assertEqual(renderCalls, 2, 'Reflector executes planar reflection pass in perspective mode');
+    assertTrue(Boolean(renderedCam && renderedCam.isPerspectiveCamera), 'Virtual reflection camera in persp mode is a PerspectiveCamera');
 
     // Track renderTarget & material disposal
     let rtDisposed = false;
@@ -365,6 +406,244 @@ describe('Wave 4.6: ViewerApp HDR IBL, Display Modes, On-Demand Render & Memory 
     assertTrue(src.includes("renderer.domElement.addEventListener('wheel', handlePrecisionWheel"), 'handlePrecisionWheel scoped to renderer.domElement');
     assertFalse(src.includes('mouse.x = (e.clientX / window.innerWidth) * 2 - 1;'), 'dblclick no longer uses window.innerWidth');
     assertFalse(src.includes('new THREE.Vector3(0, 0, -1)'), 'tweenCamera no longer mutates camera.up to (0, 0, -1)');
+
+    // 10. v3.1 Active Viewport Framing, RealView v2 presets & Auto-SSAO contracts
+    assertFalse(src.includes('targetCenter.sub(camRight'), 'Legacy left-tree targetCenter.sub offset bug deleted');
+    assertTrue(src.includes('function setActiveViewportInset('), 'setActiveViewportInset implemented');
+    assertTrue(src.includes('camera.setViewOffset') || src.includes('cam.setViewOffset'), 'Camera setViewOffset used for Active Viewport Framing');
+    assertTrue(src.includes('window.getViewportMouseNDC = getViewportMouseNDC'), 'getViewportMouseNDC exported on window');
+    assertTrue(src.includes('function setRealViewScene('), 'setRealViewScene implemented');
+    assertTrue(src.includes('sw_studio_light') && src.includes('industrial_dark') && src.includes('showroom'), 'All 3 RealView v2 studio presets present');
+    assertTrue(src.includes('function setSsaoEnabled('), 'setSsaoEnabled implemented');
+    assertTrue(src.includes('SSAO_AUTO_TRIANGLE_THRESHOLD = 150000'), 'Auto-SSAO 150,000 triangle threshold defined');
+  });
+});
+
+// ============================================================================
+// 7. v3.1 Triplanar Micro-Surface Procedural Textures, Active Framing & Auto-SSAO
+// ============================================================================
+describe('v3.1 RealView v2: Triplanar Micro-Textures, Active Framing & Auto-Threshold SSAO', () => {
+  test('MaterialsEngine generates tileable triplanar normal/roughness DataTextures and attaches onBeforeCompile hooks', () => {
+    const env = createCadEnvironment({ loadCadState: true, loadMaterialsEngine: true });
+    const THREE = env.THREE;
+    const ME = env.window.MaterialsEngine;
+
+    assertTrue(typeof ME.getTriplanarMicroSurfaceMaps === 'function', 'getTriplanarMicroSurfaceMaps exported');
+    assertTrue(typeof ME.attachTriplanarMicroSurface === 'function', 'attachTriplanarMicroSurface exported');
+    assertTrue(typeof ME.disposeTriplanarMicroSurfaceCache === 'function', 'disposeTriplanarMicroSurfaceCache exported');
+
+    for (const surfaceType of ['brushed_metal', 'cast_grain', 'carbon_weave', 'matte_polymer']) {
+      const maps = ME.getTriplanarMicroSurfaceMaps(surfaceType, 64);
+      assertTrue(!!maps && !!maps.normalMap && !!maps.roughnessMap, `${surfaceType} generates normalMap & roughnessMap DataTextures`);
+      assertEqual(maps.normalMap.wrapS, THREE.RepeatWrapping, `${surfaceType} normalMap uses RepeatWrapping`);
+      assertEqual(maps.normalMap.wrapT, THREE.RepeatWrapping, `${surfaceType} normalMap uses RepeatWrapping`);
+      // Verify procedural texture has genuine non-flat variation
+      let minR = 255, maxR = 0;
+      for (let i = 0; i < maps.roughBytes.length; i += 4) {
+        if (maps.roughBytes[i] < minR) minR = maps.roughBytes[i];
+        if (maps.roughBytes[i] > maxR) maxR = maps.roughBytes[i];
+      }
+      assertTrue(maxR - minR > 10, `${surfaceType} roughness map has tactile contrast (range=${maxR - minR})`);
+    }
+
+    // Apply presets to a mesh without UVs and verify triplanar hook attaches & detaches cleanly
+    const geom = new THREE.BoxGeometry(20, 20, 20);
+    geom.deleteAttribute('uv');
+    const mat = new THREE.MeshPhysicalMaterial({ color: 0x888888 });
+    const mesh = new THREE.Mesh(geom, mat);
+    env.context.modelBodies = [{ id: 0, name: 'NoUvSolid', mesh, data: { volumeMm3: 8000 } }];
+    env.context.modelPhysicalProps = { volumeMm3: 8000, areaMm2: 2400 };
+
+    const expectedMapping = [
+      ['Brushed Aluminum', 'brushed_metal'],
+      ['Machined Steel', 'brushed_metal'],
+      ['Cast Iron', 'cast_grain'],
+      ['Carbon Fiber', 'carbon_weave'],
+      ['ABS', 'matte_polymer'],
+      ['PLA', 'matte_polymer'],
+      ['Delrin', 'matte_polymer']
+    ];
+    for (const [presetName, expectedSurface] of expectedMapping) {
+      ME.selectMaterial(presetName);
+      assertEqual(mesh.material.userData.triplanarMicroSurface, expectedSurface, `${presetName} attaches ${expectedSurface} triplanar hook`);
+      // Invoke onBeforeCompile with mock shader to confirm triplanar GLSL injection works without errors
+      const mockShader = {
+        uniforms: {},
+        vertexShader: '#include <common>\n#include <begin_vertex>',
+        fragmentShader: '#include <common>\n#include <roughnessmap_fragment>\n#include <normal_fragment_maps>'
+      };
+      mesh.material.onBeforeCompile(mockShader);
+      assertTrue(!!mockShader.uniforms.uTriNormalMap, `${presetName} injects uTriNormalMap uniform`);
+      assertTrue(!!mockShader.uniforms.uTriRoughnessMap, `${presetName} injects uTriRoughnessMap uniform`);
+      assertTrue(mockShader.fragmentShader.includes('cadTriplanarBlendWeights'), `${presetName} injects triplanar box-projection GLSL`);
+    }
+
+    // Smooth optical material detaches triplanar hook cleanly
+    ME.selectMaterial('Acrylic/PMMA');
+    assertEqual(mesh.material.userData.triplanarMicroSurface, undefined, 'Acrylic/PMMA detaches triplanar hook');
+
+    // Disposal clears cache cleanly
+    ME.disposeTriplanarMicroSurfaceCache();
+    assertTrue(true, 'disposeTriplanarMicroSurfaceCache completed cleanly');
+  });
+
+  test('viewerApp.js behavioral verification: setActiveViewportInset, computeSafeCameraDistance, RealView v2 presets & Auto-Threshold SSAO', () => {
+    const env = createCadEnvironment({ loadCadState: true });
+    const THREE = env.THREE;
+
+    // Prevent auto initViewport() from running real WebGLRenderer on script evaluation
+    env.document.readyState = 'loading';
+    env.window.innerWidth = 1280;
+    env.window.innerHeight = 800;
+    env.context.window.innerWidth = 1280;
+    env.context.window.innerHeight = 800;
+
+    // Provide a mock canvas-container with known rect
+    let container = env.document.getElementById('canvas-container');
+    if (!container) {
+      container = env.document.createElement('div');
+      container.id = 'canvas-container';
+      env.document.body.appendChild(container);
+    }
+    container.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1280, height: 800 });
+    if (env.renderer && env.renderer.domElement) {
+      env.renderer.domElement.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1280, height: 800 });
+    }
+
+    env.loadScript('Assets/js/viewerApp.js');
+
+    // Wire real Ortho and Persp cameras into viewerApp scope
+    const orthoCam = new THREE.OrthographicCamera(-640, 640, 400, -400, -5000, 5000);
+    const perspCam = new THREE.PerspectiveCamera(45, 1280 / 800, 0.1, 5000);
+    env.window.__testOrtho = orthoCam;
+    env.window.__testPersp = perspCam;
+    env.run('orthoCamera = window.__testOrtho; perspCamera = window.__testPersp; camera = orthoCamera; animFrameId = null;');
+
+    // 1. setActiveViewportInset(360) applies setViewOffset(1280, 800, 180, 0, 1280, 800) to BOTH cameras
+    const applied = env.window.setActiveViewportInset(360, true);
+    assertEqual(applied, 360, 'setActiveViewportInset returns clamped drawer px (360)');
+    assertTrue(Boolean(orthoCam.view && orthoCam.view.enabled), 'Ortho camera viewOffset enabled');
+    assertEqual(orthoCam.view.offsetX, 180, 'Ortho camera offsetX === Math.round(360 / 2) === 180');
+    assertTrue(Boolean(perspCam.view && perspCam.view.enabled), 'Persp camera viewOffset enabled');
+    assertEqual(perspCam.view.offsetX, 180, 'Persp camera offsetX === 180');
+
+    // 2. computeSafeCameraDistance increases when right drawer reduces unobstructed width below viewport height
+    env.window.innerWidth = 1024;
+    env.window.innerHeight = 800;
+    env.window.setActiveViewportInset(360, true);
+    const wideBox = new THREE.Box3(new THREE.Vector3(-100, -20, -20), new THREE.Vector3(100, 20, 20));
+    const distWithDrawer = env.window.computeSafeCameraDistance(wideBox, 1.25);
+    env.window.setActiveViewportInset(0, true);
+    assertEqual(orthoCam.view.enabled, false, 'setActiveViewportInset(0) clears Ortho viewOffset');
+    assertEqual(perspCam.view.enabled, false, 'setActiveViewportInset(0) clears Persp viewOffset');
+    const distFullWidth = env.window.computeSafeCameraDistance(wideBox, 1.25);
+    assertTrue(distWithDrawer > distFullWidth, `Unobstructed width fit pulls camera further back (${distWithDrawer.toFixed(1)} > ${distFullWidth.toFixed(1)})`);
+    env.window.innerWidth = 1280;
+    env.window.innerHeight = 800;
+
+    // 3. getViewportMouseNDC returns exact NDC relative to container rect
+    const ndcCenter = env.window.getViewportMouseNDC(640, 400);
+    assertCloseTo(ndcCenter.x, 0, 1e-6, 'NDC center X === 0');
+    assertCloseTo(ndcCenter.y, 0, 1e-6, 'NDC center Y === 0');
+    const ndcLeftCenter = env.window.getViewportMouseNDC(460, 400); // center of 1280-360=920px unobstructed area
+    assertCloseTo(ndcLeftCenter.x, (460 / 1280) * 2 - 1, 1e-6, 'NDC unobstructed center X matches viewOffset shift');
+
+    // 4. All 3 RealView v2 presets generate distinct Float HDR domes (> 1.0 peak) & setRealViewScene works
+    const peaks = {};
+    for (const presetId of ['sw_studio_light', 'industrial_dark', 'showroom']) {
+      const res = env.window.setRealViewScene(presetId);
+      assertTrue(!!res && res.presetId === presetId, `setRealViewScene('${presetId}') activates preset`);
+      assertEqual(env.window.getRealViewScene(), presetId, `getRealViewScene() returns '${presetId}'`);
+      const hdr = env.window.buildProceduralHdrEquirectData(32, 16, presetId);
+      let maxVal = 0;
+      for (let i = 0; i < hdr.floatData.length; i += 4) {
+        if (hdr.floatData[i] > maxVal) maxVal = hdr.floatData[i];
+        if (hdr.floatData[i + 2] > maxVal) maxVal = hdr.floatData[i + 2];
+      }
+      peaks[presetId] = maxVal;
+      assertTrue(maxVal > 1.5, `${presetId} Float HDR dome has >1.5 dynamic range peak (${maxVal.toFixed(2)})`);
+    }
+    assertTrue(peaks.showroom !== peaks.industrial_dark, 'Showroom HDR profile differs from Industrial Dark');
+
+    // 5. Auto-Threshold SSAO (<150k auto-on in RealView, >=150k auto-off, manual override + CadStore event)
+    let ssaoEvents = 0;
+    env.window.CadStore.on('ssaoChanged', () => { ssaoEvents++; });
+    env.window.toggleRealViewMode(true);
+    env.window.evaluateAutoSsao(45000);
+    assertEqual(env.window.isSsaoEnabled(), true, 'Auto-SSAO enables in RealView when triangles < 150,000');
+    env.window.evaluateAutoSsao(150000);
+    assertEqual(env.window.isSsaoEnabled(), false, 'Auto-SSAO disables when triangles >= 150,000');
+    env.window.setSsaoEnabled(true);
+    assertEqual(env.window.isSsaoEnabled(), true, 'Manual setSsaoEnabled(true) overrides heavy-assembly threshold');
+    env.window.setSsaoEnabled(false);
+    assertEqual(env.window.isSsaoEnabled(), false, 'Manual setSsaoEnabled(false) disables SSAO');
+    env.window.setSsaoEnabled(null);
+    env.window.evaluateAutoSsao(20000);
+    assertEqual(env.window.isSsaoEnabled(), true, 'setSsaoEnabled(null) restores auto-threshold mode');
+    assertTrue(ssaoEvents >= 3, 'SSAO state changes emit CadStore ssaoChanged events');
+  });
+
+  test('Precision Section Frame Manipulator eliminates 0x38bdf8 cyan, mounts handle on top edge, supports Dual-Plane Quarter Cut & Tilt 15° snap', () => {
+    const sectionSrc = readAsset('Assets/js/sectionEngine.js');
+    assertFalse(/0x38bdf8/i.test(sectionSrc), 'Zero legacy 0x38bdf8 cyan remains in sectionEngine.js');
+    assertFalse(sectionSrc.includes('TorusGeometry'), 'Legacy torus collar removed from sectionEngine.js');
+
+    const env = createCadEnvironment({ loadCadState: true, loadSectionEngine: true });
+    const THREE = env.THREE;
+
+    const geom = new THREE.BoxGeometry(40, 30, 20);
+    const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: 0x999999 }));
+    env.context.modelGroup.add(mesh);
+    env.context.modelBodies = [{ id: 0, name: 'Block', mesh, visible: true, isGhosted: false }];
+    env.context.sectionBox = new THREE.Box3(new THREE.Vector3(-20, -15, -10), new THREE.Vector3(20, 15, 10));
+    env.context.renderer = { clippingPlanes: [], shadowMap: { needsUpdate: false } };
+
+    env.window.toggleSectionView(true);
+
+    // Verify Precision Frame Manipulator structure
+    const gizmo = env.context.sectionGizmoMesh;
+    assertTrue(!!gizmo, 'Precision section manipulator gizmo created');
+    const corners = gizmo.children.filter(c => c.userData && c.userData.role === 'corner_bracket');
+    assertEqual(corners.length, 8, '4 L-shaped Engineering Orange corner brackets (8 arms) created');
+    const handle = gizmo.children.find(c => c.name === 'sectionEdgeSliderHandle');
+    assertTrue(!!handle && handle.userData.edgeMounted === true, 'CNC slider handle is edge-mounted');
+    assertTrue(gizmo.userData.handleOffsetY > 15, 'Top-edge handle sits outside model interior (never stabs through center)');
+
+    // Verify subtle glass plane idle opacity & Engineering Orange hover highlight
+    const helper = env.context.sectionPlaneHelperMesh;
+    assertTrue(!!helper, 'Precision glass helper plane created');
+    assertCloseTo(helper.material.opacity, 0.035, 1e-4, 'Glass plane idle opacity is 0.035');
+    env.window.highlightSectionGizmo(true);
+    assertCloseTo(helper.material.opacity, 0.085, 1e-4, 'Glass plane tints on hover');
+    env.window.highlightSectionGizmo(false);
+    assertCloseTo(helper.material.opacity, 0.035, 1e-4, 'Glass plane restores idle opacity');
+
+    // Dual-Plane Quarter Cut
+    const dualRes = env.window.SectionEngine.toggleDualSectionPlane(true, 'y');
+    assertEqual(dualRes.active, true, 'Dual-Plane Quarter Cut enabled');
+    assertEqual(dualRes.secondaryAxis, 'y', 'Secondary orthogonal axis set to Y');
+    assertEqual(env.context.renderer.clippingPlanes.length, 2, 'renderer.clippingPlanes holds [plane1, plane2]');
+    const primaryCap = env.context.sectionStencilGroup.children.find(c => c.name === 'sectionCapMeshPrimary');
+    const secondaryCap = env.context.sectionStencilGroup.children.find(c => c.name === 'sectionCapMeshSecondary');
+    assertTrue(!!primaryCap && !!secondaryCap, 'Synchronized dual stencil cap meshes created');
+    assertEqual(primaryCap.material.uniforms.uUseOtherClip.value, 1.0, 'Primary cap clips cleanly against secondary plane');
+    assertEqual(secondaryCap.material.uniforms.uUseOtherClip.value, 1.0, 'Secondary cap clips cleanly against primary plane');
+
+    // Tilt Angle & 15° snap
+    assertEqual(env.window.SectionEngine.snapSectionTilt(22), 15, '22° snaps to 15°');
+    assertEqual(env.window.SectionEngine.snapSectionTilt(-38), -45, '-38° snaps to -45°');
+    const appliedTilt = env.window.SectionEngine.setSectionTilt(30, { snap: true });
+    assertEqual(appliedTilt, 30, 'setSectionTilt applies 30° tilt');
+    // Primary X normal (-1, 0, 0) rotated +30° around Z -> (-cos30, -sin30, 0)
+    assertCloseTo(env.context.sectionPlane.normal.x, -Math.cos(Math.PI / 6), 1e-5, 'Tilted normal X matches cos(30°)');
+    assertCloseTo(env.context.sectionPlane.normal.y, -Math.sin(Math.PI / 6), 1e-5, 'Tilted normal Y matches -sin(30°)');
+    assertEqual(env.window.SectionEngine.setSectionTilt(90), 45, 'Tilt clamps upper bound at +45°');
+    assertEqual(env.window.SectionEngine.setSectionTilt(-90), -45, 'Tilt clamps lower bound at -45°');
+
+    // Disable section cleans up clippingPlanes & HUD pill without leaks
+    env.window.toggleSectionView(false);
+    assertEqual(env.context.renderer.clippingPlanes.length, 0, 'Disabling section clears renderer.clippingPlanes');
+    assertEqual(env.context.sectionStencilGroup.children.length, 0, 'disposeSectionGroup clears all primary and secondary meshes');
   });
 });
 

@@ -267,6 +267,94 @@ test('Section numeric offset <-> slider bidirectional sync (mm and in)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 1b. v3.1 Precision Section Manipulator, Dual-Plane Quarter Cut & Tilt 15° Snap
+// ---------------------------------------------------------------------------
+test('v3.1 Dual-Plane Quarter Cut, Tilt Angle 15° snap, zero cyan, and HUD drag pill cleanup', () => {
+  const sectionSrc = fs.readFileSync(path.join(ROOT, 'Assets/js/sectionEngine.js'), 'utf8');
+  assert.strictEqual(/0x38bdf8/i.test(sectionSrc), false, 'sectionEngine.js must not contain legacy 0x38bdf8 cyan');
+
+  const THREE = createThreeStub();
+  const bodyChildren = [];
+  const elements = {
+    'sec-slider': createMockElement('sec-slider', { value: '50' }),
+    'sec-offset-input': createMockElement('sec-offset-input', { value: '0.00' }),
+    'sec-offset-unit': createMockElement('sec-offset-unit', { innerText: 'mm' }),
+    'sec-offset-val': createMockElement('sec-offset-val', { innerText: 'X: 0.00 mm' }),
+    'btn-sec-dual': createMockElement('btn-sec-dual'),
+    'sec-tilt-slider': createMockElement('sec-tilt-slider', { value: '0' }),
+    'sec-tilt-val': createMockElement('sec-tilt-val', { innerText: '0°' })
+  };
+
+  const bodyEl = {
+    appendChild: (el) => {
+      el.parentNode = bodyEl;
+      bodyChildren.push(el);
+      elements[el.id] = el;
+    },
+    removeChild: (el) => {
+      const idx = bodyChildren.indexOf(el);
+      if (idx >= 0) bodyChildren.splice(idx, 1);
+      delete elements[el.id];
+      el.parentNode = null;
+    }
+  };
+
+  const sandbox = {
+    THREE,
+    console,
+    Math,
+    parseFloat,
+    isNaN,
+    isFinite,
+    renderer: { clippingPlanes: [], shadowMap: { needsUpdate: false } },
+    window: {},
+    document: {
+      body: bodyEl,
+      getElementById: (id) => elements[id] || null,
+      createElement: (tag) => {
+        const el = createMockElement('');
+        el.tagName = tag.toUpperCase();
+        el.textContent = '';
+        return el;
+      }
+    }
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
+  vm.runInContext(sectionSrc, sandbox);
+
+  sandbox.renderer = { clippingPlanes: [], shadowMap: { needsUpdate: false } };
+  sandbox.sectionBox = new THREE.Box3(new THREE.Vector3(-50, -25, -10), new THREE.Vector3(50, 25, 10));
+  sandbox.toggleSectionView(true);
+
+  // Dual-Plane Quarter Cut
+  const dual = sandbox.SectionEngine.toggleDualSectionPlane(true, 'z');
+  assert.strictEqual(dual.active, true);
+  assert.strictEqual(dual.secondaryAxis, 'z');
+  assert.strictEqual(sandbox.renderer.clippingPlanes.length, 2);
+
+  // Tilt Angle & 15° snap
+  assert.strictEqual(sandbox.SectionEngine.snapSectionTilt(14), 15);
+  assert.strictEqual(sandbox.SectionEngine.snapSectionTilt(-23), -30);
+  sandbox.SectionEngine.setSectionTilt(45, { snap: true });
+  assert.strictEqual(sandbox.SectionEngine.getSectionTilt(), 45);
+  assert.ok(Math.abs(sandbox.sectionPlane.normal.x + Math.SQRT1_2) < 1e-6);
+  assert.ok(Math.abs(sandbox.sectionPlane.normal.y + Math.SQRT1_2) < 1e-6);
+
+  // HUD drag offset pill creates on drag and removes cleanly on disposeSectionGroup()
+  sandbox.isDraggingSectionGizmo = true;
+  sandbox.updateSectionDragHudPill('X: +12.50 mm ∠+45°');
+  assert.ok(elements['sec-drag-hud-pill'], 'Live HUD drag pill created during drag');
+  assert.strictEqual(elements['sec-drag-hud-pill'].textContent, 'X: +12.50 mm ∠+45°');
+
+  sandbox.toggleSectionView(false);
+  assert.strictEqual(elements['sec-drag-hud-pill'], undefined, 'HUD drag pill removed from DOM on disposal');
+  assert.strictEqual(sandbox.renderer.clippingPlanes.length, 0);
+});
+
+// ---------------------------------------------------------------------------
 // 2. User Preferences Persistence (localStorage round-trip & restricted mode)
 // ---------------------------------------------------------------------------
 test('CadPrefs save/load round-trip and restricted localStorage fallback', () => {
