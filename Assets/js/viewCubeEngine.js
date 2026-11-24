@@ -19,11 +19,11 @@
 
   const FACE_NAMES = ['RIGHT', 'LEFT', 'TOP', 'BOTTOM', 'FRONT', 'BACK'];
   const FACE_COLORS = {
-    normal: '#1e2430',
-    text: '#94a3b8',
-    hover: '#0284c7',
-    hoverText: '#ffffff',
-    border: 'rgba(255,255,255,0.15)'
+    normal: '#181C24',
+    text: '#94A3B8',
+    hover: '#EA580C',
+    hoverText: '#FFFFFF',
+    border: 'rgba(148, 163, 184, 0.24)'
   };
 
   // Space-Filling Hitbox Dimensions (L = 1.6)
@@ -102,7 +102,7 @@
       ctx.fillRect(0, 0, 256, 256);
 
       // Border
-      ctx.strokeStyle = isHovered ? '#38bdf8' : FACE_COLORS.border;
+      ctx.strokeStyle = isHovered ? '#F97316' : FACE_COLORS.border;
       ctx.lineWidth = 8;
       ctx.strokeRect(4, 4, 248, 248);
 
@@ -112,7 +112,7 @@
       ctx.strokeRect(35, 35, 186, 186);
 
       // Corner markers
-      ctx.fillStyle = isHovered ? '#ffffff' : '#38bdf8';
+      ctx.fillStyle = isHovered ? '#FFFFFF' : 'rgba(249, 115, 22, 0.72)';
       ctx.fillRect(8, 8, 12, 12);
       ctx.fillRect(236, 8, 12, 12);
       ctx.fillRect(8, 236, 12, 12);
@@ -166,7 +166,7 @@
 
     // Outline Edges
     const edgesGeom = new THREE.EdgesGeometry(geom);
-    const edgesMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.6 });
+    const edgesMat = new THREE.LineBasicMaterial({ color: 0x475569, transparent: true, opacity: 0.75 });
     cubeMesh.add(new THREE.LineSegments(edgesGeom, edgesMat));
 
     // Construct 26 Space-Filling Hitbox Meshes
@@ -178,7 +178,7 @@
       if (id === 'ISO') return;
       const hbGeom = new THREE.BoxGeometry(...def.size);
       const hbMat = new THREE.MeshBasicMaterial({
-        color: def.cat === 'corner' ? 0x38bdf8 : 0x0284c7,
+        color: def.cat === 'corner' ? 0xF97316 : 0xEA580C,
         transparent: true,
         opacity: 0.0,
         depthWrite: false,
@@ -222,10 +222,10 @@
           const def = hit.userData.def;
           if (def.cat === 'corner') {
             hit.material.opacity = 0.85;
-            hit.material.color.setHex(0x38bdf8);
+            hit.material.color.setHex(0xF97316);
           } else if (def.cat === 'edge') {
             hit.material.opacity = 0.75;
-            hit.material.color.setHex(0x0284c7);
+            hit.material.color.setHex(0xEA580C);
           } else if (def.cat === 'face') {
             hit.material.opacity = 0.40;
             const fIdx = def.faceIdx;
@@ -426,7 +426,7 @@
       ctx.lineTo(vf.pts[2].x, vf.pts[2].y);
       ctx.lineTo(vf.pts[3].x, vf.pts[3].y);
       ctx.closePath();
-      ctx.strokeStyle = isFaceHovered ? '#38bdf8' : 'rgba(56, 189, 248, 0.55)';
+      ctx.strokeStyle = isFaceHovered ? '#F97316' : 'rgba(148, 163, 184, 0.48)';
       ctx.lineWidth = Math.max(1.2, (w / 110) * 1.3);
       ctx.stroke();
     }
@@ -438,7 +438,7 @@
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.beginPath();
       ctx.arc(centerPt.x, centerPt.y, radius, 0, Math.PI * 2);
-      ctx.fillStyle = hoveredDef.cat === 'corner' ? 'rgba(56, 189, 248, 0.85)' : 'rgba(2, 132, 199, 0.78)';
+      ctx.fillStyle = hoveredDef.cat === 'corner' ? 'rgba(249, 115, 22, 0.88)' : 'rgba(234, 88, 12, 0.78)';
       ctx.fill();
     }
   }

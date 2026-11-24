@@ -387,7 +387,7 @@ body {
   gap: 2px;
   box-shadow: var(--token-shadow-toolbar);
   z-index: var(--token-z-toolbar);
-  max-width: calc(100vw - 28px);
+  max-width: calc(100vw - 144px);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -397,7 +397,7 @@ body {
 }
 
 body.drawer-open .toolbar {
-  max-width: calc(100vw - var(--token-drawer-width) - 28px);
+  max-width: calc(100vw - var(--token-drawer-width) - 144px);
 }
 
 .toolbar-segment,
@@ -3695,6 +3695,20 @@ body.drawer-open .bottom-hud-cluster {
   .toolbar .btn {
     padding: 5px 6px;
     min-width: 30px;
+  }
+  body.drawer-open .toolbar {
+    padding: 4px 5px;
+    gap: 1px;
+  }
+  body.drawer-open .toolbar .toolbar-segment {
+    gap: 1px;
+  }
+  body.drawer-open .toolbar .toolbar-divider {
+    margin: 0 2px;
+  }
+  body.drawer-open .toolbar .btn {
+    padding: 4px 4px;
+    min-width: 26px;
   }
   .hints .hint-secondary,
   .hints .hint-secondary-sep {

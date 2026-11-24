@@ -5,7 +5,7 @@
         const span = btn.querySelector('span');
         if (span) {
           span.innerText = currentUnit;
-          span.style.color = currentUnit === 'mm' ? '#38bdf8' : '#f59e0b';
+          span.style.color = currentUnit === 'mm' ? '#F97316' : '#f59e0b';
         }
       }
       updateBoundingBoxBadge();

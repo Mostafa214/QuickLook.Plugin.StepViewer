@@ -24,7 +24,7 @@ var APP_CURRENT_VERSION = "v3.0.2";
       areaDecimals: 2,
       volumeDecimals: 1,
       step: '0.5',
-      color: '#38bdf8'
+      color: '#F97316'
     },
     cm: {
       id: 'cm',
