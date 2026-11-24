@@ -3022,6 +3022,7 @@ function initViewport() {
           return;
         }
         const key = e.key.toLowerCase();
+        if (key !== 'escape' && (e.ctrlKey || e.metaKey || e.altKey)) return;
         if (key === 'f') {
           autoFitCamera();
         } else if (key === '1') {
