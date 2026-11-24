@@ -1,5 +1,5 @@
 /**
- * Clean-Room MIT SolidWorks (.SLDPRT / .SLDASM) Parser (v3.0)
+ * Clean-Room MIT SolidWorks (.SLDPRT / .SLDASM) Parser (v3.1)
  *
  * Supports:
  * 1. Modern SolidWorks 2015+ flat container (marker 14 00 06 00 08 00, CRC-32 validation,
@@ -9,7 +9,9 @@
  *    6-descriptor strip tables with single-pass post-degenerate triangle range tracking.
  * 4. .SLDASM assembly reconstruction from swXmlContents/COMPINSTANCETREE (preserving hidden
  *    components and nested assemblyTree) + FaceTessellations/Directory + virtual/sibling parts.
- * 5. General appearance color extraction (VisualStates / DisplayStates) with UTF-8/UTF-16 stream decoding.
+ * 5. Stateful MFC CArchive VisualStates decoder (part base color, feature overrides, per-face
+ *    SurfIdRep_c / faceId overrides, and assembly component overrides) bound via forward
+ *    DisplayLists scanning, with ASCII/text fallback for non-MFC streams.
  * 6. PreviewPNG fallback when 0 triangles exist.
  */
 (function (root, factory) {
@@ -110,6 +112,15 @@
       (bytes[offset + 2] << 16) |
       (bytes[offset + 3] << 24)
     ) >>> 0;
+  }
+
+  function readI32LE(bytes, offset) {
+    return (
+      bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)
+    ) | 0;
   }
 
   function readU16LE(bytes, offset) {
@@ -797,11 +808,635 @@
   ]; // 'moVisualProperties_c' (20 ASCII bytes)
 
   /**
-   * Extract appearance color palette (base color + painted appearances) from VisualStates / DisplayStates.
+   * Stateful MFC CArchive parser for SolidWorks `ThirdPtyStore/VisualStates` streams.
+   * Dynamically reads `docVersion` from offset 0, tracks 1-based `nextId` class/object
+   * allocation tables, resolves back-references (shared attributes/colors), handles NULL
+   * attribute pointers cleanly, and decodes part base color (`moCompHolder_c`), feature
+   * overrides (`moCompFeature_c`), per-face overrides (`moCompFace_c` + recursive
+   * `SurfIdRep_c`), and assembly component overrides (`moContextChainComponent_c`).
+   *
+   * Returns null if `bytes` is not a valid `visStateKeyData_c` MFC CArchive stream.
    */
-  function extractAppearancePalette(blocks) {
-    var result = { baseColor: null, paintedColors: [], textFallback: null };
-    if (!blocks || !blocks.length) return result;
+  function parseVisualStates(bytes) {
+    if (!bytes || bytes.length < 20) return null;
+    var docVersion = readU32LE(bytes, 0);
+    var headerZero = readU32LE(bytes, 4);
+    if (docVersion === 0 || headerZero !== 0) return null;
+
+    var docVerBytes = [
+      docVersion & 0xFF,
+      (docVersion >>> 8) & 0xFF,
+      (docVersion >>> 16) & 0xFF,
+      (docVersion >>> 24) & 0xFF
+    ];
+
+    var len = bytes.length;
+    var pos = 8;
+    var nextId = 1;
+    var classById = new Map();
+    var objById = new Map();
+    var aborted = false;
+
+    function readTag() {
+      if (pos + 2 > len) {
+        aborted = true;
+        return { kind: 'eof' };
+      }
+      var tag = readU16LE(bytes, pos);
+      pos += 2;
+      if (tag === 0x0000) {
+        return { kind: 'null' };
+      }
+      if (tag === 0xFFFF) {
+        if (pos + 4 > len) {
+          aborted = true;
+          return { kind: 'eof' };
+        }
+        var schema = readU16LE(bytes, pos);
+        pos += 2;
+        var nameLen = readU16LE(bytes, pos);
+        pos += 2;
+        if (nameLen === 0 || nameLen > 256 || pos + nameLen > len) {
+          aborted = true;
+          return { kind: 'eof' };
+        }
+        var cls = '';
+        for (var i = 0; i < nameLen; i++) {
+          cls += String.fromCharCode(bytes[pos + i]);
+        }
+        pos += nameLen;
+        var classId = nextId++;
+        var objId = nextId++;
+        classById.set(classId, cls);
+        return { kind: 'new', className: cls, classId: classId, objId: objId, schema: schema };
+      }
+      if ((tag & 0x8000) !== 0) {
+        var existingClassId = tag & 0x7FFF;
+        var existingName = classById.get(existingClassId);
+        if (!existingName) {
+          aborted = true;
+          return { kind: 'error' };
+        }
+        var newObjId = nextId++;
+        return { kind: 'new', className: existingName, classId: existingClassId, objId: newObjId };
+      }
+      return { kind: 'ref', objId: tag, obj: objById.get(tag) || null };
+    }
+
+    function readMfcString() {
+      if (pos + 4 > len) {
+        aborted = true;
+        return null;
+      }
+      if (bytes[pos] !== 0xFF || bytes[pos + 1] !== 0xFE || bytes[pos + 2] !== 0xFF) {
+        aborted = true;
+        return null;
+      }
+      pos += 3;
+      var charLen = bytes[pos++];
+      if (charLen === 0xFF) {
+        if (pos + 2 > len) {
+          aborted = true;
+          return null;
+        }
+        charLen = readU16LE(bytes, pos);
+        pos += 2;
+        if (charLen === 0xFFFF) {
+          if (pos + 4 > len) {
+            aborted = true;
+            return null;
+          }
+          charLen = readU32LE(bytes, pos);
+          pos += 4;
+        }
+      }
+      if (charLen > 16384 || pos + charLen * 2 > len) {
+        aborted = true;
+        return null;
+      }
+      var str = decodeUtf16LE(bytes, pos, charLen * 2);
+      pos += charLen * 2;
+      return str;
+    }
+
+    function scanToDocVersion() {
+      var found = findBytes(bytes, docVerBytes, pos);
+      if (found < 0) {
+        aborted = true;
+        return false;
+      }
+      pos = found;
+      return true;
+    }
+
+    function scanToMfcStringMarker() {
+      var found = findBytes(bytes, STRING_MARKER, pos);
+      if (found < 0) {
+        aborted = true;
+        return false;
+      }
+      pos = found;
+      return true;
+    }
+
+    function readCStringHandle() {
+      var t = readTag();
+      if (t.kind === 'null') return '';
+      if (t.kind === 'ref') return (t.obj && typeof t.obj.value === 'string') ? t.obj.value : '';
+      if (t.kind !== 'new') return null;
+      var s = readMfcString();
+      if (aborted) return null;
+      objById.set(t.objId, { className: t.className, value: s });
+      return s;
+    }
+
+    function readExtObject(postStringSkip) {
+      var t = readTag();
+      if (t.kind === 'null') return null;
+      if (t.kind === 'ref') return t.obj;
+      if (t.kind !== 'new') return null;
+      readCStringHandle();
+      if (aborted) return null;
+      readCStringHandle();
+      if (aborted) return null;
+      if (pos + 7 > len) {
+        aborted = true;
+        return null;
+      }
+      pos += 7;
+      readMfcString();
+      if (aborted) return null;
+      readMfcString();
+      if (aborted) return null;
+      readMfcString();
+      if (aborted) return null;
+      if (!scanToMfcStringMarker()) return null;
+      readMfcString();
+      if (aborted) return null;
+      if (pos + postStringSkip > len) {
+        aborted = true;
+        return null;
+      }
+      pos += postStringSkip;
+      var obj = { className: t.className };
+      objById.set(t.objId, obj);
+      return obj;
+    }
+
+    function readSurfIdRep(depth) {
+      if (depth > 16) {
+        aborted = true;
+        return null;
+      }
+      var t = readTag();
+      if (t.kind === 'null') return null;
+      if (t.kind === 'ref') return (t.obj && t.obj.surfKey) ? t.obj.surfKey : null;
+      if (t.kind !== 'new') return null;
+
+      var cls = t.className;
+      if (pos + 2 > len) {
+        aborted = true;
+        return null;
+      }
+      pos += 2; // 2 zero bytes
+
+      var fr = readTag();
+      if (aborted) return null;
+      if (fr.kind === 'new') {
+        readExtObject(16);
+        if (aborted) return null;
+        objById.set(fr.objId, { className: fr.className });
+      }
+
+      if (pos + 8 > len) {
+        aborted = true;
+        return null;
+      }
+      var featId = readU32LE(bytes, pos);
+      pos += 8; // u32 featId + u32 stamp
+
+      var surfKey = null;
+      if (cls === 'moFromSktEntSurfIdRep_c') {
+        if (pos + 4 > len) { aborted = true; return null; }
+        var entId = readI32LE(bytes, pos);
+        pos += 4;
+        surfKey = cls + ',' + featId + ',' + entId;
+      } else if (cls === 'moEndFaceSurfIdRep_c' || cls === 'moFromSktEnt2IntSurfIdRep_c') {
+        if (pos + 8 > len) { aborted = true; return null; }
+        var a2 = readI32LE(bytes, pos);
+        var b2 = readI32LE(bytes, pos + 4);
+        pos += 8;
+        surfKey = cls + ',' + featId + ',' + a2 + ',' + b2;
+      } else if (cls === 'moShellSurfIdRep_c') {
+        var inner = readSurfIdRep(depth + 1);
+        if (aborted) return null;
+        surfKey = cls + ',' + featId + ',<' + (inner || '') + '>';
+      } else if (cls === 'moFromSktEnt3IntSurfIdRep_c') {
+        if (pos + 12 > len) { aborted = true; return null; }
+        var a3 = readI32LE(bytes, pos);
+        var b3 = readI32LE(bytes, pos + 4);
+        var c3 = readI32LE(bytes, pos + 8);
+        pos += 12;
+        surfKey = cls + ',' + featId + ',' + a3 + ',' + b3 + ',' + c3;
+      } else if (cls === 'moFromSktEnt4IntSurfIdRep_c') {
+        if (pos + 16 > len) { aborted = true; return null; }
+        var a4 = readI32LE(bytes, pos);
+        var b4 = readI32LE(bytes, pos + 4);
+        var c4 = readI32LE(bytes, pos + 8);
+        var d4 = readI32LE(bytes, pos + 12);
+        pos += 16;
+        surfKey = cls + ',' + featId + ',' + a4 + ',' + b4 + ',' + c4 + ',' + d4;
+      } else {
+        aborted = true;
+        return null;
+      }
+
+      objById.set(t.objId, { className: cls, surfKey: surfKey, featId: featId });
+      return surfKey;
+    }
+
+    function readVisualProperties() {
+      var t = readTag();
+      if (t.kind === 'null') return null;
+      if (t.kind === 'ref') return (t.obj && t.obj.color) ? t.obj.color : null;
+      if (t.kind !== 'new') return null;
+
+      if (pos + 4 > len) {
+        aborted = true;
+        return null;
+      }
+      var rByte = bytes[pos];
+      var gByte = bytes[pos + 1];
+      var bByte = bytes[pos + 2];
+      var aByte = bytes[pos + 3];
+      var color = (aByte === 0) ? [rByte / 255, gByte / 255, bByte / 255] : null;
+
+      // moVisualProperties_c ends at FF FF FF FF followed by 12 zero bytes
+      var endPos = -1;
+      for (var i = pos + 4; i + 16 <= len; i++) {
+        if (bytes[i] === 0xFF && bytes[i + 1] === 0xFF && bytes[i + 2] === 0xFF && bytes[i + 3] === 0xFF) {
+          var allZero = true;
+          for (var z = 4; z < 16; z++) {
+            if (bytes[i + z] !== 0) {
+              allZero = false;
+              break;
+            }
+          }
+          if (allZero) {
+            endPos = i + 16;
+            break;
+          }
+        }
+      }
+      if (endPos < 0) {
+        aborted = true;
+        return null;
+      }
+      pos = endPos;
+      objById.set(t.objId, { className: t.className, color: color });
+      return color;
+    }
+
+    function readAttributes() {
+      if (pos + 12 > len) {
+        aborted = true;
+        return null;
+      }
+      // u32(1), u32(1), u32 attrCount
+      var attrCount = readU32LE(bytes, pos + 8);
+      pos += 12;
+      if (attrCount > 1024) {
+        aborted = true;
+        return null;
+      }
+
+      var resolvedColor = null;
+      for (var i = 0; i < attrCount && !aborted; i++) {
+        var t = readTag();
+        if (t.kind === 'null') continue;
+        if (t.kind === 'ref') {
+          if (t.obj && t.obj.color && !resolvedColor) {
+            resolvedColor = t.obj.color;
+          }
+          continue;
+        }
+        if (t.kind !== 'new') {
+          aborted = true;
+          break;
+        }
+
+        if (t.className === 'visStateVisualPropertiesAttribute_c') {
+          if (pos + 4 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 4; // u32(1)
+          var vpColor = readVisualProperties();
+          if (aborted) break;
+          objById.set(t.objId, { className: t.className, color: vpColor });
+          if (vpColor && !resolvedColor) {
+            resolvedColor = vpColor;
+          }
+        } else if (t.className === 'visStateVisualStateAttribute_c') {
+          if (pos + 20 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 20; // 5 x u32
+          objById.set(t.objId, { className: t.className });
+        } else if (t.className === 'visStateDisplayStateAttribute_c') {
+          if (pos + 4 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 4;
+          readMfcString();
+          if (aborted || pos + 4 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 4;
+          objById.set(t.objId, { className: t.className });
+        } else {
+          aborted = true;
+          break;
+        }
+      }
+      return resolvedColor;
+    }
+
+    // Root object at @8 must be visStateKeyData_c
+    var root = readTag();
+    if (aborted || root.kind !== 'new' || root.className !== 'visStateKeyData_c') {
+      return null;
+    }
+    objById.set(root.objId, { className: root.className });
+
+    if (pos + 32 > len) return null;
+    pos += 32;
+
+    var displayStateName = readMfcString();
+    if (aborted || displayStateName === null) return null;
+
+    // 12 zero bytes precede section1Count (assembly context-chain overrides, 0 in .SLDPRT)
+    // followed immediately by section2Count (part/doc entries: holder, features, faces).
+    if (pos + 16 > len) return null;
+    pos += 12;
+
+    var result = {
+      parsed: true,
+      docVersion: docVersion,
+      displayStateName: displayStateName,
+      baseColor: null,
+      componentColorsByName: new Map(),
+      featureColorsById: new Map(),
+      faceColorsById: new Map(),
+      faceColorsBySurfKey: new Map()
+    };
+
+    function parseSection(entryCount) {
+      if (entryCount > 100000) {
+        aborted = true;
+        return;
+      }
+      for (var e = 0; e < entryCount && !aborted; e++) {
+        var t = readTag();
+        if (aborted || t.kind === 'eof' || t.kind === 'error') break;
+        if (t.kind === 'null' || t.kind === 'ref') continue;
+
+        var cls = t.className;
+        if (cls === 'moCompHolder_c') {
+          var holderUnit = readTag();
+          if (aborted) break;
+          if (holderUnit.kind === 'new') {
+            objById.set(holderUnit.objId, { className: holderUnit.className });
+          }
+          if (!scanToDocVersion() || pos + 4 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 4;
+          var baseCol = readAttributes();
+          if (baseCol) {
+            result.baseColor = baseCol;
+          }
+          objById.set(t.objId, { className: cls });
+        } else if (cls === 'moCompFeature_c') {
+          var featUnit = readTag();
+          if (aborted) break;
+          if (featUnit.kind === 'new') {
+            objById.set(featUnit.objId, { className: featUnit.className });
+          }
+          if (!scanToDocVersion() || pos + 12 > len) {
+            aborted = true;
+            break;
+          }
+          var featId = readU32LE(bytes, pos + 4);
+          pos += 12; // docVer + featId + stamp
+          var featCol = readAttributes();
+          if (featCol) {
+            result.featureColorsById.set(featId, featCol);
+          }
+          objById.set(t.objId, { className: cls });
+        } else if (cls === 'moCompFace_c') {
+          var faceUnit = readTag();
+          if (aborted) break;
+          if (faceUnit.kind === 'new') {
+            objById.set(faceUnit.objId, { className: faceUnit.className });
+          }
+          if (!scanToDocVersion() || pos + 5 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 5; // docVer + 1 zero byte
+
+          var faceRef = readTag();
+          if (aborted) break;
+          var faceId = 0;
+          var surfKey = null;
+          if (faceRef.kind === 'new') {
+            if (pos + 38 > len) {
+              aborted = true;
+              break;
+            }
+            faceId = readU32LE(bytes, pos + 16);
+            pos += 38;
+            surfKey = readSurfIdRep(0);
+            if (aborted) break;
+            var nbrCount = 0;
+            while (pos + 2 <= len && nbrCount < 256) {
+              if (readU16LE(bytes, pos) === 0x0000) {
+                pos += 2;
+                break;
+              }
+              var prevPos = pos;
+              readSurfIdRep(0);
+              if (aborted || pos <= prevPos) {
+                aborted = true;
+                break;
+              }
+              nbrCount++;
+            }
+            if (aborted) break;
+            objById.set(faceRef.objId, { className: faceRef.className, faceId: faceId, surfKey: surfKey });
+          } else if (faceRef.kind === 'ref' && faceRef.obj) {
+            faceId = faceRef.obj.faceId || 0;
+            surfKey = faceRef.obj.surfKey || null;
+          }
+
+          if (!scanToDocVersion() || pos + 14 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 14; // docVer + 10 zero bytes
+          var faceCol = readAttributes();
+          if (faceCol) {
+            if (faceId) {
+              result.faceColorsById.set(faceId, faceCol);
+            }
+            if (surfKey) {
+              result.faceColorsBySurfKey.set(surfKey, faceCol);
+            }
+          }
+          objById.set(t.objId, { className: cls });
+        } else if (cls === 'moContextChainComponent_c') {
+          if (pos + 2 > len) {
+            aborted = true;
+            break;
+          }
+          pos += 2;
+          var refChain = readTag();
+          if (aborted) break;
+          var compName = '';
+          if (refChain.kind === 'new') {
+            if (pos + 2 > len) {
+              aborted = true;
+              break;
+            }
+            pos += 2;
+            var flist = readTag();
+            if (aborted) break;
+            if (flist.kind === 'new') {
+              if (pos + 4 > len) {
+                aborted = true;
+                break;
+              }
+              var efCount = readU32LE(bytes, pos);
+              pos += 4;
+              if (efCount > 1024) {
+                aborted = true;
+                break;
+              }
+              for (var k = 0; k < efCount && !aborted; k++) {
+                var ef = readTag();
+                if (aborted) break;
+                if (ef.kind === 'ref' && ef.obj && ef.obj.compName) {
+                  compName = ef.obj.compName;
+                  continue;
+                }
+                if (ef.kind !== 'new') continue;
+                readCStringHandle();
+                if (aborted) break;
+                readCStringHandle();
+                if (aborted || pos + 7 > len) { aborted = true; break; }
+                pos += 7;
+                readMfcString();
+                if (aborted) break;
+                readMfcString();
+                if (aborted) break;
+                readMfcString();
+                if (aborted || pos + 1 > len) { aborted = true; break; }
+                pos += 1;
+                readMfcString();
+                if (aborted || pos + 9 > len) { aborted = true; break; }
+                pos += 9; // FF FF FF FF + u32 + 1 byte
+                var nm = readCStringHandle();
+                if (aborted) break;
+                if (nm) compName = nm;
+                if (pos + 10 > len) { aborted = true; break; }
+                pos += 10; // 00 00 + FF FF FF FF + 00 00 00 00
+                readMfcString();
+                if (aborted || pos + 8 > len) { aborted = true; break; }
+                pos += 8; // FF FF FF FF + u32
+                objById.set(ef.objId, { className: ef.className, compName: compName });
+              }
+              if (aborted) break;
+              objById.set(flist.objId, { className: flist.className, compName: compName });
+            } else if (flist.kind === 'ref' && flist.obj && flist.obj.compName) {
+              compName = flist.obj.compName;
+            }
+            readExtObject(20); // FF FF FF FF + 16 zero bytes before attributes
+            if (aborted) break;
+            objById.set(refChain.objId, { className: refChain.className, compName: compName });
+          } else if (refChain.kind === 'ref' && refChain.obj && refChain.obj.compName) {
+            compName = refChain.obj.compName;
+          }
+          var compCol = readAttributes();
+          if (compCol && compName) {
+            result.componentColorsByName.set(compName, compCol);
+            result.componentColorsByName.set(compName.toLowerCase(), compCol);
+          }
+          objById.set(t.objId, { className: cls });
+        } else {
+          aborted = true;
+          break;
+        }
+      }
+    }
+
+    var section1Count = readU32LE(bytes, pos);
+    pos += 4;
+    parseSection(section1Count);
+
+    if (!aborted && pos + 4 <= len) {
+      var section2Count = readU32LE(bytes, pos);
+      pos += 4;
+      parseSection(section2Count);
+    }
+
+    return result;
+  }
+
+  /**
+   * Locate and parse structured `ThirdPtyStore/VisualStates` (preferred) or DisplayStates blocks.
+   */
+  function extractVisualStates(blocks) {
+    if (!blocks || !blocks.length) return null;
+
+    var candidates = [];
+    for (var i = 0; i < blocks.length; i++) {
+      var nm = (blocks[i].name || '').toLowerCase();
+      if (nm.indexOf('visualstates') !== -1) {
+        candidates.unshift(blocks[i]);
+      } else if (nm.indexOf('displaystates') !== -1) {
+        candidates.push(blocks[i]);
+      }
+    }
+
+    for (var c = 0; c < candidates.length; c++) {
+      var bytes;
+      try {
+        bytes = candidates[c].inflate();
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[SolidWorksLoader] Failed inflating visual state block "' + candidates[c].name + '":', err && err.message ? err.message : err);
+        }
+        continue;
+      }
+      var parsed = parseVisualStates(bytes);
+      if (parsed) return parsed;
+    }
+
+    return null;
+  }
+
+  /**
+   * Fallback appearance scan for non-MFC / legacy synthetic streams:
+   * ASCII 'moVisualProperties_c' + COLORREF [R, G, B, 0x00] or text-based rgb/diffuse/color.
+   */
+  function extractLegacyFallbackColor(blocks) {
+    if (!blocks || !blocks.length) return null;
+    var textFallback = null;
 
     for (var i = 0; i < blocks.length; i++) {
       var nm = (blocks[i].name || '').toLowerCase();
@@ -812,56 +1447,32 @@
       try {
         bytes = blocks[i].inflate();
       } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[SolidWorksLoader] Failed inflating appearance block "' + blocks[i].name + '":', err && err.message ? err.message : err);
+        }
         continue;
       }
       if (!bytes || bytes.length < 8) continue;
 
-      // Primary: binary 'moVisualProperties_c' + Windows COLORREF (R, G, B, 0x00)
-      if (!result.baseColor) {
-        for (var pos = 0; pos + 24 <= bytes.length; pos++) {
-          if (bytes[pos] === 0x6D && matchesBytesAt(bytes, pos, MO_VISUAL_PROPS_MARKER)) {
-            var rByte = bytes[pos + 20];
-            var gByte = bytes[pos + 21];
-            var bByte = bytes[pos + 22];
-            var aByte = bytes[pos + 23];
-            if (aByte === 0 && (rByte + gByte + bByte) > 0) {
-              result.baseColor = [rByte / 255, gByte / 255, bByte / 255];
-              break;
-            }
+      for (var pos = 0; pos + 24 <= bytes.length; pos++) {
+        if (bytes[pos] === 0x6D && matchesBytesAt(bytes, pos, MO_VISUAL_PROPS_MARKER)) {
+          var rByte = bytes[pos + 20];
+          var gByte = bytes[pos + 21];
+          var bByte = bytes[pos + 22];
+          var aByte = bytes[pos + 23];
+          if (aByte === 0 && (rByte + gByte + bByte) > 0) {
+            return [rByte / 255, gByte / 255, bByte / 255];
           }
         }
       }
 
-      // MFC painted feature/face appearances: 0x09 0x80 [R, G, B, 0x00]
-      for (var p = 0; p + 6 <= bytes.length; p++) {
-        if (bytes[p] === 0x09 && bytes[p + 1] === 0x80 && bytes[p + 5] === 0x00) {
-          var rp = bytes[p + 2] / 255.0;
-          var gp = bytes[p + 3] / 255.0;
-          var bp = bytes[p + 4] / 255.0;
-          if ((rp + gp + bp) > 0.01) {
-            var exists = false;
-            for (var k = 0; k < result.paintedColors.length; k++) {
-              var ex = result.paintedColors[k];
-              if (Math.hypot(ex[0] - rp, ex[1] - gp, ex[2] - bp) < 0.015) {
-                exists = true;
-                break;
-              }
-            }
-            if (!exists) {
-              result.paintedColors.push([rp, gp, bp]);
-            }
-          }
-        }
-      }
-
-      // Secondary fallback: text-based rgb/diffuse/color properties (properly decoded UTF-8 / UTF-16LE)
-      if (!result.textFallback) {
+      if (!textFallback) {
         var text = decodeStreamText(bytes);
         var m = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)\s*,\s*([01](?:\.\d+)?)/i);
         if (m) {
           var r = parseFloat(m[1]), g = parseFloat(m[2]), b = parseFloat(m[3]);
           if (r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1) {
-            result.textFallback = [r, g, b];
+            textFallback = [r, g, b];
           }
         } else {
           var m255 = text.match(/(?:rgb|diffuse|color)\s*[:=]\s*["']?\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i);
@@ -869,34 +1480,27 @@
             var r2 = Math.min(255, parseInt(m255[1], 10)) / 255;
             var g2 = Math.min(255, parseInt(m255[2], 10)) / 255;
             var b2 = Math.min(255, parseInt(m255[3], 10)) / 255;
-            result.textFallback = [r2, g2, b2];
+            textFallback = [r2, g2, b2];
           }
         }
       }
     }
 
-    return result;
+    return textFallback;
   }
 
   /**
-   * Extract body appearance RGB [0..1, 0..1, 0..1] from SolidWorks VisualStates / DisplayStates blocks.
+   * Extract body base appearance RGB [0..1, 0..1, 0..1] from SolidWorks VisualStates / DisplayStates blocks.
+   * Uses structured MFC CArchive decoding first and returns `parsed.baseColor` directly without
+   * overwriting default steel with per-face painted colors. Falls back to ASCII/text scanning only
+   * when no structured MFC CArchive stream is present.
    */
   function extractAppearanceColor(blocks) {
-    var palette = extractAppearancePalette(blocks);
-    var baseColor = palette.baseColor;
-    var paintedColors = palette.paintedColors;
-
-    var isDefaultSteel = baseColor &&
-      Math.abs(baseColor[0] * 255 - 202) <= 4 &&
-      Math.abs(baseColor[1] * 255 - 209) <= 5 &&
-      Math.abs(baseColor[2] * 255 - 238) <= 4;
-
-    if (isDefaultSteel && paintedColors.length > 0) {
-      return paintedColors[0];
+    var parsed = extractVisualStates(blocks);
+    if (parsed) {
+      return parsed.baseColor;
     }
-    if (baseColor) return baseColor;
-    if (paintedColors.length > 0) return paintedColors[0];
-    return palette.textFallback;
+    return extractLegacyFallbackColor(blocks);
   }
 
   /**
@@ -1101,12 +1705,29 @@
       }
     }
 
+    var clonedFaces = [];
+    if (rawMesh.brepFaces && rawMesh.brepFaces.length > 0) {
+      for (var fi = 0; fi < rawMesh.brepFaces.length; fi++) {
+        var f = rawMesh.brepFaces[fi];
+        clonedFaces.push({
+          id: f.id,
+          tableIndex: f.tableIndex,
+          first: f.first,
+          last: f.last,
+          triangleCount: f.triangleCount,
+          areaMm2: f.areaMm2,
+          color: f.color ? f.color.slice() : undefined,
+          surfaceType: f.surfaceType
+        });
+      }
+    }
+
     return {
       position: dstPos,
       normal: dstNorm,
       triangles: triCount,
-      brepFaces: rawMesh.brepFaces ? rawMesh.brepFaces.slice() : [],
-      color: rawMesh.color
+      brepFaces: clonedFaces,
+      color: rawMesh.color ? rawMesh.color.slice() : rawMesh.color
     };
   }
 
@@ -1459,59 +2080,94 @@
   }
 
   /**
-   * General per-face appearance mapping using post-degenerate `tableRanges` computed during
-   * `meshFromTables` (zero redundant unwinding, zero single-model coordinate/color heuristics).
+   * Bind exact per-face appearances from structured MFC `VisualStates` onto `Contents/DisplayLists`
+   * tessellation tables by scanning FORWARD in `[tbl.end .. nextTableStart)` for `SurfIdRep_c`
+   * metadata (each `uoTempFaceTessData_c` serializes its strip table BEFORE its face metadata).
+   *
+   * SolidWorks appearance precedence:
+   *   1. `faceColorsBySurfKey.get(surfKey)` (topological SurfIdRep_c, survives rebuilds)
+   *   2. `faceColorsById.get(dlFaceId)`     (transient face ID at hitOff - 20)
+   *   3. `featureColorsById.get(dlFeatId)`  (feature ID at hitOff - 16)
+   *   4. `baseColor || DEFAULT_COLOR`       (part/body base color)
    */
   function extractPerFaceAppearances(blocks, dlData, tables, tableRanges) {
     if (!blocks || !dlData || !tables || tables.length === 0 || !tableRanges || tableRanges.length === 0) {
       return [];
     }
 
-    var palette = extractAppearancePalette(blocks);
-    var paintedColors = palette.paintedColors;
-    if (paintedColors.length < 2) {
+    var appearance = extractVisualStates(blocks);
+    if (!appearance) {
       return [];
     }
 
-    var baseColor = palette.baseColor || paintedColors[0];
+    var hasOverrides =
+      appearance.faceColorsBySurfKey.size > 0 ||
+      appearance.faceColorsById.size > 0 ||
+      appearance.featureColorsById.size > 0;
+    if (!hasOverrides) {
+      return [];
+    }
 
-    // Map each distinct SolidWorks surface-rep class identifier (if present before a table)
-    // to a stable slot in the extracted VisualStates appearance palette.
-    var surfRepToColorIdx = new Map();
-    var nextColorIdx = 0;
+    var fallbackBase = appearance.baseColor || DEFAULT_COLOR;
     var brepFaces = [];
+    var matchedOverrides = 0;
 
     for (var ri = 0; ri < tableRanges.length; ri++) {
       var range = tableRanges[ri];
       var tbl = tables[range.tableIndex];
       if (!tbl || range.triangleCount <= 0) continue;
 
-      var surfRepTag = '';
-      for (var p = tbl.start - 4; p >= Math.max(0, tbl.start - 240); p -= 2) {
+      var scanStart = tbl.end;
+      var scanEnd = (range.tableIndex + 1 < tables.length) ? tables[range.tableIndex + 1].start : dlData.length;
+
+      var lastSurfStr = '';
+      var lastHitOff = -1;
+      for (var p = scanStart; p + 4 <= scanEnd; p++) {
         if (dlData[p] === 0xFF && dlData[p + 1] === 0xFE && dlData[p + 2] === 0xFF) {
-          var len = dlData[p + 3];
-          if (len > 0 && len < 200 && p + 4 + len * 2 <= dlData.length) {
-            surfRepTag = decodeUtf16LE(dlData, p + 4, len * 2);
+          var charLen = dlData[p + 3];
+          var strStart = p + 4;
+          if (charLen === 0xFF) {
+            if (p + 6 > scanEnd) continue;
+            charLen = readU16LE(dlData, p + 4);
+            strStart = p + 6;
+            if (charLen === 0xFFFF) {
+              if (p + 10 > scanEnd) continue;
+              charLen = readU32LE(dlData, p + 6);
+              strStart = p + 10;
+            }
           }
-          break;
+          if (charLen > 0 && charLen <= 2048 && strStart + charLen * 2 <= scanEnd) {
+            var candidate = decodeUtf16LE(dlData, strStart, charLen * 2);
+            if (candidate.indexOf('SurfIdRep_c') !== -1) {
+              lastSurfStr = candidate;
+              lastHitOff = p;
+              p = strStart + charLen * 2 - 1;
+            }
+          }
         }
       }
 
-      var assignedColor;
-      if (surfRepTag) {
-        var mappedIdx = surfRepToColorIdx.get(surfRepTag);
-        if (mappedIdx === undefined) {
-          mappedIdx = nextColorIdx % paintedColors.length;
-          surfRepToColorIdx.set(surfRepTag, mappedIdx);
-          nextColorIdx++;
-        }
-        assignedColor = paintedColors[mappedIdx];
+      var surfKey = lastSurfStr ? lastSurfStr.trim().replace(/,\s*$/, '') : '';
+      var dlFaceId = (lastHitOff >= 20) ? readU32LE(dlData, lastHitOff - 20) : 0;
+      var dlFeatId = (lastHitOff >= 16) ? readU32LE(dlData, lastHitOff - 16) : 0;
+
+      var assignedColor = null;
+      if (surfKey && appearance.faceColorsBySurfKey.has(surfKey)) {
+        assignedColor = appearance.faceColorsBySurfKey.get(surfKey);
+        matchedOverrides++;
+      } else if (dlFaceId > 0 && appearance.faceColorsById.has(dlFaceId)) {
+        assignedColor = appearance.faceColorsById.get(dlFaceId);
+        matchedOverrides++;
+      } else if (dlFeatId > 0 && appearance.featureColorsById.has(dlFeatId)) {
+        assignedColor = appearance.featureColorsById.get(dlFeatId);
+        matchedOverrides++;
       } else {
-        assignedColor = baseColor;
+        assignedColor = fallbackBase;
       }
 
       brepFaces.push({
         id: brepFaces.length + 1,
+        tableIndex: range.tableIndex,
         first: range.first,
         last: range.last,
         triangleCount: range.triangleCount,
@@ -1521,7 +2177,7 @@
       });
     }
 
-    return brepFaces;
+    return matchedOverrides > 0 ? brepFaces : [];
   }
 
   function extractRawMeshFromBlocks(blocks) {
@@ -1617,7 +2273,8 @@
     }
     var storedMeshes = dirBlock ? decodeComponentMeshes(blocks, entries) : new Map();
 
-    var asmDocColor = extractAppearanceColor(blocks);
+    var asmAppearance = extractVisualStates(blocks);
+    var asmDocColor = asmAppearance ? asmAppearance.baseColor : extractLegacyFallbackColor(blocks);
     var embeddedDataCache = new Map();
     var siblingDataCache = new Map();
     var partColorCache = new Map();
@@ -1852,10 +2509,17 @@
         }
 
         var transformed = transformRawMesh(rawMesh, world, isMirrored);
+        var asmCompColor = null;
+        if (asmAppearance && asmAppearance.componentColorsByName && asmAppearance.componentColorsByName.size > 0) {
+          asmCompColor = asmAppearance.componentColorsByName.get(meshName) ||
+            asmAppearance.componentColorsByName.get(meshName.toLowerCase()) ||
+            null;
+        }
         var extractedColor = rawMesh.color || (await resolvePartColor(child, a.swName || ''));
-        var partColor = extractedColor || asmDocColor || DEFAULT_COLOR.slice();
+        var partColor = asmCompColor || extractedColor || asmDocColor || DEFAULT_COLOR.slice();
+        var meshBrepFaces = asmCompColor ? [] : transformed.brepFaces;
         var meshIdx = placedMeshes.length;
-        var meshObj = buildMeshObject(meshName, transformed.position, transformed.normal, partColor, transformed.brepFaces, {
+        var meshObj = buildMeshObject(meshName, transformed.position, transformed.normal, partColor, meshBrepFaces, {
           isHidden: isHidden,
           assemblyPath: fullPath
         });
@@ -1949,7 +2613,9 @@
     readDirectory: readDirectory,
     parseXml: parseXml,
     decodeStreamText: decodeStreamText,
+    parseVisualStates: parseVisualStates,
     extractAppearanceColor: extractAppearanceColor,
+    extractPerFaceAppearances: extractPerFaceAppearances,
     crc32: crc32
   };
 }));
