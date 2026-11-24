@@ -11,7 +11,7 @@
   <div id="canvas-container" class="viewport-container">
     <!-- Live WYSIWYG Capture Studio Safe-Frame Viewfinder Overlay -->
     <div id="capture-viewfinder-overlay" class="capture-viewfinder-overlay" style="display: none;" aria-hidden="true">
-      <div id="capture-safe-frame" class="capture-safe-frame">
+      <div id="capture-safe-frame" class="capture-safe-frame capture-viewfinder-box">
         <div class="capture-reticle-corner corner-tl"></div>
         <div class="capture-reticle-corner corner-tr"></div>
         <div class="capture-reticle-corner corner-bl"></div>
@@ -222,6 +222,11 @@
         </svg>
         <span>RealView</span>
       </button>
+      <button class="btn btn-realview-caret" id="btn-realview-menu" title="RealView v2 Studio Scenes &amp; SSAO" aria-haspopup="true" aria-expanded="false" aria-controls="realview-studio-popover">
+        <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 7.5 6 4.5 9 7.5"/>
+        </svg>
+      </button>
       <button class="btn" id="btn-autorotate" title="Toggle Auto-Rotation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
@@ -294,6 +299,26 @@
         </svg>
         <span>Capture</span>
       </button>
+    </div>
+  </div>
+
+  <!-- RealView v2 Studio Scene & SSAO Quick Controls Popover -->
+  <div id="realview-studio-popover" class="realview-studio-popover" role="region" aria-label="RealView v2 Studio Controls" aria-hidden="true">
+    <div class="realview-pop-header">
+      <span class="realview-pop-title">REALVIEW v2 STUDIO</span>
+      <span id="realview-scene-badge" class="realview-pop-badge">Dark Studio</span>
+    </div>
+    <div class="realview-scene-grid" role="group" aria-label="RealView Studio Scene Presets">
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-light" data-realview-scene="sw_studio_light" title="SolidWorks 3-Point Light Studio">3-Point Light</button>
+      <button type="button" class="realview-scene-btn active" id="btn-rv-scene-dark" data-realview-scene="industrial_dark" title="Industrial Graphite Dark Studio">Dark Studio</button>
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-showroom" data-realview-scene="showroom" title="Showroom Dual-Strip Reflections">Showroom</button>
+    </div>
+    <div class="realview-ssao-row">
+      <label class="realview-ssao-label" for="chk-ssao-toggle" title="Toggle Screen-Space Ambient Occlusion (Auto-off on heavy meshes)">
+        <input type="checkbox" id="chk-ssao-toggle" checked />
+        <span>SSAO (Ambient Occlusion)</span>
+      </label>
+      <button type="button" id="btn-ssao-toggle" class="btn-xs active" aria-pressed="true" title="Toggle SSAO Ambient Occlusion">ON</button>
     </div>
   </div>
 
@@ -453,6 +478,26 @@
             </button>
           </div>
 
+          <!-- Assembly BOM Export Bar -->
+          <div class="tree-bom-bar">
+            <button type="button" id="btn-export-bom-csv" class="tree-batch-btn tree-bom-btn" title="Download Assembly Bill of Materials as CSV">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <line x1="8" y1="13" x2="16" y2="13"/>
+                <line x1="8" y1="17" x2="16" y2="17"/>
+              </svg>
+              <span>Export BOM CSV</span>
+            </button>
+            <button type="button" id="btn-copy-bom" class="tree-batch-btn tree-bom-btn" title="Copy Assembly Bill of Materials table to clipboard (Excel/Sheets TSV)">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span>Copy BOM</span>
+            </button>
+          </div>
+
           <!-- Interactive Exploded View Section -->
           <div id="tree-explode-section" class="tree-explode-section" style="display: none;">
             <div class="tree-explode-header">
@@ -566,6 +611,46 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
               <span>Plane</span>
             </button>
+          </div>
+
+          <div class="sec-divider"></div>
+
+          <!-- Dual-Plane Quarter Cut Controls -->
+          <div class="sec-sub-section">
+            <div class="sec-pos-wrap">
+              <span class="sec-sub-label">DUAL-PLANE QUARTER CUT</span>
+              <button type="button" class="btn-sm" id="btn-sec-dual" title="Toggle Orthogonal Dual-Plane Quarter Cut">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                  <line x1="12" y1="3" x2="12" y2="21"/>
+                  <line x1="3" y1="12" x2="21" y2="12"/>
+                </svg>
+                <span>Quarter Cut</span>
+              </button>
+            </div>
+            <div class="tool-group sec-dual-axis-group" id="sec-dual-axis-group" role="group" aria-label="Secondary Section Axis">
+              <span class="sec-axis-caption">2nd Axis</span>
+              <button type="button" class="btn-sm sec-dual-axis-btn" id="btn-sec-dual-x" data-dual-axis="x" title="Secondary Cut Axis X">X</button>
+              <button type="button" class="btn-sm sec-dual-axis-btn active" id="btn-sec-dual-y" data-dual-axis="y" title="Secondary Cut Axis Y">Y</button>
+              <button type="button" class="btn-sm sec-dual-axis-btn" id="btn-sec-dual-z" data-dual-axis="z" title="Secondary Cut Axis Z">Z</button>
+            </div>
+          </div>
+
+          <div class="sec-divider"></div>
+
+          <!-- Section Plane Tilt Angle Controls -->
+          <div class="sec-sub-section">
+            <div class="sec-pos-wrap">
+              <span class="sec-sub-label">TILT ANGLE</span>
+              <span id="sec-tilt-val" class="sec-offset-badge selectable-text" title="Active section plane tilt angle">0°</span>
+            </div>
+            <div class="sec-slider-row">
+              <input type="range" id="sec-tilt-slider" min="-45" max="45" step="1" value="0" class="sec-slider" title="Section plane tilt angle (-45° to +45°, hold Shift to snap 15°)" />
+            </div>
+            <div class="tool-group sec-tilt-actions">
+              <button type="button" class="btn-sm" id="btn-sec-tilt-snap" title="Snap tilt angle to 15° increments">15° Snap</button>
+              <button type="button" class="btn-sm" id="btn-sec-tilt-reset" title="Reset tilt angle to 0°">Reset 0°</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1344,6 +1429,7 @@
   <script src="js/explodedView.js"></script>
   <script src="js/appearancePopover.js"></script>
   <script src="js/assemblyTree.js"></script>
+  <script src="js/cadInteractionsEngine.js"></script>
   <script src="js/measureEngine.js"></script>
   <script src="js/snapshotEngine.js"></script>
   <script src="js/autoUpdater.js"></script>

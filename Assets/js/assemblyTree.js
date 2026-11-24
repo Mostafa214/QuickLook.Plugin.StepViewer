@@ -7,6 +7,15 @@
 (function (rootScope) {
   'use strict';
 
+  // Crisp 1.5px stroke monochrome technical inline SVGs (zero OS emojis)
+  var TREE_ICONS = {
+    eye: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+    eyeOff: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+    hideOthers: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>',
+    ghost: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="12" height="12" rx="1.5"/><rect x="9" y="9" width="12" height="12" rx="1.5" stroke-dasharray="3 2"/></svg>',
+    isolate: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>'
+  };
+
   // HTML entity escaping helper for safe DOM insertion (SEC-01)
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -268,12 +277,12 @@
           instanceBadge +
         '</div>' +
         '<div class="tree-node-actions">' +
-          '<button class="btn-tree-action btn-tree-vis ' + (isEffectivelyVisible ? 'active' : '') + '" title="Toggle Visibility [👁️]" data-id="' + b.id + '">' +
-            (isEffectivelyVisible ? '👁️' : '🚫') +
+          '<button class="btn-tree-action btn-tree-vis ' + (isEffectivelyVisible ? 'active' : '') + '" title="Toggle Visibility" aria-label="Toggle Visibility" data-id="' + b.id + '">' +
+            (isEffectivelyVisible ? TREE_ICONS.eye : TREE_ICONS.eyeOff) +
           '</button>' +
-          '<button class="btn-tree-action btn-tree-hide-others" title="Hide Others" data-id="' + b.id + '">⊘</button>' +
-          '<button class="btn-tree-action btn-tree-ghost ' + (b.isGhosted ? 'active' : '') + '" title="Toggle Transparent X-Ray [👻]" data-id="' + b.id + '">👻</button>' +
-          '<button class="btn-tree-action btn-tree-isolate ' + (isolatedBodyId === b.id ? 'active' : '') + '" title="Isolate Body [🎯]" data-id="' + b.id + '">🎯</button>' +
+          '<button class="btn-tree-action btn-tree-hide-others" title="Hide Others" aria-label="Hide Others" data-id="' + b.id + '">' + TREE_ICONS.hideOthers + '</button>' +
+          '<button class="btn-tree-action btn-tree-ghost ' + (b.isGhosted ? 'active' : '') + '" title="Toggle Transparent X-Ray" aria-label="Toggle Transparent X-Ray" data-id="' + b.id + '">' + TREE_ICONS.ghost + '</button>' +
+          '<button class="btn-tree-action btn-tree-isolate ' + (isolatedBodyId === b.id ? 'active' : '') + '" title="Isolate Body" aria-label="Isolate Body" data-id="' + b.id + '">' + TREE_ICONS.isolate + '</button>' +
         '</div>' +
       '</div>' +
       '<div class="tree-node-meta">' +
@@ -423,7 +432,7 @@
         '<span class="tree-subassembly-name" title="' + safeGroupName + '" style="font-weight:600; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">' + safeGroupName + '</span>' +
         '<span class="tree-subassembly-count" style="opacity:0.65; font-size:10px;">(' + descendantIds.length + ')</span>' +
       '</div>' +
-      '<button type="button" class="btn-tree-action btn-subasm-vis active" title="Toggle Sub-Assembly Visibility">👁️</button>';
+      '<button type="button" class="btn-tree-action btn-subasm-vis active" title="Toggle Sub-Assembly Visibility" aria-label="Toggle Sub-Assembly Visibility">' + TREE_ICONS.eye + '</button>';
 
     var groupNameSpan = headerEl.querySelector('.tree-subassembly-name');
     if (groupNameSpan) {
@@ -498,7 +507,7 @@
           syncBodyTrailVisibility(b);
           updateTreeItemState(b.id);
         }
-        visBtn.textContent = nextVisible ? '👁️' : '🚫';
+        visBtn.innerHTML = nextVisible ? TREE_ICONS.eye : TREE_ICONS.eyeOff;
         visBtn.classList.toggle('active', nextVisible);
         storeEmit('visibilityChanged', { groupName: treeNode.name || 'Sub-Assembly', visible: nextVisible, bodyIds: descendantIds.slice() });
         storeEmit('renderRequested', { reason: 'subassemblyVisibility' });
@@ -1395,7 +1404,7 @@
 
     var btnVis = node.querySelector('.btn-tree-vis');
     if (btnVis) {
-      btnVis.innerText = isEffectivelyVisible ? '👁️' : '🚫';
+      btnVis.innerHTML = isEffectivelyVisible ? TREE_ICONS.eye : TREE_ICONS.eyeOff;
       btnVis.classList.toggle('active', isEffectivelyVisible);
     }
 

@@ -293,6 +293,16 @@ body {
   max-width: clamp(220px, 42vw, 520px);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: max-width var(--token-transition-drawer);
+}
+
+body.drawer-open #info-badge,
+body.drawer-open .hud-badge {
+  max-width: calc(100vw - var(--token-drawer-width) - 315px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .badge-title {
@@ -300,6 +310,7 @@ body {
   font-weight: 600;
   color: var(--token-text-primary);
   letter-spacing: 0.15px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2352,10 +2363,13 @@ body.drawer-open .capture-viewfinder-overlay {
   border-width: 0 2px 2px 0;
 }
 
+.capture-safe-frame .capture-frame-badge,
+.capture-viewfinder-box .capture-frame-badge,
 .capture-frame-badge {
   position: absolute;
-  top: 8px;
-  right: 8px;
+  top: 10px;
+  left: 10px;
+  right: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -3681,6 +3695,271 @@ body.drawer-open .bottom-hud-cluster {
   font-size: 12px;
   color: var(--token-text-muted);
   text-align: center;
+}
+
+/* ==========================================================================
+   v3.1 3D Context Menu, Section Drag HUD Pill, RealView Studio & BOM Controls
+   ========================================================================== */
+#cad-context-menu {
+  position: fixed;
+  z-index: var(--token-z-popover) !important;
+  min-width: 216px;
+  max-width: 280px;
+  padding: 4px 0;
+  background: var(--token-bg-panel) !important;
+  color: var(--token-text-primary) !important;
+  border: 1px solid var(--token-border-medium) !important;
+  border-radius: var(--token-radius-md);
+  box-shadow: var(--token-shadow-popover);
+  font-family: var(--token-font-sans);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+#cad-context-menu .cad-ctx-header {
+  padding: 6px 12px 5px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--token-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#cad-context-menu .cad-ctx-sep {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--token-divider);
+}
+
+#cad-context-menu .cad-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 12px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--token-text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+#cad-context-menu .cad-ctx-item:hover,
+#cad-context-menu .cad-ctx-item:focus-visible {
+  background: var(--token-bg-item-hover) !important;
+  border-left-color: var(--token-accent);
+  color: var(--token-text-primary);
+  outline: none;
+}
+
+#cad-context-menu .cad-ctx-item:hover .cad-ctx-icon,
+#cad-context-menu .cad-ctx-item:focus-visible .cad-ctx-icon {
+  color: var(--token-accent-hover) !important;
+}
+
+#sec-drag-hud-pill {
+  position: fixed;
+  z-index: var(--token-z-tooltip) !important;
+  pointer-events: none;
+  padding: 4px 10px;
+  border-radius: var(--token-radius-md);
+  background: var(--token-bg-panel) !important;
+  border: 1px solid var(--token-accent) !important;
+  color: var(--token-text-primary) !important;
+  font-family: var(--token-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  box-shadow: var(--token-shadow-popover);
+  white-space: nowrap;
+}
+
+html[data-theme="light"] #cad-context-menu,
+body.theme-light #cad-context-menu,
+html[data-theme="light"] #sec-drag-hud-pill,
+body.theme-light #sec-drag-hud-pill {
+  background: #F8FAFC !important;
+  color: #0F172A !important;
+  border-color: #CBD5E1 !important;
+}
+
+html[data-theme="light"] #sec-drag-hud-pill,
+body.theme-light #sec-drag-hud-pill {
+  border-color: var(--token-accent) !important;
+}
+
+/* RealView v2 Studio Quick Controls Popover */
+.btn-realview-caret {
+  min-width: 20px !important;
+  padding: 5px 3px !important;
+  margin-left: -2px;
+}
+
+.realview-studio-popover {
+  position: fixed;
+  bottom: 62px;
+  left: 14px;
+  width: 268px;
+  padding: 10px;
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-border-medium);
+  border-radius: var(--token-radius-lg);
+  box-shadow: var(--token-shadow-popover);
+  z-index: var(--token-z-popover);
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.realview-studio-popover.open {
+  display: flex;
+}
+
+.realview-pop-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.realview-pop-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--token-text-muted);
+}
+
+.realview-pop-badge {
+  font-size: 10px;
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--token-accent-hover);
+  padding: 1px 6px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-subtle);
+  background: var(--token-bg-surface);
+}
+
+.realview-scene-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.realview-scene-btn {
+  padding: 6px 4px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-subtle);
+  background: var(--token-bg-surface);
+  color: var(--token-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.realview-scene-btn:hover {
+  border-color: var(--token-border-active);
+  color: var(--token-text-primary);
+}
+
+.realview-scene-btn.active {
+  border-color: var(--token-accent);
+  background: rgba(234, 88, 12, 0.14);
+  color: var(--token-accent-hover);
+}
+
+.realview-ssao-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--token-divider);
+}
+
+.realview-ssao-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--token-text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.realview-ssao-label input[type="checkbox"] {
+  accent-color: var(--token-accent);
+  cursor: pointer;
+}
+
+/* Tree BOM Export Bar & Crisp Tree Action SVGs */
+.tree-bom-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  padding: 0 8px 6px 8px;
+}
+
+.tree-bom-btn {
+  justify-content: center;
+}
+
+.btn-tree-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-tree-action svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+  flex-shrink: 0;
+}
+
+/* Dual-Plane Quarter Cut & Tilt Angle Controls */
+.sec-sub-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sec-sub-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--token-text-muted);
+}
+
+.sec-dual-axis-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sec-axis-caption {
+  font-size: 10.5px;
+  color: var(--token-text-muted);
+  margin-right: auto;
+}
+
+.sec-tilt-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+#sec-tilt-val {
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ==========================================================================

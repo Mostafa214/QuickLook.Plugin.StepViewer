@@ -606,6 +606,228 @@ async function run() {
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // 7. v3.1 UI/UX Polish: Zero-Emoji Tree, Framing Inset, RealView v2 / Dual-Section / BOM & GLOSSARY
+  // ---------------------------------------------------------------------------
+  await test('v3.1 Zero-Emoji & Strict CSP Audit: assemblyTree.js and viewer.html contain ZERO raw OS emojis and load cadInteractionsEngine.js cleanly', () => {
+    const assemblyTreeSrc = fs.readFileSync(path.join(ROOT, 'Assets/js/assemblyTree.js'), 'utf8');
+    const forbiddenEmojis = ['👁️', '👁', '🚫', '👻', '🎯', '🌳', '🎨', '💥', '📐', '🔲', '🔝', '➡️', '➡', '⚖️', '⚖', '🖨️', '🖨', '🔍', '⚠️', '⚠'];
+    for (const emoji of forbiddenEmojis) {
+      assert.ok(!assemblyTreeSrc.includes(emoji), `assemblyTree.js must NOT contain raw OS emoji: ${emoji}`);
+      assert.ok(!viewerHtml.includes(emoji), `viewer.html must NOT contain raw OS emoji: ${emoji}`);
+    }
+    assert.strictEqual(assemblyTreeSrc.match(/[\u{1F300}-\u{1FAFF}]/u), null, 'assemblyTree.js must contain zero astral emojis');
+    assert.ok(assemblyTreeSrc.includes('const safeName = escapeHtml(b.name);'), 'assemblyTree.js must preserve SEC-01 safeName escaping');
+    assert.ok(assemblyTreeSrc.includes('TREE_ICONS.eye') && assemblyTreeSrc.includes('TREE_ICONS.ghost') && assemblyTreeSrc.includes('TREE_ICONS.isolate'),
+      'assemblyTree.js must render crisp inline SVG icons');
+
+    assert.ok(viewerHtml.includes('<script src="js/cadInteractionsEngine.js"></script>'), 'viewer.html must load js/cadInteractionsEngine.js');
+    assert.ok(viewerHtml.includes('id="btn-sec-dual"'), 'viewer.html must include Dual-Plane Quarter Cut toggle #btn-sec-dual');
+    assert.ok(viewerHtml.includes('id="sec-tilt-slider"'), 'viewer.html must include Section Tilt slider #sec-tilt-slider');
+    assert.ok(viewerHtml.includes('id="btn-export-bom-csv"') && viewerHtml.includes('id="btn-copy-bom"'), 'viewer.html must include BOM export buttons');
+    assert.ok(viewerHtml.includes('id="realview-studio-popover"') && viewerHtml.includes('data-realview-scene="sw_studio_light"') &&
+      viewerHtml.includes('data-realview-scene="industrial_dark"') && viewerHtml.includes('data-realview-scene="showroom"'),
+      'viewer.html must include RealView v2 Studio Scene selector');
+    assert.ok(viewerHtml.includes('id="btn-ssao-toggle"'), 'viewer.html must include SSAO toggle');
+  });
+
+  await test('v3.1 Layout & Styling Audit: viewer.css protects #info-badge, anchors Capture Viewfinder pill top-left & styles #cad-context-menu + #sec-drag-hud-pill', () => {
+    assert.ok(viewerCss.includes('body.drawer-open #info-badge'), 'viewer.css must constrain #info-badge when body.drawer-open is active');
+    assert.ok(viewerCss.includes('calc(100vw - var(--token-drawer-width) - 315px)'), 'viewer.css must prevent #info-badge collision with #hud-top-right at 1024x768');
+    assert.ok(viewerCss.includes('.capture-viewfinder-box .capture-frame-badge') &&
+      viewerCss.includes('top: 10px;') && viewerCss.includes('left: 10px;') && viewerCss.includes('right: auto;'),
+      'viewer.css must anchor Capture Studio viewfinder pill to top-left');
+    assert.ok(viewerCss.includes('#cad-context-menu'), 'viewer.css must style #cad-context-menu');
+    assert.ok(viewerCss.includes('#sec-drag-hud-pill'), 'viewer.css must style #sec-drag-hud-pill');
+  });
+
+  await test('v3.1 WorkbenchUI Framing & Engine Wiring: setActiveViewportInset, multi-body auto-drawer, CadInteractions.init, RealView v2, SSAO, Dual-Section, Tilt & BOM', () => {
+    const insetCalls = [];
+    const rvSceneCalls = [];
+    const ssaoCalls = [];
+    const dualCalls = [];
+    const tiltCalls = [];
+    let cadInitCount = 0;
+    let bomCsvCount = 0;
+    let bomCopyCount = 0;
+
+    function makeEl(id, extra = {}) {
+      const classes = new Set(extra.classes || []);
+      const listeners = {};
+      return Object.assign({
+        id,
+        value: extra.value || '0',
+        checked: Boolean(extra.checked),
+        innerText: '',
+        innerHTML: '',
+        offsetWidth: extra.offsetWidth || 0,
+        dataset: extra.dataset || {},
+        style: {},
+        classList: {
+          add: (c) => classes.add(c),
+          remove: (c) => classes.delete(c),
+          toggle: (c, force) => {
+            if (force === true) { classes.add(c); return true; }
+            if (force === false) { classes.delete(c); return false; }
+            if (classes.has(c)) { classes.delete(c); return false; }
+            classes.add(c); return true;
+          },
+          contains: (c) => classes.has(c)
+        },
+        setAttribute: () => {},
+        getAttribute: (k) => (extra.attrs && extra.attrs[k]) || null,
+        querySelectorAll: () => [],
+        addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+        click: () => { (listeners.click || []).forEach(fn => fn({ preventDefault: () => {}, stopPropagation: () => {} })); },
+        dispatch: (ev, payload) => { (listeners[ev] || []).forEach(fn => fn(payload || {})); }
+      }, extra);
+    }
+
+    const drawerEl = makeEl('inspector-drawer', { offsetWidth: 360 });
+    const btnDual = makeEl('btn-sec-dual');
+    const btnDualZ = makeEl('btn-sec-dual-z', { dataset: { dualAxis: 'z' } });
+    const tiltSlider = makeEl('sec-tilt-slider', { value: '22' });
+    const btnTiltSnap = makeEl('btn-sec-tilt-snap');
+    const btnTiltReset = makeEl('btn-sec-tilt-reset');
+    const btnBomCsv = makeEl('btn-export-bom-csv');
+    const btnBomCopy = makeEl('btn-copy-bom');
+    const btnRvShowroom = makeEl('btn-rv-scene-showroom', { dataset: { realviewScene: 'showroom' } });
+    const btnSsao = makeEl('btn-ssao-toggle');
+    const chkSsao = makeEl('chk-ssao-toggle', { checked: true });
+
+    const elements = {
+      'inspector-drawer': drawerEl,
+      'btn-sec-dual': btnDual,
+      'btn-sec-dual-z': btnDualZ,
+      'sec-tilt-slider': tiltSlider,
+      'btn-sec-tilt-snap': btnTiltSnap,
+      'btn-sec-tilt-reset': btnTiltReset,
+      'btn-export-bom-csv': btnBomCsv,
+      'btn-copy-bom': btnBomCopy,
+      'btn-rv-scene-showroom': btnRvShowroom,
+      'btn-ssao-toggle': btnSsao,
+      'chk-ssao-toggle': chkSsao
+    };
+
+    const bodyClasses = new Set();
+    const sandbox = {
+      THREE: REAL_THREE,
+      console,
+      Math,
+      Number,
+      isFinite,
+      isNaN,
+      window: {},
+      modelBodies: [{ id: 0, name: 'SinglePart' }],
+      setActiveViewportInset: (px, immediate) => insetCalls.push({ px, immediate }),
+      setRealViewScene: (id, opts) => rvSceneCalls.push({ id, opts }),
+      setSsaoEnabled: (en) => ssaoCalls.push(en),
+      isSsaoEnabled: () => (ssaoCalls.length ? ssaoCalls[ssaoCalls.length - 1] : true),
+      SectionEngine: {
+        toggleDualSectionPlane: (en, axis) => { dualCalls.push({ en, axis }); return { active: en !== false, secondaryAxis: axis || 'y' }; },
+        setSectionTilt: (deg, opts) => { tiltCalls.push({ deg, opts }); return deg; }
+      },
+      CadInteractions: {
+        init: () => { cadInitCount++; },
+        exportBomCsv: () => { bomCsvCount++; },
+        copyBomTable: () => { bomCopyCount++; }
+      },
+      document: {
+        readyState: 'complete',
+        documentElement: { classList: { toggle: () => {} }, setAttribute: () => {} },
+        body: {
+          classList: {
+            toggle: () => {},
+            add: (c) => bodyClasses.add(c),
+            remove: (c) => bodyClasses.delete(c),
+            contains: (c) => bodyClasses.has(c)
+          },
+          setAttribute: () => {}
+        },
+        getElementById: (id) => elements[id] || null,
+        querySelectorAll: (sel) => {
+          if (sel.includes('realview-scene-btn')) return [btnRvShowroom];
+          if (sel.includes('sec-dual-axis-btn')) return [btnDualZ];
+          return [];
+        },
+        createElement: () => makeEl('dyn'),
+        addEventListener: () => {}
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      showToast: () => {}
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
+    vm.runInContext(fs.readFileSync(workbenchJsPath, 'utf8'), sandbox);
+
+    sandbox.initWorkbenchUI();
+    assert.strictEqual(cadInitCount, 1, 'initWorkbenchUI must initialize window.CadInteractions.init()');
+
+    // Drawer open/close notifies setActiveViewportInset
+    sandbox.WorkbenchUI.openDrawer('tree');
+    assert.strictEqual(sandbox.WorkbenchUI.isDrawerOpen(), true);
+    assert.strictEqual(insetCalls[insetCalls.length - 1].px, 360);
+
+    sandbox.WorkbenchUI.closeDrawer();
+    assert.strictEqual(sandbox.WorkbenchUI.isDrawerOpen(), false);
+    assert.strictEqual(insetCalls[insetCalls.length - 1].px, 0);
+
+    // modelLoaded with single part keeps drawer closed
+    sandbox.CadStore.emit('modelLoaded', { bodyCount: 1 });
+    assert.strictEqual(sandbox.WorkbenchUI.isDrawerOpen(), false);
+    assert.strictEqual(insetCalls[insetCalls.length - 1].px, 0);
+
+    // modelLoaded with multi-body assembly auto-opens drawer to tree tab
+    sandbox.modelBodies = [{ id: 0 }, { id: 1 }, { id: 2 }];
+    sandbox.CadStore.emit('modelLoaded', { bodyCount: 3 });
+    assert.strictEqual(sandbox.WorkbenchUI.isDrawerOpen(), true);
+    assert.strictEqual(sandbox.WorkbenchUI.getActiveTab(), 'tree');
+    assert.strictEqual(insetCalls[insetCalls.length - 1].px, 360);
+
+    // RealView v2 scene & SSAO controls
+    btnRvShowroom.click();
+    assert.strictEqual(rvSceneCalls.length, 1);
+    assert.strictEqual(rvSceneCalls[0].id, 'showroom');
+
+    btnSsao.click();
+    assert.strictEqual(ssaoCalls.length, 1);
+    assert.strictEqual(ssaoCalls[0], false);
+
+    // Dual-Plane & Tilt controls
+    btnDual.click();
+    btnDualZ.click();
+    assert.ok(dualCalls.some(c => c.axis === 'z' && c.en === true), 'Secondary axis button must wire toggleDualSectionPlane(true, axis)');
+
+    btnTiltSnap.click();
+    btnTiltReset.click();
+    assert.ok(tiltCalls.some(c => c.opts && c.opts.snap === true), '15 deg snap button must call setSectionTilt with snap: true');
+    assert.ok(tiltCalls.some(c => c.deg === 0), 'Reset 0 deg button must call setSectionTilt(0)');
+
+    // BOM buttons
+    btnBomCsv.click();
+    btnBomCopy.click();
+    assert.strictEqual(bomCsvCount, 1, '#btn-export-bom-csv must invoke CadInteractions.exportBomCsv()');
+    assert.strictEqual(bomCopyCount, 1, '#btn-copy-bom must invoke CadInteractions.copyBomTable()');
+  });
+
+  await test('GLOSSARY.md Domain Sync: documents v3.1 canonical terms and removes legacy Arrow Gizmo & Admin Twin terms', () => {
+    const glossary = fs.readFileSync(path.join(ROOT, 'GLOSSARY.md'), 'utf8');
+    assert.ok(!glossary.includes('3D Arrow Manipulator Gizmo'), 'GLOSSARY.md must replace outdated 3D Arrow Manipulator Gizmo');
+    assert.ok(!glossary.includes('Admin Twin Telemetry Panel'), 'GLOSSARY.md must replace outdated Admin Twin Telemetry Panel');
+    for (const term of [
+      'Section Frame Manipulator',
+      'Split IndexedDB ModelCache',
+      'Active Viewport Framing',
+      'RealView v2 Studio Pipeline',
+      'Dual-Plane Quarter Cut',
+      'Smart Ghost-on-Hover'
+    ]) {
+      assert.ok(glossary.includes(term), `GLOSSARY.md must define canonical term: ${term}`);
+    }
+  });
+
   console.log('\n================================================================');
   console.log(`  WAVE 5 RESULTS: ${passedTests} PASSED, ${failedTests} FAILED (TOTAL: ${totalTests})`);
   console.log('================================================================\n');

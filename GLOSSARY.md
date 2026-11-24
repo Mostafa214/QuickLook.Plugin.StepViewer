@@ -24,9 +24,13 @@ This document standardizes all technical, mechanical engineering, 3D graphics, a
 * **Cylindrical Hole Pitch:** The center-to-center Euclidean distance and Cartesian deltas between the axes of two cylindrical features.
 * **Orientation Triad:** The 3D coordinate axis gizmo (Red: X, Green: Y, Blue: Z) tracking camera orientation in real time.
 * **Section View (Cross-Section):** A visual cut exposing the internal geometry of a part using a clipping plane defined by normal $\vec{n}$ and scalar constant $d$ ($\vec{n} \cdot \vec{p} + d = 0$).
-* **Watertight Stencil Capping:** A GPU multi-pass stencil buffer technique that renders a solid dark planar fill across clipped cavities, preventing the hollow-polygon illusion.
-* **3D Arrow Manipulator Gizmo:** An interactive 3D arrow mesh rendered along the section normal that allows raycasted drag-and-drop repositioning of the clipping plane directly in the 3D viewport.
+* **Watertight Stencil Capping:** A GPU multi-pass stencil buffer technique that renders a solid cross-hatched planar fill across clipped cavities, preventing the hollow-polygon illusion.
+* **Section Frame Manipulator:** A precision planar frame gizmo with corner brackets and an edge-mounted slider handle that repositions and tilts the active cross-section plane directly in the 3D viewport without obstructing the cut geometry.
+* **Dual-Plane Quarter Cut:** An orthogonal two-plane cross-section mode combining a primary cutting plane with a perpendicular secondary plane and synchronized cross-clipped stencil capping to reveal internal multi-axis cavities.
 * **Ray-Plane Mathematical Projection:** Projecting mouse rays against an invisible camera-facing planar surface to compute jitter-free 1D displacements along a 3D axis.
+* **Active Viewport Framing:** Dynamic camera frustum offsetting that centers the 3D model within the unobstructed viewport area whenever the right-hand Inspector Drawer opens or closes.
+* **RealView v2 Studio Pipeline:** High-dynamic-range studio lighting and reflection pipeline featuring selectable studio presets (3-Point Light, Dark Studio, Showroom), reflective ground contact shadows, and screen-space ambient occlusion (SSAO).
+* **Smart Ghost-on-Hover:** Transient X-ray inspection interaction that temporarily renders a hovered outer assembly component semi-transparent while holding Alt, allowing engineers to see internal parts without altering permanent visibility states.
 * **Exploded Assembly View:** An inspection mode where multi-body parts are displaced outward from their common bounding center along radial trajectory vectors $\vec{v}_i = \text{normalize}(\vec{c}_i - \vec{c}_{\text{assembly}})$.
 * **Exploded Guide Trails:** Dynamic 3D dashed line segments connecting each displaced component's centroid back to its original unexploded resting position.
 * **PBR Shading (Physically Based Rendering):** Real-time lighting model simulating light interactions via roughness, metalness, and ambient environment maps.
@@ -43,7 +47,7 @@ This document standardizes all technical, mechanical engineering, 3D graphics, a
 * **OpenCASCADE.js (OCCT):** The professional C++ boundary representation CAD kernel compiled into a 7.7 MB WebAssembly binary (`occt-import-js.wasm`).
 * **Web Worker (`stepWorker.js`):** The dedicated background thread responsible for compiling OpenCASCADE WebAssembly, parsing CAD files, extracting B-Rep topology, and filtering edges without blocking UI rendering.
 * **Two-Way Zero-Copy Transfer Lists:** Passing `ArrayBuffer` instances between main thread and Web Worker by transferring ownership rather than duplicating memory in the heap.
-* **IndexedDB Geometry Cache:** In-browser persistent key-value storage caching parsed Three.js geometry buffers by hash (`<filename>_<size>_v4`), reducing repeat load times to under 120ms.
+* **Split IndexedDB ModelCache:** A persistent client-side cache partitioning parsed 3D CAD geometry records and compiled WebAssembly modules across dedicated IndexedDB stores for near-instant repeat inspection without retaining legacy diagnostic telemetry overhead.
 * **IndexedDB WASM Bytecode Cache:** Persisting compiled `WebAssembly.Module` binaries in browser storage to bypass expensive JIT compilation on subsequent launches.
 * **Autonomous In-App Auto-Updater:** A client subsystem that queries the GitHub Releases API, tracks version updates, displays a non-intrusive progress bar, and triggers an out-of-process PowerShell deployer.
 * **Morphing Pill Button:** A compact UI widget that seamlessly transforms its layout and role from an announcement button `[ Update to vX.X ]` into a real-time progress bar, and finally into a restart prompt `[ ↻ Restart QuickLook ]`.
@@ -61,8 +65,13 @@ This document standardizes all technical, mechanical engineering, 3D graphics, a
 | **مدل توپر بسته** | `Closed Manifold Solid` | هندسه سه‌بعدی آب‌بند و دارای حجم جهت محاسبات فیزیکی و مقطع‌زنی |
 | **سرکوب لبه‌های مماس** | `SolidWorks HLR Tangent Suppression` | حذف خطوط اتصال فیله‌ها و پخ‌های مماس بر اساس زاویه دوسطحی |
 | **درپوش‌گذاری استنسیل** | `Watertight Stencil Capping` | تکنیک دوپاسه بافر استنسیل GPU برای پر کردن توپر مقاطع برش‌خورده |
+| **قاب دستکاری مقطع** | `Section Frame Manipulator` | قاب دقیق مرزی به همراه دستگیره لبه‌ای برای جابه‌جایی و زاویه‌دهی صفحه برش در فضای سه‌بعدی |
+| **برش ربع دوصفحه‌ای** | `Dual-Plane Quarter Cut` | برش همزمان با دو صفحه عمود بر هم و درپوش‌گذاری هاشورخورده برای نمایش حفره‌های داخلی |
+| **کادربندی فعال بوم** | `Active Viewport Framing` | تنظیم خودکار مرکزیت دوربین در فضای آزاد بوم هنگام باز و بسته شدن کشوی بازرسی |
+| **خط لوله استودیویی RealView v2** | `RealView v2 Studio Pipeline` | سیستم نورپردازی و بازتاب استودیویی HDRI به همراه صحنه‌های آماده و انسداد محیطی SSAO |
+| **شفاف‌سازی هوشمند با اشاره‌گر** | `Smart Ghost-on-Hover` | شفاف‌سازی موقت قطعه بیرونی هنگام نگه داشتن کلید Alt و عبور اشاره‌گر برای مشاهده قطعات داخلی |
 | **دید انفجاری شعاعی** | `Radial Exploded View` | باز شدن مونتاژ چندقطعه‌ای در راستای بردار مرکز جرم به همراه خطوط راهنما |
-| **پایشگر سلامت ادمین** | `Admin Twin Telemetry Panel` | پنل پایش مصرف رم موتور Three.js، هیپ WASM و کش IndexedDB |
+| **کش مدل مجزای IndexedDB** | `Split IndexedDB ModelCache` | سامانه ذخیره‌سازی پایدار مجزا برای هندسه پارس‌شده مدل‌های سه‌بعدی و ماژول‌های کامپایل‌شده جهت بارگذاری آنی |
 | **داک ابزار شناور** | `Floating Command Dock` | نوار ابزار معلق شیشه‌ای پایین بوم با آیکون‌های وکتور استاندارد |
 | **کشو بازرسی اطلاعات** | `Collapsible Inspector Drawer` | پنل کشویی راست‌چین برای درخت قطعات، ابعاد و خواص فیزیکی |
 | **مکعب ناوبری سه‌بعدی** | `NavCube / ViewCube` | مکعب سه‌بعدی گوشه تصویر جهت چرخش نرم زاویه دید به زوایای استاندارد |
