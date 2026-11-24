@@ -606,7 +606,8 @@
 
     function renderViewportFrame() {
       if (!renderer || !scene || !camera) return;
-      if (_ssaoEnabled && ensureSsaoResources()) {
+      const hasActiveSectionClip = Boolean(renderer.clippingPlanes && renderer.clippingPlanes.length > 0);
+      if (_ssaoEnabled && !hasActiveSectionClip && ensureSsaoResources()) {
         try {
           _ssaoMaterial.uniforms.uCameraNear.value = camera.near;
           _ssaoMaterial.uniforms.uCameraFar.value = camera.far;

@@ -299,7 +299,7 @@ body {
 
 body.drawer-open #info-badge,
 body.drawer-open .hud-badge {
-  max-width: calc(100vw - var(--token-drawer-width) - 315px);
+  max-width: calc(100vw - var(--token-drawer-width) - 355px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
