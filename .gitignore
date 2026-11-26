@@ -43,3 +43,6 @@ SHAFT HONARI -P1.stp
 *.step
 *.stl
 !tests/fixtures/**
+
+# Node tooling
+node_modules/

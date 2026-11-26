@@ -1,0 +1,22 @@
+﻿{
+  "name": "stp-quicklook",
+  "version": "4.0.0",
+  "private": true,
+  "type": "module",
+  "description": "QuickLook CAD Studio - STEP/STL/SolidWorks viewer plugin",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "node scripts/build-web.mjs",
+    "test:core": "node tests/test_v4_core_modules.js",
+    "test": "node scripts/run-all-node-tests.mjs"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3",
+    "three": "0.187.0",
+    "three-mesh-bvh": "0.10.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}
