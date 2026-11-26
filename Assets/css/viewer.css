@@ -16,6 +16,7 @@ body[data-theme="dark"] {
   --token-bg-panel: #15181E;
   --token-bg-panel-solid: #15181E;
   --token-bg-panel-elevated: #1C2028;
+  --token-bg-surface: #1C2028;
   --token-bg-panel-translucent: rgba(21, 24, 30, 0.88);
   --token-bg-header: #15181E;
   --token-bg-item: #1C2028;
@@ -139,6 +140,7 @@ html.theme-light {
   --token-bg-panel: #F8FAFC;
   --token-bg-panel-solid: #F8FAFC;
   --token-bg-panel-elevated: #FFFFFF;
+  --token-bg-surface: #FFFFFF;
   --token-bg-panel-translucent: rgba(248, 250, 252, 0.90);
   --token-bg-header: #F1F5F9;
   --token-bg-item: #FFFFFF;
@@ -3803,8 +3805,8 @@ body.theme-light #sec-drag-hud-pill {
 
 .realview-studio-popover {
   position: fixed;
-  bottom: 62px;
-  left: 14px;
+  bottom: 68px;
+  left: 268px;
   width: 268px;
   padding: 10px;
   background: var(--token-bg-panel);
@@ -4011,4 +4013,161 @@ body.theme-light #sec-drag-hud-pill {
   .badge-sub {
     display: none;
   }
+}
+
+/* ==========================================================================
+   Wave 3 v4.0.0: Studio Light Contrast, Axial Explode, Dual Section & Shortcuts Modal
+   ========================================================================== */
+.tree-search-bar {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px 4px 8px;
+  align-items: center;
+}
+
+html[data-theme="light"] #tree-search-input,
+body.theme-light #tree-search-input {
+  background: #FFFFFF;
+  color: #0F172A;
+  border-color: #94A3B8;
+}
+
+html[data-theme="light"] #tree-search-input::placeholder,
+body.theme-light #tree-search-input::placeholder {
+  color: #64748B;
+}
+
+html[data-theme="light"] .section-panel,
+body.theme-light .section-panel {
+  color: #0F172A;
+}
+
+html[data-theme="light"] .sec-offset-input,
+body.theme-light .sec-offset-input {
+  background: #FFFFFF;
+  color: #0F172A;
+  border-color: #94A3B8;
+}
+
+html[data-theme="light"] .sec-sub-label,
+body.theme-light .sec-sub-label,
+html[data-theme="light"] .sec-axis-caption,
+body.theme-light .sec-axis-caption {
+  color: #334155;
+}
+
+.explode-mode-group {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.explode-mode-btn.active {
+  border-color: var(--token-accent);
+  background: var(--token-accent-subtle);
+  color: var(--token-text-accent);
+}
+
+.sec-dual-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.measure-mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+/* Categorized Keyboard Shortcuts Overlay Modal (?) */
+.shortcuts-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 15, 23, 0.72);
+  backdrop-filter: blur(4px);
+  z-index: var(--token-z-modal);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.shortcuts-modal-dialog {
+  width: min(640px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  background: var(--token-bg-panel);
+  color: var(--token-text-primary);
+  border: 1px solid var(--token-border-medium);
+  border-radius: var(--token-radius-xl);
+  box-shadow: var(--token-shadow-popover);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.shortcuts-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--token-divider);
+  padding-bottom: 10px;
+}
+
+.shortcuts-modal-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--token-text-primary);
+}
+
+.shortcuts-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+}
+
+.shortcuts-category {
+  background: var(--token-bg-surface);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcuts-cat-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--token-text-accent);
+  margin-bottom: 2px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--token-text-secondary);
+}
+
+.shortcut-row kbd {
+  font-family: var(--token-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--token-radius-sm);
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-border-medium);
+  color: var(--token-text-primary);
+  white-space: nowrap;
 }

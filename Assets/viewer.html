@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://step-viewer.local; script-src 'self' https://step-viewer.local; style-src 'self' https://step-viewer.local 'unsafe-inline'; connect-src 'self' https://step-viewer.local https://cad-stream.local https://api.github.com; img-src 'self' data: blob: https://step-viewer.local; worker-src 'self' blob:;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://step-viewer.local; script-src 'self' https://step-viewer.local; style-src 'self' https://step-viewer.local; connect-src 'self' https://step-viewer.local https://cad-stream.local https://api.github.com; img-src 'self' data: blob: https://step-viewer.local; worker-src 'self' blob:;">
   <title>QuickLook CAD Studio</title>
   <link rel="stylesheet" href="css/viewer.css">
 </head>
@@ -517,6 +517,12 @@
                 </label>
                 <button id="btn-explode-reset" class="btn-explode-action" title="Reset assembly to 0%">Reset</button>
               </div>
+              <div class="explode-mode-group" role="group" aria-label="Explode Trajectory Axis">
+                <button type="button" class="btn-xs explode-mode-btn active" id="btn-explode-radial" data-explode-mode="radial" title="Radial 3D Explosion">Radial</button>
+                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-x" data-explode-mode="axial_x" title="Axial X Explosion">Axial X</button>
+                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-y" data-explode-mode="axial_y" title="Axial Y Explosion">Axial Y</button>
+                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-z" data-explode-mode="axial_z" title="Axial Z Explosion">Axial Z</button>
+              </div>
             </div>
           </div>
 
@@ -558,6 +564,8 @@
           <div class="measure-mode-row">
             <button id="btn-measure-wall" class="btn-xs" title="Probe opposite wall thickness along face normal">Wall Thickness</button>
             <button id="btn-measure-clearance" class="btn-xs" title="Measure minimum clearance between two bodies">Min Clearance</button>
+            <button id="btn-measure-angle" class="btn-xs" title="Measure 3-point angle (Vertex + 2 Arms)">3-Pt Angle</button>
+            <button id="btn-measure-arc" class="btn-xs" title="Measure partial arc or fillet radius (3 points)">Arc / Fillet R</button>
           </div>
           <div class="measure-pins-section">
             <div class="measure-pins-header">
@@ -633,6 +641,14 @@
               <button type="button" class="btn-sm sec-dual-axis-btn" id="btn-sec-dual-x" data-dual-axis="x" title="Secondary Cut Axis X">X</button>
               <button type="button" class="btn-sm sec-dual-axis-btn active" id="btn-sec-dual-y" data-dual-axis="y" title="Secondary Cut Axis Y">Y</button>
               <button type="button" class="btn-sm sec-dual-axis-btn" id="btn-sec-dual-z" data-dual-axis="z" title="Secondary Cut Axis Z">Z</button>
+              <button type="button" class="btn-sm" id="btn-sec-dual-flip" title="Flip Secondary Section Plane Direction">Flip 2nd</button>
+            </div>
+            <div class="sec-dual-controls" id="sec-dual-controls" style="display: none;">
+              <div class="sec-pos-wrap">
+                <span class="sec-axis-caption">2nd Plane Offset</span>
+                <span id="sec-dual-offset-val" class="sec-offset-badge selectable-text">50%</span>
+              </div>
+              <input type="range" id="sec-dual-slider" min="0" max="100" step="0.5" value="50" class="sec-slider" title="Secondary section plane offset (0% to 100%)" />
             </div>
           </div>
 
@@ -749,7 +765,7 @@
       <!-- Tab 5: CAD Analysis -->
       <div id="drawer-tab-analysis" class="drawer-tab-content drawer-tab-pane" data-tab="analysis" style="display: none;">
         <div class="analysis-panel" id="analysis-panel">
-          <div class="analysis-section-title">ENGINEERING CAD ANALYSIS (v3.0.2)</div>
+          <div class="analysis-section-title">ENGINEERING CAD ANALYSIS (v4.0.0)</div>
           <div class="analysis-card">
             <div class="analysis-row">
               <span class="analysis-label">Interference Check</span>
@@ -1146,7 +1162,7 @@
           <span class="swatch-label">Iron</span>
         </button>
         <button class="swatch-btn" data-color="#0077b6" data-metal="0.5" data-rough="0.2" title="Anodized Blue">
-          <span class="swatch-circle" style="background: linear-gradient(135deg, #38bdf8, #0369a1);"></span>
+          <span class="swatch-circle" style="background: linear-gradient(135deg, #0284c7, #0369a1);"></span>
           <span class="swatch-label">Ano Blue</span>
         </button>
         <button class="swatch-btn" data-color="#c1121f" data-metal="0.5" data-rough="0.2" title="Anodized Red">
@@ -1314,7 +1330,7 @@
       <svg class="hud-pill-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0">
         <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
       </svg>
-      <span id="hint-version-text" class="hud-pill-text">v3.0.2</span>
+      <span id="hint-version-text" class="hud-pill-text">v4.0.0</span>
     </button>
 
     <button id="btn-toggle-shortcuts" class="hud-pill-btn hud-shortcuts-btn" title="Toggle Keyboard Shortcuts [?]" aria-expanded="true" aria-controls="hints-bar">
@@ -1407,40 +1423,47 @@
     </div>
   </div>
 
-  <!-- Scripts: 3D Graphics Core & Modular CAD Engines -->
-  <script src="three.min.js"></script>
-  <script src="OrbitControls.js"></script>
-  <script src="js/vendor/Reflector.js"></script>
-  <script src="js/vendor/three-mesh-bvh.umd.js"></script>
-  <script src="js/vendor/fflate.min.js"></script>
-  <script src="js/solidworksLoader.js"></script>
-  <script src="js/vendor/3MFLoader.js"></script>
-  <script src="js/vendor/OBJLoader.js"></script>
-  <script src="js/vendor/MTLLoader.js"></script>
-  <script src="js/vendor/PLYLoader.js"></script>
-  <script src="js/vendor/GLTFLoader.js"></script>
-  <script src="js/vendor/STLExporter.js"></script>
-  <script src="js/vendor/OBJExporter.js"></script>
-  <script src="js/vendor/GLTFExporter.js"></script>
-  <script src="js/cadState.js"></script>
-  <script src="js/modelCache.js"></script>
-  <script src="js/materialsEngine.js"></script>
-  <script src="js/sectionEngine.js"></script>
-  <script src="js/explodedView.js"></script>
-  <script src="js/appearancePopover.js"></script>
-  <script src="js/assemblyTree.js"></script>
-  <script src="js/cadInteractionsEngine.js"></script>
-  <script src="js/measureEngine.js"></script>
-  <script src="js/snapshotEngine.js"></script>
-  <script src="js/autoUpdater.js"></script>
-  <script src="js/viewCubeEngine.js"></script>
-  <script src="js/workbenchUiEngine.js"></script>
-  <script src="js/cadAnalysisEngine.js"></script>
-  <script src="js/blueprintSvgEngine.js"></script>
-  <script src="js/stlLoader.js"></script>
-  <script src="js/meshFeatureDetector.js"></script>
-  <script src="js/meshFormatLoader.js"></script>
-  <script src="js/modelExportEngine.js"></script>
-  <script src="js/viewerApp.js"></script>
+  <!-- Categorized Keyboard Shortcuts Overlay Modal (?) -->
+  <div id="shortcuts-overlay-modal" class="shortcuts-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title" aria-hidden="true" style="display: none;">
+    <div class="shortcuts-modal-dialog">
+      <div class="shortcuts-modal-header">
+        <h2 id="shortcuts-modal-title" class="shortcuts-modal-title">Keyboard &amp; Viewport Shortcuts</h2>
+        <button type="button" id="btn-close-shortcuts-modal" class="drawer-close-btn" title="Close Shortcuts [Esc]" aria-label="Close Shortcuts">✕</button>
+      </div>
+      <div class="shortcuts-modal-grid">
+        <div class="shortcuts-category">
+          <div class="shortcuts-cat-title">Camera &amp; Views</div>
+          <div class="shortcut-row"><kbd>1</kbd>–<kbd>4</kbd><span>Iso / Top / Front / Right View</span></div>
+          <div class="shortcut-row"><kbd>F</kbd> / <kbd>R</kbd><span>Zoom to Fit / Reset Camera</span></div>
+          <div class="shortcut-row"><kbd>O</kbd><span>Toggle Ortho / Perspective</span></div>
+          <div class="shortcut-row"><kbd>B</kbd><span>Toggle 3D Bounding Envelope</span></div>
+        </div>
+        <div class="shortcuts-category">
+          <div class="shortcuts-cat-title">Display &amp; Units</div>
+          <div class="shortcut-row"><kbd>E</kbd><span>Toggle Shaded + B-Rep Edges</span></div>
+          <div class="shortcut-row"><kbd>W</kbd><span>Toggle Wireframe Mesh</span></div>
+          <div class="shortcut-row"><kbd>U</kbd><span>Cycle Units (mm / cm / m / in / ft)</span></div>
+          <div class="shortcut-row"><kbd>Ctrl+K</kbd><span>Open Command Palette</span></div>
+        </div>
+        <div class="shortcuts-category">
+          <div class="shortcuts-cat-title">Workbench &amp; Capture</div>
+          <div class="shortcut-row"><kbd>T</kbd> / <kbd>M</kbd> / <kbd>S</kbd><span>Tree / Measure / Section</span></div>
+          <div class="shortcut-row"><kbd>X</kbd> / <kbd>A</kbd> / <kbd>P</kbd> / <kbd>K</kbd><span>Explode / Analysis / Mass / Capture</span></div>
+          <div class="shortcut-row"><kbd>Ctrl+Shift+C</kbd><span>Quick Copy 2× Studio Render</span></div>
+          <div class="shortcut-row"><kbd>?</kbd><span>Toggle Shortcuts Overlay</span></div>
+        </div>
+        <div class="shortcuts-category">
+          <div class="shortcuts-cat-title">3D Viewport Interactions</div>
+          <div class="shortcut-row"><kbd>Alt+Hover</kbd><span>Temporary X-Ray Ghost Part</span></div>
+          <div class="shortcut-row"><kbd>Right-Click</kbd><span>Part Context Menu (Hide/Isolate/Ghost)</span></div>
+          <div class="shortcut-row"><kbd>Esc</kbd><span>Dismiss Active Layer / Close Preview</span></div>
+          <div class="shortcut-row"><kbd>Space</kbd><span>Close QuickLook Preview</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- QuickLook CAD Studio v4 Single Bundled ES Module Entry -->
+  <script type="module" src="dist/app.bundle.js"></script>
 </body>
 </html>
