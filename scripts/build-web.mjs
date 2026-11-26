@@ -54,6 +54,7 @@ try {
     if (entries.length > 0) {
       await build({
         ...common,
+        format: 'iife',
         entryPoints: Object.fromEntries(entries.map((f) => [f.replace(/\.js$/, ''), join(workersDir, f)])),
         outdir: join(outdir, 'workers'),
         splitting: false

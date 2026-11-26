@@ -408,18 +408,74 @@ async function run() {
     // Test post-degenerate-filter brepFaces first/last index accuracy:
     // Table 0 has 5 vertices -> 3 raw strip triangles, where middle vertex duplicates create 2 degenerate triangles -> only 1 valid triangle (index 0)
     // Table 1 has 3 valid vertices -> 1 valid triangle -> MUST have first: 1, last: 1 (NOT first: 3!)
+    const encodeMfcStr = (s) => {
+      const u16 = Buffer.from(s, 'utf16le');
+      return Buffer.concat([Buffer.from([0xFF, 0xFE, 0xFF, s.length]), u16]);
+    };
+    const encodeMfcClassTag = (name) => {
+      const b = Buffer.from(name, 'ascii');
+      const hdr = Buffer.alloc(6);
+      hdr.writeUInt16LE(0xFFFF, 0);
+      hdr.writeUInt16LE(1, 2);
+      hdr.writeUInt16LE(b.length, 4);
+      return Buffer.concat([hdr, b]);
+    };
+    const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+    const i32 = (v) => { const b = Buffer.alloc(4); b.writeInt32LE(v | 0, 0); return b; };
+    const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v & 0xFFFF, 0); return b; };
+
     const tbl0 = buildStripTableWithDegenerate([
       [0, 0, 0], [0.01, 0, 0], [0, 0.01, 0], [0, 0.01, 0], [0, 0.01, 0]
     ]);
     const tbl1 = buildStripTableWithDegenerate([
       [0, 0, 0.01], [0.01, 0, 0.01], [0, 0.01, 0.01]
     ]);
-    const dlBuf = Buffer.concat([tbl0, Buffer.alloc(8, 0), tbl1]);
-    const vsMulti = Buffer.from([
-      0x09, 0x80, 200, 50, 50, 0x00,
-      0x00, 0x00,
-      0x09, 0x80, 50, 120, 220, 0x00,
-      0x00, 0x00, 0x00, 0x00
+    const meta0 = Buffer.concat([u32(101), u32(10), Buffer.alloc(12, 0), encodeMfcStr('moFromSktEntSurfIdRep_c,10,1')]);
+    const meta1 = Buffer.concat([u32(102), u32(10), Buffer.alloc(12, 0), encodeMfcStr('moFromSktEntSurfIdRep_c,10,2')]);
+    const dlBuf = Buffer.concat([tbl0, meta0, tbl1, meta1]);
+
+    // Build valid structured MFC CArchive VisualStates stream with 2 moCompFace_c entries
+    const docVer = 0x00001234;
+    const vsMulti = Buffer.concat([
+      u32(docVer), u32(0),
+      encodeMfcClassTag('visStateKeyData_c'), // classId=1, objId=2
+      Buffer.alloc(32, 0),
+      encodeMfcStr('Display State-1'),
+      Buffer.alloc(12, 0),
+      u32(0), // section1Count
+      u32(2), // section2Count
+      // Face 1 (faceId=101, entId=1, red)
+      encodeMfcClassTag('moCompFace_c'), // classId=3, objId=4
+      u16(0), // faceUnit = null
+      u32(docVer), Buffer.from([0]),
+      encodeMfcClassTag('moFaceRef_c'), // classId=5, objId=6
+      Buffer.alloc(16, 0), u32(101), Buffer.alloc(18, 0),
+      encodeMfcClassTag('moFromSktEntSurfIdRep_c'), // classId=7, objId=8
+      u16(0), u16(0), u32(10), u32(0), i32(1),
+      u16(0), // neighbor list terminator
+      u32(docVer), Buffer.alloc(10, 0),
+      u32(1), u32(1), u32(1), // attrCount = 1
+      encodeMfcClassTag('visStateVisualPropertiesAttribute_c'), // classId=9, objId=10
+      u32(1),
+      encodeMfcClassTag('moVisualProperties_c'), // classId=11, objId=12
+      Buffer.from([200, 50, 50, 0x00]),
+      Buffer.from([0xFF, 0xFF, 0xFF, 0xFF]), Buffer.alloc(12, 0),
+      // Face 2 (faceId=102, entId=2, blue)
+      u16(0x8000 | 3), // existing moCompFace_c
+      u16(0),
+      u32(docVer), Buffer.from([0]),
+      u16(0x8000 | 5), // existing moFaceRef_c
+      Buffer.alloc(16, 0), u32(102), Buffer.alloc(18, 0),
+      u16(0x8000 | 7), // existing moFromSktEntSurfIdRep_c
+      u16(0), u16(0), u32(10), u32(0), i32(2),
+      u16(0),
+      u32(docVer), Buffer.alloc(10, 0),
+      u32(1), u32(1), u32(1),
+      u16(0x8000 | 9), // existing visStateVisualPropertiesAttribute_c
+      u32(1),
+      u16(0x8000 | 11), // existing moVisualProperties_c
+      Buffer.from([50, 120, 220, 0x00]),
+      Buffer.from([0xFF, 0xFF, 0xFF, 0xFF]), Buffer.alloc(12, 0)
     ]);
     const multiFacePart = buildSynthetic2015Container([
       { name: 'Contents/DisplayLists', payload: dlBuf },
