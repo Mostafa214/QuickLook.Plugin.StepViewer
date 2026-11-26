@@ -1,0 +1,649 @@
+/**
+ * QuickLook CAD Studio v4 - Wave 2B Tools Test Suite
+ * Tests measureEngine, cadAnalysisEngine, blueprintSvgEngine + blueprintWorker,
+ * and modelExportEngine + exportWorker.
+ *
+ * Run: node tests/test_v4_tools.js
+ */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const loadEsm = (relPath) => import(pathToFileURL(path.join(__dirname, '..', relPath)).href);
+
+let passed = 0;
+let failed = 0;
+const pending = [];
+
+function test(name, fn) {
+  pending.push({ name, fn });
+}
+
+const near = (a, b, eps = 1e-4) =>
+  assert.ok(Math.abs(a - b) <= eps * Math.max(1, Math.abs(b)), `Expected ${a} ≈ ${b} (eps=${eps})`);
+
+/**
+ * Create a hollow rectangular tube (outer box with an inner through-hole along Z)
+ * made of 4 watertight solid walls fused into a single closed manifold geometry,
+ * OR a closed hollow square-ring mesh whose inner cavity spans [-innerHalf, +innerHalf] in X/Y.
+ */
+function createHollowRingGeometry(THREE, outerHalf = 10, innerHalf = 5, halfDepth = 5) {
+  // Build a watertight square ring (8 outer + 8 inner vertices = 16 vertices, 32 triangles)
+  const o = outerHalf;
+  const i = innerHalf;
+  const z = halfDepth;
+  const verts = [
+    // Front (+z) outer 0..3 (CCW looking from +z)
+    -o, -o, z,   o, -o, z,   o,  o, z,  -o,  o, z,
+    // Front (+z) inner 4..7
+    -i, -i, z,   i, -i, z,   i,  i, z,  -i,  i, z,
+    // Back (-z) outer 8..11
+    -o, -o, -z,  o, -o, -z,  o,  o, -z, -o,  o, -z,
+    // Back (-z) inner 12..15
+    -i, -i, -z,  i, -i, -z,  i,  i, -z, -i,  i, -z
+  ];
+
+  const idx = [];
+  const quad = (a, b, c, d) => { idx.push(a, b, c, a, c, d); };
+
+  // Front face (+z normal): outer CCW -> inner
+  quad(0, 1, 5, 4);
+  quad(1, 2, 6, 5);
+  quad(2, 3, 7, 6);
+  quad(3, 0, 4, 7);
+
+  // Back face (-z normal): reversed winding
+  quad(8, 12, 13, 9);
+  quad(9, 13, 14, 10);
+  quad(10, 14, 15, 11);
+  quad(11, 15, 12, 8);
+
+  // Outer side walls (outward normals)
+  quad(8, 9, 1, 0);   // -y
+  quad(9, 10, 2, 1);  // +x
+  quad(10, 11, 3, 2); // +y
+  quad(11, 8, 0, 3);  // -x
+
+  // Inner cavity walls (normals pointing INWARD toward cavity center)
+  quad(4, 5, 13, 12); // +y (into cavity)
+  quad(5, 6, 14, 13); // -x (into cavity)
+  quad(6, 7, 15, 14); // -y (into cavity)
+  quad(7, 4, 12, 15); // +x (into cavity)
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geom.setIndex(idx);
+  geom.computeVertexNormals();
+  return geom;
+}
+
+// =========================================================================
+// 1. Measure Engine Tests
+// =========================================================================
+test('measureEngine: orthographic parallel-ray isPointOccluded casts along -camDir', async () => {
+  const THREE = await import('three');
+  const { createMeasureEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const modelGroup = new THREE.Group();
+  const measureGroup = new THREE.Group();
+
+  // Place a narrow occluder plate centered at x=40, y=0, z=10 (width 4 in X, 4 in Y, 2 in Z)
+  const occluder = new THREE.Mesh(
+    new THREE.BoxGeometry(4, 4, 2),
+    new THREE.MeshStandardMaterial({ color: 0x888888 })
+  );
+  occluder.position.set(40, 0, 10);
+  modelGroup.add(occluder);
+  modelGroup.updateMatrixWorld(true);
+
+  // Ortho camera at (0, 0, 100) looking along -Z.
+  // A diverging ray from (0,0,100) to (40,0,0) passes through x=36 at z=10 -> MISSES occluder [38..42]!
+  // A parallel ortho ray from (40,0,0) along -camDir = (0,0,+1) hits occluder at x=40, z=10!
+  const orthoCam = new THREE.OrthographicCamera(-60, 60, 60, -60, 0.1, 500);
+  orthoCam.position.set(0, 0, 100);
+  orthoCam.lookAt(0, 0, 0);
+  orthoCam.updateMatrixWorld(true);
+
+  const engine = createMeasureEngine({ store, camera: orthoCam, modelGroup, measureGroup });
+
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(40, 0, 0)), true, 'Point behind off-center plate must be occluded in ortho');
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(40, 0, 20)), false, 'Point in front of plate must NOT be occluded in ortho');
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(20, 0, 0)), false, 'Unobstructed point must NOT be occluded');
+
+  engine.dispose();
+  occluder.geometry.dispose();
+  occluder.material.dispose();
+});
+
+test('measureEngine: orthographic worldPerPx scaling in drawCADDimensionLine & drawCADCircleAnnotation', async () => {
+  const THREE = await import('three');
+  const { createMeasureEngine, computeWorldPerPixel } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const measureGroup = new THREE.Group();
+  const orthoCam = new THREE.OrthographicCamera(-100, 100, 50, -50, 0.1, 500);
+  orthoCam.zoom = 2.5;
+  orthoCam.position.set(0, 0, 100);
+  orthoCam.lookAt(0, 0, 0);
+  orthoCam.updateMatrixWorld(true);
+
+  // Expected: (50 - (-50)) / (2.5 * 800) = 100 / 2000 = 0.05
+  near(computeWorldPerPixel(orthoCam, new THREE.Vector3(0, 0, 0), 800), 0.05, 1e-6);
+
+  const fakeRenderer = { domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }) } };
+  const engine = createMeasureEngine({ store, camera: orthoCam, renderer: fakeRenderer, measureGroup });
+
+  const dimRes = engine.drawCADDimensionLine(new THREE.Vector3(0, 0, 0), new THREE.Vector3(20, 0, 0), 20);
+  near(dimRes.worldPerPx, 0.05, 1e-6);
+
+  const circRes = engine.drawCADCircleAnnotation(new THREE.Vector3(0, 0, 0), 5, 10);
+  near(circRes.worldPerPx, 0.05, 1e-6);
+
+  engine.dispose();
+});
+
+test('measureEngine: dual-section plane awareness tests ALL active clipping planes', async () => {
+  const THREE = await import('three');
+  const { createMeasureEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const modelGroup = new THREE.Group();
+  const box = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial());
+  modelGroup.add(box);
+  modelGroup.updateMatrixWorld(true);
+
+  const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 500);
+  cam.position.set(0, 0, 100);
+  cam.lookAt(0, 0, 0);
+
+  // Primary plane keeps x >= 0; Secondary plane keeps y >= 0 (quarter-cut)
+  const planePrimary = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
+  const planeSecondary = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+  const engine = createMeasureEngine({
+    store,
+    camera: cam,
+    modelGroup,
+    getActiveSectionPlanes: () => [planePrimary, planeSecondary]
+  });
+
+  // Clipped by primary plane (x = -5, y = +5) -> treated as occluded/clipped
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(-5, 5, 15)), true, 'Point clipped by primary plane must be occluded');
+  // Clipped ONLY by secondary plane (x = +5, y = -5) -> MUST ALSO be occluded!
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(5, -5, 15)), true, 'Point clipped by secondary plane must be occluded');
+  // Kept by both planes (x = +5, y = +5, in front of box at z = 15) -> NOT occluded
+  assert.equal(engine.isPointOccluded(new THREE.Vector3(5, 5, 15)), false, 'Unclipped point in front must NOT be occluded');
+
+  engine.dispose();
+  box.geometry.dispose();
+  box.material.dispose();
+});
+
+test('measureEngine: clearModel() / resetAll() cleans pinnedMeasureGroup, DOM badges, and boundingEnvelopeGroup', async () => {
+  const THREE = await import('three');
+  const { createMeasureEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  // Minimal DOM mock for .measure-pin-badge tracking
+  const badges = [];
+  const fakeContainer = {
+    appendChild(el) { el.parentNode = this; badges.push(el); return el; },
+    removeChild(el) {
+      const idx = badges.indexOf(el);
+      if (idx !== -1) badges.splice(idx, 1);
+      el.parentNode = null;
+      return el;
+    }
+  };
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    getElementById(id) { return id === 'canvas-container' ? fakeContainer : null; },
+    createElement(tag) {
+      return {
+        tagName: tag,
+        className: '',
+        style: {},
+        attrs: {},
+        innerText: '',
+        setAttribute(k, v) { this.attrs[k] = v; },
+        getAttribute(k) { return this.attrs[k]; },
+        parentNode: null
+      };
+    },
+    querySelectorAll(sel) { return sel === '.measure-pin-badge' ? badges.slice() : []; }
+  };
+
+  try {
+    const store = createCadStore();
+    const modelGroup = new THREE.Group();
+    const measureGroup = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(10, 20, 30), new THREE.MeshStandardMaterial());
+    modelGroup.add(mesh);
+
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 500);
+    cam.position.set(0, 0, 100);
+    cam.lookAt(0, 0, 0);
+
+    const engine = createMeasureEngine({ store, camera: cam, modelGroup, measureGroup });
+
+    // Create pin + bounding envelope + public 3-point angle & arc tools
+    const pin = engine.pinMeasurement({
+      title: 'Test Length',
+      distanceMm: 25,
+      points: [new THREE.Vector3(0, 0, 0), new THREE.Vector3(25, 0, 0)]
+    });
+    assert.ok(pin);
+    assert.equal(engine.getPinnedMeasurements().length, 1);
+    assert.equal(badges.length, 1, 'DOM badge created');
+    assert.ok(engine.getPinnedMeasureGroup(), 'pinnedMeasureGroup exists');
+
+    const env = engine.toggleBoundingEnvelope(true);
+    assert.equal(env.active, true);
+    assert.ok(engine.getBoundingEnvelopeGroup(), 'boundingEnvelopeGroup exists');
+
+    // Also verify public 3-point angle and partial arc radius APIs directly
+    const ang = engine.measureThreePointAngle([10, 0, 0], [0, 0, 0], [0, 10, 0]);
+    near(ang.angleDeg, 90, 1e-4);
+    const arc = engine.measureThreePointArc([10, 0, 0], [0, 10, 0], [-10, 0, 0]);
+    near(arc.radiusMm, 10, 1e-4);
+
+    // clearModel() must completely wipe pinnedMeasureGroup, DOM badges, and boundingEnvelopeGroup
+    engine.clearModel();
+    assert.equal(engine.getPinnedMeasurements().length, 0);
+    assert.equal(engine.getPinnedMeasureGroup(), null, 'pinnedMeasureGroup cleared');
+    assert.equal(badges.length, 0, 'All DOM .measure-pin-badge overlays removed');
+    assert.equal(engine.getBoundingEnvelopeGroup(), null, 'boundingEnvelopeGroup cleared');
+    assert.equal(engine.isBoundingEnvelopeActive(), false);
+
+    engine.dispose();
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('measureEngine: zero #38bdf8 cyan and zero raw OS emojis in source', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'web', 'tools', 'measureEngine.js'), 'utf8');
+  assert.equal(/38bdf8/i.test(src), false, 'Found forbidden #38bdf8 / 0x38bdf8 cyan');
+  assert.equal(/56,\s*189,\s*248/.test(src), false, 'Found forbidden rgba(56, 189, 248) cyan');
+  assert.equal(src.includes('0xF97316') && src.includes('#F97316'), true, 'Engineering Orange accent present');
+  // Detect raw OS emojis (Extended Pictographic range)
+  const emojiRegex = /\p{Extended_Pictographic}/u;
+  assert.equal(emojiRegex.test(src), false, 'Found raw OS emoji in measureEngine.js');
+});
+
+// =========================================================================
+// 2. CAD Analysis Engine Tests
+// =========================================================================
+test('cadAnalysisEngine: Draft & Overhang shaders include clipping chunks and clipping:true + activeCollisionMat planes', async () => {
+  const THREE = await import('three');
+  const {
+    createCadAnalysisEngine,
+    DRAFT_VERTEX_SHADER,
+    DRAFT_FRAGMENT_SHADER,
+    OVERHANG_VERTEX_SHADER,
+    OVERHANG_FRAGMENT_SHADER
+  } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  for (const vs of [DRAFT_VERTEX_SHADER, OVERHANG_VERTEX_SHADER]) {
+    assert.ok(vs.includes('#include <clipping_planes_pars_vertex>'));
+    assert.ok(vs.includes('#include <clipping_planes_vertex>'));
+  }
+  for (const fsSrc of [DRAFT_FRAGMENT_SHADER, OVERHANG_FRAGMENT_SHADER]) {
+    assert.ok(fsSrc.includes('#include <clipping_planes_pars_fragment>'));
+    assert.ok(fsSrc.includes('#include <clipping_planes_fragment>'));
+  }
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const modelGroup = new THREE.Group();
+  const m1 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  const m2 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  m2.position.set(5, 0, 0); // genuine overlap with m1
+  modelGroup.add(m1, m2);
+  scene.add(modelGroup);
+
+  const activePlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const engine = createCadAnalysisEngine({
+    store,
+    scene,
+    modelGroup,
+    modelBodies: [
+      { id: 0, name: 'PartA', mesh: m1 },
+      { id: 1, name: 'PartB', mesh: m2 }
+    ],
+    getActiveSectionPlanes: () => [activePlane]
+  });
+
+  engine.toggleDraftAngleHeatmap(true, 'Z');
+  const draftMat = engine.getActiveDraftMaterial();
+  assert.ok(draftMat);
+  assert.equal(draftMat.clipping, true);
+  assert.deepEqual(draftMat.clippingPlanes, [activePlane]);
+  engine.toggleDraftAngleHeatmap(false);
+
+  engine.toggleOverhangHeatmap(true);
+  const ovMat = engine.getActiveOverhangMaterial();
+  assert.ok(ovMat);
+  assert.equal(ovMat.clipping, true);
+  assert.deepEqual(ovMat.clippingPlanes, [activePlane]);
+  engine.toggleOverhangHeatmap(false);
+
+  const collisions = engine.checkAssemblyInterferences();
+  assert.equal(collisions.length, 1);
+  const colMat = engine.getActiveCollisionMaterial();
+  assert.ok(colMat);
+  assert.deepEqual(colMat.clippingPlanes, [activePlane]);
+
+  engine.dispose();
+  m1.geometry.dispose(); m1.material.dispose();
+  m2.geometry.dispose(); m2.material.dispose();
+});
+
+test('cadAnalysisEngine: hollow/concave flush-mate has ZERO false collision, genuine penetration detected', async () => {
+  const THREE = await import('three');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+
+  // Hollow square ring: outer [-10..10], inner cavity [-5..5], z [-5..5]
+  const ringMesh = new THREE.Mesh(createHollowRingGeometry(THREE, 10, 5, 5), new THREE.MeshStandardMaterial());
+  // Exact flush-mating square peg: [-5..5] x [-5..5] x [-5..5]
+  // With old bbox-center shrinking, shrinking ring toward (0,0,0) pulled its inner wall into the peg -> FALSE POSITIVE!
+  // With local surface-normal erosion, inner wall erodes OUTWARD (into ring solid) and peg erodes INWARD -> ZERO false positive!
+  const flushPeg = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+
+  const engine = createCadAnalysisEngine({
+    store,
+    scene,
+    modelBodies: [
+      { id: 0, name: 'HollowRing', mesh: ringMesh },
+      { id: 1, name: 'FlushPeg', mesh: flushPeg }
+    ]
+  });
+
+  const flushResult = engine.checkAssemblyInterferences();
+  assert.equal(flushResult.length, 0, 'Hollow ring + flush inner peg must NOT report false collision');
+
+  // Now expand peg by 0.2 mm so it genuinely penetrates the ring's inner wall by 0.1 mm on each side
+  const oversizedPeg = new THREE.Mesh(new THREE.BoxGeometry(10.2, 10.2, 10), new THREE.MeshStandardMaterial());
+  const penResult = engine.checkAssemblyInterferences([
+    { id: 0, name: 'HollowRing', mesh: ringMesh },
+    { id: 1, name: 'OversizedPeg', mesh: oversizedPeg }
+  ]);
+  assert.equal(penResult.length, 1, 'Genuine 0.1 mm interference into hollow ring MUST be detected');
+
+  engine.dispose();
+  ringMesh.geometry.dispose(); ringMesh.material.dispose();
+  flushPeg.geometry.dispose(); flushPeg.material.dispose();
+  oversizedPeg.geometry.dispose(); oversizedPeg.material.dispose();
+});
+
+test('cadAnalysisEngine: 90-bin overhang histogram updates slider in O(1) without rebuilding', async () => {
+  const THREE = await import('three');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const modelGroup = new THREE.Group();
+  // Elevated cube sitting above a base pad so its bottom face (90 deg overhang) is above minBedCoord
+  const base = new THREE.Mesh(new THREE.BoxGeometry(4, 2, 4), new THREE.MeshStandardMaterial());
+  base.position.set(0, 1, 0);
+  const overhangBox = new THREE.Mesh(new THREE.BoxGeometry(20, 4, 20), new THREE.MeshStandardMaterial());
+  overhangBox.position.set(0, 6, 0);
+  modelGroup.add(base, overhangBox);
+
+  const engine = createCadAnalysisEngine({ store, modelGroup });
+  const stats45 = engine.toggleOverhangHeatmap(true);
+  assert.ok(stats45.overhangTriangles > 0, 'Elevated bottom face detected as overhang');
+  assert.equal(engine.getOverhangHistogramBuildCount(), 1, 'Histogram built once');
+  const hist = engine.getOverhangHistogram();
+  assert.equal(hist.triBins.length, 90, 'Histogram has exactly 90 degree bins');
+
+  // Dragging threshold slider 5 times must NOT rebuild the histogram
+  for (const deg of [20, 35, 50, 60, 75]) {
+    const s = engine.setOverhangThreshold(deg);
+    assert.equal(s.thresholdDeg, deg);
+  }
+  assert.equal(engine.getOverhangHistogramBuildCount(), 1, 'Slider updates are O(1) with zero histogram rebuilds');
+
+  engine.dispose();
+  base.geometry.dispose(); base.material.dispose();
+  overhangBox.geometry.dispose(); overhangBox.material.dispose();
+});
+
+test('cadAnalysisEngine: cached local CoM updates on Exploded View without re-integrating triangles', async () => {
+  const THREE = await import('three');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const m1 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  const m2 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  m1.position.set(0, 0, 0);
+  m2.position.set(20, 0, 0);
+
+  const engine = createCadAnalysisEngine({
+    store,
+    modelBodies: [
+      { id: 0, name: 'A', mesh: m1 },
+      { id: 1, name: 'B', mesh: m2 }
+    ]
+  });
+
+  const c1 = engine.computeCenterOfMass();
+  near(c1.x, 10, 1e-4);
+  assert.equal(engine.getComCacheStats().integrations, 2);
+
+  // Simulate Exploded View moving m2 to x = 60
+  m2.position.set(60, 0, 0);
+  const c2 = engine.computeCenterOfMass();
+  near(c2.x, 30, 1e-4);
+  assert.equal(engine.getComCacheStats().integrations, 2, 'Zero triangle re-integration on explode tick');
+  assert.equal(engine.getComCacheStats().cacheHits, 2, 'Both bodies served from local mass cache');
+
+  engine.dispose();
+  m1.geometry.dispose(); m1.material.dispose();
+  m2.geometry.dispose(); m2.material.dispose();
+});
+
+test('cadAnalysisEngine: analyzeManifoldEdges uses Float64 collision-free meshTopology.js keys at large coords', async () => {
+  const THREE = await import('three');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  // Place watertight cube at coordinates > 2.5e5 mm (exceeds 32-bit quantized int at 1e4/mm!)
+  const geom = new THREE.BoxGeometry(10, 10, 10);
+  geom.translate(300000, -300000, 300000);
+  const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial());
+  const group = new THREE.Group();
+  group.add(mesh);
+
+  const engine = createCadAnalysisEngine({ store, modelGroup: group });
+  const stats = engine.analyzeManifoldEdges(group, false);
+  assert.equal(stats.isWatertight, true);
+  assert.equal(stats.isManifold, true);
+  assert.equal(stats.boundaryEdges, 0);
+  assert.equal(stats.nonManifoldEdges, 0);
+
+  engine.dispose();
+  geom.dispose();
+  mesh.material.dispose();
+});
+
+// =========================================================================
+// 3. Blueprint SVG Engine & Worker Tests
+// =========================================================================
+test('blueprintSvgEngine & blueprintWorker: shared blueprintCore v4.0 integration, section clipping & BVH caching', async () => {
+  const THREE = await import('three');
+  const { createBlueprintSvgEngine, TITLE_BLOCK_VERSION } = await loadEsm('src/web/tools/index.js');
+  const {
+    handleBlueprintMessage,
+    clearBlueprintWorkerCache,
+    getBlueprintWorkerCacheStats
+  } = await loadEsm('src/web/workers/blueprintWorker.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  assert.equal(TITLE_BLOCK_VERSION, 'v4.0');
+
+  const store = createCadStore();
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(40, 20, 10), new THREE.MeshStandardMaterial());
+  mesh.updateMatrixWorld(true);
+
+  const sectionPlane = new THREE.Plane(new THREE.Vector3(1, 0, 0), 0);
+  const bpEngine = createBlueprintSvgEngine({
+    store,
+    modelBodies: [{ id: 0, name: 'Bracket<>&"', mesh }],
+    getActiveSectionPlanes: () => [sectionPlane]
+  });
+
+  const svg = bpEngine.generateBlueprintSvg({ projection: 'first', showHiddenLines: true });
+  assert.ok(svg && svg.startsWith('<?xml'));
+  assert.ok(svg.includes('v4.0'), 'Title block includes v4.0');
+  assert.ok(!svg.includes('REV 3.0'), 'Legacy REV 3.0 removed');
+  assert.ok(svg.includes('data-section="true"'), 'Active section plane propagated');
+  assert.ok(svg.includes('Bracket&lt;&gt;&amp;&quot;'), 'Part name XML-escaped');
+  // Exact ISO 128-30 truncated-cone trapezoid (4 points, NOT legacy 3-point triangle)
+  assert.ok(svg.includes('polygon points="2,7.5 14,10.5 14,17.5 2,20.5"'));
+
+  // Test blueprintWorker BVH caching across repeated requests for same modelKey
+  clearBlueprintWorkerCache();
+  const posArr = new Float32Array(mesh.geometry.attributes.position.array);
+  const idxArr = new Uint32Array(mesh.geometry.index.array);
+  const matArr = Array.from(mesh.matrixWorld.elements);
+
+  const res1 = handleBlueprintMessage({
+    type: 'GENERATE_BLUEPRINT',
+    id: 1,
+    payload: {
+      modelKey: 'model-key-A',
+      bodies: [{ positions: posArr, indices: idxArr, matrixWorld: matArr }],
+      meta: { projection: 'first', partName: 'CachedPart' }
+    }
+  });
+  assert.equal(res1.ok, true);
+  assert.ok(res1.svg && res1.svg.includes('v4.0'));
+  const st1 = getBlueprintWorkerCacheStats();
+  assert.equal(st1.bvhBuildCount, 1);
+
+  // Second request with same modelKey & no geometry re-upload hits cached BVH
+  const res2 = handleBlueprintMessage({
+    type: 'GENERATE_BLUEPRINT',
+    id: 2,
+    payload: {
+      modelKey: 'model-key-A',
+      bodyMatrices: [matArr],
+      meta: { projection: 'third', partName: 'CachedPart' }
+    }
+  });
+  assert.equal(res2.ok, true);
+  assert.ok(res2.svg && res2.svg.includes('projection-symbol-third'));
+  const st2 = getBlueprintWorkerCacheStats();
+  assert.equal(st2.bvhBuildCount, 1, 'BVH was NOT rebuilt on cache hit');
+  assert.equal(st2.bvhCacheHitCount, 1, 'Cache hit recorded');
+
+  clearBlueprintWorkerCache();
+  bpEngine.dispose();
+  mesh.geometry.dispose();
+  mesh.material.dispose();
+});
+
+// =========================================================================
+// 4. Model Export Engine & Export Worker Tests
+// =========================================================================
+test('modelExportEngine: clean-material cloning strips ghost/draft/overhang shaders & exports .stl/.obj/.glb', async () => {
+  const THREE = await import('three');
+  const {
+    createModelExportEngine,
+    createCadAnalysisEngine,
+    cloneCleanMaterial
+  } = await loadEsm('src/web/tools/index.js');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+
+  const store = createCadStore();
+  const modelGroup = new THREE.Group();
+  modelGroup.name = 'TestAssembly';
+
+  const origMat = new THREE.MeshStandardMaterial({ color: 0x2266aa, metalness: 0.7, roughness: 0.3 });
+  const mesh = new THREE.Mesh(new THREE.BoxGeometry(20, 10, 5), origMat);
+  mesh.name = 'MainBlock';
+  modelGroup.add(mesh);
+
+  // Activate Draft Angle ShaderMaterial override on mesh
+  const analysis = createCadAnalysisEngine({ store, modelGroup, modelBodies: [{ id: 0, name: 'MainBlock', mesh }] });
+  analysis.toggleDraftAngleHeatmap(true, 'Z');
+  assert.equal(mesh.material.isShaderMaterial, true, 'Draft shader currently active on mesh');
+
+  // Clone clean material via analysis.getOriginalMaterial -> must recover clean PBR color, NOT ShaderMaterial!
+  const cleaned = cloneCleanMaterial(mesh, analysis.getOriginalMaterial);
+  assert.equal(cleaned.isMeshStandardMaterial, true);
+  assert.equal(cleaned.isShaderMaterial, undefined);
+  assert.equal(cleaned.color.getHex(), 0x2266aa);
+  assert.equal(cleaned.clippingPlanes.length, 0);
+  cleaned.dispose();
+
+  // Also test exporting .stl, .obj, and .glb while draft shader is STILL active on mesh
+  const exporter = createModelExportEngine({
+    getOriginalMaterial: analysis.getOriginalMaterial
+  });
+
+  const stl = await exporter.serializeModel('stl', modelGroup);
+  assert.equal(stl.format, 'stl');
+  assert.ok(stl.byteLength >= 84 + 12 * 50, 'Binary STL header + 12 triangles');
+
+  const obj = await exporter.serializeModel('obj', modelGroup);
+  assert.equal(obj.format, 'obj');
+  const objText = Buffer.from(obj.buffer).toString('utf8');
+  assert.ok(objText.includes('v ') && objText.includes('f '), 'Valid Wavefront OBJ');
+
+  const glb = await exporter.serializeModel('glb', modelGroup);
+  assert.equal(glb.format, 'glb');
+  assert.ok(glb.byteLength > 100);
+  // Check glTF binary magic header "glTF" (0x46546C67)
+  const magic = new DataView(glb.buffer).getUint32(0, true);
+  assert.equal(magic, 0x46546C67, 'Valid GLB magic header');
+
+  // Verify embedded GLB JSON chunk contains our clean PBR baseColorFactor (blueish 0x2266aa), NOT shader/ghost
+  const jsonChunkLen = new DataView(glb.buffer).getUint32(12, true);
+  const jsonStr = Buffer.from(glb.buffer, 20, jsonChunkLen).toString('utf8');
+  const gltfJson = JSON.parse(jsonStr);
+  assert.ok(Array.isArray(gltfJson.materials) && gltfJson.materials.length === 1);
+  const pbr = gltfJson.materials[0].pbrMetallicRoughness;
+  near(pbr.metallicFactor, 0.7, 1e-3);
+  near(pbr.roughnessFactor, 0.3, 1e-3);
+  assert.ok(pbr.baseColorFactor[2] > pbr.baseColorFactor[0], 'Original blue baseColor preserved in GLB');
+
+  analysis.dispose();
+  exporter.dispose();
+  mesh.geometry.dispose();
+  origMat.dispose();
+});
+
+// =========================================================================
+// Runner
+// =========================================================================
+(async () => {
+  for (const t of pending) {
+    try {
+      await t.fn();
+      passed++;
+      console.log(`  PASS  ${t.name}`);
+    } catch (err) {
+      failed++;
+      console.error(`  FAIL  ${t.name}`);
+      console.error('       ', err && err.stack ? err.stack : err);
+    }
+  }
+  console.log(`\n[test_v4_tools] ${passed} passed, ${failed} failed`);
+  process.exit(failed > 0 ? 1 : 0);
+})();
