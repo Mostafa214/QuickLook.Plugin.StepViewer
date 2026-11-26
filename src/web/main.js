@@ -250,6 +250,7 @@ export function bootstrapCadStudio() {
     getModelBodies: () => rendererCore.getModelBodies(),
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
     sectionEngine: rendererCore.sectionEngine,
+    postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n = 2) => rendererCore.requestRender(n),
     showToast
   });
@@ -298,6 +299,7 @@ export function bootstrapCadStudio() {
   appearancePopover = createAppearancePopover({
     store: cadStore,
     getModelBodies: () => rendererCore.getModelBodies(),
+    getAssemblyTree: () => assemblyTree,
     materialsEngine: rendererCore.materialsEngine,
     realView: rendererCore.realViewEngine,
     sectionEngine: rendererCore.sectionEngine,
@@ -411,6 +413,8 @@ export function bootstrapCadStudio() {
     }
     assemblyTree.buildModelTree(bodies, data.assemblyTree || null);
     appearancePopover.updatePropsBodySelect();
+    (/** @type {any} */ (rendererCore.materialsEngine)).updatePhysicalPropertiesCard?.();
+    (/** @type {any} */ (rendererCore.sectionEngine)).syncDomFromState?.();
     workbenchUi.updateExplodeToolState();
     workbenchUi.updateBoundingBoxBadge();
     updateHudDimensions();
@@ -608,7 +612,15 @@ export function bootstrapCadStudio() {
   rendererCore.initViewport(container);
   rendererCore.viewCubeEngine.init();
   measureEngine.initMeasureEngine();
+  appearancePopover.setupListeners();
+  assemblyTree.bindBatchButtons();
   captureStudio.init();
+  captureStudio.setupListeners();
+  (/** @type {any} */ (rendererCore.sectionEngine)).bindDomAndGizmo?.(rendererCore.getRenderer()?.domElement || container);
+  (/** @type {any} */ (rendererCore.materialsEngine)).initMassPanel?.({
+    showToast,
+    onMaterialApplied: () => assemblyTree.updateAllTreeNodes()
+  });
   workbenchUi.init();
   setupCachePurgeButton();
 

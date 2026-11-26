@@ -14,6 +14,7 @@ const ROOT = path.resolve(__dirname, '..');
 (async () => {
   const THREE = await import('three');
   const { createCadStore } = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'core', 'cadStore.js')).href);
+  const { createMeasureEngine } = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'tools', 'measureEngine.js')).href);
   const {
     createWorkbenchUI,
     createCaptureStudio,
@@ -22,6 +23,7 @@ const ROOT = path.resolve(__dirname, '..');
     buildFaceHighlightGroupFromBody,
     getBodySwatchHex,
     createAppearancePopover,
+    createAssemblyTree,
     computeBodyEnvelopeMm,
     buildBomRows,
     buildBomCsv,
@@ -596,6 +598,418 @@ await runTest('Hygiene & CSP: 0 raw OS emojis, 0 #38bdf8, strict CSP & dist/app.
   for (const f of uiFiles) {
     checkClean(`src/web/ui/${f}`, fs.readFileSync(path.join(uiDir, f), 'utf8'));
   }
+
+  // Bottom hint pill updated for Left/Right pan
+  assert.equal(html.includes('Left/Right: Pan'), true, 'Assets/viewer.html hints bar must show Left/Right: Pan');
+});
+
+// -------------------------------------------------------------------------
+// Test 8: Layout-Independent Persian/EN e.code Shortcuts & triggerStandardView({ duration: 350 })
+// -------------------------------------------------------------------------
+await runTest('v4 Shortcuts: Persian e.code (Digit1..4 w/ ۱, KeyF w/ ب, Shift+Slash/?/؟) & { duration: 350 }', async () => {
+  const dom = installMockDom([
+    'inspector-drawer',
+    'command-palette-modal',
+    'cmd-palette-input',
+    'cmd-palette-list',
+    'shortcuts-overlay-modal',
+    'btn-toggle-shortcuts',
+    'btn-view-iso',
+    'btn-view-top',
+    'btn-view-front',
+    'btn-view-right'
+  ]);
+  try {
+    const store = createCadStore();
+    const viewCalls = [];
+    let fitCount = 0;
+    let quickCopyCount = 0;
+
+    const ui = createWorkbenchUI({
+      store,
+      cameraFraming: {
+        setStandardView: (v, opts) => viewCalls.push({ v, opts }),
+        fitView: () => fitCount++
+      },
+      captureStudio: {
+        quickCopyStudioRender: () => quickCopyCount++
+      }
+    });
+    ui.init();
+
+    // Persian layout: Digit1..4 with Persian digits '۱'..'۴', KeyF with 'ب'
+    dom.mockWin.dispatchKey('۱', { code: 'Digit1' });
+    dom.mockWin.dispatchKey('۲', { code: 'Digit2' });
+    dom.mockWin.dispatchKey('۳', { code: 'Digit3' });
+    dom.mockWin.dispatchKey('۴', { code: 'Digit4' });
+    dom.mockWin.dispatchKey('ب', { code: 'KeyF' });
+    // Also fallback when only Persian key is provided without code
+    dom.mockWin.dispatchKey('۱', {});
+
+    assert.equal(viewCalls.length, 5);
+    assert.deepEqual(viewCalls.map((c) => c.v), ['iso', 'top', 'front', 'right', 'iso']);
+    for (const c of viewCalls) {
+      assert.deepEqual(c.opts, { duration: 350 }, 'triggerStandardView must pass { duration: 350 } (never boolean true)');
+    }
+    assert.equal(fitCount, 1, 'KeyF with Persian key "ب" must trigger fitView');
+
+    // Ctrl+K (Persian 'ن') and Ctrl+Shift+C (Persian 'ز')
+    dom.mockWin.dispatchKey('ن', { code: 'KeyK', ctrlKey: true });
+    assert.equal(ui.isCommandPaletteOpen(), true, 'Ctrl+KeyK must open Command Palette regardless of keyboard layout');
+    ui.closeCommandPalette();
+
+    dom.mockWin.dispatchKey('ز', { code: 'KeyC', ctrlKey: true, shiftKey: true });
+    assert.equal(quickCopyCount, 1, 'Ctrl+Shift+KeyC must trigger quickCopyStudioRender regardless of layout');
+
+    // Persian question mark '؟' & Shift+Slash toggle shortcuts modal
+    dom.mockWin.dispatchKey('؟', { code: 'Slash', shiftKey: true });
+    assert.equal(ui.isShortcutsModalOpen(), true, 'Persian ؟ / Shift+Slash must open shortcuts modal');
+    dom.mockWin.dispatchKey('?', {});
+    assert.equal(ui.isShortcutsModalOpen(), false, '? must close shortcuts modal');
+
+    ui.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 9: isEditableElement Range/Checkbox Exemption (Never Locks INPUT_FOCUS_STATE)
+// -------------------------------------------------------------------------
+await runTest('v4 Input Focus: range slider & checkbox are NOT editable and never lock INPUT_FOCUS_STATE', async () => {
+  const dom = installMockDom(['inspector-drawer']);
+  const docFocusInHandlers = [];
+  const origAdd = dom.mockDoc.addEventListener;
+  dom.mockDoc.addEventListener = (type, fn) => {
+    if (type === 'focusin') docFocusInHandlers.push(fn);
+    origAdd(type, fn);
+  };
+  try {
+    const store = createCadStore();
+    const ipc = [];
+    const ui = createWorkbenchUI({
+      store,
+      postHostMessage: (m) => ipc.push(m)
+    });
+    ui.init();
+
+    const rangeEl = Object.assign(createMockElement('explode-slider', 'INPUT'), { type: 'range' });
+    const chkEl = Object.assign(createMockElement('chk-explode-trails', 'INPUT'), { type: 'checkbox' });
+    const radioEl = Object.assign(createMockElement('rad-opt', 'INPUT'), { type: 'radio' });
+    const colorEl = Object.assign(createMockElement('popover-color-input', 'INPUT'), { type: 'color' });
+    const textEl = Object.assign(createMockElement('mat-search', 'INPUT'), { type: 'text' });
+    const numEl = Object.assign(createMockElement('sec-offset-input', 'INPUT'), { type: 'number' });
+    const selectEl = createMockElement('props-body-select', 'SELECT');
+    const textareaEl = createMockElement('notes', 'TEXTAREA');
+
+    assert.equal(ui.isEditableElement(rangeEl), false, 'input[type=range] must NOT be treated as editable');
+    assert.equal(ui.isEditableElement(chkEl), false, 'input[type=checkbox] must NOT be treated as editable');
+    assert.equal(ui.isEditableElement(radioEl), false, 'input[type=radio] must NOT be treated as editable');
+    assert.equal(ui.isEditableElement(colorEl), false, 'input[type=color] must NOT be treated as editable');
+    assert.equal(ui.isEditableElement(textEl), true, 'input[type=text] MUST be treated as editable');
+    assert.equal(ui.isEditableElement(numEl), true, 'input[type=number] MUST be treated as editable');
+    assert.equal(ui.isEditableElement(selectEl), true, 'SELECT MUST be treated as editable');
+    assert.equal(ui.isEditableElement(textareaEl), true, 'TEXTAREA MUST be treated as editable');
+
+    // Focusing range slider must NOT send INPUT_FOCUS_STATE: true
+    for (const fn of docFocusInHandlers) fn({ target: rangeEl });
+    assert.equal(ui.isInputFocused(), false, 'focusin on range slider must not set isInputFocused');
+    assert.equal(ipc.some((m) => m.type === 'INPUT_FOCUS_STATE' && m.isFocused === true), false);
+
+    // Space key while range slider is focused still closes QuickLook preview
+    dom.mockWin.dispatchKey(' ', { code: 'Space', target: rangeEl });
+    assert.equal(ipc.some((m) => m.type === 'REQUEST_CLOSE_PREVIEW'), true, 'Space on range slider must not be blocked');
+
+    ui.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 10: 2-Stage Explode (0 -> 25 -> 100 -> 0) + Side-Panel Controls
+// -------------------------------------------------------------------------
+await runTest('v4 Explode: 2-stage cycle (0 -> 25 -> 100 -> 0) + #explode-slider, #btn-explode-reset, #chk-explode-trails', async () => {
+  const dom = installMockDom([
+    'inspector-drawer',
+    'btn-explode',
+    'btn-explode-toggle',
+    'explode-slider',
+    'explode-percent-label',
+    'btn-explode-reset',
+    'chk-explode-trails'
+  ]);
+  try {
+    const store = createCadStore();
+    store.set('modelBodies', [{ id: 1 }, { id: 2 }]);
+    let pct = 0;
+    let trails = true;
+    const animateTargets = [];
+
+    const mockExplodedView = {
+      getExplodePercent: () => pct,
+      setExplodeProgress: (val) => {
+        pct = val;
+        store.emit('explodeChanged', { percent: pct });
+      },
+      animateExplodeTo: (target) => {
+        animateTargets.push(target);
+        pct = target;
+        store.emit('explodeChanged', { percent: pct });
+      },
+      setTrailsActive: (active) => {
+        trails = Boolean(active);
+      }
+    };
+
+    const ui = createWorkbenchUI({
+      store,
+      explodedView: mockExplodedView
+    });
+    ui.init();
+
+    // 0 -> 25 -> 100 -> 0 via #btn-explode, #btn-explode-toggle, and KeyX
+    dom.byId.get('btn-explode').click();
+    assert.equal(pct, 25);
+    assert.equal(dom.byId.get('explode-percent-label').textContent, '25%');
+    assert.equal(dom.byId.get('explode-slider').value, '25');
+    assert.equal(dom.byId.get('btn-explode-toggle').textContent, 'Explode 100%');
+    assert.equal(dom.byId.get('btn-explode').classList.contains('active'), true);
+
+    dom.byId.get('btn-explode-toggle').click();
+    assert.equal(pct, 100);
+    assert.equal(dom.byId.get('btn-explode-toggle').textContent, 'Collapse 0%');
+
+    dom.mockWin.dispatchKey('x', { code: 'KeyX' });
+    assert.equal(pct, 0);
+    assert.equal(dom.byId.get('btn-explode-toggle').textContent, 'Explode 25%');
+    assert.equal(dom.byId.get('btn-explode').classList.contains('active'), false);
+    assert.deepEqual(animateTargets, [25, 100, 0]);
+
+    // #explode-slider input
+    const slider = dom.byId.get('explode-slider');
+    slider.value = '60';
+    slider.dispatchEvent({ type: 'input', target: slider });
+    assert.equal(pct, 60);
+    assert.equal(dom.byId.get('explode-percent-label').textContent, '60%');
+
+    // #btn-explode-reset
+    dom.byId.get('btn-explode-reset').click();
+    assert.equal(pct, 0);
+
+    // #chk-explode-trails
+    const chk = dom.byId.get('chk-explode-trails');
+    chk.checked = false;
+    chk.dispatchEvent({ type: 'change', target: chk });
+    assert.equal(trails, false);
+
+    ui.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 11: Appearance Popover Close Button, Idempotency & getAssemblyTree Swatch Sync
+// -------------------------------------------------------------------------
+await runTest('v4 Appearance Popover: #btn-close-color-popover closes immediately & getAssemblyTree updates swatches', async () => {
+  const dom = installMockDom([
+    'color-picker-popover',
+    'btn-close-color-popover',
+    'btn-reset-orig-color',
+    'popover-color-input',
+    'popover-color-hex-val',
+    'popover-opacity-slider',
+    'popover-opacity-val',
+    'color-popover-body-name',
+    'popover-orig-swatch',
+    'popover-orig-hex'
+  ]);
+  try {
+    const store = createCadStore();
+    const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color('#94a3b8') });
+    const body = { id: 7, name: 'Flange', mesh: new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), mat) };
+    store.set('modelBodies', [body]);
+
+    const treeUpdates = [];
+    const mockTree = { updateTreeItemState: (id) => treeUpdates.push(id) };
+    const ap = createAppearancePopover({
+      store,
+      getAssemblyTree: () => mockTree
+    });
+
+    // Idempotent setupListeners
+    ap.setupListeners();
+    ap.setupListeners();
+
+    ap.openColorPickerPopover(7);
+    assert.equal(ap.isOpen(), true);
+    assert.equal(dom.byId.get('color-picker-popover').style.display, 'flex');
+
+    // Change color -> updates tree swatch via getAssemblyTree()
+    ap.setBodyColor(7, '#f97316');
+    assert.deepEqual(treeUpdates, [7], 'setBodyColor must notify getAssemblyTree().updateTreeItemState()');
+
+    // Close button immediately hides popover & resets state
+    dom.byId.get('btn-close-color-popover').click();
+    assert.equal(ap.isOpen(), false);
+    assert.equal(dom.byId.get('color-picker-popover').style.display, 'none');
+
+    // Verify assemblyTree exports bindBatchButtons
+    const tree = createAssemblyTree({ store });
+    assert.equal(typeof tree.bindBatchButtons, 'function', 'assemblyTree must export bindBatchButtons');
+
+    body.mesh.geometry.dispose();
+    mat.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 12: Measure Copy / Clear & < 4px Pointer Drag Threshold + Capture Studio Listeners
+// -------------------------------------------------------------------------
+await runTest('v4 Measure & Capture: #btn-copy-measure, #btn-clear-measure, <4px drag threshold & Capture setupListeners', async () => {
+  const dom = installMockDom([
+    'inspector-drawer',
+    'canvas-container',
+    'btn-copy-measure',
+    'btn-clear-measure',
+    'measure-dist',
+    'copy-text',
+    'snap-btn-copy',
+    'snap-btn-save',
+    'snap-btn-autoframe',
+    'snap-opt-shadow',
+    'snap-opt-dims',
+    'snap-opt-scalebar',
+    'snap-opt-mat',
+    'snap-opt-4view',
+    'snap-opt-qr',
+    'snap-review-callout',
+    'snap-qr-note'
+  ]);
+  try {
+    const store = createCadStore();
+    const ipc = [];
+    const me = createMeasureEngine({
+      store,
+      postHostMessage: (m) => ipc.push(m)
+    });
+    const ui = createWorkbenchUI({
+      store,
+      measureEngine: me,
+      postHostMessage: (m) => ipc.push(m)
+    });
+    ui.init();
+
+    store.set('currentMeasuredValue', '42.50 mm');
+    dom.byId.get('btn-copy-measure').click();
+    assert.ok(
+      ipc.some((m) => m.type === 'COPY_TEXT' && m.text === '42.50 mm'),
+      '#btn-copy-measure must dispatch COPY_TEXT IPC with current measurement'
+    );
+
+    dom.byId.get('btn-clear-measure').click();
+    assert.equal(store.get('currentMeasuredValue'), '', '#btn-clear-measure must clear currentMeasuredValue');
+
+    // Enforce < 4px drag threshold on canvas clicks
+    assert.equal(me.DRAG_THRESHOLD_PX, 4, 'Measure engine must export 4px drag threshold');
+    store.set('isMeasureActive', true);
+    const canvasEl = dom.byId.get('canvas-container');
+    // Dispatch a 12px drag — should NOT trigger measurement click
+    canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 100, clientY: 100 });
+    canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 112, clientY: 100 });
+    assert.equal(store.get('currentMeasuredValue'), '', 'Drag >= 4px must NOT trigger measure click');
+
+    // Capture Studio idempotent setupListeners
+    const cap = createCaptureStudio({ store, postHostMessage: (m) => ipc.push(m) });
+    cap.setupListeners();
+    cap.setupListeners();
+    const optQr = dom.byId.get('snap-opt-qr');
+    optQr.checked = true;
+    optQr.dispatchEvent({ type: 'change', target: optQr });
+    assert.equal(cap.getState().snapExportIncludeQR, true, 'Capture Studio #snap-opt-qr listener must update state');
+
+    ui.dispose();
+    me.dispose();
+  } finally {
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 13: Static DOM-to-JS Wiring Audit (Every Interactive Element in viewer.html)
+// -------------------------------------------------------------------------
+await runTest('v4 DOM Audit: every interactive HTML element in Assets/viewer.html is referenced in src/web/', async () => {
+  const html = fs.readFileSync(path.join(ROOT, 'Assets/viewer.html'), 'utf8');
+  const walkJs = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkJs(full));
+      else if (entry.name.endsWith('.js')) out.push(fs.readFileSync(full, 'utf8'));
+    }
+    return out;
+  };
+  const allSrc = walkJs(path.join(ROOT, 'src/web')).join('\n');
+
+  // Allowed hidden/stub Capture buttons or class-delegated controls
+  const EXCLUDED_IDS = new Set(['snap-tb-badge']);
+  // On isolated UI-only branch before render worker lands bindDomAndGizmo/initMassPanel,
+  // allow render-owned section/mass DOM IDs only if those render initializers are not yet present.
+  const sectionSrc = fs.readFileSync(path.join(ROOT, 'src/web/render/sectionEngine.js'), 'utf8');
+  const materialsSrc = fs.readFileSync(path.join(ROOT, 'src/web/render/materialsEngine.js'), 'utf8');
+  if (!sectionSrc.includes('bindDomAndGizmo')) {
+    ['btn-sec-x', 'btn-sec-y', 'btn-sec-z', 'btn-sec-flip', 'btn-sec-center', 'sec-slider', 'sec-offset-input', 'btn-sec-cap', 'btn-sec-plane'].forEach((id) =>
+      EXCLUDED_IDS.add(id)
+    );
+  }
+  if (!materialsSrc.includes('initMassPanel')) {
+    ['infill-slider', 'mat-search', 'btn-toggle-custom', 'custom-mat-name', 'custom-mat-density', 'btn-cancel-custom', 'btn-save-custom'].forEach((id) =>
+      EXCLUDED_IDS.add(id)
+    );
+  }
+  const CLASS_DELEGATED_SELECTORS = [
+    'snap-tb-btn',
+    'snap-mode-btn',
+    'snap-res-btn',
+    'snap-aspect-btn',
+    'snap-format-btn',
+    'snap-angle-btn',
+    'sec-dual-axis-btn',
+    'explode-mode-btn',
+    'model-export-btn',
+    'realview-scene-btn',
+    'btn-preset-infill'
+  ];
+
+  const unreferenced = [];
+  for (const match of html.matchAll(/<(button|input|select)\b([^>]*)>/gi)) {
+    const attrs = match[2] || '';
+    const idMatch = attrs.match(/\bid="([^"]+)"/i);
+    if (!idMatch) continue;
+    const id = idMatch[1];
+    if (EXCLUDED_IDS.has(id)) continue;
+
+    if (allSrc.includes(id)) continue;
+
+    // Check if element is wired via one of its known class selectors in src/web/
+    const clsMatch = attrs.match(/\bclass="([^"]+)"/i);
+    const classes = clsMatch ? clsMatch[1].split(/\s+/) : [];
+    const wiredByClass = classes.some(
+      (c) => CLASS_DELEGATED_SELECTORS.includes(c) && allSrc.includes(`.${c}`)
+    );
+    if (!wiredByClass) {
+      unreferenced.push(id);
+    }
+  }
+
+  assert.deepEqual(
+    unreferenced,
+    [],
+    `Unreferenced interactive HTML elements in Assets/viewer.html: ${unreferenced.join(', ')}`
+  );
 });
 
 console.log(`\nWave 3 UI & Styling Results: ${passed} passed, ${failed} failed.`);

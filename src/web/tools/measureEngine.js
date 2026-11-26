@@ -42,6 +42,7 @@ export const MEASURE_COLORS = Object.freeze({
 
 const COPLANAR_COS_7DEG = 0.992546151641322; // cos(7 deg)
 const SECTION_EPS = 1e-4;
+export const DRAG_THRESHOLD_PX = 4;
 
 /**
  * Compute world units per CSS pixel for both Orthographic and Perspective cameras.
@@ -143,6 +144,7 @@ export function closestPointsBetweenSegments(p1, q1, p2, q2) {
  * @property {() => number} [getModelDistance]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
  * @property {any} [sectionEngine]
+ * @property {(payload: Record<string, any>) => void} [postHostMessage]
  * @property {() => void} [requestRender]
  * @property {(msg: string) => void} [showToast]
  */
@@ -187,6 +189,9 @@ export function createMeasureEngine(deps = {}) {
 
   let controlsChangeHooked = false;
   let isInitialized = false;
+  /** @type {HTMLElement | null} */
+  let boundCanvasEl = null;
+  const pointerDownState = { active: false, x: 0, y: 0, button: -1 };
   /** @type {Array<() => void>} */
   const unsubscribers = [];
 
@@ -303,6 +308,80 @@ export function createMeasureEngine(deps = {}) {
     if (typeof deps.showToast === 'function') {
       deps.showToast(msg);
     }
+  }
+
+  /** @param {Record<string, any>} payload */
+  function _postHost(payload) {
+    if (typeof deps.postHostMessage === 'function') {
+      deps.postHostMessage(payload);
+      return true;
+    }
+    const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
+    if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
+      win.chrome.webview.postMessage(payload);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Copy the active measurement text via C# WebView2 COPY_TEXT IPC (or clipboard fallback).
+   * @returns {Promise<string>}
+   */
+  async function copyCurrentMeasurement() {
+    const domText =
+      typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        ? (document.getElementById('measure-dist')?.textContent || '').trim()
+        : '';
+    const candidate = String(
+      currentMeasuredValue ||
+      (lastActiveMeasurement && lastActiveMeasurement.valueText) ||
+      store.get('currentMeasuredValue') ||
+      domText ||
+      ''
+    ).trim();
+
+    if (
+      !candidate ||
+      candidate === 'Select Edge or Point' ||
+      candidate === 'Select Point, Edge, or Hole'
+    ) {
+      _showToast('No active measurement to copy.');
+      return '';
+    }
+
+    const sentIpc = _postHost({
+      type: 'COPY_TEXT',
+      action: 'COPY_TEXT',
+      text: candidate
+    });
+
+    if (
+      !sentIpc &&
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(candidate);
+      } catch (_) {
+        // ignore clipboard permission errors
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const copySpan = document.getElementById('copy-text');
+      if (copySpan) {
+        const prev = copySpan.textContent || 'Copy';
+        copySpan.textContent = 'Copied!';
+        setTimeout(() => {
+          if (copySpan.textContent === 'Copied!') copySpan.textContent = prev;
+        }, 1600);
+      }
+    }
+
+    _showToast(`Copied measurement: ${candidate}`);
+    return candidate;
   }
 
   function _formatDim(mmVal) {
@@ -3458,6 +3537,63 @@ export function createMeasureEngine(deps = {}) {
     return nextActive;
   }
 
+  function _bindCanvasPointerListeners() {
+    const rend = _getRenderer();
+    const el =
+      (rend && rend.domElement) ||
+      (typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        ? document.getElementById('canvas-container')
+        : null);
+    if (!el || typeof el.addEventListener !== 'function' || boundCanvasEl === el) return;
+    boundCanvasEl = el;
+
+    const onPointerDown = (/** @type {PointerEvent} */ e) => {
+      if (!e || e.button !== 0 || !_getIsMeasureActive()) {
+        pointerDownState.active = false;
+        return;
+      }
+      pointerDownState.active = true;
+      pointerDownState.x = Number(e.clientX) || 0;
+      pointerDownState.y = Number(e.clientY) || 0;
+      pointerDownState.button = e.button;
+    };
+
+    const onPointerMove = (/** @type {PointerEvent} */ e) => {
+      if (!e || !_getIsMeasureActive()) return;
+      if (pointerDownState.active) {
+        const dx = (Number(e.clientX) || 0) - pointerDownState.x;
+        const dy = (Number(e.clientY) || 0) - pointerDownState.y;
+        if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) return;
+      }
+      findSnapTarget(e);
+    };
+
+    const onPointerUp = (/** @type {PointerEvent} */ e) => {
+      if (!e || e.button !== 0 || !pointerDownState.active) return;
+      const dx = (Number(e.clientX) || 0) - pointerDownState.x;
+      const dy = (Number(e.clientY) || 0) - pointerDownState.y;
+      const distPx = Math.hypot(dx, dy);
+      pointerDownState.active = false;
+
+      if (!_getIsMeasureActive()) return;
+      // Enforce < 4px drag threshold so Left-drag=Pan never triggers accidental measure clicks
+      if (distPx >= DRAG_THRESHOLD_PX) return;
+
+      const snap = findSnapTarget(e);
+      if (snap) handleUnifiedClick(snap);
+    };
+
+    el.addEventListener('pointerdown', onPointerDown);
+    el.addEventListener('pointermove', onPointerMove);
+    el.addEventListener('pointerup', onPointerUp);
+    unsubscribers.push(() => {
+      el.removeEventListener?.('pointerdown', onPointerDown);
+      el.removeEventListener?.('pointermove', onPointerMove);
+      el.removeEventListener?.('pointerup', onPointerUp);
+      if (boundCanvasEl === el) boundCanvasEl = null;
+    });
+  }
+
   function initMeasureEngine() {
     if (!isInitialized) {
       unsubscribers.push(store.on('unitChanged', refreshPinnedUnits));
@@ -3470,6 +3606,7 @@ export function createMeasureEngine(deps = {}) {
       }));
     }
     _ensureControlsHook();
+    _bindCanvasPointerListeners();
     _getSharedPinSphereGeom();
     if (_getMeasureGroup()) _ensureRubberband();
     isInitialized = true;
@@ -3525,6 +3662,8 @@ export function createMeasureEngine(deps = {}) {
     isPurePointTarget,
     isPointTarget,
     handleUnifiedClick,
+    copyCurrentMeasurement,
+    DRAG_THRESHOLD_PX,
     clearMeasurement,
     clearActiveMeasurement,
     clearModel,

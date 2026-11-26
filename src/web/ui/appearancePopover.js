@@ -70,6 +70,11 @@ export function createAppearancePopover(deps = {}) {
   const store = deps.store || cadStore;
   /** @type {any} */
   let activeColorPopoverBodyId = null;
+  let listenersBound = false;
+
+  function getAssemblyTree() {
+    return deps.getAssemblyTree?.() || deps.assemblyTree || null;
+  }
 
   function toast(/** @type {string} */ msg) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
@@ -246,7 +251,7 @@ export function createAppearancePopover(deps = {}) {
     if (b.mesh.userData) b.mesh.userData.hasCustomMaterial = true;
     b.customColor = hexColor;
 
-    deps.assemblyTree?.updateTreeItemState?.(bodyId);
+    getAssemblyTree()?.updateTreeItemState?.(bodyId);
 
     if (typeof document !== 'undefined') {
       const colorInput = /** @type {HTMLInputElement | null} */ (document.getElementById('popover-color-input'));
@@ -298,7 +303,7 @@ export function createAppearancePopover(deps = {}) {
     b.materialDensity = null;
     b.isGhosted = false;
 
-    deps.assemblyTree?.updateTreeItemState?.(bodyId);
+    getAssemblyTree()?.updateTreeItemState?.(bodyId);
     updatePopoverMaterialMeter(b);
 
     if (typeof document !== 'undefined') {
@@ -384,7 +389,7 @@ export function createAppearancePopover(deps = {}) {
       if (b.mesh.userData) b.mesh.userData.hasCustomMaterial = true;
       b.mesh.material.needsUpdate = true;
       b.customColor = color;
-      deps.assemblyTree?.updateTreeItemState?.(b.id);
+      getAssemblyTree()?.updateTreeItemState?.(b.id);
     });
     toast(`Auto-colorized assembly (${bodies.length} bodies)`);
     reqRender(2);
@@ -416,8 +421,13 @@ export function createAppearancePopover(deps = {}) {
   }
 
   function setupListeners() {
-    if (typeof document === 'undefined') return;
-    document.getElementById('btn-close-color-popover')?.addEventListener('click', () => closeColorPickerPopover());
+    if (typeof document === 'undefined' || listenersBound) return;
+    listenersBound = true;
+
+    document.getElementById('btn-close-color-popover')?.addEventListener('click', (e) => {
+      e?.stopPropagation?.();
+      closeColorPickerPopover();
+    });
     document.getElementById('btn-reset-orig-color')?.addEventListener('click', () => {
       if (activeColorPopoverBodyId !== null) resetBodyColor(activeColorPopoverBodyId);
     });
@@ -470,12 +480,18 @@ export function createAppearancePopover(deps = {}) {
       }
     });
 
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('click', (e) => {
         if (activeColorPopoverBodyId === null) return;
         const popover = document.getElementById('color-picker-popover');
-        const t = /** @type {HTMLElement | null} */ (e.target);
-        if (popover && t && !popover.contains(t) && !t.closest?.('.tree-color-swatch') && !t.closest?.('#cad-context-menu')) {
+        const t = /** @type {HTMLElement | null} */ (e?.target || null);
+        if (
+          popover &&
+          t &&
+          !popover.contains?.(t) &&
+          !t.closest?.('.tree-color-swatch') &&
+          !t.closest?.('#cad-context-menu')
+        ) {
           closeColorPickerPopover();
         }
       });

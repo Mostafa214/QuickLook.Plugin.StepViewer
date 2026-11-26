@@ -341,6 +341,12 @@ export function createAssemblyTree(deps = {}) {
     bind('btn-tree-resetiso', () => resetBodyIsolation());
     bind('btn-tree-autocolor', () => deps.appearancePopover?.autoColorizeAssembly?.());
     bind('btn-exit-isolate', () => resetBodyIsolation());
+
+    const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'));
+    if (searchInput && !searchInput.dataset.boundTreeSearch) {
+      searchInput.dataset.boundTreeSearch = '1';
+      searchInput.addEventListener('input', () => filterTreeNodes(searchInput.value));
+    }
   }
 
   /** @param {any} b */
@@ -1119,6 +1125,7 @@ export function createAssemblyTree(deps = {}) {
   }
 
   return {
+    bindBatchButtons,
     buildModelTree,
     filterTreeNodes,
     renderFacesSubList,

@@ -131,6 +131,7 @@ body[data-theme="dark"] {
 /* ==========================================================================
    Studio Light Theme (data-theme="light" / .theme-light)
    ========================================================================== */
+[data-theme="light"],
 html[data-theme="light"],
 body[data-theme="light"],
 body.theme-light,
@@ -4170,4 +4171,135 @@ body.theme-light .sec-axis-caption {
   border: 1px solid var(--token-border-medium);
   color: var(--token-text-primary);
   white-space: nowrap;
+}
+
+/* ==========================================================================
+   v4 Light Mode Surface & Contrast Hardening ([data-theme="light"] / .theme-light)
+   ========================================================================== */
+[data-theme="light"] #inspector-drawer,
+body.theme-light #inspector-drawer {
+  background: #F8FAFC;
+  color: #0F172A;
+  border-left-color: #CBD5E1;
+}
+
+[data-theme="light"] .drawer-header,
+body.theme-light .drawer-header {
+  background: #F1F5F9;
+  border-bottom-color: #CBD5E1;
+}
+
+[data-theme="light"] .drawer-tab,
+body.theme-light .drawer-tab {
+  color: #475569;
+}
+
+[data-theme="light"] .drawer-tab:hover,
+body.theme-light .drawer-tab:hover {
+  color: #0F172A;
+  background: #E2E8F0;
+}
+
+[data-theme="light"] .drawer-tab.active,
+body.theme-light .drawer-tab.active {
+  color: #C2410C;
+  background: rgba(234, 88, 12, 0.14);
+  border-color: rgba(234, 88, 12, 0.45);
+}
+
+[data-theme="light"] .btn,
+body.theme-light .btn,
+[data-theme="light"] .btn-sm,
+body.theme-light .btn-sm,
+[data-theme="light"] .btn-xs,
+body.theme-light .btn-xs,
+[data-theme="light"] .btn-copy,
+body.theme-light .btn-copy,
+[data-theme="light"] .tree-batch-btn,
+body.theme-light .tree-batch-btn {
+  color: #1E293B;
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] .btn-sm,
+body.theme-light .btn-sm,
+[data-theme="light"] .btn-xs,
+body.theme-light .btn-xs,
+[data-theme="light"] .btn-copy,
+body.theme-light .btn-copy,
+[data-theme="light"] .tree-batch-btn,
+body.theme-light .tree-batch-btn {
+  background: #FFFFFF;
+}
+
+[data-theme="light"] .btn-sm:hover,
+body.theme-light .btn-sm:hover,
+[data-theme="light"] .btn-xs:hover,
+body.theme-light .btn-xs:hover,
+[data-theme="light"] .btn-copy:hover,
+body.theme-light .btn-copy:hover,
+[data-theme="light"] .tree-batch-btn:hover,
+body.theme-light .tree-batch-btn:hover {
+  background: #F1F5F9;
+  color: #0F172A;
+  border-color: #94A3B8;
+}
+
+[data-theme="light"] .analysis-card,
+body.theme-light .analysis-card,
+[data-theme="light"] .measure-card,
+body.theme-light .measure-card,
+[data-theme="light"] .infill-section-card,
+body.theme-light .infill-section-card,
+[data-theme="light"] .active-mat-banner,
+body.theme-light .active-mat-banner,
+[data-theme="light"] .tree-explode-section,
+body.theme-light .tree-explode-section {
+  background: #FFFFFF;
+  color: #0F172A;
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] #color-picker-popover,
+body.theme-light #color-picker-popover,
+[data-theme="light"] #realview-studio-popover,
+body.theme-light #realview-studio-popover,
+[data-theme="light"] #unit-menu-popover,
+body.theme-light #unit-menu-popover,
+[data-theme="light"] #cad-context-menu,
+body.theme-light #cad-context-menu,
+[data-theme="light"] .cmd-palette-dialog,
+body.theme-light .cmd-palette-dialog,
+[data-theme="light"] .shortcuts-modal-dialog,
+body.theme-light .shortcuts-modal-dialog {
+  background: #FFFFFF;
+  color: #0F172A;
+  border-color: #CBD5E1;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+}
+
+[data-theme="light"] #color-picker-popover .swatch-btn,
+body.theme-light #color-picker-popover .swatch-btn,
+[data-theme="light"] #color-picker-popover .mat-preset-btn,
+body.theme-light #color-picker-popover .mat-preset-btn,
+[data-theme="light"] #realview-studio-popover .realview-scene-btn,
+body.theme-light #realview-studio-popover .realview-scene-btn,
+[data-theme="light"] #unit-menu-popover .unit-menu-item,
+body.theme-light #unit-menu-popover .unit-menu-item {
+  background: #F8FAFC;
+  color: #1E293B;
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] #color-picker-popover .swatch-btn:hover,
+body.theme-light #color-picker-popover .swatch-btn:hover,
+[data-theme="light"] #color-picker-popover .mat-preset-btn:hover,
+body.theme-light #color-picker-popover .mat-preset-btn:hover,
+[data-theme="light"] #realview-studio-popover .realview-scene-btn:hover,
+body.theme-light #realview-studio-popover .realview-scene-btn:hover,
+[data-theme="light"] #unit-menu-popover .unit-menu-item:hover,
+body.theme-light #unit-menu-popover .unit-menu-item:hover {
+  background: #F1F5F9;
+  color: #0F172A;
+  border-color: #94A3B8;
 }

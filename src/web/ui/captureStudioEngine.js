@@ -321,6 +321,7 @@ export function createCaptureStudio(deps = {}) {
   let snapExport4View = false;
   let snapReviewCalloutText = '';
   let snapQrNoteText = '';
+  let listenersBound = false;
 
   /** @param {string} msg */
   function toast(msg) {
@@ -1183,7 +1184,8 @@ export function createCaptureStudio(deps = {}) {
   }
 
   function setupListeners() {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || listenersBound) return;
+    listenersBound = true;
     const saveLocal = (/** @type {string} */ k, /** @type {any} */ v) => {
       try {
         localStorage?.setItem(k, String(v));
@@ -1251,6 +1253,7 @@ export function createCaptureStudio(deps = {}) {
     });
 
     document.getElementById('snap-btn-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
+    document.getElementById('btn-snap-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
     document.getElementById('snap-opt-qr')?.addEventListener('change', (e) => {
       snapExportIncludeQR = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
       saveLocal('stepviewer_snap_qr', snapExportIncludeQR);
@@ -1284,7 +1287,15 @@ export function createCaptureStudio(deps = {}) {
       saveLocal('stepviewer_snap_note', snapQrNoteText);
     });
     document.getElementById('snap-btn-copy')?.addEventListener('click', () => executeEngineeringExport('clipboard'));
+    document.getElementById('btn-snap-copy')?.addEventListener('click', () => executeEngineeringExport('clipboard'));
     document.getElementById('snap-btn-save')?.addEventListener('click', () => executeEngineeringExport('file'));
+    document.getElementById('btn-snap-save')?.addEventListener('click', () => executeEngineeringExport('file'));
+    document.getElementById('btn-snap-contact-sheet')?.addEventListener('click', () =>
+      executeEngineeringExport('file', '', { titleBlockMode: 'full', fourView: true })
+    );
+    document.getElementById('btn-snap-svg')?.addEventListener('click', () => {
+      document.getElementById('btn-blueprint-svg')?.click();
+    });
 
     init();
   }

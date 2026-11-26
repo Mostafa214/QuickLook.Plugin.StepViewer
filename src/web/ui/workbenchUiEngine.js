@@ -399,7 +399,7 @@ export function createWorkbenchUI(deps = {}) {
   function triggerStandardView(/** @type {'iso'|'top'|'front'|'right'} */ viewName) {
     const framing = getCameraFraming();
     if (framing && typeof framing.setStandardView === 'function') {
-      framing.setStandardView(viewName, true);
+      framing.setStandardView(viewName, { duration: 350 });
     }
     highlightViewButton(viewName);
   }
@@ -497,18 +497,47 @@ export function createWorkbenchUI(deps = {}) {
       });
     }
 
-    // Explode toolbar button
-    bindClick('btn-explode', () => {
-      if (isSingleBodyStlModel()) {
-        toast('Exploded view requires a multi-body assembly with multiple parts');
-        return;
-      }
-      const ev = getExplodedView();
-      if (ev) {
-        const cur = ev.getExplodePercent();
-        ev.animateExplodeTo(cur > 5 ? 0 : 65);
-      }
-    });
+    // Explode toolbar button (2-stage cycle: 0% -> 25% -> 100% -> 0%)
+    bindClick('btn-explode', () => triggerExplodeCycle());
+  }
+
+  /**
+   * 2-stage explode cycle: 0% -> 25% -> 100% -> 0%.
+   */
+  function triggerExplodeCycle() {
+    if (isSingleBodyStlModel()) {
+      toast('Exploded view requires a multi-body assembly with multiple parts');
+      return 0;
+    }
+    const ev = getExplodedView();
+    if (!ev) return 0;
+    if (typeof ev.cycleExplodeStage === 'function') {
+      return ev.cycleExplodeStage();
+    }
+    const cur =
+      typeof ev.getExplodePercent === 'function'
+        ? ev.getExplodePercent()
+        : (Number(store.get('currentExplodePercent')) || 0);
+    const next = cur < 20 ? 25 : cur < 90 ? 100 : 0;
+    ev.animateExplodeTo?.(next);
+    return next;
+  }
+
+  /** @param {number} percent */
+  function syncExplodeUi(percent) {
+    if (typeof document === 'undefined') return;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+    const lbl = document.getElementById('explode-percent-label');
+    if (lbl) lbl.textContent = `${pct}%`;
+    const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('explode-slider'));
+    if (slider) slider.value = String(pct);
+    const btnToolbar = document.getElementById('btn-explode');
+    if (btnToolbar?.classList) btnToolbar.classList.toggle('active', pct > 0);
+    const btnToggle = document.getElementById('btn-explode-toggle');
+    if (btnToggle) {
+      btnToggle.classList?.toggle('active', pct > 0);
+      btnToggle.textContent = pct < 20 ? 'Explode 25%' : pct < 90 ? 'Explode 100%' : 'Collapse 0%';
+    }
   }
 
   // =========================================================================
@@ -758,11 +787,19 @@ export function createWorkbenchUI(deps = {}) {
     });
   }
 
+  const NON_TEXT_INPUT_TYPES = new Set(['range', 'checkbox', 'radio', 'color', 'button', 'submit', 'reset']);
+
   /** @param {any} el */
   function isEditableElement(el) {
     if (!el) return false;
+    if (el.isContentEditable) return true;
     const tag = el.tagName ? String(el.tagName).toUpperCase() : '';
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const inputType = String(el.type || el.getAttribute?.('type') || 'text').toLowerCase();
+      return !NON_TEXT_INPUT_TYPES.has(inputType);
+    }
+    return false;
   }
 
   /**
@@ -1318,27 +1355,67 @@ export function createWorkbenchUI(deps = {}) {
   function setupMeasureAndSectionControls() {
     if (typeof document === 'undefined') return;
 
-    // Measure v2 + v4 pro tools (3-Point Angle, Partial Arc Radius)
-    document.getElementById('btn-pin-measure')?.addEventListener('click', () => {
-      const pinned = getMeasureEngine()?.pinMeasurement?.();
-      if (!pinned) toast('Measure an edge, hole, or two points first to pin it.');
-    });
-    document.getElementById('btn-clear-pins')?.addEventListener('click', () => {
-      getMeasureEngine()?.clearPinnedMeasurements?.();
-    });
+    // Measure v2 + v4 pro tools (Pin, Clear Pins, Copy, Clear, Wall, Clearance, 3-Point Angle, Partial Arc Radius)
+    const btnPinMeasure = /** @type {any} */ (document.getElementById('btn-pin-measure'));
+    if (btnPinMeasure && !btnPinMeasure._v4MeasureBound) {
+      btnPinMeasure._v4MeasureBound = true;
+      btnPinMeasure.addEventListener('click', () => {
+        const pinned = getMeasureEngine()?.pinMeasurement?.();
+        if (!pinned) toast('Measure an edge, hole, or two points first to pin it.');
+      });
+    }
+    const btnClearPins = /** @type {any} */ (document.getElementById('btn-clear-pins'));
+    if (btnClearPins && !btnClearPins._v4MeasureBound) {
+      btnClearPins._v4MeasureBound = true;
+      btnClearPins.addEventListener('click', () => {
+        getMeasureEngine()?.clearPinnedMeasurements?.();
+      });
+    }
+    const btnCopyMeasure = /** @type {any} */ (document.getElementById('btn-copy-measure'));
+    if (btnCopyMeasure && !btnCopyMeasure._v4MeasureBound) {
+      btnCopyMeasure._v4MeasureBound = true;
+      btnCopyMeasure.addEventListener('click', async () => {
+        const me = getMeasureEngine();
+        if (me && typeof me.copyCurrentMeasurement === 'function') {
+          await me.copyCurrentMeasurement();
+        } else {
+          const val =
+            store.get('currentMeasuredValue') ||
+            document.getElementById('measure-dist')?.textContent ||
+            '';
+          if (val && val !== 'Select Edge or Point' && val !== 'Select Point, Edge, or Hole') {
+            postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: String(val) });
+            toast(`Copied measurement: ${val}`);
+          } else {
+            toast('No active measurement to copy.');
+          }
+        }
+      });
+    }
+    const btnClearMeasure = /** @type {any} */ (document.getElementById('btn-clear-measure'));
+    if (btnClearMeasure && !btnClearMeasure._v4MeasureBound) {
+      btnClearMeasure._v4MeasureBound = true;
+      btnClearMeasure.addEventListener('click', () => {
+        const me = getMeasureEngine();
+        me?.clearActiveMeasurement?.(true);
+        me?.clearPinnedMeasurements?.();
+      });
+    }
 
     const modeButtons = [
-      { id: 'btn-measure-wall', fn: 'toggleWallThicknessMode' },
-      { id: 'btn-measure-clearance', fn: 'toggleClearanceMode' },
-      { id: 'btn-measure-angle', fn: 'toggleAngleMode' },
-      { id: 'btn-measure-arc', fn: 'toggleArcRadiusMode' }
+      { id: 'btn-measure-wall', fn: 'toggleWallThicknessMode', altFn: null },
+      { id: 'btn-measure-clearance', fn: 'toggleClearanceMode', altFn: null },
+      { id: 'btn-measure-angle', fn: 'toggleThreePointAngleMode', altFn: 'toggleAngleMode' },
+      { id: 'btn-measure-arc', fn: 'toggleArcRadiusMode', altFn: null }
     ];
-    modeButtons.forEach(({ id, fn }) => {
+    modeButtons.forEach(({ id, fn, altFn }) => {
       const btn = /** @type {any} */ (document.getElementById(id));
       if (!btn || btn._v4MeasureBound) return;
       btn._v4MeasureBound = true;
       btn.addEventListener('click', () => {
-        const active = getMeasureEngine()?.[fn]?.();
+        const me = getMeasureEngine();
+        const method = me && typeof me[fn] === 'function' ? me[fn] : (altFn && me && typeof me[altFn] === 'function' ? me[altFn] : null);
+        const active = method ? method() : undefined;
         const isNowActive = typeof active === 'boolean' ? active : !btn.classList.contains('active');
         modeButtons.forEach((other) => {
           document.getElementById(other.id)?.classList?.toggle('active', other.id === id ? isNowActive : false);
@@ -1414,6 +1491,38 @@ export function createWorkbenchUI(deps = {}) {
       btnTiltReset.addEventListener('click', () => invokeSectionTilt(0));
     }
 
+    // Side-panel Explode controls (#btn-explode-toggle, #explode-slider, #btn-explode-reset, #chk-explode-trails)
+    const btnExplodeToggle = /** @type {any} */ (document.getElementById('btn-explode-toggle'));
+    if (btnExplodeToggle && !btnExplodeToggle._v4Bound) {
+      btnExplodeToggle._v4Bound = true;
+      btnExplodeToggle.addEventListener('click', () => triggerExplodeCycle());
+    }
+    const explodeSlider = /** @type {any} */ (document.getElementById('explode-slider'));
+    if (explodeSlider && !explodeSlider._v4Bound) {
+      explodeSlider._v4Bound = true;
+      explodeSlider.addEventListener('input', () => {
+        const val = parseFloat(explodeSlider.value);
+        if (isFinite(val)) {
+          getExplodedView()?.setExplodeProgress?.(val, true);
+          syncExplodeUi(val);
+        }
+      });
+    }
+    const btnExplodeReset = /** @type {any} */ (document.getElementById('btn-explode-reset'));
+    if (btnExplodeReset && !btnExplodeReset._v4Bound) {
+      btnExplodeReset._v4Bound = true;
+      btnExplodeReset.addEventListener('click', () => {
+        getExplodedView()?.animateExplodeTo?.(0);
+      });
+    }
+    const chkExplodeTrails = /** @type {any} */ (document.getElementById('chk-explode-trails'));
+    if (chkExplodeTrails && !chkExplodeTrails._v4Bound) {
+      chkExplodeTrails._v4Bound = true;
+      chkExplodeTrails.addEventListener('change', () => {
+        getExplodedView()?.setTrailsActive?.(Boolean(chkExplodeTrails.checked));
+      });
+    }
+
     // Axial X/Y/Z Explode mode buttons
     document.querySelectorAll?.('.explode-mode-btn[data-explode-mode]').forEach((b) => {
       const btn = /** @type {any} */ (b);
@@ -1476,6 +1585,21 @@ export function createWorkbenchUI(deps = {}) {
         const sceneId = btn.dataset?.realviewScene || btn.getAttribute?.('data-realview-scene') || 'industrial_dark';
         selectRealViewScene(sceneId);
       });
+    });
+    const rvSceneIdFallbacks = [
+      { id: 'btn-rv-scene-light', scene: 'sw_studio_light' },
+      { id: 'btn-rv-scene-dark', scene: 'industrial_dark' },
+      { id: 'btn-rv-scene-showroom', scene: 'showroom' }
+    ];
+    rvSceneIdFallbacks.forEach(({ id, scene }) => {
+      const btn = /** @type {any} */ (document.getElementById(id));
+      if (btn && !btn._v4Bound) {
+        btn._v4Bound = true;
+        btn.addEventListener('click', (/** @type {any} */ e) => {
+          e?.stopPropagation?.();
+          selectRealViewScene(scene);
+        });
+      }
     });
 
     const chkSsao = /** @type {any} */ (document.getElementById('chk-ssao-toggle'));
@@ -1847,43 +1971,125 @@ export function createWorkbenchUI(deps = {}) {
   function setupKeyboardShortcuts() {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
 
+    const PERSIAN_DIGIT_MAP = /** @type {Record<string, string>} */ ({
+      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+      '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9'
+    });
+
     const onKeyDown = (/** @type {KeyboardEvent} */ e) => {
       if (!e) return;
+      const code = e.code || '';
+      const rawKey = e.key || '';
+      const normKey = PERSIAN_DIGIT_MAP[rawKey] || rawKey.toLowerCase();
 
-      // Ctrl+K / Cmd+K: Toggle Command Palette
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+      // Ctrl+K / Cmd+K: Toggle Command Palette (layout-independent via e.code)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (code === 'KeyK' || normKey === 'k')) {
         e.preventDefault?.();
         toggleCommandPalette();
         return;
       }
 
-      // Ctrl+Shift+C: Instant 2x Studio Render Quick Copy
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+      // Ctrl+Shift+C: Instant 2x Studio Render Quick Copy (layout-independent via e.code)
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (code === 'KeyC' || normKey === 'c')) {
         e.preventDefault?.();
         getCaptureStudio()?.quickCopyStudioRender?.();
         return;
       }
 
       // Hierarchical Escape (works even when input is focused inside palette/modals)
-      if (e.key === 'Escape') {
+      if (code === 'Escape' || rawKey === 'Escape') {
         e.preventDefault?.();
         handleEscapeKey();
         return;
       }
 
-      // Skip single-key shortcuts when typing in editable inputs
+      // Skip single-key shortcuts when typing in editable text inputs
       if (isEditableElement(e.target)) return;
       if (e.ctrlKey || e.altKey || e.metaKey) return;
 
       // Space: Immediate QuickLook close unless in text input
-      if (e.key === ' ' || e.code === 'Space') {
+      if (code === 'Space' || rawKey === ' ') {
         e.preventDefault?.();
         postHost({ type: 'REQUEST_CLOSE_PREVIEW', action: 'REQUEST_CLOSE_PREVIEW' });
         return;
       }
 
-      const key = e.key ? e.key.toLowerCase() : '';
-      switch (key) {
+      // '?' / Persian '؟' / Shift+Slash: Shortcuts modal
+      if (rawKey === '?' || rawKey === '؟' || (e.shiftKey && code === 'Slash')) {
+        e.preventDefault?.();
+        toggleShortcutsModal();
+        return;
+      }
+
+      // 1. Layout-independent physical key matching (e.code FIRST: English + Persian FA)
+      switch (code) {
+        case 'Digit1':
+        case 'Numpad1':
+          triggerStandardView('iso');
+          return;
+        case 'Digit2':
+        case 'Numpad2':
+          triggerStandardView('top');
+          return;
+        case 'Digit3':
+        case 'Numpad3':
+          triggerStandardView('front');
+          return;
+        case 'Digit4':
+        case 'Numpad4':
+          triggerStandardView('right');
+          return;
+        case 'KeyF':
+        case 'KeyR':
+          triggerFitView();
+          return;
+        case 'KeyE':
+          triggerEdgesToggle();
+          return;
+        case 'KeyW':
+          triggerWireframeToggle();
+          return;
+        case 'KeyO':
+          document.getElementById('vc-btn-persp')?.click();
+          return;
+        case 'KeyU':
+          cycleUnitsMulti();
+          return;
+        case 'KeyB':
+          toggleBoundingBox();
+          return;
+        case 'KeyT':
+          toggleDrawer('tree');
+          return;
+        case 'KeyM':
+          toggleDrawer('measure');
+          return;
+        case 'KeyS':
+          toggleDrawer('section');
+          return;
+        case 'KeyP':
+          toggleDrawer('mass');
+          return;
+        case 'KeyA':
+          toggleDrawer('analysis');
+          return;
+        case 'KeyK':
+          toggleDrawer('export');
+          return;
+        case 'KeyX':
+          triggerExplodeCycle();
+          return;
+        case 'KeyC':
+          if (store.get('isMeasureActive')) {
+            getMeasureEngine()?.clearActiveMeasurement?.(true);
+          }
+          return;
+        default:
+          break;
+      }
+
+      // 2. Fallback to normalized e.key (supports synthetic key-only events & Persian digits)
+      switch (normKey) {
         case '1':
           triggerStandardView('iso');
           break;
@@ -1934,10 +2140,12 @@ export function createWorkbenchUI(deps = {}) {
           toggleDrawer('export');
           break;
         case 'x':
-          document.getElementById('btn-explode')?.click();
+          triggerExplodeCycle();
           break;
-        case '?':
-          toggleShortcutsModal();
+        case 'c':
+          if (store.get('isMeasureActive')) {
+            getMeasureEngine()?.clearActiveMeasurement?.(true);
+          }
           break;
         default:
           break;
@@ -1987,9 +2195,8 @@ export function createWorkbenchUI(deps = {}) {
         const pct = typeof payload?.percent === 'number'
           ? payload.percent
           : (typeof payload?.value === 'number' ? payload.value : store.get('currentExplodePercent'));
-        if (typeof document !== 'undefined') {
-          const lbl = document.getElementById('explode-percent-label');
-          if (lbl && typeof pct === 'number') lbl.textContent = `${Math.round(pct)}%`;
+        if (typeof pct === 'number') {
+          syncExplodeUi(pct);
         }
         updateExplodeToolState();
       })
@@ -2084,7 +2291,10 @@ export function createWorkbenchUI(deps = {}) {
     toggleBoundingBox,
     updateBoundingBoxBadge,
     updateExplodeToolState,
+    triggerExplodeCycle,
+    syncExplodeUi,
     isSingleBodyStlModel,
+    isEditableElement,
     selectExplodeMode,
     openCommandPalette,
     closeCommandPalette,
