@@ -126,7 +126,7 @@ namespace QuickLook.Plugin.StepViewer
                 Timeout = TimeSpan.FromMinutes(5)
             };
             client.DefaultRequestHeaders.UserAgent.Clear();
-            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("QuickLook-StepViewer-AutoUpdater", "3.0"));
+            client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("QuickLook-StepViewer-AutoUpdater", "4.0"));
             return client;
         }
 

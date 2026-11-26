@@ -18,12 +18,14 @@ $outputZip = Join-Path $baseDir $packageName
 $outputSha256 = $outputZip + ".sha256"
 
 # ------------------------------------------------------------------------------
-# 0. Version Consistency Check (.csproj, Metadata.config, cadState.js)
+# 0. Version Consistency Check (.csproj, Metadata.config, cadStore.js / cadState.js)
 # ------------------------------------------------------------------------------
 Write-Host "`n[0/5] Verifying version consistency across project files..." -ForegroundColor Yellow
 $csprojPath = Join-Path $baseDir "QuickLook.Plugin.StepViewer.csproj"
 $metadataPath = Join-Path $baseDir "QuickLook.Plugin.Metadata.config"
-$cadStatePath = Join-Path $baseDir "Assets\js\cadState.js"
+$cadStorePath = Join-Path $baseDir "src\web\core\cadStore.js"
+$cadStatePath = if (Test-Path -LiteralPath $cadStorePath) { $cadStorePath } else { Join-Path $baseDir "Assets\js\cadState.js" }
+$cadStateLabel = Split-Path -Leaf $cadStatePath
 
 [xml]$csprojXml = Get-Content -Path $csprojPath -Raw
 $csprojVersion = ($csprojXml.Project.PropertyGroup | ForEach-Object { $_.Version } | Where-Object { $_ } | Select-Object -First 1).Trim()
@@ -39,12 +41,12 @@ if (-not $cadMatch.Success) {
 $cadStateVersion = $cadMatch.Groups[1].Value.Trim()
 
 if ([string]::IsNullOrWhiteSpace($csprojVersion) -or [string]::IsNullOrWhiteSpace($metadataVersion) -or [string]::IsNullOrWhiteSpace($cadStateVersion)) {
-    throw "One or more version fields are empty: csproj='$csprojVersion', metadata='$metadataVersion', cadState='$cadStateVersion'"
+    throw "One or more version fields are empty: csproj='$csprojVersion', metadata='$metadataVersion', $cadStateLabel='$cadStateVersion'"
 }
 if ($csprojVersion -ne $metadataVersion -or $csprojVersion -ne $cadStateVersion) {
-    throw "Version mismatch detected! csproj='$csprojVersion', QuickLook.Plugin.Metadata.config='$metadataVersion', cadState.js='$cadStateVersion'"
+    throw "Version mismatch detected! csproj='$csprojVersion', QuickLook.Plugin.Metadata.config='$metadataVersion', $cadStateLabel='$cadStateVersion'"
 }
-Write-Host "  -> Version consistency verified: v$csprojVersion" -ForegroundColor Green
+Write-Host "  -> Version consistency verified: v$csprojVersion ($cadStateLabel)" -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
 # 1. Clean Rebuild in Release Mode
