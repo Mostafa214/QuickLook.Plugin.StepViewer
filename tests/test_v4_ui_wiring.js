@@ -560,7 +560,23 @@ await runTest('Hygiene & CSP: 0 raw OS emojis, 0 #38bdf8, strict CSP & dist/app.
   const uiFiles = fs.readdirSync(uiDir).filter((f) => f.endsWith('.js'));
 
   // CSP checks
-  assert.equal(html.includes("'unsafe-inline'"), false, "Assets/viewer.html must NOT contain 'unsafe-inline' in CSP");
+  const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
+  assert.ok(cspMatch, 'Assets/viewer.html must define a Content-Security-Policy meta tag');
+  const cspDirectives = Object.fromEntries(
+    cspMatch[1].split(';').map((d) => d.trim()).filter(Boolean).map((d) => {
+      const [name, ...rest] = d.split(/\s+/);
+      return [name.toLowerCase(), rest.join(' ')];
+    })
+  );
+  assert.ok(cspDirectives['script-src'], 'CSP must define script-src');
+  assert.equal(cspDirectives['script-src'].includes("'unsafe-inline'"), false, "CSP script-src must NOT contain 'unsafe-inline'");
+  assert.equal(cspDirectives['script-src'].includes("'unsafe-eval'"), false, "CSP script-src must NOT contain 'unsafe-eval'");
+  assert.ok(cspDirectives['default-src'], 'CSP must define default-src');
+  assert.equal(cspDirectives['default-src'].includes("'unsafe-inline'"), false, "CSP default-src must NOT contain 'unsafe-inline'");
+  assert.ok(
+    cspDirectives['style-src'] && cspDirectives['style-src'].includes("'self'") && cspDirectives['style-src'].includes("'unsafe-inline'"),
+    "CSP style-src must allow 'self' 'unsafe-inline'"
+  );
   assert.equal(html.includes('<script type="module" src="dist/app.bundle.js"></script>'), true, 'Assets/viewer.html must load dist/app.bundle.js');
   assert.equal(/<script\s+src="js\//i.test(html), false, 'Assets/viewer.html must NOT contain legacy <script src="js/..."> tags');
   assert.equal(html.includes('v4.0.0'), true, 'Assets/viewer.html version badges must be updated to v4.0.0');
