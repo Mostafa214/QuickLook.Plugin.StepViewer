@@ -1,9 +1,11 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Threading;
+using Microsoft.Web.WebView2.Core;
 using QuickLook.Common.Plugin;
 
 namespace QuickLook.Plugin.StepViewer
@@ -20,16 +22,24 @@ namespace QuickLook.Plugin.StepViewer
         private static readonly object s_shutdownHookLock = new object();
         private static bool s_shutdownHookRegistered;
         private static StepViewerControl s_pooledViewer;
+        private static long s_activeOwnerToken;
 
         private ContextObject _activeContext;
         private EventHandler _activeLoadedHandler;
         private EventHandler<string> _activeErrorHandler;
+        private EventHandler<CoreWebView2ProcessFailedKind> _activeProcessFailedHandler;
         private DispatcherTimer _watchdog;
+        private long _ownedToken;
+        private string _activePath;
+        private StepMetadata _activeMetadata;
+        private int _crashRecoveryAttempts;
 
         /// <summary>
         /// Higher priority than default viewers (0) so CAD and 3D mesh files are exclusively routed here.
         /// </summary>
         public int Priority => 15;
+
+        internal static long ActiveOwnerToken => Volatile.Read(ref s_activeOwnerToken);
 
         public void Init()
         {
@@ -145,14 +155,28 @@ namespace QuickLook.Plugin.StepViewer
             DetachActiveHandlers();
             StopWatchdog();
 
+            _ownedToken = Interlocked.Increment(ref s_activeOwnerToken);
             _activeContext = context;
+            _activePath = path;
+            _crashRecoveryAttempts = 0;
             context.IsBusy = true;
 
             var metadata = StepMetadataParser.ExtractMetadata(path);
+            _activeMetadata = metadata;
             context.Title = metadata.GetFormattedTitle(Path.GetFileName(path));
 
+            AttachAndLoadViewer(path, metadata, context);
+        }
+
+        private void AttachAndLoadViewer(string path, StepMetadata metadata, ContextObject context)
+        {
             StepViewerControl viewer = AcquirePooledViewer();
             DetachFromParent(viewer);
+
+            string hostTheme = string.Equals(context?.Theme.ToString(), "Light", StringComparison.OrdinalIgnoreCase)
+                ? "light"
+                : "dark";
+            viewer.SetHostTheme(hostTheme);
 
             // Keep context.IsBusy = true until MODEL_READY (OnModelLoaded) or LOAD_ERROR (OnModelError) — NOT VIEWPORT_READY
             _activeLoadedHandler = (s, e) =>
@@ -173,8 +197,32 @@ namespace QuickLook.Plugin.StepViewer
                 }
             };
 
+            _activeProcessFailedHandler = (s, kind) =>
+            {
+                if (!ReferenceEquals(_activeContext, context) || Volatile.Read(ref s_activeOwnerToken) != _ownedToken)
+                    return;
+
+                StepViewerControl.Log($"[Recovery] WebView2 ProcessFailed ({kind}); attempting automatic viewer recreation.");
+                DetachActiveHandlers();
+                DisposePooledViewer();
+
+                if (_crashRecoveryAttempts < 1 && !string.IsNullOrEmpty(_activePath) && File.Exists(_activePath))
+                {
+                    _crashRecoveryAttempts++;
+                    _activeContext = context;
+                    context.IsBusy = true;
+                    AttachAndLoadViewer(_activePath, _activeMetadata, context);
+                }
+                else
+                {
+                    StopWatchdog();
+                    context.IsBusy = false;
+                }
+            };
+
             viewer.OnModelLoaded += _activeLoadedHandler;
             viewer.OnModelError += _activeErrorHandler;
+            viewer.OnProcessFailed += _activeProcessFailedHandler;
 
             // Watchdog fallback: ensure QuickLook busy overlay is never stuck indefinitely
             _watchdog = new DispatcherTimer
@@ -197,8 +245,12 @@ namespace QuickLook.Plugin.StepViewer
 
         private static StepViewerControl AcquirePooledViewer()
         {
-            if (s_pooledViewer == null || s_pooledViewer.IsDisposed)
+            if (s_pooledViewer == null || s_pooledViewer.IsDisposed || s_pooledViewer.HasProcessFailed)
             {
+                if (s_pooledViewer != null)
+                {
+                    DisposePooledViewer();
+                }
                 s_pooledViewer = new StepViewerControl();
             }
             return s_pooledViewer;
@@ -243,10 +295,15 @@ namespace QuickLook.Plugin.StepViewer
                 {
                     viewer.OnModelError -= _activeErrorHandler;
                 }
+                if (_activeProcessFailedHandler != null)
+                {
+                    viewer.OnProcessFailed -= _activeProcessFailedHandler;
+                }
             }
 
             _activeLoadedHandler = null;
             _activeErrorHandler = null;
+            _activeProcessFailedHandler = null;
             _activeContext = null;
         }
 
@@ -259,12 +316,22 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
+        internal static bool CanOwnerResetPool(long ownerToken, long currentActiveOwnerToken)
+        {
+            return ownerToken != 0 && ownerToken == currentActiveOwnerToken;
+        }
+
         public void Cleanup()
         {
             StopWatchdog();
             DetachActiveHandlers();
 
-            if (s_pooledViewer != null && !s_pooledViewer.IsDisposed)
+            // Guard static s_pooledViewer ownership so an older Plugin instance's late Cleanup()
+            // during rapid arrow-key navigation never calls ResetForPool() on a newer instance's viewer.
+            bool isStillOwner = CanOwnerResetPool(_ownedToken, Volatile.Read(ref s_activeOwnerToken));
+            _ownedToken = 0;
+
+            if (isStillOwner && s_pooledViewer != null && !s_pooledViewer.IsDisposed)
             {
                 try
                 {

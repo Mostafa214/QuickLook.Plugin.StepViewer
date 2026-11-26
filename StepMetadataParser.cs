@@ -32,6 +32,30 @@ namespace QuickLook.Plugin.StepViewer
     {
         private const int HeaderBufferSize = 1024;
         private const int MaxPreambleScanSize = 32 * 1024;
+        private const int IgesRecordLength = 80;
+        private const int IgesUnitFlagIndex = 13;
+        private const int IgesUnitNameIndex = 14;
+        private const int MaxGltfScanSize = 4 * 1024 * 1024;
+        private const int GltfTailScanSize = 1024 * 1024;
+        private const int GltfAssetWindow = 1024;
+        private const int StepTailScanSize = 1024 * 1024;
+        private const int Ole2ScanRegionSize = 4 * 1024 * 1024;
+
+        private static readonly UTF8Encoding StepTextEncoding = new UTF8Encoding(false);
+        private static readonly Encoding IgesTextEncoding = Encoding.GetEncoding(28591);
+
+        private static readonly string[] SolidWorksOleStrongMarkers =
+        {
+            "SldWorks", "swXmlContents", "swDocument", "DisplayLists", "PreviewPNG", "Config-0", "ModelStamps"
+        };
+
+        private static readonly Regex StepUnitRegex = new Regex(
+            @"CONVERSION_BASED_UNIT\s*\(\s*'(?<conv>(?:[^']|'')*)'|SI_UNIT\s*\(\s*(?<prefix>\.[A-Z]+\.|\$)\s*,\s*\.METRE\.\s*\)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex StepEscapeRegex = new Regex(
+            @"\\X2\\(?<x2>(?:[0-9A-Fa-f]{4})+)\\X0\\|\\X4\\(?<x4>(?:[0-9A-Fa-f]{8})+)\\X0\\|\\X\\(?<x1>[0-9A-Fa-f]{2})|\\S\\(?<s>.)|\\P[A-Ia-i]\\|''|\\\\",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline);
 
         /// <summary>
         /// Optional internal observer invoked each time StepMetadataParser opens a file for inspection.
@@ -143,21 +167,36 @@ namespace QuickLook.Plugin.StepViewer
 
         private static bool IsIgesPreamble(string text)
         {
-            if (string.IsNullOrEmpty(text) || text.Length < 80)
+            if (string.IsNullOrEmpty(text) || text.Length < IgesRecordLength)
                 return false;
 
-            string[] lines = text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (var line in lines)
+            int start = 0;
+            while (start < text.Length && (text[start] == '\r' || text[start] == '\n'))
+                start++;
+
+            int end = text.IndexOfAny(new[] { '\r', '\n' }, start);
+            int available = (end < 0 ? text.Length : end) - start;
+            if (available < IgesRecordLength)
+                return false;
+
+            // First 80-column record: data in columns 1-72, section code in column 73
+            // (Start or Global), right-justified sequence number in columns 74-80.
+            string record = text.Substring(start, IgesRecordLength);
+            char sectionId = record[72];
+            if (sectionId != 'S' && sectionId != 'G')
+                return false;
+
+            string sequence = record.Substring(73).TrimStart(' ');
+            if (sequence.Length == 0)
+                return false;
+
+            foreach (char c in sequence)
             {
-                if (line.Length >= 73)
-                {
-                    char sectionId = line[72];
-                    if (sectionId == 'S' || sectionId == 'G' || sectionId == 'D')
-                        return true;
-                }
+                if (c < '0' || c > '9')
+                    return false;
             }
 
-            return text.IndexOf("IGES", StringComparison.OrdinalIgnoreCase) >= 0;
+            return true;
         }
 
         /// <summary>
@@ -443,23 +482,28 @@ namespace QuickLook.Plugin.StepViewer
             {
                 using (var stream = OpenReadStream(path))
                 {
-                    byte[] buffer = new byte[8192];
-                    int bytesRead = stream.Read(buffer, 0, buffer.Length);
-                    if (bytesRead < 16)
+                    long length = stream.Length;
+                    if (length < 16)
                         return false;
 
-                    for (int i = 0; i < bytesRead; i++)
-                    {
-                        if (buffer[i] == 0)
-                            return false;
-                    }
-
-                    string text = Encoding.UTF8.GetString(buffer, 0, bytesRead).TrimStart('\r', '\n', ' ', '\t', '\uFEFF');
-                    if (!text.StartsWith("{", StringComparison.Ordinal))
+                    byte[] head = ReadRegion(stream, 0, (int)Math.Min(length, MaxGltfScanSize));
+                    if (ContainsNullByte(head))
                         return false;
 
-                    return text.IndexOf("\"asset\"", StringComparison.Ordinal) >= 0 &&
-                           text.IndexOf("\"version\"", StringComparison.Ordinal) >= 0;
+                    string headText = Encoding.UTF8.GetString(head);
+                    if (!headText.TrimStart('\r', '\n', ' ', '\t', '\uFEFF').StartsWith("{", StringComparison.Ordinal))
+                        return false;
+
+                    if (ContainsGltfAssetVersion(headText))
+                        return true;
+
+                    // Large files (e.g. embedded base64 buffers) may place "asset" after the bulk data.
+                    long tailStart = Math.Max(head.Length, length - GltfTailScanSize);
+                    if (tailStart >= length)
+                        return false;
+
+                    byte[] tail = ReadRegion(stream, tailStart, (int)(length - tailStart));
+                    return !ContainsNullByte(tail) && ContainsGltfAssetVersion(Encoding.UTF8.GetString(tail));
                 }
             }
             catch (Exception ex)
@@ -467,6 +511,62 @@ namespace QuickLook.Plugin.StepViewer
                 StepViewerControl.Log($"IsGltfFile error ({path}): {ex.Message}");
                 return false;
             }
+        }
+
+        private static bool ContainsNullByte(byte[] data)
+        {
+            return Array.IndexOf(data, (byte)0) >= 0;
+        }
+
+        /// <summary>
+        /// Finds an <c>"asset": { ... "version": ... }</c> object, tolerating arbitrary whitespace.
+        /// </summary>
+        private static bool ContainsGltfAssetVersion(string text)
+        {
+            const string assetKey = "\"asset\"";
+            int index = 0;
+            while ((index = text.IndexOf(assetKey, index, StringComparison.Ordinal)) >= 0)
+            {
+                index += assetKey.Length;
+                int p = SkipJsonWhitespace(text, index);
+                if (p >= text.Length || text[p] != ':')
+                    continue;
+
+                p = SkipJsonWhitespace(text, p + 1);
+                if (p >= text.Length || text[p] != '{')
+                    continue;
+
+                int window = Math.Min(GltfAssetWindow, text.Length - p);
+                if (text.IndexOf("\"version\"", p, window, StringComparison.Ordinal) >= 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static int SkipJsonWhitespace(string text, int index)
+        {
+            while (index < text.Length && (text[index] == ' ' || text[index] == '\t' || text[index] == '\r' || text[index] == '\n'))
+                index++;
+            return index;
+        }
+
+        private static byte[] ReadRegion(Stream stream, long offset, int count)
+        {
+            stream.Position = offset;
+            byte[] buffer = new byte[count];
+            int total = 0;
+            while (total < count)
+            {
+                int read = stream.Read(buffer, total, count - total);
+                if (read <= 0)
+                    break;
+                total += read;
+            }
+
+            if (total < count)
+                Array.Resize(ref buffer, total);
+            return buffer;
         }
 
         /// <summary>
@@ -602,8 +702,9 @@ namespace QuickLook.Plugin.StepViewer
                         header[4] == 0xA1 && header[5] == 0xB1 && header[6] == 0x1A && header[7] == 0xE1)
                     {
                         string ext = Path.GetExtension(path);
-                        return string.Equals(ext, ".sldprt", StringComparison.OrdinalIgnoreCase) ||
-                               string.Equals(ext, ".sldasm", StringComparison.OrdinalIgnoreCase);
+                        bool solidWorksExtension = string.Equals(ext, ".sldprt", StringComparison.OrdinalIgnoreCase) ||
+                                                   string.Equals(ext, ".sldasm", StringComparison.OrdinalIgnoreCase);
+                        return solidWorksExtension && HasSolidWorksOle2Markers(stream, fi.Length);
                     }
 
                     // Gen 2 (Modern 2015+): length >= 64, bytes 4..7 == 00 00 00 04, and block marker 14 00 06 00 08 00 in first 64KB
@@ -629,6 +730,57 @@ namespace QuickLook.Plugin.StepViewer
                 StepViewerControl.Log($"IsSolidWorksFile error ({path}): {ex.Message}");
                 return false;
             }
+        }
+
+        /// <summary>
+        /// Gen 1 SolidWorks files are OLE2 compound documents like .doc/.xls; confirm that the directory
+        /// (UTF-16LE stream names, scanned in the head and tail of the file) carries SolidWorks streams.
+        /// </summary>
+        private static bool HasSolidWorksOle2Markers(Stream stream, long length)
+        {
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            int headSize = (int)Math.Min(length, Ole2ScanRegionSize);
+            CollectUtf16Markers(ReadRegion(stream, 0, headSize), found);
+
+            long tailStart = Math.Max(headSize, length - Ole2ScanRegionSize);
+            if (tailStart < length)
+                CollectUtf16Markers(ReadRegion(stream, tailStart, (int)(length - tailStart)), found);
+
+            return found.Overlaps(SolidWorksOleStrongMarkers) ||
+                   (found.Contains("Contents") && found.Contains("Preview"));
+        }
+
+        private static void CollectUtf16Markers(byte[] data, HashSet<string> found)
+        {
+            foreach (string marker in SolidWorksOleStrongMarkers)
+            {
+                if (ContainsUtf16Ascii(data, marker))
+                    found.Add(marker);
+            }
+
+            if (ContainsUtf16Ascii(data, "Contents"))
+                found.Add("Contents");
+            if (ContainsUtf16Ascii(data, "Preview"))
+                found.Add("Preview");
+        }
+
+        private static bool ContainsUtf16Ascii(byte[] data, string marker)
+        {
+            int span = marker.Length * 2;
+            for (int i = 0; i <= data.Length - span; i++)
+            {
+                if (data[i] != marker[0] || data[i + 1] != 0)
+                    continue;
+
+                int k = 1;
+                while (k < marker.Length && data[i + 2 * k] == marker[k] && data[i + 2 * k + 1] == 0)
+                    k++;
+
+                if (k == marker.Length)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -799,18 +951,36 @@ namespace QuickLook.Plugin.StepViewer
         private static void PopulateStepMetadata(string path, StepMetadata metadata)
         {
             metadata.Format = "STEP";
-            string preambleText = ReadPreamble(path);
-            if (!string.IsNullOrEmpty(preambleText))
+            using (var stream = OpenReadStream(path))
             {
-                ParseStepFileName(preambleText, metadata);
-                ParseStepSchema(preambleText, metadata);
-                ParseStepUnits(preambleText, metadata);
+                long length = stream.Length;
+                if (length <= 0)
+                    return;
+
+                int headLen = (int)Math.Min(length, MaxPreambleScanSize);
+                byte[] headBytes = ReadRegion(stream, 0, headLen);
+                string preambleText = StepTextEncoding.GetString(headBytes);
+
+                if (!string.IsNullOrEmpty(preambleText))
+                {
+                    ParseStepFileName(preambleText, metadata);
+                    ParseStepSchema(preambleText, metadata);
+                    bool foundUnit = TryParseStepUnits(preambleText, metadata);
+
+                    if (!foundUnit && length > headLen)
+                    {
+                        long tailStart = Math.Max(headLen, length - StepTailScanSize);
+                        byte[] tailBytes = ReadRegion(stream, tailStart, (int)(length - tailStart));
+                        string tailText = StepTextEncoding.GetString(tailBytes);
+                        TryParseStepUnits(tailText, metadata);
+                    }
+                }
             }
         }
 
         private static bool TryPopulateBrepMetadata(string path, StepMetadata metadata)
         {
-            string head = ReadPreamble(path);
+            string head = ReadPreamble(path, Encoding.ASCII);
             if (!IsBrepPreamble(head))
                 return false;
 
@@ -829,7 +999,7 @@ namespace QuickLook.Plugin.StepViewer
 
         private static bool TryPopulateIgesMetadata(string path, StepMetadata metadata)
         {
-            string content = ReadPreamble(path);
+            string content = ReadPreamble(path, IgesTextEncoding);
             if (!IsIgesPreamble(content))
                 return false;
 
@@ -930,7 +1100,7 @@ namespace QuickLook.Plugin.StepViewer
             if (string.IsNullOrEmpty(gText))
                 return;
 
-            List<string> parameters = ParseIgesHollerith(gText);
+            List<string> parameters = ParseIgesGlobalParameters(gText);
             if (parameters.Count >= 3 && !string.IsNullOrWhiteSpace(parameters[2]))
                 metadata.FileName = parameters[2].Trim();
             if (parameters.Count >= 4 && !string.IsNullOrWhiteSpace(parameters[3]))
@@ -941,16 +1111,10 @@ namespace QuickLook.Plugin.StepViewer
             if (parameters.Count >= 5 && !string.IsNullOrWhiteSpace(parameters[4]))
                 metadata.OriginatingSystem = parameters[4].Trim();
 
-            for (int i = 0; i < parameters.Count; i++)
-            {
-                string p = parameters[i].ToUpperInvariant().Trim();
-                if (p == "MM" || p == "MILLIMETRE" || p == "MILLIMETER" || p == "2")
-                    metadata.LengthUnit = "MILLIMETRE";
-                else if (p == "INCH" || p == "INCHES" || p == "1")
-                    metadata.LengthUnit = "INCH";
-                else if (p == "M" || p == "METRE" || p == "METER" || p == "6")
-                    metadata.LengthUnit = "METRE";
-            }
+            string unitFlag = parameters.Count > IgesUnitFlagIndex ? parameters[IgesUnitFlagIndex].Trim() : string.Empty;
+            string unitName = parameters.Count > IgesUnitNameIndex ? parameters[IgesUnitNameIndex].Trim() : string.Empty;
+            if (TryResolveIgesUnit(unitFlag, unitName, out string resolvedUnit))
+                metadata.LengthUnit = resolvedUnit;
 
             if (parameters.Count >= 18 && !string.IsNullOrWhiteSpace(parameters[17]))
                 metadata.Timestamp = parameters[17].Trim();
@@ -960,79 +1124,326 @@ namespace QuickLook.Plugin.StepViewer
                 metadata.Organization = parameters[21].Trim();
         }
 
-        private static List<string> ParseIgesHollerith(string raw)
+        /// <summary>
+        /// Parses IGES 5.3 Global section parameters: parameter 1 (parameter delimiter),
+        /// parameter 2 (record delimiter), and all subsequent Hollerith or scalar fields,
+        /// preserving empty slots so parameter indices remain exact.
+        /// </summary>
+        private static List<string> ParseIgesGlobalParameters(string raw)
         {
             var list = new List<string>();
+            if (string.IsNullOrEmpty(raw))
+                return list;
+
             int i = 0;
+            SkipSpaces(raw, ref i);
+            if (i >= raw.Length)
+                return list;
+
+            char paramDelim = ',';
+            char recordDelim = ';';
+
+            // Parameter 1: parameter delimiter (default ',')
+            if (raw[i] == ',')
+            {
+                list.Add(",");
+                i++;
+            }
+            else if (TryReadHollerith(raw, ref i, out string p1) && p1.Length == 1)
+            {
+                paramDelim = p1[0];
+                list.Add(p1);
+                SkipSpaces(raw, ref i);
+                if (i < raw.Length && raw[i] == paramDelim)
+                    i++;
+            }
+            else
+            {
+                list.Add(",");
+            }
+
+            // Parameter 2: record delimiter (default ';')
+            SkipSpaces(raw, ref i);
+            if (i < raw.Length && raw[i] == paramDelim)
+            {
+                list.Add(";");
+                i++;
+            }
+            else if (TryReadHollerith(raw, ref i, out string p2) && p2.Length == 1)
+            {
+                recordDelim = p2[0];
+                list.Add(p2);
+                SkipSpaces(raw, ref i);
+                if (i < raw.Length && raw[i] == paramDelim)
+                    i++;
+            }
+            else
+            {
+                list.Add(";");
+            }
+
+            // Parameters 3..N
             while (i < raw.Length)
             {
-                while (i < raw.Length && (raw[i] == ' ' || raw[i] == ',')) i++;
-                if (i >= raw.Length || raw[i] == ';') break;
+                SkipSpaces(raw, ref i);
+                if (i >= raw.Length || raw[i] == recordDelim)
+                    break;
 
-                var match = Regex.Match(raw.Substring(i), @"^(\d+)H", RegexOptions.IgnoreCase);
-                if (match.Success)
+                if (raw[i] == paramDelim)
                 {
-                    int len = int.Parse(match.Groups[1].Value);
-                    int strStart = i + match.Length;
-                    if (strStart + len <= raw.Length)
-                    {
-                        list.Add(raw.Substring(strStart, len));
-                        i = strStart + len;
-                        if (i < raw.Length && raw[i] == ',') i++;
-                        continue;
-                    }
+                    list.Add(string.Empty);
+                    i++;
+                    continue;
                 }
 
-                int nextComma = raw.IndexOf(',', i);
-                int nextSemi = raw.IndexOf(';', i);
-                int end = raw.Length;
-                if (nextComma != -1 && nextSemi != -1) end = Math.Min(nextComma, nextSemi);
-                else if (nextComma != -1) end = nextComma;
-                else if (nextSemi != -1) end = nextSemi;
+                if (TryReadHollerith(raw, ref i, out string hValue))
+                {
+                    list.Add(hValue);
+                    SkipSpaces(raw, ref i);
+                    if (i < raw.Length && raw[i] == paramDelim)
+                    {
+                        i++;
+                        continue;
+                    }
+                    if (i < raw.Length && raw[i] == recordDelim)
+                        break;
+                    continue;
+                }
 
-                list.Add(raw.Substring(i, end - i).Trim());
-                i = end + 1;
+                int start = i;
+                while (i < raw.Length && raw[i] != paramDelim && raw[i] != recordDelim)
+                    i++;
+
+                list.Add(raw.Substring(start, i - start).Trim());
+                if (i < raw.Length && raw[i] == paramDelim)
+                {
+                    i++;
+                }
+                else
+                {
+                    break;
+                }
             }
+
             return list;
         }
 
-        private static string ReadPreamble(string path)
+        private static void SkipSpaces(string s, ref int index)
+        {
+            while (index < s.Length && s[index] == ' ')
+                index++;
+        }
+
+        private static bool TryReadHollerith(string raw, ref int index, out string value)
+        {
+            value = string.Empty;
+            int p = index;
+            while (p < raw.Length && raw[p] >= '0' && raw[p] <= '9')
+                p++;
+
+            if (p == index || p >= raw.Length || (raw[p] != 'H' && raw[p] != 'h'))
+                return false;
+
+            if (!int.TryParse(raw.Substring(index, p - index), out int len) || len < 0)
+                return false;
+
+            int strStart = p + 1;
+            if (strStart + len > raw.Length)
+                return false;
+
+            value = raw.Substring(strStart, len);
+            index = strStart + len;
+            return true;
+        }
+
+        private static bool TryResolveIgesUnit(string unitFlag, string unitName, out string unit)
+        {
+            unit = null;
+            if (!string.IsNullOrEmpty(unitFlag))
+            {
+                switch (unitFlag)
+                {
+                    case "1": unit = "INCH"; return true;
+                    case "2": unit = "MILLIMETRE"; return true;
+                    case "3": break; // Per IGES 5.3, flag 3 defers to Parameter 15 (unit name)
+                    case "4": unit = "FOOT"; return true;
+                    case "5": unit = "MILE"; return true;
+                    case "6": unit = "METRE"; return true;
+                    case "7": unit = "KILOMETRE"; return true;
+                    case "8": unit = "MIL"; return true;
+                    case "9": unit = "MICROMETRE"; return true;
+                    case "10": unit = "CENTIMETRE"; return true;
+                    case "11": unit = "MICROINCH"; return true;
+                }
+            }
+
+            return TryMapUnitName(unitName, out unit);
+        }
+
+        private static bool TryMapUnitName(string rawName, out string unit)
+        {
+            unit = null;
+            if (string.IsNullOrWhiteSpace(rawName))
+                return false;
+
+            switch (rawName.Trim().ToUpperInvariant())
+            {
+                case "IN":
+                case "INCH":
+                case "INCHES":
+                    unit = "INCH";
+                    return true;
+                case "MM":
+                case "MILLIMETRE":
+                case "MILLIMETER":
+                case "MILLIMETRES":
+                case "MILLIMETERS":
+                    unit = "MILLIMETRE";
+                    return true;
+                case "CM":
+                case "CENTIMETRE":
+                case "CENTIMETER":
+                case "CENTIMETRES":
+                case "CENTIMETERS":
+                    unit = "CENTIMETRE";
+                    return true;
+                case "M":
+                case "METRE":
+                case "METER":
+                case "METRES":
+                case "METERS":
+                    unit = "METRE";
+                    return true;
+                case "KM":
+                case "KILOMETRE":
+                case "KILOMETER":
+                case "KILOMETRES":
+                case "KILOMETERS":
+                    unit = "KILOMETRE";
+                    return true;
+                case "FT":
+                case "FOOT":
+                case "FEET":
+                    unit = "FOOT";
+                    return true;
+                case "MI":
+                case "MILE":
+                case "MILES":
+                    unit = "MILE";
+                    return true;
+                case "MIL":
+                case "MILS":
+                    unit = "MIL";
+                    return true;
+                case "UM":
+                case "MICRON":
+                case "MICRONS":
+                case "MICROMETRE":
+                case "MICROMETER":
+                    unit = "MICROMETRE";
+                    return true;
+                case "UIN":
+                case "MICROINCH":
+                case "MICROINCHES":
+                    unit = "MICROINCH";
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private static string ReadPreamble(string path, Encoding encoding)
         {
             using (var stream = OpenReadStream(path))
-            using (var reader = new StreamReader(stream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 4096))
             {
-                var sb = new StringBuilder();
-                char[] chunk = new char[4096];
-                int totalCharsRead = 0;
+                int toRead = (int)Math.Min(stream.Length, MaxPreambleScanSize);
+                if (toRead <= 0)
+                    return string.Empty;
 
-                while (totalCharsRead < MaxPreambleScanSize)
-                {
-                    int charsRead = reader.Read(chunk, 0, chunk.Length);
-                    if (charsRead <= 0)
-                        break;
-
-                    sb.Append(chunk, 0, charsRead);
-                    totalCharsRead += charsRead;
-                }
-
-                return sb.ToString();
+                byte[] bytes = ReadRegion(stream, 0, toRead);
+                return encoding.GetString(bytes);
             }
         }
 
         private static void ParseStepFileName(string text, StepMetadata metadata)
         {
-            var match = Regex.Match(text, @"FILE_NAME\s*\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*\(([^)]*)\)\s*,\s*\(([^)]*)\)\s*,\s*'([^']*)'\s*,\s*'([^']*)'", RegexOptions.IgnoreCase);
+            var match = Regex.Match(
+                text,
+                @"FILE_NAME\s*\(\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'\s*,\s*\(([^)]*)\)\s*,\s*\(([^)]*)\)\s*,\s*'((?:[^']|'')*)'\s*,\s*'((?:[^']|'')*)'",
+                RegexOptions.IgnoreCase);
             if (match.Success)
             {
-                string originalName = match.Groups[1].Value.Trim();
+                string originalName = DecodeStepString(match.Groups[1].Value).Trim();
                 if (!string.IsNullOrEmpty(originalName))
                     metadata.FileName = originalName;
 
-                metadata.Timestamp = match.Groups[2].Value.Trim();
-                metadata.Author = CleanStepList(match.Groups[3].Value);
-                metadata.Organization = CleanStepList(match.Groups[4].Value);
-                metadata.OriginatingSystem = match.Groups[6].Value.Trim();
+                metadata.Timestamp = DecodeStepString(match.Groups[2].Value).Trim();
+                metadata.Author = DecodeStepString(CleanStepList(match.Groups[3].Value));
+                metadata.Organization = DecodeStepString(CleanStepList(match.Groups[4].Value));
+                metadata.OriginatingSystem = DecodeStepString(match.Groups[6].Value).Trim();
             }
+        }
+
+        /// <summary>
+        /// Decodes ISO 10303-21 string escape directives (\X2\...\X0\, \X4\...\X0\, \X\xx, \S\c, '', \\)
+        /// while preserving raw UTF-8 characters.
+        /// </summary>
+        private static string DecodeStepString(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+                return string.Empty;
+
+            if (value.IndexOf('\\') < 0 && value.IndexOf("''", StringComparison.Ordinal) < 0)
+                return value;
+
+            return StepEscapeRegex.Replace(value, m =>
+            {
+                if (m.Groups["x2"].Success)
+                {
+                    string hex = m.Groups["x2"].Value;
+                    var sb = new StringBuilder(hex.Length / 4);
+                    for (int i = 0; i < hex.Length; i += 4)
+                    {
+                        if (int.TryParse(hex.Substring(i, 4), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int codeUnit))
+                            sb.Append((char)codeUnit);
+                    }
+                    return sb.ToString();
+                }
+
+                if (m.Groups["x4"].Success)
+                {
+                    string hex = m.Groups["x4"].Value;
+                    var sb = new StringBuilder(hex.Length / 8);
+                    for (int i = 0; i < hex.Length; i += 8)
+                    {
+                        if (int.TryParse(hex.Substring(i, 8), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int codePoint) &&
+                            codePoint >= 0 && codePoint <= 0x10FFFF && !(codePoint >= 0xD800 && codePoint <= 0xDFFF))
+                        {
+                            sb.Append(char.ConvertFromUtf32(codePoint));
+                        }
+                    }
+                    return sb.ToString();
+                }
+
+                if (m.Groups["x1"].Success)
+                {
+                    if (int.TryParse(m.Groups["x1"].Value, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int b))
+                        return ((char)b).ToString();
+                }
+
+                if (m.Groups["s"].Success)
+                {
+                    char c = m.Groups["s"].Value[0];
+                    return ((char)(c + 128)).ToString();
+                }
+
+                if (m.Value == "''")
+                    return "'";
+                if (m.Value == @"\\")
+                    return @"\";
+
+                return string.Empty;
+            });
         }
 
         private static void ParseStepSchema(string text, StepMetadata metadata)
@@ -1062,23 +1473,45 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
-        private static void ParseStepUnits(string text, StepMetadata metadata)
+        private static bool TryParseStepUnits(string text, StepMetadata metadata)
         {
-            if (text.IndexOf(".INCH.", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                text.IndexOf("'INCH'", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            string siUnit = null;
+            foreach (Match m in StepUnitRegex.Matches(text))
             {
-                metadata.LengthUnit = "INCH";
+                if (m.Groups["conv"].Success)
+                {
+                    string convName = DecodeStepString(m.Groups["conv"].Value);
+                    if (TryMapUnitName(convName, out string mapped))
+                    {
+                        // CONVERSION_BASED_UNIT (e.g. INCH) takes precedence over its underlying SI_UNIT
+                        metadata.LengthUnit = mapped;
+                        return true;
+                    }
+                }
+                else if (m.Groups["prefix"].Success && siUnit == null)
+                {
+                    string prefix = m.Groups["prefix"].Value.ToUpperInvariant();
+                    switch (prefix)
+                    {
+                        case ".MILLI.": siUnit = "MILLIMETRE"; break;
+                        case ".CENTI.": siUnit = "CENTIMETRE"; break;
+                        case ".MICRO.": siUnit = "MICROMETRE"; break;
+                        case ".KILO.": siUnit = "KILOMETRE"; break;
+                        case "$": siUnit = "METRE"; break;
+                    }
+                }
             }
-            else if (text.IndexOf(".MILLI.", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     text.IndexOf("'MILLIMETRE'", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                     text.IndexOf("'MM'", StringComparison.OrdinalIgnoreCase) >= 0)
+
+            if (siUnit != null)
             {
-                metadata.LengthUnit = "MILLIMETRE";
+                metadata.LengthUnit = siUnit;
+                return true;
             }
-            else if (text.IndexOf(".METRE.", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                metadata.LengthUnit = "METRE";
-            }
+
+            return false;
         }
 
         private static string CleanStepList(string raw)

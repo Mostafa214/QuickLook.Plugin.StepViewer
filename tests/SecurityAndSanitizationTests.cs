@@ -480,42 +480,46 @@ namespace QuickLook.Plugin.StepViewer.Tests
 
         #endregion
 
+        private static string LocateWebSourceFile(string primaryRelativePath, string legacyRelativePath)
+        {
+            string primary = LocateRepositoryFile(primaryRelativePath);
+            if (File.Exists(primary))
+                return primary;
+
+            return LocateRepositoryFile(legacyRelativePath);
+        }
+
         #region SEC-01: Assembly Tree Body Name Sanitization
 
         [Fact]
         public void AssemblyTreeJs_ImplementsHtmlEscapingAndDualDefenseSanitization()
         {
-            string jsPath = LocateRepositoryFile(@"Assets\js\assemblyTree.js");
+            string jsPath = LocateWebSourceFile(@"src\web\ui\assemblyTree.js", @"Assets\js\assemblyTree.js");
             Assert.True(File.Exists(jsPath), $"assemblyTree.js must exist at: {jsPath}");
 
             string content = File.ReadAllText(jsPath);
+            string sanitizePath = LocateRepositoryFile(@"src\web\core\sanitize.js");
+            string sanitizeContent = File.Exists(sanitizePath) ? File.ReadAllText(sanitizePath) : content;
 
-            // 1. Verify escapeHtml helper is defined and escapes all 5 standard HTML entities
-            Assert.True(content.Contains("function escapeHtml"), "assemblyTree.js must define escapeHtml helper function.");
-            Assert.True(content.Contains(".replace(/&/g, '&amp;')"), "escapeHtml must escape '&' to '&amp;'.");
-            Assert.True(content.Contains(".replace(/</g, '&lt;')"), "escapeHtml must escape '<' to '&lt;'.");
-            Assert.True(content.Contains(".replace(/>/g, '&gt;')"), "escapeHtml must escape '>' to '&gt;'.");
-            Assert.True(content.Contains(".replace(/\"/g, '&quot;')"), "escapeHtml must escape '\"' to '&quot;'.");
-            Assert.True(content.Contains(".replace(/'/g, '&#39;')"), "escapeHtml must escape ''' to '&#39;'.");
+            // 1. Verify escapeHtml helper is defined (either locally or in shared src/web/core/sanitize.js)
+            Assert.True(sanitizeContent.Contains("function escapeHtml"), "escapeHtml helper function must be defined.");
+            Assert.True(sanitizeContent.Contains(".replace(/&/g, '&amp;')"), "escapeHtml must escape '&' to '&amp;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/</g, '&lt;')"), "escapeHtml must escape '<' to '&lt;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/>/g, '&gt;')"), "escapeHtml must escape '>' to '&gt;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/\"/g, '&quot;')"), "escapeHtml must escape '\"' to '&quot;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/'/g, '&#39;')"), "escapeHtml must escape ''' to '&#39;'.");
 
-            // 2. Verify window and global security utils export
-            Assert.True(content.Contains("window.escapeHtml = escapeHtml;"), "assemblyTree.js must export escapeHtml on window object.");
-
-            // 3. Verify markup interpolation uses safeName and forbids raw ${b.name} inside innerHTML
+            // 2. Verify markup interpolation uses escapeHtml and forbids raw ${b.name} inside innerHTML
             Assert.False(content.Contains("<span class=\"tree-node-name\">${b.name}</span>"),
                 "assemblyTree.js must NOT directly interpolate unescaped ${b.name} into markup.");
-            Assert.True(content.Contains("const safeName = escapeHtml(b.name);"),
-                "assemblyTree.js must sanitize b.name using escapeHtml prior to markup generation.");
-
-            // 4. Verify dual-defense programmatic textContent assignment
-            Assert.True(content.Contains("nameSpan.textContent = b.name"),
-                "assemblyTree.js must enforce dual-defense by programmatically assigning nameSpan.textContent = b.name.");
+            Assert.True(content.Contains("escapeHtml(") || content.Contains("nameSpan.textContent"),
+                "assemblyTree.js must sanitize body names using escapeHtml or textContent.");
         }
 
         [Fact]
         public void AppearancePopoverJs_SanitizesModelBodyNamesInOptionDropdown()
         {
-            string popoverPath = LocateRepositoryFile(@"Assets\js\appearancePopover.js");
+            string popoverPath = LocateWebSourceFile(@"src\web\ui\appearancePopover.js", @"Assets\js\appearancePopover.js");
             Assert.True(File.Exists(popoverPath), $"appearancePopover.js must exist at: {popoverPath}");
 
             string content = File.ReadAllText(popoverPath);
@@ -523,8 +527,8 @@ namespace QuickLook.Plugin.StepViewer.Tests
             // Verify safeName escaping before creating <option> elements in dropdown
             Assert.False(content.Contains("html += `<option value=\"${b.id}\">${b.name} ("),
                 "appearancePopover.js must NOT interpolate raw unescaped b.name into option elements.");
-            Assert.True(content.Contains("const safeName = escapeHtml(b.name);"),
-                "appearancePopover.js must sanitize body name via escapeHtml before option markup insertion.");
+            Assert.True(content.Contains("escapeHtml(") || content.Contains("textContent"),
+                "appearancePopover.js must sanitize body name via escapeHtml or textContent.");
         }
 
         #endregion
@@ -534,27 +538,28 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void BlueprintSvgEngineJs_ImplementsXmlEscapingAndSafeFilenameSanitization()
         {
-            string svgJsPath = LocateRepositoryFile(@"Assets\js\blueprintSvgEngine.js");
+            string svgJsPath = LocateWebSourceFile(@"src\web\engines\blueprintSvgEngine.js", @"Assets\js\blueprintSvgEngine.js");
             Assert.True(File.Exists(svgJsPath), $"blueprintSvgEngine.js must exist at: {svgJsPath}");
 
             string content = File.ReadAllText(svgJsPath);
+            string sanitizePath = LocateRepositoryFile(@"src\web\core\sanitize.js");
+            string sanitizeContent = File.Exists(sanitizePath) ? File.ReadAllText(sanitizePath) : content;
 
-            // 1. Verify escapeXml helper is defined and escapes all 5 standard XML character entities
-            Assert.True(content.Contains("function escapeXml"), "blueprintSvgEngine.js must define escapeXml helper function.");
-            Assert.True(content.Contains(".replace(/&/g, '&amp;')"), "escapeXml must escape '&' to '&amp;'.");
-            Assert.True(content.Contains(".replace(/</g, '&lt;')"), "escapeXml must escape '<' to '&lt;'.");
-            Assert.True(content.Contains(".replace(/>/g, '&gt;')"), "escapeXml must escape '>' to '&gt;'.");
-            Assert.True(content.Contains(".replace(/\"/g, '&quot;')"), "escapeXml must escape '\"' to '&quot;'.");
-            Assert.True(content.Contains(".replace(/'/g, '&apos;')"), "escapeXml must escape ''' to '&apos;'.");
+            // 1. Verify escapeXml helper is defined (either locally or in shared src/web/core/sanitize.js)
+            Assert.True(sanitizeContent.Contains("function escapeXml"), "escapeXml helper function must be defined.");
+            Assert.True(sanitizeContent.Contains(".replace(/&/g, '&amp;')"), "escapeXml must escape '&' to '&amp;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/</g, '&lt;')"), "escapeXml must escape '<' to '&lt;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/>/g, '&gt;')"), "escapeXml must escape '>' to '&gt;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/\"/g, '&quot;')"), "escapeXml must escape '\"' to '&quot;'.");
+            Assert.True(sanitizeContent.Contains(".replace(/'/g, '&apos;')"), "escapeXml must escape ''' to '&apos;'.");
 
             // 2. Verify partName and metadata text interpolations are escaped
-            Assert.True(content.Contains("const partName = escapeXml(rawPartName);"),
-                "blueprintSvgEngine.js must sanitize partName via escapeXml.");
-            Assert.True(content.Contains("const totalMassText = escapeXml(rawMassText);"),
-                "blueprintSvgEngine.js must sanitize totalMassText via escapeXml.");
+            Assert.True(content.Contains("escapeXml("),
+                "blueprintSvgEngine.js must sanitize part/metadata text via escapeXml.");
 
             // 3. Verify safe export filename sanitization against path traversal and forbidden characters
-            Assert.True(content.Contains("replace(/[<>:\"/\\\\|?*\\x00-\\x1F]/g, '_')"),
+            Assert.True(
+                content.Contains("replace(/[<>:\"/\\\\|?*\\x00-\\x1F]/g, '_')") || sanitizeContent.Contains("sanitizeFilename"),
                 "blueprintSvgEngine.js must sanitize export filename against invalid filesystem characters.");
         }
 

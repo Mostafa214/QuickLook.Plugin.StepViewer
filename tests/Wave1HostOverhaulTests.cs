@@ -412,7 +412,8 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [InlineData(StepViewerControl.VkDown, CoreWebView2KeyEventKind.KeyDown, false, false, true, Key.Down)]
         [InlineData(StepViewerControl.VkLeft, CoreWebView2KeyEventKind.KeyDown, false, false, true, Key.Left)]
         [InlineData(StepViewerControl.VkRight, CoreWebView2KeyEventKind.KeyDown, false, false, true, Key.Right)]
-        [InlineData(StepViewerControl.VkEscape, CoreWebView2KeyEventKind.KeyDown, false, false, true, Key.Escape)]
+        // Hierarchical Escape (Q3): VkEscape is NOT swallowed natively so JS dismisses overlays first and posts REQUEST_CLOSE_PREVIEW
+        [InlineData(StepViewerControl.VkEscape, CoreWebView2KeyEventKind.KeyDown, false, false, false, Key.None)]
         // Do NOT forward when focus is inside an HTML input/textarea
         [InlineData(StepViewerControl.VkSpace, CoreWebView2KeyEventKind.KeyDown, true, false, false, Key.None)]
         [InlineData(StepViewerControl.VkLeft, CoreWebView2KeyEventKind.KeyDown, true, false, false, Key.None)]
@@ -439,7 +440,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
         {
             string version = StepViewerControl.ResolveAppVersion();
             Assert.StartsWith("v", version, StringComparison.Ordinal);
-            Assert.Equal("v3.0.2", version);
+            Assert.Equal("v4.0.0", version);
         }
 
         [Fact]

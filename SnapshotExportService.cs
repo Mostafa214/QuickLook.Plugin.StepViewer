@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
@@ -12,12 +11,27 @@ using Microsoft.Web.WebView2.Core;
 namespace QuickLook.Plugin.StepViewer
 {
     /// <summary>
-    /// Encapsulates Capture Studio snapshot export security, path traversal guards,
-    /// PNG/WebP/JPEG/SVG/PDF magic-byte validation, Release targetPath gating,
+    /// Encapsulates Capture Studio snapshot export security, text-artifact export (CSV/TXT/SVG),
+    /// path traversal guards, PNG/WebP/JPEG/SVG/PDF magic-byte validation, Release targetPath gating,
     /// atomic file writing, and non-blocking async clipboard retry.
     /// </summary>
     public static class SnapshotExportService
     {
+        /// <summary>
+        /// Maximum decoded binary payload accepted over IPC (64 MB) to prevent OOM DoS.
+        /// </summary>
+        public const long MaxBase64PayloadBytes = 64L * 1024 * 1024;
+
+        /// <summary>
+        /// Maximum text artifact payload accepted by SAVE_FILE (16 MB).
+        /// </summary>
+        public const long MaxTextFilePayloadBytes = 16L * 1024 * 1024;
+
+        /// <summary>
+        /// Maximum plain-text clipboard payload accepted by COPY_TEXT (4 MB).
+        /// </summary>
+        public const int MaxClipboardTextChars = 4 * 1024 * 1024;
+
         public static readonly HashSet<string> AllowedSnapshotExtensions =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
@@ -35,6 +49,14 @@ namespace QuickLook.Plugin.StepViewer
                 ".stl",
                 ".obj",
                 ".glb"
+            };
+
+        public static readonly HashSet<string> AllowedTextFileExtensions =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".csv",
+                ".txt",
+                ".svg"
             };
 
         public static readonly HashSet<string> DangerousFileExtensions =
@@ -76,6 +98,26 @@ namespace QuickLook.Plugin.StepViewer
             return AllowDirectTargetPathOverrideForTests ?? IsDirectTargetPathEnabledByBuildConfig;
         }
 
+        /// <summary>
+        /// Checks whether a file name uses a Windows reserved DOS device name, including
+        /// multi-dot variants such as "CON.foo.png" or "NUL .bar.csv" where Windows still
+        /// resolves the base segment before the first '.' as a device.
+        /// </summary>
+        public static bool IsDosDeviceName(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName))
+                return false;
+
+            string baseName = Path.GetFileName(fileName.Trim());
+            if (string.IsNullOrEmpty(baseName))
+                return false;
+
+            int firstDot = baseName.IndexOf('.');
+            string firstSegment = firstDot >= 0 ? baseName.Substring(0, firstDot) : baseName;
+            firstSegment = firstSegment.TrimEnd(' ');
+            return DosDeviceNames.Contains(firstSegment);
+        }
+
         public static bool IsValidSnapshotTargetPath(string path)
         {
             return TryValidateSnapshotTargetPath(path, out _);
@@ -89,6 +131,11 @@ namespace QuickLook.Plugin.StepViewer
         public static bool TryValidateModelExportTargetPath(string rawPath, out string validatedPath)
         {
             return TryValidateTargetPath(rawPath, AllowedModelExportExtensions, out validatedPath);
+        }
+
+        public static bool TryValidateTextFileTargetPath(string rawPath, out string validatedPath)
+        {
+            return TryValidateTargetPath(rawPath, AllowedTextFileExtensions, out validatedPath);
         }
 
         private static bool TryValidateTargetPath(string rawPath, HashSet<string> allowedExtensions, out string validatedPath)
@@ -165,8 +212,8 @@ namespace QuickLook.Plugin.StepViewer
             if (!string.IsNullOrEmpty(secondExt) && DangerousFileExtensions.Contains(secondExt))
                 return false;
 
-            // 10. Check for DOS device names
-            if (DosDeviceNames.Contains(nameWithoutExt))
+            // 10. Check for DOS device names (including multi-dot CON.foo.png)
+            if (IsDosDeviceName(fileName))
                 return false;
 
             validatedPath = fullPath;
@@ -184,6 +231,12 @@ namespace QuickLook.Plugin.StepViewer
         {
             string ext = AllowedModelExportExtensions.Contains(fallbackExtension) ? fallbackExtension : ".stl";
             return SanitizeDefaultFileName(rawName, $"CAD_Model{ext}", AllowedModelExportExtensions, ext);
+        }
+
+        public static string SanitizeTextFileDefaultName(string rawName, string fallbackExtension = ".csv")
+        {
+            string ext = AllowedTextFileExtensions.Contains(fallbackExtension) ? fallbackExtension.ToLowerInvariant() : ".csv";
+            return SanitizeDefaultFileName(rawName, $"CAD_Export{ext}", AllowedTextFileExtensions, ext);
         }
 
         private static string ResolveSnapshotExtension(string defaultName, string format)
@@ -221,19 +274,74 @@ namespace QuickLook.Plugin.StepViewer
                     fileName = fileName.Replace(c, '_');
             }
 
+            // Strip any control characters or path-traversal sequences
+            fileName = fileName.Replace("..", "_");
+
             string ext = Path.GetExtension(fileName);
             if (!allowedExtensions.Contains(ext))
             {
                 fileName = Path.ChangeExtension(fileName, fallbackExtension);
             }
 
-            string nameOnly = Path.GetFileNameWithoutExtension(fileName);
-            if (DosDeviceNames.Contains(nameOnly))
+            if (IsDosDeviceName(fileName))
             {
                 fileName = "CAD_" + fileName;
             }
 
             return fileName;
+        }
+
+        /// <summary>
+        /// Decodes a Base64 string or RFC 2397 data URL without running Regex over multi-MB strings,
+        /// enforcing a strict maximum decoded byte limit before allocation.
+        /// </summary>
+        internal static bool TryDecodeBase64DataUrl(string rawData, long maxDecodedBytes, out byte[] decodedBytes, out string error)
+        {
+            decodedBytes = null;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(rawData))
+            {
+                error = "Empty payload.";
+                return false;
+            }
+
+            string base64Part = rawData;
+            if (rawData.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                int markerIdx = rawData.IndexOf(";base64,", StringComparison.OrdinalIgnoreCase);
+                if (markerIdx < 0)
+                {
+                    error = "Unsupported data URL encoding (expected base64).";
+                    return false;
+                }
+                base64Part = rawData.Substring(markerIdx + ";base64,".Length);
+            }
+
+            // Pre-check Base64 length before decoding to avoid multi-hundred-MB allocations
+            long maxBase64Chars = ((maxDecodedBytes + 2) / 3) * 4 + 4;
+            if (base64Part.Length > maxBase64Chars)
+            {
+                error = $"Payload exceeds maximum allowed size ({maxDecodedBytes / (1024 * 1024)} MB).";
+                return false;
+            }
+
+            try
+            {
+                byte[] bytes = Convert.FromBase64String(base64Part);
+                if (bytes.LongLength > maxDecodedBytes)
+                {
+                    error = $"Payload exceeds maximum allowed size ({maxDecodedBytes / (1024 * 1024)} MB).";
+                    return false;
+                }
+                decodedBytes = bytes;
+                return true;
+            }
+            catch (FormatException)
+            {
+                error = "Malformed Base64 payload.";
+                return false;
+            }
         }
 
         /// <summary>
@@ -283,26 +391,96 @@ namespace QuickLook.Plugin.StepViewer
                 return "pdf";
             }
 
-            // SVG signature: UTF-8 text without null bytes starting with <svg, <?xml, or <!DOCTYPE
-            if (bytes.Length >= 4)
+            // SVG signature: UTF-8 text without null bytes containing an actual <svg root element
+            // (rejects <!DOCTYPE html> and arbitrary <?xml> documents without <svg)
+            if (IsValidSvgPayload(bytes))
             {
-                int scanLen = Math.Min(bytes.Length, 256);
-                for (int i = 0; i < scanLen; i++)
-                {
-                    if (bytes[i] == 0)
-                        return null;
-                }
-
-                string prefix = Encoding.UTF8.GetString(bytes, 0, scanLen).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
-                if (prefix.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) ||
-                    prefix.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) ||
-                    prefix.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase))
-                {
-                    return "svg";
-                }
+                return "svg";
             }
 
             return null;
+        }
+
+        internal static bool IsValidSvgPayload(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length < 4)
+                return false;
+
+            int scanLen = Math.Min(bytes.Length, 1024);
+            for (int i = 0; i < scanLen; i++)
+            {
+                if (bytes[i] == 0)
+                    return false;
+            }
+
+            string prefix = Encoding.UTF8.GetString(bytes, 0, scanLen).TrimStart('\uFEFF', ' ', '\t', '\r', '\n');
+            bool validProlog =
+                prefix.StartsWith("<svg", StringComparison.OrdinalIgnoreCase) ||
+                prefix.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase) ||
+                prefix.StartsWith("<!DOCTYPE svg", StringComparison.OrdinalIgnoreCase);
+
+            if (!validProlog)
+                return false;
+
+            return prefix.IndexOf("<svg", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        internal static (string Title, string Filter, string DefaultExt) GetLockedSnapshotDialogConfig(string detectedFormat)
+        {
+            switch ((detectedFormat ?? string.Empty).ToLowerInvariant())
+            {
+                case "webp":
+                    return ("Save CAD Capture Studio Image (WebP)", "WebP Image (*.webp)|*.webp", ".webp");
+                case "jpeg":
+                case "jpg":
+                    return ("Save CAD Capture Studio Image (JPEG)", "JPEG Image (*.jpg;*.jpeg)|*.jpg;*.jpeg", ".jpg");
+                case "svg":
+                    return ("Save CAD Engineering Blueprint (SVG)", "Scalable Vector Graphics (*.svg)|*.svg", ".svg");
+                case "pdf":
+                    return ("Save CAD Engineering Drawing (PDF)", "PDF Document (*.pdf)|*.pdf", ".pdf");
+                default:
+                    return ("Save CAD Capture Studio Image (PNG)", "PNG Image (*.png)|*.png", ".png");
+            }
+        }
+
+        internal static (string Title, string Filter, string DefaultExt) GetLockedModelDialogConfig(string format)
+        {
+            switch ((format ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant())
+            {
+                case "glb":
+                    return ("Export 3D Model as glTF Binary (GLB)", "glTF 2.0 Binary (*.glb)|*.glb", ".glb");
+                case "obj":
+                    return ("Export 3D Model as Wavefront OBJ", "Wavefront OBJ (*.obj)|*.obj", ".obj");
+                default:
+                    return ("Export 3D Model as Binary STL", "Binary STL (*.stl)|*.stl", ".stl");
+            }
+        }
+
+        internal static (string Title, string Filter, string DefaultExt) GetLockedTextFileDialogConfig(string extension)
+        {
+            switch ((extension ?? string.Empty).ToLowerInvariant())
+            {
+                case ".svg":
+                    return ("Save CAD Vector Drawing (SVG)", "Scalable Vector Graphics (*.svg)|*.svg", ".svg");
+                case ".txt":
+                    return ("Save Engineering Report (TXT)", "Text Document (*.txt)|*.txt", ".txt");
+                default:
+                    return ("Save Bill of Materials (CSV)", "Comma-Separated Values (*.csv)|*.csv", ".csv");
+            }
+        }
+
+        private static bool IsExtensionValidForSnapshotFormat(string ext, string detectedFormat)
+        {
+            string normalizedExt = (ext ?? string.Empty).ToLowerInvariant();
+            switch ((detectedFormat ?? string.Empty).ToLowerInvariant())
+            {
+                case "png": return normalizedExt == ".png";
+                case "webp": return normalizedExt == ".webp";
+                case "jpeg": return normalizedExt == ".jpg" || normalizedExt == ".jpeg";
+                case "svg": return normalizedExt == ".svg";
+                case "pdf": return normalizedExt == ".pdf";
+                default: return false;
+            }
         }
 
         public static bool HandleSaveSnapshot(SaveSnapshotMessage snap)
@@ -312,16 +490,29 @@ namespace QuickLook.Plugin.StepViewer
 
         public static bool HandleSaveSnapshot(Window ownerWindow, CoreWebView2 webView, SaveSnapshotMessage snap)
         {
+            return HandleSaveSnapshotCoreAsync(ownerWindow, webView, snap, asyncIo: false).GetAwaiter().GetResult();
+        }
+
+        public static Task<bool> HandleSaveSnapshotAsync(Window ownerWindow, CoreWebView2 webView, SaveSnapshotMessage snap)
+        {
+            return HandleSaveSnapshotCoreAsync(ownerWindow, webView, snap, asyncIo: true);
+        }
+
+        private static async Task<bool> HandleSaveSnapshotCoreAsync(Window ownerWindow, CoreWebView2 webView, SaveSnapshotMessage snap, bool asyncIo)
+        {
             if (snap == null || string.IsNullOrEmpty(snap.Data)) return false;
 
-            string dataUrl = snap.Data;
             string defaultName = snap.DefaultName;
             string directTargetPath = snap.TargetPath;
 
             try
             {
-                string base64Data = Regex.Replace(dataUrl, @"^data:(image\/[a-zA-Z0-9\+\-\.]+|application\/pdf|application\/octet-stream);base64,", "");
-                byte[] imageBytes = Convert.FromBase64String(base64Data);
+                if (!TryDecodeBase64DataUrl(snap.Data, MaxBase64PayloadBytes, out byte[] imageBytes, out string decodeError))
+                {
+                    StepViewerControl.Log($"[Security] Snapshot payload rejected: {decodeError}");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: {decodeError}", "error", snap.RequestId));
+                    return false;
+                }
 
                 string detectedFormat = DetectSnapshotFormat(imageBytes);
                 if (detectedFormat == null)
@@ -354,7 +545,11 @@ namespace QuickLook.Plugin.StepViewer
                         if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
                             Directory.CreateDirectory(parent);
 
-                        if (!TryWriteFileAtomicCreateNew(safeTargetPath, imageBytes))
+                        bool wrote = asyncIo
+                            ? await Task.Run(() => TryWriteFileAtomicCreateNew(safeTargetPath, imageBytes))
+                            : TryWriteFileAtomicCreateNew(safeTargetPath, imageBytes);
+
+                        if (!wrote)
                         {
                             StepViewerControl.Log($"[Security] Snapshot atomic create rejected (already exists or locked): {safeTargetPath}");
                             IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", snap.RequestId));
@@ -373,32 +568,47 @@ namespace QuickLook.Plugin.StepViewer
                     }
                 }
 
-                // Safe interactive SaveFileDialog supporting PNG, WebP, JPEG, SVG, PDF
-                string preferredExt = ResolveSnapshotExtension(defaultName, !string.IsNullOrEmpty(snap.Format) ? snap.Format : detectedFormat);
-                string safeDefaultName = SanitizeSnapshotDefaultName(defaultName, preferredExt);
-                var dialogConfig = GetSnapshotDialogConfig(preferredExt);
+                // Lock SaveFileDialog strictly to the actual encoded payload format (never save PNG bytes as .jpg)
+                var dialogConfig = GetLockedSnapshotDialogConfig(detectedFormat);
+                string safeDefaultName = SanitizeSnapshotDefaultName(defaultName, detectedFormat);
+                if (!IsExtensionValidForSnapshotFormat(Path.GetExtension(safeDefaultName), detectedFormat))
+                {
+                    safeDefaultName = Path.ChangeExtension(safeDefaultName, dialogConfig.DefaultExt);
+                }
 
                 var sfd = new Microsoft.Win32.SaveFileDialog
                 {
                     Title = dialogConfig.Title,
-                    Filter = "PNG Image (*.png)|*.png|WebP Image (*.webp)|*.webp|JPEG Image (*.jpg;*.jpeg)|*.jpg;*.jpeg|Scalable Vector Graphics (*.svg)|*.svg|PDF Document (*.pdf)|*.pdf|All Supported Formats (*.png;*.webp;*.jpg;*.jpeg;*.svg;*.pdf)|*.png;*.webp;*.jpg;*.jpeg;*.svg;*.pdf",
-                    FilterIndex = dialogConfig.FilterIndex,
+                    Filter = dialogConfig.Filter,
+                    FilterIndex = 1,
                     FileName = safeDefaultName,
-                    DefaultExt = preferredExt,
-                    AddExtension = true
+                    DefaultExt = dialogConfig.DefaultExt,
+                    AddExtension = true,
+                    OverwritePrompt = true
                 };
 
                 bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
                 if (dialogResult == true)
                 {
                     string savePath = sfd.FileName;
-                    string ext = Path.GetExtension(savePath);
-                    if (!AllowedSnapshotExtensions.Contains(ext))
+                    string chosenExt = Path.GetExtension(savePath);
+                    // Never mutate savePath with Path.ChangeExtension after ShowDialog() — that bypasses OverwritePrompt
+                    if (!IsExtensionValidForSnapshotFormat(chosenExt, detectedFormat) || IsDosDeviceName(Path.GetFileName(savePath)))
                     {
-                        savePath = Path.ChangeExtension(savePath, preferredExt);
+                        StepViewerControl.Log($"[Security] Rejected mismatched or reserved snapshot save path: {savePath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File extension must match {dialogConfig.DefaultExt}.", "error", snap.RequestId));
+                        return false;
                     }
 
-                    File.WriteAllBytes(savePath, imageBytes);
+                    if (asyncIo)
+                    {
+                        await Task.Run(() => File.WriteAllBytes(savePath, imageBytes));
+                    }
+                    else
+                    {
+                        File.WriteAllBytes(savePath, imageBytes);
+                    }
+
                     IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(savePath)}", "success", snap.RequestId));
                     return true;
                 }
@@ -408,35 +618,212 @@ namespace QuickLook.Plugin.StepViewer
             catch (Exception ex)
             {
                 StepViewerControl.Log($"Failed to save snapshot file: {ex.Message}");
-                if (ownerWindow != null)
-                {
-                    MessageBox.Show($"Failed to save snapshot file:\n{ex.Message}", "QuickLook STEP Viewer", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Failed to save snapshot: {ex.Message}", "error", snap.RequestId));
                 return false;
             }
         }
 
-        private static (string Title, int FilterIndex) GetSnapshotDialogConfig(string ext)
+        /// <summary>
+        /// Saves a text-based artifact (.csv, .txt, .svg) via a format-locked SaveFileDialog.
+        /// Validates extension whitelist, DOS device names, payload size cap, and SVG root tag.
+        /// </summary>
+        public static async Task<bool> HandleSaveFileAsync(Window ownerWindow, CoreWebView2 webView, SaveFileMessage msg)
         {
-            switch ((ext ?? ".png").ToLowerInvariant())
+            if (msg == null || string.IsNullOrEmpty(msg.Data))
             {
-                case ".webp":
-                    return ("Save CAD Capture Studio Image (WebP)", 2);
-                case ".jpg":
-                case ".jpeg":
-                    return ("Save CAD Capture Studio Image (JPEG)", 3);
-                case ".svg":
-                    return ("Save CAD Engineering Blueprint (SVG)", 4);
-                case ".pdf":
-                    return ("Save CAD Engineering Drawing (PDF)", 5);
-                default:
-                    return ("Save CAD Capture Studio Image (PNG)", 1);
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Empty file payload.", "error", msg?.RequestId));
+                return false;
+            }
+
+            if (!TryPrepareTextFilePayload(msg, out string safeDefaultName, out string ext, out byte[] fileBytes, out string error))
+            {
+                StepViewerControl.Log($"[Security] SAVE_FILE rejected: {error}");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: {error}", "error", msg.RequestId));
+                return false;
+            }
+
+            try
+            {
+                var dialogConfig = GetLockedTextFileDialogConfig(ext);
+                var sfd = new Microsoft.Win32.SaveFileDialog
+                {
+                    Title = dialogConfig.Title,
+                    Filter = dialogConfig.Filter,
+                    FilterIndex = 1,
+                    FileName = safeDefaultName,
+                    DefaultExt = dialogConfig.DefaultExt,
+                    AddExtension = true,
+                    OverwritePrompt = true
+                };
+
+                bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
+                if (dialogResult == true)
+                {
+                    string savePath = sfd.FileName;
+                    string chosenExt = Path.GetExtension(savePath);
+                    if (!string.Equals(chosenExt, ext, StringComparison.OrdinalIgnoreCase) || IsDosDeviceName(Path.GetFileName(savePath)))
+                    {
+                        StepViewerControl.Log($"[Security] SAVE_FILE rejected mismatched/reserved path: {savePath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File extension must be {ext}.", "error", msg.RequestId));
+                        return false;
+                    }
+
+                    await Task.Run(() => File.WriteAllBytes(savePath, fileBytes));
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(savePath)}", "success", msg.RequestId));
+                    return true;
+                }
+
+                return false;
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"Failed to save file ({ext}): {ex.Message}");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Failed to save file: {ex.Message}", "error", msg.RequestId));
+                return false;
             }
         }
 
         /// <summary>
+        /// Pure validation helper for SAVE_FILE messages (unit-testable without invoking SaveFileDialog).
+        /// </summary>
+        internal static bool TryPrepareTextFilePayload(
+            SaveFileMessage msg,
+            out string safeDefaultName,
+            out string validatedExtension,
+            out byte[] payloadBytes,
+            out string error)
+        {
+            safeDefaultName = null;
+            validatedExtension = null;
+            payloadBytes = null;
+            error = null;
+
+            if (msg == null || string.IsNullOrWhiteSpace(msg.FileName))
+            {
+                error = "File name is required.";
+                return false;
+            }
+
+            if (msg.Data == null)
+            {
+                error = "File content is required.";
+                return false;
+            }
+
+            string rawName = msg.FileName.Trim();
+            if (rawName.Contains("..") || rawName.IndexOfAny(new[] { '/', '\\', ':' }) >= 0)
+            {
+                error = "File name must not contain directory separators or traversal tokens.";
+                return false;
+            }
+
+            string ext = Path.GetExtension(rawName)?.ToLowerInvariant();
+            if (string.IsNullOrEmpty(ext) || !AllowedTextFileExtensions.Contains(ext))
+            {
+                error = $"Unsupported file extension '{ext ?? "(none)"}'. Allowed: .csv, .txt, .svg.";
+                return false;
+            }
+
+            string nameWithoutExt = Path.GetFileNameWithoutExtension(rawName);
+            string secondExt = Path.GetExtension(nameWithoutExt);
+            if (!string.IsNullOrEmpty(secondExt) && DangerousFileExtensions.Contains(secondExt))
+            {
+                error = "Dangerous double file extension rejected.";
+                return false;
+            }
+
+            if (IsDosDeviceName(rawName))
+            {
+                error = "Reserved Windows device file name rejected.";
+                return false;
+            }
+
+            bool isBase64 = string.Equals(msg.Encoding, "base64", StringComparison.OrdinalIgnoreCase);
+            if (isBase64)
+            {
+                if (!TryDecodeBase64DataUrl(msg.Data, MaxTextFilePayloadBytes, out payloadBytes, out error))
+                    return false;
+            }
+            else
+            {
+                if (msg.Data.Length > MaxTextFilePayloadBytes)
+                {
+                    error = $"Text payload exceeds maximum allowed size ({MaxTextFilePayloadBytes / (1024 * 1024)} MB).";
+                    return false;
+                }
+
+                payloadBytes = Encoding.UTF8.GetBytes(msg.Data);
+                if (payloadBytes.LongLength > MaxTextFilePayloadBytes)
+                {
+                    error = $"Text payload exceeds maximum allowed size ({MaxTextFilePayloadBytes / (1024 * 1024)} MB).";
+                    return false;
+                }
+            }
+
+            if (ext == ".svg" && !IsValidSvgPayload(payloadBytes))
+            {
+                error = "Invalid SVG payload (missing <svg root element).";
+                return false;
+            }
+
+            safeDefaultName = SanitizeTextFileDefaultName(rawName, ext);
+            validatedExtension = ext;
+            return true;
+        }
+
+        /// <summary>
+        /// Copies plain text to the Windows Clipboard using non-blocking async retries
+        /// and reports status via HostToastMessage.
+        /// </summary>
+        public static async Task<bool> HandleCopyTextAsync(CopyTextMessage msg, CoreWebView2 webView = null)
+        {
+            if (msg == null || string.IsNullOrEmpty(msg.Text))
+            {
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Nothing to copy to clipboard.", "error", msg?.RequestId));
+                return false;
+            }
+
+            if (msg.Text.Length > MaxClipboardTextChars)
+            {
+                StepViewerControl.Log($"[Security] COPY_TEXT rejected: payload length {msg.Text.Length} exceeds limit.");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Text too large to copy to clipboard.", "error", msg.RequestId));
+                return false;
+            }
+
+            const int maxAttempts = 4;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetText(msg.Text, TextDataFormat.UnicodeText);
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create("Copied to clipboard.", "success", msg.RequestId));
+                    return true;
+                }
+                catch (COMException ex)
+                {
+                    if (attempt == maxAttempts - 1)
+                    {
+                        StepViewerControl.Log($"Clipboard text copy failed after {maxAttempts} attempts: {ex.Message}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Clipboard busy. Please try copying again.", "error", msg.RequestId));
+                        return false;
+                    }
+                    await Task.Delay(60);
+                }
+                catch (Exception ex)
+                {
+                    StepViewerControl.Log($"Clipboard text copy error: {ex.Message}");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Clipboard copy failed: {ex.Message}", "error", msg.RequestId));
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Copies a snapshot image to the Windows Clipboard using non-blocking async Task.Delay retries
-        /// instead of blocking the WPF UI thread with Thread.Sleep.
+        /// instead of blocking the WPF UI thread with Thread.Sleep. Gracefully rejects/reports WebP or
+        /// missing WIC codecs via HostToastMessage instead of crashing silently.
         /// </summary>
         public static async Task<bool> HandleCopySnapshotAsync(CopySnapshotMessage copySnap, CoreWebView2 webView = null)
         {
@@ -445,24 +832,51 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                string base64Data = Regex.Replace(copySnap.Data, @"^data:image\/[a-zA-Z0-9\+\-\.]+;base64,", "");
-                byte[] imageBytes = Convert.FromBase64String(base64Data);
-                if (!IsValidImageHeader(imageBytes))
+                if (!TryDecodeBase64DataUrl(copySnap.Data, MaxBase64PayloadBytes, out byte[] imageBytes, out string decodeError))
+                {
+                    StepViewerControl.Log($"[Security] Clipboard snapshot rejected: {decodeError}");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: {decodeError}", "error", copySnap.RequestId));
+                    return false;
+                }
+
+                string detectedFormat = DetectSnapshotFormat(imageBytes);
+                if (detectedFormat == null)
                 {
                     StepViewerControl.Log("[Security] Clipboard snapshot rejected: invalid image header signature.");
                     IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Invalid clipboard image signature.", "error", copySnap.RequestId));
                     return false;
                 }
 
-                var bitmap = new BitmapImage();
-                using (var ms = new MemoryStream(imageBytes))
+                if (detectedFormat != "png" && detectedFormat != "jpeg")
                 {
-                    bitmap.BeginInit();
-                    bitmap.CacheOption = BitmapCacheOption.OnLoad;
-                    bitmap.StreamSource = ms;
-                    bitmap.EndInit();
+                    StepViewerControl.Log($"[Clipboard] Unsupported clipboard raster format '{detectedFormat}'; PNG/JPEG required for Windows DIB clipboard.");
+                    IpcMessenger.TryPost(
+                        webView,
+                        HostToastMessage.Create($"Clipboard image copy requires PNG or JPEG (received {detectedFormat.ToUpperInvariant()}).", "error", copySnap.RequestId));
+                    return false;
                 }
-                bitmap.Freeze();
+
+                BitmapImage bitmap;
+                try
+                {
+                    bitmap = new BitmapImage();
+                    using (var ms = new MemoryStream(imageBytes))
+                    {
+                        bitmap.BeginInit();
+                        bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                        bitmap.StreamSource = ms;
+                        bitmap.EndInit();
+                    }
+                    bitmap.Freeze();
+                }
+                catch (Exception decodeEx)
+                {
+                    StepViewerControl.Log($"Clipboard image decode error ({detectedFormat}): {decodeEx.Message}");
+                    IpcMessenger.TryPost(
+                        webView,
+                        HostToastMessage.Create($"Unable to decode {detectedFormat.ToUpperInvariant()} image for clipboard.", "error", copySnap.RequestId));
+                    return false;
+                }
 
                 const int maxAttempts = 4;
                 for (int attempt = 0; attempt < maxAttempts; attempt++)
@@ -489,6 +903,7 @@ namespace QuickLook.Plugin.StepViewer
             catch (Exception ex)
             {
                 StepViewerControl.Log($"Clipboard copy error: {ex.Message}");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Clipboard copy failed: {ex.Message}", "error", copySnap.RequestId));
             }
 
             return false;
@@ -544,6 +959,16 @@ namespace QuickLook.Plugin.StepViewer
 
         public static bool HandleExportModel(Window ownerWindow, CoreWebView2 webView, ExportModelMessage msg)
         {
+            return HandleExportModelCoreAsync(ownerWindow, webView, msg, asyncIo: false).GetAwaiter().GetResult();
+        }
+
+        public static Task<bool> HandleExportModelAsync(Window ownerWindow, CoreWebView2 webView, ExportModelMessage msg)
+        {
+            return HandleExportModelCoreAsync(ownerWindow, webView, msg, asyncIo: true);
+        }
+
+        private static async Task<bool> HandleExportModelCoreAsync(Window ownerWindow, CoreWebView2 webView, ExportModelMessage msg, bool asyncIo)
+        {
             if (msg == null || string.IsNullOrEmpty(msg.Data))
                 return false;
 
@@ -554,8 +979,12 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                string base64Data = Regex.Replace(msg.Data, @"^data:[^;]+;base64,", "");
-                byte[] modelBytes = Convert.FromBase64String(base64Data);
+                if (!TryDecodeBase64DataUrl(msg.Data, MaxBase64PayloadBytes, out byte[] modelBytes, out string decodeError))
+                {
+                    StepViewerControl.Log($"[Security] Model export payload rejected: {decodeError}");
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: {decodeError}", "error", msg.RequestId));
+                    return false;
+                }
 
                 if (!IsValidModelExportPayload(format, modelBytes))
                 {
@@ -590,7 +1019,11 @@ namespace QuickLook.Plugin.StepViewer
                     if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
                         Directory.CreateDirectory(parent);
 
-                    if (!TryWriteFileAtomicCreateNew(safeTargetPath, modelBytes))
+                    bool wrote = asyncIo
+                        ? await Task.Run(() => TryWriteFileAtomicCreateNew(safeTargetPath, modelBytes))
+                        : TryWriteFileAtomicCreateNew(safeTargetPath, modelBytes);
+
+                    if (!wrote)
                     {
                         StepViewerControl.Log($"[Security] Model export atomic create rejected: {safeTargetPath}");
                         IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File already exists: {Path.GetFileName(safeTargetPath)}", "error", msg.RequestId));
@@ -601,16 +1034,23 @@ namespace QuickLook.Plugin.StepViewer
                     return true;
                 }
 
+                // Lock SaveFileDialog strictly to the encoded model format (never save STL bytes as .obj)
+                var dialogConfig = GetLockedModelDialogConfig(format);
                 string safeDefaultName = SanitizeModelExportDefaultName(msg.DefaultName, ext);
-                string title = format == "glb" ? "Export 3D Model as glTF Binary (GLB)" : (format == "obj" ? "Export 3D Model as Wavefront OBJ" : "Export 3D Model as Binary STL");
+                if (!string.Equals(Path.GetExtension(safeDefaultName), ext, StringComparison.OrdinalIgnoreCase))
+                {
+                    safeDefaultName = Path.ChangeExtension(safeDefaultName, ext);
+                }
+
                 var sfd = new Microsoft.Win32.SaveFileDialog
                 {
-                    Title = title,
-                    Filter = "Binary STL (*.stl)|*.stl|Wavefront OBJ (*.obj)|*.obj|glTF 2.0 Binary (*.glb)|*.glb",
-                    FilterIndex = format == "obj" ? 2 : (format == "glb" ? 3 : 1),
+                    Title = dialogConfig.Title,
+                    Filter = dialogConfig.Filter,
+                    FilterIndex = 1,
                     FileName = safeDefaultName,
-                    DefaultExt = ext,
-                    AddExtension = true
+                    DefaultExt = dialogConfig.DefaultExt,
+                    AddExtension = true,
+                    OverwritePrompt = true
                 };
 
                 bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
@@ -618,12 +1058,23 @@ namespace QuickLook.Plugin.StepViewer
                 {
                     string savePath = sfd.FileName;
                     string chosenExt = Path.GetExtension(savePath);
-                    if (!AllowedModelExportExtensions.Contains(chosenExt))
+                    // Never mutate savePath with Path.ChangeExtension after ShowDialog()
+                    if (!string.Equals(chosenExt, ext, StringComparison.OrdinalIgnoreCase) || IsDosDeviceName(Path.GetFileName(savePath)))
                     {
-                        savePath = Path.ChangeExtension(savePath, ext);
+                        StepViewerControl.Log($"[Security] Model export rejected mismatched or reserved path: {savePath}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File extension must match {ext}.", "error", msg.RequestId));
+                        return false;
                     }
 
-                    File.WriteAllBytes(savePath, modelBytes);
+                    if (asyncIo)
+                    {
+                        await Task.Run(() => File.WriteAllBytes(savePath, modelBytes));
+                    }
+                    else
+                    {
+                        File.WriteAllBytes(savePath, modelBytes);
+                    }
+
                     IpcMessenger.TryPost(webView, HostToastMessage.Create($"Exported: {Path.GetFileName(savePath)}", "success", msg.RequestId));
                     return true;
                 }
@@ -633,10 +1084,7 @@ namespace QuickLook.Plugin.StepViewer
             catch (Exception ex)
             {
                 StepViewerControl.Log($"Failed to export 3D model: {ex.Message}");
-                if (ownerWindow != null)
-                {
-                    MessageBox.Show($"Failed to export 3D model:\n{ex.Message}", "QuickLook STEP Viewer", MessageBoxButton.OK, MessageBoxImage.Error);
-                }
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Failed to export 3D model: {ex.Message}", "error", msg.RequestId));
                 return false;
             }
         }

@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Xml.Linq;
 using Microsoft.Web.WebView2.Core;
 
@@ -14,14 +15,15 @@ namespace QuickLook.Plugin.StepViewer
 {
     /// <summary>
     /// Reusable WPF adapter hosting Microsoft Edge WebView2, coordinating warm pooling,
-    /// QuickLook accelerator-key forwarding, token-isolated file streaming, guardrail UI,
-    /// and typed JSON IPC with modular services.
+    /// QuickLook accelerator-key forwarding with hierarchical Escape handshake, token-isolated
+    /// file streaming, ProcessFailed crash recovery, guardrail UI, DPI sync, and typed JSON IPC.
     /// </summary>
     public partial class StepViewerControl : UserControl, IDisposable
     {
         public event EventHandler OnModelLoaded;
         public event EventHandler<string> OnModelError;
         public event EventHandler OnReady;
+        public event EventHandler<CoreWebView2ProcessFailedKind> OnProcessFailed;
 
         private const long CadThresholdBytes = 35L * 1024 * 1024; // 35 MB guardrail for STEP/IGES/BREP (WebAssembly)
         private const long StlThresholdBytes = 150L * 1024 * 1024; // 150 MB guardrail for mesh/SolidWorks formats
@@ -45,9 +47,11 @@ namespace QuickLook.Plugin.StepViewer
         private StepMetadata _guardrailMetadata;
         private string _pendingFilePath;
         private StepMetadata _pendingMetadata;
+        private string _hostTheme = "dark";
         private bool _isInitialized;
         private bool _isViewportReady;
         private bool _hasLoadedModel;
+        private volatile bool _hasProcessFailed;
         private volatile bool _isDisposed;
         private bool _isInitializing;
         private volatile bool _isInputFocused;
@@ -79,6 +83,7 @@ namespace QuickLook.Plugin.StepViewer
         public StepViewerControl()
         {
             InitializeComponent();
+            SizeChanged += StepViewerControl_SizeChanged;
             if (IsLoaded)
             {
                 Dispatcher.BeginInvoke(new Action(InitializeWebViewAsync));
@@ -98,12 +103,26 @@ namespace QuickLook.Plugin.StepViewer
         public bool IsWebViewInitialized => _isInitialized;
         public bool IsViewportReady => _isViewportReady;
         public bool IsDisposed => _isDisposed;
+        public bool HasProcessFailed => _hasProcessFailed;
         internal bool IsInputFocused => _isInputFocused;
+        internal string ActiveStreamTokenId => _activeStreamTokenId;
         internal ConcurrentDictionary<string, string> StreamTokens => _streamTokens;
         public Microsoft.Web.WebView2.Wpf.WebView2 WebView => WebViewControl;
 
         /// <summary>
-        /// Resolves the authoritative plugin version string (e.g. "v3.0.2") from QuickLook.Plugin.Metadata.config
+        /// Syncs the QuickLook host theme ("dark" or "light") to the WebView2 viewport.
+        /// </summary>
+        public void SetHostTheme(string theme)
+        {
+            _hostTheme = string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark";
+            if (_isViewportReady && !_isDisposed && WebViewControl?.CoreWebView2 != null)
+            {
+                IpcMessenger.TryPost(WebViewControl.CoreWebView2, SetThemeCommand.Create(_hostTheme));
+            }
+        }
+
+        /// <summary>
+        /// Resolves the authoritative plugin version string (e.g. "v4.0.0") from QuickLook.Plugin.Metadata.config
         /// or assembly metadata for injection into the WebView2 viewport on VIEWPORT_READY.
         /// </summary>
         public static string ResolveAppVersion()
@@ -142,12 +161,30 @@ namespace QuickLook.Plugin.StepViewer
                 return $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}";
             }
 
-            return "v3.0.2";
+            return "v4.0.0";
+        }
+
+        /// <summary>
+        /// Validates that an inbound MODEL_READY / LOAD_ERROR requestId correlates with the currently
+        /// active file load token so stale callbacks from File A never clear context.IsBusy for File B.
+        /// Empty/null requestId is allowed only for backward compatibility with legacy callers.
+        /// </summary>
+        internal static bool IsMatchingRequestId(string messageRequestId, string activeTokenId)
+        {
+            if (string.IsNullOrEmpty(messageRequestId))
+                return true;
+
+            if (string.IsNullOrEmpty(activeTokenId))
+                return false;
+
+            return string.Equals(messageRequestId, activeTokenId, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
         /// Pure decision helper determining whether a WebView2 accelerator key should be forwarded
         /// to the parent QuickLook WPF window for seamless preview navigation.
+        /// Escape is intentionally NOT swallowed here so JS handles hierarchical Esc dismissal first
+        /// and posts REQUEST_CLOSE_PREVIEW when nothing remains to dismiss.
         /// </summary>
         internal static bool ShouldForwardAcceleratorKey(
             uint virtualKey,
@@ -156,9 +193,20 @@ namespace QuickLook.Plugin.StepViewer
             bool alreadyHandled,
             out Key wpfKey)
         {
+            return ShouldForwardAcceleratorKey(virtualKey, keyEventKind, isInputFocused, alreadyHandled, ModifierKeys.None, out wpfKey);
+        }
+
+        internal static bool ShouldForwardAcceleratorKey(
+            uint virtualKey,
+            CoreWebView2KeyEventKind keyEventKind,
+            bool isInputFocused,
+            bool alreadyHandled,
+            ModifierKeys modifiers,
+            out Key wpfKey)
+        {
             wpfKey = Key.None;
 
-            if (alreadyHandled || isInputFocused)
+            if (alreadyHandled || isInputFocused || modifiers != ModifierKeys.None)
                 return false;
 
             if (keyEventKind != CoreWebView2KeyEventKind.KeyDown &&
@@ -184,12 +232,36 @@ namespace QuickLook.Plugin.StepViewer
                 case VkRight:
                     wpfKey = Key.Right;
                     return true;
+                // VkEscape is deliberately handled in JS first (Hierarchical Esc -> REQUEST_CLOSE_PREVIEW)
                 case VkEscape:
-                    wpfKey = Key.Escape;
-                    return true;
                 default:
                     return false;
             }
+        }
+
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            NotifyHostLayoutChanged(newDpi.DpiScaleX);
+        }
+
+        private void StepViewerControl_SizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            double dpiScale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            NotifyHostLayoutChanged(dpiScale);
+        }
+
+        private void NotifyHostLayoutChanged(double dpiScale)
+        {
+            if (_isDisposed || !_isViewportReady || WebViewControl?.CoreWebView2 == null)
+                return;
+
+            if (ActualWidth <= 0 || ActualHeight <= 0)
+                return;
+
+            IpcMessenger.TryPost(
+                WebViewControl.CoreWebView2,
+                HostLayoutMessage.Create(ActualWidth, ActualHeight, dpiScale > 0 ? dpiScale : 1.0));
         }
 
         public async Task<bool> CapturePreviewToFileAsync(string filePath)
@@ -231,6 +303,7 @@ namespace QuickLook.Plugin.StepViewer
 
                 core.WebResourceRequested += CoreWebView2_WebResourceRequested;
                 core.WebMessageReceived += CoreWebView2_WebMessageReceived;
+                core.ProcessFailed += CoreWebView2_ProcessFailed;
 
                 AttachAcceleratorKeyHook();
 
@@ -241,6 +314,8 @@ namespace QuickLook.Plugin.StepViewer
                 }
 
                 _isInitialized = true;
+                _isInitializing = false;
+                _hasProcessFailed = false;
                 core.Navigate("https://step-viewer.local/viewer.html");
             }
             catch (Exception ex)
@@ -267,6 +342,40 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
+        private void CoreWebView2_ProcessFailed(object sender, CoreWebView2ProcessFailedEventArgs e)
+        {
+            if (_isDisposed)
+                return;
+
+            CoreWebView2ProcessFailedKind kind = e?.ProcessFailedKind ?? CoreWebView2ProcessFailedKind.UnknownProcessExited;
+            Log($"[WebView2] ProcessFailed: Kind={kind}, Reason={e?.Reason}, ExitCode={e?.ExitCode}");
+
+            if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                WebViewEnvironmentManager.ResetSharedEnvironment();
+            }
+
+            // Reset initialization flags so recovery can recreate a clean control
+            _isInitialized = false;
+            _isInitializing = false;
+            _isViewportReady = false;
+            _hasLoadedModel = false;
+            _hasProcessFailed = true;
+
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_isDisposed)
+                    return;
+
+                LoadingOverlay.Visibility = Visibility.Collapsed;
+                TxtErrorMessage.Text = $"The 3D rendering engine process stopped unexpectedly ({kind}). Attempting recovery...";
+                BtnDownloadWebView2.Visibility = Visibility.Collapsed;
+                ErrorOverlay.Visibility = Visibility.Visible;
+
+                OnProcessFailed?.Invoke(this, kind);
+            }));
+        }
+
         private void AttachAcceleratorKeyHook()
         {
             if (_attachedController != null || WebViewControl == null)
@@ -277,6 +386,10 @@ namespace QuickLook.Plugin.StepViewer
             {
                 _attachedController = controller;
                 _attachedController.AcceleratorKeyPressed += CoreWebView2Controller_AcceleratorKeyPressed;
+            }
+            else
+            {
+                Log("[Warning] Could not resolve CoreWebView2Controller via reflection; QuickLook Space/Arrow key forwarding is inactive for this WebView2 runtime.");
             }
         }
 
@@ -296,13 +409,30 @@ namespace QuickLook.Plugin.StepViewer
 
                 // Microsoft.Web.WebView2.Wpf.WebView2 wraps CoreWebView2Controller inside m_webview2Base
                 var baseField = webView.GetType().GetField("m_webview2Base", flags);
-                object webViewBase = baseField?.GetValue(webView);
-                if (webViewBase != null)
+                if (baseField == null)
                 {
-                    var ctrlProp = webViewBase.GetType().GetProperty("CoreWebView2Controller", flags);
-                    if (ctrlProp?.GetValue(webViewBase) is CoreWebView2Controller controller)
-                        return controller;
+                    Log("[Warning] Reflection lookup failed: field 'm_webview2Base' not found on WebView2 control.");
+                    return null;
                 }
+
+                object webViewBase = baseField.GetValue(webView);
+                if (webViewBase == null)
+                {
+                    Log("[Warning] Reflection lookup failed: 'm_webview2Base' value was null.");
+                    return null;
+                }
+
+                var ctrlProp = webViewBase.GetType().GetProperty("CoreWebView2Controller", flags);
+                if (ctrlProp == null)
+                {
+                    Log("[Warning] Reflection lookup failed: property 'CoreWebView2Controller' not found on m_webview2Base.");
+                    return null;
+                }
+
+                if (ctrlProp.GetValue(webViewBase) is CoreWebView2Controller controller)
+                    return controller;
+
+                Log("[Warning] Reflection lookup failed: CoreWebView2Controller property returned null.");
             }
             catch (Exception ex)
             {
@@ -317,7 +447,7 @@ namespace QuickLook.Plugin.StepViewer
             if (_isDisposed || e == null)
                 return;
 
-            if (!ShouldForwardAcceleratorKey(e.VirtualKey, e.KeyEventKind, _isInputFocused, e.Handled, out Key wpfKey))
+            if (!ShouldForwardAcceleratorKey(e.VirtualKey, e.KeyEventKind, _isInputFocused, e.Handled, Keyboard.Modifiers, out Key wpfKey))
                 return;
 
             e.Handled = true;
@@ -389,6 +519,10 @@ namespace QuickLook.Plugin.StepViewer
                         IpcMessenger.TryPost(
                             WebViewControl?.CoreWebView2,
                             AppVersionMessage.Create(ResolveAppVersion(), readyMsg.RequestId));
+                        IpcMessenger.TryPost(
+                            WebViewControl?.CoreWebView2,
+                            SetThemeCommand.Create(_hostTheme, readyMsg.RequestId));
+                        NotifyHostLayoutChanged(VisualTreeHelper.GetDpi(this).DpiScaleX);
                         OnReady?.Invoke(this, EventArgs.Empty);
 
                         if (!string.IsNullOrEmpty(_pendingFilePath))
@@ -401,7 +535,12 @@ namespace QuickLook.Plugin.StepViewer
                         }
                         break;
 
-                    case ModelLoadedMessage _:
+                    case ModelLoadedMessage loadedMsg:
+                        if (!IsMatchingRequestId(loadedMsg.RequestId, _activeStreamTokenId))
+                        {
+                            Log($"[IPC] Ignored stale MODEL_READY (requestId={loadedMsg.RequestId}, active={_activeStreamTokenId}).");
+                            break;
+                        }
                         LoadingOverlay.Visibility = Visibility.Collapsed;
                         ErrorOverlay.Visibility = Visibility.Collapsed;
                         _hasLoadedModel = true;
@@ -409,9 +548,15 @@ namespace QuickLook.Plugin.StepViewer
                         break;
 
                     case ModelErrorMessage errMsg:
+                        if (!IsMatchingRequestId(errMsg.RequestId, _activeStreamTokenId))
+                        {
+                            Log($"[IPC] Ignored stale LOAD_ERROR (requestId={errMsg.RequestId}, active={_activeStreamTokenId}).");
+                            break;
+                        }
                         LoadingOverlay.Visibility = Visibility.Collapsed;
                         string message = !string.IsNullOrEmpty(errMsg.Message) ? errMsg.Message : "Unknown CAD rendering error";
                         TxtErrorMessage.Text = message;
+                        BtnDownloadWebView2.Visibility = Visibility.Collapsed;
                         ErrorOverlay.Visibility = Visibility.Visible;
                         OnModelError?.Invoke(this, message);
                         break;
@@ -420,12 +565,36 @@ namespace QuickLook.Plugin.StepViewer
                         _isInputFocused = focusMsg.IsFocused;
                         break;
 
-                    case SaveSnapshotMessage snap:
-                        _ = Dispatcher.BeginInvoke(new Action(() =>
+                    case RequestClosePreviewMessage _:
+                        _ = Dispatcher.BeginInvoke(new Action(() => ForwardKeyToParentQuickLookWindow(Key.Escape)));
+                        break;
+
+                    case SaveFileMessage saveFileMsg:
+                        _ = Dispatcher.BeginInvoke(new Action(async () =>
                         {
                             if (!_isDisposed)
                             {
-                                SnapshotExportService.HandleSaveSnapshot(Window.GetWindow(this), WebViewControl?.CoreWebView2, snap);
+                                await SnapshotExportService.HandleSaveFileAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, saveFileMsg);
+                            }
+                        }));
+                        break;
+
+                    case CopyTextMessage copyTextMsg:
+                        _ = Dispatcher.BeginInvoke(new Action(async () =>
+                        {
+                            if (!_isDisposed)
+                            {
+                                await SnapshotExportService.HandleCopyTextAsync(copyTextMsg, WebViewControl?.CoreWebView2);
+                            }
+                        }));
+                        break;
+
+                    case SaveSnapshotMessage snap:
+                        _ = Dispatcher.BeginInvoke(new Action(async () =>
+                        {
+                            if (!_isDisposed)
+                            {
+                                await SnapshotExportService.HandleSaveSnapshotAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, snap);
                             }
                         }));
                         break;
@@ -441,11 +610,11 @@ namespace QuickLook.Plugin.StepViewer
                         break;
 
                     case ExportModelMessage exportMsg:
-                        _ = Dispatcher.BeginInvoke(new Action(() =>
+                        _ = Dispatcher.BeginInvoke(new Action(async () =>
                         {
                             if (!_isDisposed)
                             {
-                                SnapshotExportService.HandleExportModel(Window.GetWindow(this), WebViewControl?.CoreWebView2, exportMsg);
+                                await SnapshotExportService.HandleExportModelAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, exportMsg);
                             }
                         }));
                         break;
@@ -507,6 +676,7 @@ namespace QuickLook.Plugin.StepViewer
         /// <summary>
         /// Loads a CAD or 3D mesh file into the warm WebView2 viewport. When reusing a pooled instance,
         /// sends RESET_SCENE before dispatching LOAD_URL with a fresh request-token stream URL.
+        /// Retries InitializeWebViewAsync if a transient startup failure previously occurred.
         /// </summary>
         public void LoadFile(string filePath, StepMetadata metadata)
         {
@@ -515,8 +685,19 @@ namespace QuickLook.Plugin.StepViewer
 
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
             {
+                LoadingOverlay.Visibility = Visibility.Collapsed;
+                GuardrailOverlay.Visibility = Visibility.Collapsed;
+                TxtErrorMessage.Text = "Specified CAD file does not exist.";
+                BtnDownloadWebView2.Visibility = Visibility.Collapsed;
+                ErrorOverlay.Visibility = Visibility.Visible;
                 OnModelError?.Invoke(this, "Specified CAD file does not exist.");
                 return;
+            }
+
+            // Allow retry if a transient startup error left WebView2 uninitialized after Loaded fired
+            if (!_isInitialized && !_isInitializing && !_hasProcessFailed)
+            {
+                InitializeWebViewAsync();
             }
 
             _isInputFocused = false;
@@ -546,7 +727,8 @@ namespace QuickLook.Plugin.StepViewer
         }
 
         /// <summary>
-        /// Resets transient preview state when returning the warm WebView2 control to the plugin pool.
+        /// Resets transient preview state and prunes stream tokens when returning the warm
+        /// WebView2 control to the plugin pool.
         /// </summary>
         public void ResetForPool()
         {
@@ -558,6 +740,12 @@ namespace QuickLook.Plugin.StepViewer
             _guardrailFilePath = null;
             _guardrailMetadata = null;
             _isInputFocused = false;
+            _activeStreamTokenId = null;
+            _streamTokens.Clear();
+            while (_streamTokenOrder.TryDequeue(out _))
+            {
+                // Drain queue cleanly
+            }
 
             GuardrailOverlay.Visibility = Visibility.Collapsed;
             ErrorOverlay.Visibility = Visibility.Collapsed;
@@ -652,6 +840,7 @@ namespace QuickLook.Plugin.StepViewer
         private void UnsubscribeAllEvents()
         {
             Loaded -= StepViewerControl_Loaded;
+            SizeChanged -= StepViewerControl_SizeChanged;
 
             if (_attachedController != null)
             {
@@ -673,6 +862,7 @@ namespace QuickLook.Plugin.StepViewer
                 {
                     core.WebResourceRequested -= CoreWebView2_WebResourceRequested;
                     core.WebMessageReceived -= CoreWebView2_WebMessageReceived;
+                    core.ProcessFailed -= CoreWebView2_ProcessFailed;
                     WebViewEnvironmentManager.UnconfigureWebView(core);
                 }
                 catch (Exception ex)
@@ -709,6 +899,10 @@ namespace QuickLook.Plugin.StepViewer
 
                 UnsubscribeAllEvents();
                 _streamTokens.Clear();
+                while (_streamTokenOrder.TryDequeue(out _))
+                {
+                    // Drain queue cleanly
+                }
 
                 if (WebViewControl != null)
                 {

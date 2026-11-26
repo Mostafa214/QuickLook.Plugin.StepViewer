@@ -154,6 +154,45 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
+    /// Sent when requesting the host to save a text-based artifact (BOM CSV, TXT report, SVG drawing)
+    /// through a native SaveFileDialog. The extension is validated against a strict whitelist.
+    /// </summary>
+    public sealed class SaveFileMessage : InboundMessageBase
+    {
+        /// <summary>Suggested file name including extension (.csv, .txt or .svg).</summary>
+        [JsonPropertyName("fileName")]
+        public string FileName { get; set; }
+
+        /// <summary>File body: UTF-8 text (encoding "utf8", default) or Base64 bytes (encoding "base64").</summary>
+        [JsonPropertyName("data")]
+        public string Data { get; set; }
+
+        [JsonPropertyName("encoding")]
+        public string Encoding { get; set; }
+
+        [JsonPropertyName("mimeType")]
+        public string MimeType { get; set; }
+    }
+
+    /// <summary>
+    /// Sent when requesting the host to place plain text on the Windows Clipboard
+    /// (replaces navigator.clipboard, which is denied inside the locked-down WebView2).
+    /// </summary>
+    public sealed class CopyTextMessage : InboundMessageBase
+    {
+        [JsonPropertyName("text")]
+        public string Text { get; set; }
+    }
+
+    /// <summary>
+    /// Sent by JS when the hierarchical Escape handshake finds nothing left to dismiss
+    /// (no menu, popover, modal or drawer open) so the host may close the QuickLook preview.
+    /// </summary>
+    public sealed class RequestClosePreviewMessage : InboundMessageBase
+    {
+    }
+
+    /// <summary>
     /// Catch-all DTO for unknown or future inbound messages.
     /// </summary>
     public sealed class UnknownInboundMessage : InboundMessageBase
@@ -461,6 +500,73 @@ namespace QuickLook.Plugin.StepViewer
         }
     }
 
+    public sealed class SetThemePayload
+    {
+        [JsonPropertyName("theme")]
+        public string Theme { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson to sync the QuickLook light/dark theme into the viewport.
+    /// </summary>
+    public sealed class SetThemeCommand : OutboundMessageBase
+    {
+        public SetThemeCommand()
+        {
+            Type = "SET_THEME";
+        }
+
+        [JsonPropertyName("payload")]
+        public SetThemePayload Payload { get; set; }
+
+        public static SetThemeCommand Create(string theme, string requestId = null)
+        {
+            return new SetThemeCommand
+            {
+                Type = "SET_THEME",
+                RequestId = requestId,
+                Payload = new SetThemePayload { Theme = string.Equals(theme, "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark" }
+            };
+        }
+    }
+
+    public sealed class HostLayoutPayload
+    {
+        [JsonPropertyName("width")]
+        public double Width { get; set; }
+
+        [JsonPropertyName("height")]
+        public double Height { get; set; }
+
+        [JsonPropertyName("dpiScale")]
+        public double DpiScale { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson when the hosting WPF control is resized or moved
+    /// to a monitor with a different DPI so the viewport can refresh its pixel ratio and canvas size.
+    /// </summary>
+    public sealed class HostLayoutMessage : OutboundMessageBase
+    {
+        public HostLayoutMessage()
+        {
+            Type = "HOST_LAYOUT";
+        }
+
+        [JsonPropertyName("payload")]
+        public HostLayoutPayload Payload { get; set; }
+
+        public static HostLayoutMessage Create(double width, double height, double dpiScale, string requestId = null)
+        {
+            return new HostLayoutMessage
+            {
+                Type = "HOST_LAYOUT",
+                RequestId = requestId,
+                Payload = new HostLayoutPayload { Width = width, Height = height, DpiScale = dpiScale }
+            };
+        }
+    }
+
     /// <summary>
     /// Dispatched via PostWebMessageAsJson for parameterless viewport lifecycle commands.
     /// </summary>
@@ -533,6 +639,7 @@ namespace QuickLook.Plugin.StepViewer
                                 if (msg.Triangles == 0 && TryGetInt64(payload, "triangles", out long tri)) msg.Triangles = tri;
                                 if (msg.ElapsedMs == 0 && TryGetDouble(payload, "elapsedMs", out double ms)) msg.ElapsedMs = ms;
                             }
+                            ApplyPayloadRequestId(msg, hasObjectPayload ? payload : default, hasObjectPayload);
                             return msg;
                         }
 
@@ -549,6 +656,7 @@ namespace QuickLook.Plugin.StepViewer
                                     msg.Message = errText;
                                 }
                             }
+                            ApplyPayloadRequestId(msg, hasObjectPayload ? payload : default, hasObjectPayload);
                             return msg;
                         }
 
@@ -624,6 +732,32 @@ namespace QuickLook.Plugin.StepViewer
                         case "APPLY_UPDATE_AND_RESTART":
                             return JsonSerializer.Deserialize<ApplyUpdateRestartMessage>(json, IpcJsonOptions.Default);
 
+                        case "SAVE_FILE":
+                        {
+                            var msg = JsonSerializer.Deserialize<SaveFileMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload)
+                            {
+                                if (string.IsNullOrEmpty(msg.FileName) && (TryGetString(payload, "fileName", out string fileName) || TryGetString(payload, "defaultName", out fileName))) msg.FileName = fileName;
+                                if (string.IsNullOrEmpty(msg.Data) && (TryGetString(payload, "data", out string data) || TryGetString(payload, "content", out data))) msg.Data = data;
+                                if (string.IsNullOrEmpty(msg.Encoding) && TryGetString(payload, "encoding", out string encoding)) msg.Encoding = encoding;
+                                if (string.IsNullOrEmpty(msg.MimeType) && TryGetString(payload, "mimeType", out string mime)) msg.MimeType = mime;
+                            }
+                            return msg;
+                        }
+
+                        case "COPY_TEXT":
+                        {
+                            var msg = JsonSerializer.Deserialize<CopyTextMessage>(json, IpcJsonOptions.Default);
+                            if (msg != null && hasObjectPayload && string.IsNullOrEmpty(msg.Text))
+                            {
+                                if (TryGetString(payload, "text", out string text) || TryGetString(payload, "data", out text)) msg.Text = text;
+                            }
+                            return msg;
+                        }
+
+                        case "REQUEST_CLOSE_PREVIEW":
+                            return JsonSerializer.Deserialize<RequestClosePreviewMessage>(json, IpcJsonOptions.Default);
+
                         default:
                         {
                             var unknown = new UnknownInboundMessage { RawJson = json, Type = discriminator };
@@ -639,6 +773,21 @@ namespace QuickLook.Plugin.StepViewer
             catch (Exception ex) when (ex is JsonException || ex is InvalidOperationException)
             {
                 return null;
+            }
+        }
+
+        /// <summary>
+        /// Lets JS echo the correlation id either at the envelope root or inside the payload
+        /// ("requestId" / "tokenId") so stale-callback filtering works for both message shapes.
+        /// </summary>
+        private static void ApplyPayloadRequestId(InboundMessageBase msg, JsonElement payload, bool hasObjectPayload)
+        {
+            if (msg == null || !string.IsNullOrEmpty(msg.RequestId) || !hasObjectPayload)
+                return;
+
+            if (TryGetString(payload, "requestId", out string requestId) || TryGetString(payload, "tokenId", out requestId))
+            {
+                msg.RequestId = requestId;
             }
         }
 

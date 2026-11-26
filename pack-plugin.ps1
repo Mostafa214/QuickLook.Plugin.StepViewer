@@ -13,7 +13,9 @@ Write-Host "====================================================================
 
 $baseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $binDir = Join-Path $baseDir "bin\Release\net48"
-$outputZip = Join-Path $baseDir "QuickLook.Plugin.StepViewer.qlplugin"
+$packageName = "QuickLook.Plugin.StepViewer.qlplugin"
+$outputZip = Join-Path $baseDir $packageName
+$outputSha256 = $outputZip + ".sha256"
 
 # ------------------------------------------------------------------------------
 # 0. Version Consistency Check (.csproj, Metadata.config, cadState.js)
@@ -48,7 +50,11 @@ Write-Host "  -> Version consistency verified: v$csprojVersion" -ForegroundColor
 # 1. Clean Rebuild in Release Mode
 # ------------------------------------------------------------------------------
 Write-Host "`n[1/5] Compiling project in Release mode (net48)..." -ForegroundColor Yellow
-$buildOutput = & dotnet build (Join-Path $baseDir "QuickLook.Plugin.StepViewer.csproj") -c Release
+if (Test-Path -LiteralPath $binDir) {
+    Write-Host "  -> Cleaning previous output: $binDir" -ForegroundColor DarkGray
+    Remove-Item -LiteralPath $binDir -Recurse -Force
+}
+$buildOutput = & dotnet build $csprojPath -c Release
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($buildOutput -join "`n") -ForegroundColor Red
     throw "dotnet build failed with exit code $LASTEXITCODE"
@@ -60,10 +66,17 @@ Write-Host "  -> Compilation succeeded (0 errors, 0 warnings)" -ForegroundColor 
 # ------------------------------------------------------------------------------
 Write-Host "`n[2/5] Verifying binary output & stripping host references..." -ForegroundColor Yellow
 
-$accidentalCommonDll = Join-Path $binDir "QuickLook.Common.dll"
-if (Test-Path $accidentalCommonDll) {
-    Write-Host "  [WARNING] QuickLook.Common.dll detected in output. Stripping to prevent type collisions..." -ForegroundColor Magenta
-    Remove-Item $accidentalCommonDll -Force
+# Assemblies that the QuickLook host already provides (or that the plugin never loads) must not ship.
+$excludedBinaries = @(
+    "QuickLook.Common.dll",
+    "Microsoft.Web.WebView2.WinForms.dll"
+)
+foreach ($excluded in $excludedBinaries) {
+    $accidentalDll = Join-Path $binDir $excluded
+    if (Test-Path -LiteralPath $accidentalDll) {
+        Write-Host "  [WARNING] $excluded detected in output. Stripping from package payload..." -ForegroundColor Magenta
+        Remove-Item -LiteralPath $accidentalDll -Force
+    }
 }
 
 $requiredFiles = @(
@@ -74,10 +87,14 @@ $requiredFiles = @(
 
 foreach ($f in $requiredFiles) {
     $target = Join-Path $binDir $f
-    if (-not (Test-Path $target)) {
+    if (-not (Test-Path -LiteralPath $target)) {
         throw "Required binary missing from output: $f"
     }
 }
+
+$sourceAssetsDir = Join-Path $baseDir "Assets"
+$hasJsAssets = Test-Path -LiteralPath (Join-Path $sourceAssetsDir "js")
+$hasDistAssets = Test-Path -LiteralPath (Join-Path $sourceAssetsDir "dist")
 
 $requiredAssets = @(
     "viewer.html",
@@ -88,23 +105,60 @@ $requiredAssets = @(
     "OrbitControls.js",
     "occt-import-js.js",
     "occt-import-js.wasm",
-    "css\viewer.css",
-    "js\viewerApp.js",
-    "js\stlLoader.js",
-    "js\solidworksLoader.js",
-    "js\meshFeatureDetector.js",
-    "js\meshFormatLoader.js",
-    "js\modelExportEngine.js"
+    "css\viewer.css"
 )
+if ($hasJsAssets) {
+    # Transitional: classic Assets\js scripts are still shipped alongside the bundled Assets\dist output.
+    $requiredAssets += @(
+        "js\viewerApp.js",
+        "js\stlLoader.js",
+        "js\solidworksLoader.js",
+        "js\meshFeatureDetector.js",
+        "js\meshFormatLoader.js",
+        "js\modelExportEngine.js"
+    )
+}
 
 $assetsPath = Join-Path $binDir "Assets"
 foreach ($a in $requiredAssets) {
     $target = Join-Path $assetsPath $a
-    if (-not (Test-Path $target)) {
+    if (-not (Test-Path -LiteralPath $target)) {
         throw "Required web asset missing from output: $a"
     }
 }
-Write-Host "  -> All binaries and 3D WebAssembly assets verified successfully" -ForegroundColor Green
+
+if ($hasDistAssets) {
+    $sourceDistCount = @(Get-ChildItem -LiteralPath (Join-Path $sourceAssetsDir "dist") -Recurse -File).Count
+    $outputDistDir = Join-Path $assetsPath "dist"
+    $outputDistCount = 0
+    if (Test-Path -LiteralPath $outputDistDir) {
+        $outputDistCount = @(Get-ChildItem -LiteralPath $outputDistDir -Recurse -File).Count
+    }
+    if ($sourceDistCount -eq 0 -or $outputDistCount -ne $sourceDistCount) {
+        throw "Assets\dist is incomplete in build output (source files: $sourceDistCount, output files: $outputDistCount)"
+    }
+    Write-Host "  -> Assets\dist bundle verified ($outputDistCount files)" -ForegroundColor Green
+}
+
+# WebView2Loader.dll per architecture: prefer the build output, fall back to the NuGet package cache.
+$loaderRuntimeIds = @("win-x64", "win-x86", "win-arm64")
+$webView2Version = ($csprojXml.Project.ItemGroup.PackageReference |
+    Where-Object { $_.Include -eq "Microsoft.Web.WebView2" } |
+    Select-Object -First 1).Version
+$nugetRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }
+$loaderSources = @{}
+foreach ($rid in $loaderRuntimeIds) {
+    $candidates = @(
+        (Join-Path $binDir "runtimes\$rid\native\WebView2Loader.dll"),
+        (Join-Path $nugetRoot "microsoft.web.webview2\$webView2Version\runtimes\$rid\native\WebView2Loader.dll")
+    )
+    $resolved = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $resolved) {
+        throw "WebView2Loader.dll for $rid not found in build output or NuGet cache (looked in: $($candidates -join '; '))"
+    }
+    $loaderSources[$rid] = $resolved
+}
+Write-Host "  -> All binaries, 3D WebAssembly assets and WebView2 loaders verified successfully" -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
 # 3. Create Staging Directory
@@ -116,9 +170,13 @@ if (Test-Path $stageDir) {
 }
 New-Item -ItemType Directory -Path $stageDir | Out-Null
 
-# Copy release files excluding pdb, xml, and dev artifacts
+# Copy release files excluding pdb, xml, dev artifacts, host-provided assemblies and the raw runtimes tree
+# (WebView2Loader.dll is staged explicitly below, one copy per architecture).
 Get-ChildItem -Path $binDir -Recurse | Where-Object {
-    $_.Extension -notin @(".pdb", ".xml", ".dev") -and $_.Name -ne "QuickLook.Common.dll"
+    $relPath = $_.FullName.Substring($binDir.Length + 1)
+    $_.Extension -notin @(".pdb", ".xml", ".dev") -and
+    $_.Name -notin $excludedBinaries -and
+    -not ($relPath -eq "runtimes" -or $relPath.StartsWith("runtimes\"))
 } | ForEach-Object {
     $relPath = $_.FullName.Substring($binDir.Length + 1)
     $destPath = Join-Path $stageDir $relPath
@@ -135,20 +193,24 @@ Get-ChildItem -Path $binDir -Recurse | Where-Object {
     }
 }
 
-# Ensure WebView2Loader.dll is present in the root directory for standard Win32 resolution
-$nativeLoader = Join-Path $stageDir "runtimes\win-x64\native\WebView2Loader.dll"
-if (Test-Path $nativeLoader) {
-    Copy-Item $nativeLoader (Join-Path $stageDir "WebView2Loader.dll") -Force
+# Ship WebView2Loader.dll only inside runtimes\<rid>\native\ (never in the plugin root)
+foreach ($rid in $loaderRuntimeIds) {
+    $loaderDestDir = Join-Path $stageDir "runtimes\$rid\native"
+    New-Item -ItemType Directory -Path $loaderDestDir -Force | Out-Null
+    Copy-Item -LiteralPath $loaderSources[$rid] -Destination (Join-Path $loaderDestDir "WebView2Loader.dll") -Force
 }
 
 Write-Host "  -> Staging completed at: $stageDir" -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
-# 4. Compress to .qlplugin (QuickLook Plugin Package)
+# 4. Compress to .qlplugin (QuickLook Plugin Package) + SHA-256 sidecar
 # ------------------------------------------------------------------------------
 Write-Host "`n[4/5] Packaging into QuickLook archive (.qlplugin)..." -ForegroundColor Yellow
 if (Test-Path $outputZip) {
     Remove-Item $outputZip -Force
+}
+if (Test-Path $outputSha256) {
+    Remove-Item $outputSha256 -Force
 }
 
 Add-Type -AssemblyName "System.IO.Compression.FileSystem"
@@ -157,13 +219,22 @@ Add-Type -AssemblyName "System.IO.Compression.FileSystem"
 $archiveSize = (Get-Item $outputZip).Length
 Write-Host "  -> Created package: $outputZip ($([math]::Round($archiveSize / 1024 / 1024, 2)) MB)" -ForegroundColor Green
 
-# Ensure dist/ directory also receives the package for distribution artifact conventions
+# Generate the release checksum sidecar: "<lowercase sha256 hex> *<package file name>"
+$packageSha256 = (Get-FileHash -LiteralPath $outputZip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha256Line = "$packageSha256 *$packageName`n"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($outputSha256, $sha256Line, $utf8NoBom)
+Write-Host "  -> Created checksum: $outputSha256 (SHA-256 $packageSha256)" -ForegroundColor Green
+
+# Ensure dist/ directory also receives the package and checksum for distribution artifact conventions
 $distDir = Join-Path $baseDir "dist"
 if (-not (Test-Path $distDir)) {
     New-Item -ItemType Directory -Path $distDir | Out-Null
 }
-Copy-Item -Path $outputZip -Destination (Join-Path $distDir "QuickLook.Plugin.StepViewer.qlplugin") -Force
-Write-Host "  -> Mirrored package to: $(Join-Path $distDir 'QuickLook.Plugin.StepViewer.qlplugin')" -ForegroundColor Green
+Copy-Item -Path $outputZip -Destination (Join-Path $distDir $packageName) -Force
+Copy-Item -Path $outputSha256 -Destination (Join-Path $distDir "$packageName.sha256") -Force
+Write-Host "  -> Mirrored package to: $(Join-Path $distDir $packageName)" -ForegroundColor Green
+Write-Host "  -> Mirrored checksum to: $(Join-Path $distDir "$packageName.sha256")" -ForegroundColor Green
 
 # ------------------------------------------------------------------------------
 # 5. Direct Installation to QuickLook (if -Install flag provided)
@@ -200,6 +271,7 @@ if ($Install) {
         try {
             $quickLookExePath = $qlProcess[0].MainModule.FileName
         } catch {
+            Write-Warning "Could not read QuickLook executable path: $($_.Exception.Message)"
             $quickLookExePath = $null
         }
         Write-Host "  -> Stopping running QuickLook process to unlock plugin files..." -ForegroundColor Yellow
@@ -259,4 +331,5 @@ $swTotal.Stop()
 Write-Host "`n======================================================================" -ForegroundColor Cyan
 Write-Host "  Packaging Complete in $([math]::Round($swTotal.Elapsed.TotalSeconds, 2)) seconds!" -ForegroundColor Green
 Write-Host "  Package: $outputZip" -ForegroundColor Cyan
+Write-Host "  SHA-256: $outputSha256" -ForegroundColor Cyan
 Write-Host "======================================================================" -ForegroundColor Cyan

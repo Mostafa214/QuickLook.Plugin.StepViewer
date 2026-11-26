@@ -46,11 +46,14 @@ namespace QuickLook.Plugin.StepViewer.Tests
             return data;
         }
 
-        private static byte[] CreateSyntheticOle2Bytes(int totalLength = 64)
+        private static byte[] CreateSyntheticOle2Bytes(int totalLength = 128)
         {
-            byte[] data = new byte[totalLength];
+            byte[] data = new byte[Math.Max(totalLength, 64)];
             byte[] magic = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
             Array.Copy(magic, data, magic.Length);
+            // Embed a UTF-16LE SolidWorks OLE2 stream directory marker so non-SolidWorks OLE2 files (.doc/.xls) stay rejected
+            byte[] marker = System.Text.Encoding.Unicode.GetBytes("SldWorks");
+            Array.Copy(marker, 0, data, 32, marker.Length);
             return data;
         }
 
