@@ -1,0 +1,1060 @@
+/**
+ * QuickLook CAD Studio v4 - Renderer Core, Unified IPC Router & Cache Hook (Three.js 0.187.0)
+ *
+ * - Enables THREE.ColorManagement.enabled = true, AgXToneMapping, SRGBColorSpace.
+ * - Patches global three-mesh-bvh acceleratedRaycast / computeBoundsTree / disposeBoundsTree.
+ * - On-demand render scheduler + matchMedia DPR change listener.
+ * - Single unified chrome.webview IPC message router (no duplicate listeners), echoing requestId
+ *   on MODEL_READY and LOAD_ERROR, handling LOAD_URL / SET_THEME / HOST_LAYOUT / RESET_SCENE / etc.
+ * - Injected modelCacheAdapter via setModelCacheAdapter({ saveModel, loadModel, generateCacheKey }):
+ *   saves intact raw { normal, vertexColors } arrays + metadata BEFORE stripping/disposing them
+ *   across ALL formats (STEP, STL, SolidWorks, Mesh).
+ * - Sequences autoFitCamera() AFTER multi-body drawer auto-open so models never start tucked under the drawer.
+ */
+
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
+
+import { cadStore } from '../core/cadStore.js';
+import { createCameraFraming } from './cameraFraming.js';
+import { createSsaoPipeline } from './ssaoPipeline.js';
+import { createRealViewEngine, generatePmremFromProceduralDome, updateKeyLightShadowFrustum } from './realViewEngine.js';
+import { createDisplayModes, resolveThreeColor } from './displayModes.js';
+import { createSectionEngine } from './sectionEngine.js';
+import { createExplodedView } from './explodedView.js';
+import { createViewCubeEngine } from './viewCubeEngine.js';
+import { createMaterialsEngine } from './materialsEngine.js';
+
+/**
+ * @typedef {Object} ModelCacheAdapter
+ * @property {(cacheKey: string, modelData: any, meta?: any) => (Promise<any> | any)} [saveModel]
+ * @property {(cacheKey: string) => (Promise<any> | any)} [loadModel]
+ * @property {(fileName: string, buffer?: ArrayBuffer | Uint8Array | null) => string} [generateCacheKey]
+ */
+
+/**
+ * Enable Three.js 0.187 color management and patch global three-mesh-bvh accelerated raycasting.
+ */
+export function configureThreeGlobals() {
+  THREE.ColorManagement.enabled = true;
+  THREE.Mesh.prototype.raycast = acceleratedRaycast;
+  /** @type {any} */ (THREE.BufferGeometry.prototype).computeBoundsTree = computeBoundsTree;
+  /** @type {any} */ (THREE.BufferGeometry.prototype).disposeBoundsTree = disposeBoundsTree;
+}
+
+configureThreeGlobals();
+
+/**
+ * Detect CAD format from file name extension.
+ * @param {string} name
+ */
+export function detectCadFormat(name) {
+  if (!name) return 'STEP';
+  const ext = String(name).toLowerCase().split('.').pop();
+  if (ext === 'stl') return 'STL';
+  if (ext === '3mf') return '3MF';
+  if (ext === 'obj') return 'OBJ';
+  if (ext === 'ply') return 'PLY';
+  if (ext === 'glb') return 'GLB';
+  if (ext === 'gltf') return 'GLTF';
+  if (ext === 'iges' || ext === 'igs') return 'IGES';
+  if (ext === 'brep') return 'BREP';
+  if (ext === 'sldprt') return 'SLDPRT';
+  if (ext === 'sldasm') return 'SLDASM';
+  return 'STEP';
+}
+
+/**
+ * Watch for monitor DPR changes via matchMedia("(resolution: <dpr>dppx)") and re-subscribe on change.
+ * @param {(dpr: number) => void} onChange
+ * @returns {() => void} cleanup function
+ */
+export function watchDevicePixelRatio(onChange) {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return () => {};
+  }
+
+  /** @type {MediaQueryList | null} */
+  let activeMql = null;
+  let disposed = false;
+
+  const handleChange = () => {
+    if (disposed) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    onChange(dpr);
+    subscribe();
+  };
+
+  function subscribe() {
+    if (activeMql) {
+      if (typeof activeMql.removeEventListener === 'function') {
+        activeMql.removeEventListener('change', handleChange);
+      } else if (typeof activeMql.removeListener === 'function') {
+        activeMql.removeListener(handleChange);
+      }
+      activeMql = null;
+    }
+    if (disposed) return;
+    const currentDpr = window.devicePixelRatio || 1;
+    activeMql = window.matchMedia(`(resolution: ${currentDpr}dppx)`);
+    if (typeof activeMql.addEventListener === 'function') {
+      activeMql.addEventListener('change', handleChange);
+    } else if (typeof activeMql.addListener === 'function') {
+      activeMql.addListener(handleChange);
+    }
+  }
+
+  subscribe();
+
+  return () => {
+    disposed = true;
+    if (activeMql) {
+      if (typeof activeMql.removeEventListener === 'function') {
+        activeMql.removeEventListener('change', handleChange);
+      } else if (typeof activeMql.removeListener === 'function') {
+        activeMql.removeListener(handleChange);
+      }
+      activeMql = null;
+    }
+  };
+}
+
+/**
+ * Snapshot intact raw mesh arrays + metadata for cache persistence BEFORE stripping/disposing
+ * duplicate normal/vertexColors references during GPU upload.
+ *
+ * @param {any} data
+ * @param {string} activeFormat
+ * @param {string} fileName
+ */
+export function buildIntactCachePayload(data, activeFormat, fileName) {
+  const rawMeshes = Array.isArray(data?.meshes) ? data.meshes : [];
+  const meshes = rawMeshes.map((m) => ({
+    name: m.name || 'Body',
+    position: m.position instanceof Float32Array ? m.position : (m.position ? new Float32Array(m.position) : new Float32Array(0)),
+    normal: m.normal instanceof Float32Array ? m.normal : (m.normal ? new Float32Array(m.normal) : null),
+    index: (m.index instanceof Uint32Array || m.index instanceof Uint16Array)
+      ? m.index
+      : (m.index ? new Uint32Array(m.index) : null),
+    color: Array.isArray(m.color) ? m.color.slice() : null,
+    colorSpace: m.colorSpace || 'srgb',
+    vertexColors: m.vertexColors instanceof Float32Array
+      ? m.vertexColors
+      : (m.vertexColors ? new Float32Array(m.vertexColors) : null),
+    brepFaces: Array.isArray(m.brepFaces) ? m.brepFaces : [],
+    edgeFeatures: Array.isArray(m.edgeFeatures) ? m.edgeFeatures : [],
+    edgeIndices: (m.edgeIndices instanceof Uint32Array || m.edgeIndices instanceof Uint16Array)
+      ? m.edgeIndices
+      : (m.edgeIndices ? new Uint32Array(m.edgeIndices) : null),
+    areaMm2: typeof m.areaMm2 === 'number' ? m.areaMm2 : null,
+    volumeMm3: typeof m.volumeMm3 === 'number' ? m.volumeMm3 : null,
+    isWatertight: m.isWatertight,
+    isManifold: m.isManifold,
+    isHidden: Boolean(m.isHidden)
+  }));
+
+  return {
+    format: data.format || activeFormat,
+    fileName: data.fileName || fileName,
+    meshCount: data.meshCount || meshes.length,
+    bufferSize: data.bufferSize || 0,
+    assemblyTree: data.assemblyTree || null,
+    meshes
+  };
+}
+
+/**
+ * Create the unified v4 Renderer Core orchestrating Three.js 0.187.0, SSAO, RealView,
+ * CameraFraming, DisplayModes, SectionEngine, ExplodedView, ViewCube, MaterialsEngine,
+ * ModelCacheAdapter, and WebView2 IPC.
+ *
+ * @param {{
+ *   store?: typeof cadStore,
+ *   webview?: { postMessage: (msg: any) => void, addEventListener: (ev: string, fn: Function) => void, removeEventListener?: (ev: string, fn: Function) => void } | null,
+ *   onLoadUrl?: (payload: { url: string, fileName: string, requestId: string | null, raw: any }) => void,
+ *   onMultiBodyDrawerOpen?: (meshCount: number) => number | void,
+ *   onAppVersion?: (version: string) => void
+ * }} [options]
+ */
+export function createRendererCore(options = {}) {
+  configureThreeGlobals();
+
+  const store = options.store || cadStore;
+
+  /** @type {THREE.Scene | null} */
+  let scene = null;
+  /** @type {THREE.WebGLRenderer | null} */
+  let renderer = null;
+  /** @type {THREE.PerspectiveCamera | THREE.OrthographicCamera | null} */
+  let camera = null;
+  /** @type {THREE.PerspectiveCamera | null} */
+  let perspCamera = null;
+  /** @type {THREE.OrthographicCamera | null} */
+  let orthoCamera = null;
+  /** @type {OrbitControls | null} */
+  let controls = null;
+
+  /** @type {THREE.HemisphereLight | null} */
+  let ambientLight = null;
+  /** @type {THREE.DirectionalLight | null} */
+  let keyLight = null;
+  /** @type {THREE.DirectionalLight | null} */
+  let fillLight = null;
+  /** @type {THREE.DirectionalLight | null} */
+  let rimLight = null;
+
+  /** @type {THREE.GridHelper | null} */
+  let gridHelper = null;
+  /** @type {THREE.Mesh | null} */
+  let contactShadowMesh = null;
+  /** @type {THREE.ShadowMaterial | null} */
+  let contactShadowMaterial = null;
+  /** @type {THREE.Texture | null} */
+  let studioEnvTexture = null;
+
+  const modelGroup = new THREE.Group();
+  const measureGroup = new THREE.Group();
+  const explodeTrailsGroup = new THREE.Group();
+  const sectionStencilGroup = new THREE.Group();
+
+  /** @type {any[]} */
+  let modelBodies = [];
+  let activeCadFormat = 'STEP';
+  let activeFileName = '';
+  let activeLoadId = 0;
+  /** @type {string | null} */
+  let activeRequestId = null;
+
+  // On-demand render scheduler state
+  let renderDirtyFrames = 4;
+  /** @type {number | null} */
+  let animFrameId = null;
+  const lastCameraPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+  const lastCameraQuat = new THREE.Quaternion();
+  let lastCameraZoom = -1;
+
+  // Injected ModelCache adapter (optional until modelCache.js merges)
+  /** @type {ModelCacheAdapter | null} */
+  let modelCacheAdapter = null;
+
+  // Single unified IPC router guard
+  /** @type {Function | null} */
+  let boundWebviewListener = null;
+  /** @type {any} */
+  let boundWebviewTarget = null;
+  /** @type {(() => void) | null} */
+  let stopDprWatcher = null;
+  /** @type {Array<() => void>} */
+  const unsubscribers = [];
+
+  /** @param {number} [frames=2] */
+  function requestRender(frames = 2) {
+    const count = typeof frames === 'number' && frames > 0 ? Math.ceil(frames) : 2;
+    if (count > renderDirtyFrames) {
+      renderDirtyFrames = count;
+    }
+  }
+
+  /**
+   * Inject ModelCache adapter so rendererCore never hard-imports modelCache.js before merge.
+   * @param {ModelCacheAdapter | null} adapter
+   */
+  function setModelCacheAdapter(adapter) {
+    if (!adapter) {
+      modelCacheAdapter = null;
+      return;
+    }
+    const anyAdapter = /** @type {any} */ (adapter);
+    modelCacheAdapter = {
+      saveModel: typeof adapter.saveModel === 'function'
+        ? adapter.saveModel
+        : (typeof anyAdapter.saveCachedModel === 'function' ? anyAdapter.saveCachedModel : undefined),
+      loadModel: typeof adapter.loadModel === 'function'
+        ? adapter.loadModel
+        : (typeof anyAdapter.getCachedModel === 'function' ? anyAdapter.getCachedModel : undefined),
+      generateCacheKey: typeof adapter.generateCacheKey === 'function'
+        ? adapter.generateCacheKey
+        : (typeof anyAdapter.computeCacheKey === 'function' ? anyAdapter.computeCacheKey : undefined)
+    };
+  }
+
+  // Sub-engines
+  const ssaoPipeline = createSsaoPipeline({ store, requestRender });
+  const materialsEngine = createMaterialsEngine({ store, requestRender });
+
+  const sectionEngine = createSectionEngine({
+    store,
+    getRenderer: () => renderer,
+    getCamera: () => camera,
+    getControls: () => controls,
+    getModelGroup: () => modelGroup,
+    getModelBodies: () => modelBodies,
+    getSectionStencilGroup: () => sectionStencilGroup,
+    requestRender
+  });
+
+  const realViewEngine = createRealViewEngine({
+    store,
+    getScene: () => scene,
+    getRenderer: () => renderer,
+    getModelGroup: () => modelGroup,
+    getLights: () => ({ ambientLight, keyLight, fillLight, rimLight }),
+    getGridHelper: () => gridHelper,
+    getContactShadowMesh: () => contactShadowMesh,
+    getStudioEnvTexture: () => studioEnvTexture,
+    getDisplayMode: () => displayModes.getDisplayMode(),
+    onSsaoEvaluate: () => {
+      const props = store.get('modelPhysicalProps');
+      ssaoPipeline.evaluateAutoSsao(props ? props.triangles || 0 : 0, realViewEngine.isActive());
+    },
+    requestRender
+  });
+
+  const displayModes = createDisplayModes({
+    store,
+    getModelBodies: () => modelBodies,
+    getActiveSectionPlanes: () => sectionEngine.getActiveSectionPlanes(),
+    getGridHelper: () => gridHelper,
+    getContactShadowMesh: () => contactShadowMesh,
+    getRenderer: () => renderer,
+    isRealViewActive: () => realViewEngine.isActive(),
+    requestRender
+  });
+
+  const cameraFraming = createCameraFraming({
+    getCamera: () => camera,
+    setCamera: (cam) => {
+      camera = cam;
+      store.set('camera', cam, { silent: true });
+    },
+    getPerspCamera: () => perspCamera,
+    setPerspCamera: (cam) => { perspCamera = cam; },
+    getOrthoCamera: () => orthoCamera,
+    setOrthoCamera: (cam) => { orthoCamera = cam; },
+    getControls: () => controls,
+    getModelGroup: () => modelGroup,
+    getRenderer: () => renderer,
+    requestRender,
+    onAutoFit: (box, center, size) => {
+      sectionEngine.setSectionBox(box);
+      const maxDim = Math.max(size.x, size.y, size.z, 1);
+      ssaoPipeline.setModelRadius(maxDim * 0.5);
+
+      if (scene) {
+        if (gridHelper) scene.remove(gridHelper);
+        gridHelper = new THREE.GridHelper(Math.max(maxDim * 2.5, 20), 20, 0x2d3340, 0x1f232c);
+        gridHelper.position.set(center.x, box.min.y - 0.02, center.z);
+        gridHelper.visible = !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+        scene.add(gridHelper);
+      }
+
+      if (realViewEngine.isActive()) {
+        realViewEngine.updateRealViewFloor(true);
+      } else {
+        updateGroundContactShadow(box, center, size);
+      }
+
+      updateKeyLightShadowFrustum(keyLight, box);
+      if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+    },
+    onViewCubeUpdate: () => viewCubeEngine.update()
+  });
+
+  const explodedView = createExplodedView({
+    store,
+    getModelBodies: () => modelBodies,
+    getCamera: () => camera,
+    getControls: () => controls,
+    getRenderer: () => renderer,
+    getTrailsGroup: () => explodeTrailsGroup,
+    computeSafeCameraDistance: (box, padding) => cameraFraming.computeSafeCameraDistance(box, padding),
+    requestRender
+  });
+
+  const viewCubeEngine = createViewCubeEngine({
+    store,
+    getCamera: () => camera,
+    getControls: () => controls,
+    getModelGroup: () => modelGroup,
+    computeSafeCameraDistance: (box, padding) => cameraFraming.computeSafeCameraDistance(box, padding),
+    tweenCamera: (pos, target, up, dur) => cameraFraming.tweenCamera(pos, target, up, dur),
+    toggleProjectionMode: () => cameraFraming.toggleProjectionMode()
+  });
+
+  /**
+   * @param {THREE.Box3} box
+   * @param {THREE.Vector3} center
+   * @param {THREE.Vector3} size
+   */
+  function updateGroundContactShadow(box, center, size) {
+    if (!scene || !box || box.isEmpty()) return;
+    if (!contactShadowMaterial) {
+      contactShadowMaterial = new THREE.ShadowMaterial({
+        opacity: store.get('theme') === 'light' ? 0.22 : 0.30,
+        transparent: true,
+        depthWrite: false
+      });
+    }
+    if (contactShadowMesh) {
+      scene.remove(contactShadowMesh);
+      if (contactShadowMesh.geometry) contactShadowMesh.geometry.dispose();
+    }
+    const shadowW = Math.max(size.x * 2.0, size.z * 2.0, 20);
+    const geom = new THREE.PlaneGeometry(shadowW, shadowW);
+    geom.rotateX(-Math.PI / 2);
+    contactShadowMesh = new THREE.Mesh(geom, contactShadowMaterial);
+    contactShadowMesh.position.set(center.x, box.min.y - 0.01, center.z);
+    contactShadowMesh.receiveShadow = true;
+    contactShadowMesh.name = 'ground_contact_shadow';
+    contactShadowMesh.visible = !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+    scene.add(contactShadowMesh);
+  }
+
+  // =============================================================
+  // Unified WebView2 IPC Router (Single Listener, RequestId Echo)
+  // =============================================================
+  function getWebviewTarget() {
+    if (options.webview !== undefined) return options.webview;
+    if (typeof window !== 'undefined' && /** @type {any} */ (window).chrome && /** @type {any} */ (window).chrome.webview) {
+      return /** @type {any} */ (window).chrome.webview;
+    }
+    return null;
+  }
+
+  /** @param {Record<string, any>} msg */
+  function notifyHost(msg) {
+    const wv = getWebviewTarget();
+    if (!wv || typeof wv.postMessage !== 'function') return false;
+    wv.postMessage(msg);
+    return true;
+  }
+
+  /**
+   * Emit MODEL_READY echoing the active RequestId.
+   * @param {{ meshCount: number, triangles: number, elapsedMs: number, requestId?: string | null }} info
+   */
+  function emitModelReady(info) {
+    const reqId = info.requestId !== undefined ? info.requestId : activeRequestId;
+    const payload = {
+      type: 'MODEL_READY',
+      action: 'LOADED',
+      meshCount: info.meshCount,
+      triangles: info.triangles,
+      elapsedMs: info.elapsedMs
+    };
+    if (reqId) /** @type {any} */ (payload).requestId = reqId;
+    return notifyHost(payload);
+  }
+
+  /**
+   * Emit LOAD_ERROR echoing the active RequestId.
+   * @param {string} message
+   * @param {string | null} [requestId]
+   */
+  function emitLoadError(message, requestId) {
+    const reqId = requestId !== undefined ? requestId : activeRequestId;
+    const payload = {
+      type: 'LOAD_ERROR',
+      action: 'ERROR',
+      message: String(message || 'Unknown error')
+    };
+    if (reqId) /** @type {any} */ (payload).requestId = reqId;
+    return notifyHost(payload);
+  }
+
+  /**
+   * Unified inbound IPC message router (handles LOAD_URL, SET_THEME, HOST_LAYOUT, RESET_SCENE, etc.).
+   * @param {any} msg
+   */
+  function handleHostMessage(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    const cmd = String(msg.type || msg.action || '').toUpperCase();
+    const payload = (msg.payload && typeof msg.payload === 'object') ? msg.payload : msg;
+    const inboundReqId = msg.requestId || payload.requestId || payload.tokenId || null;
+
+    if (cmd === 'LOAD_URL') {
+      const targetUrl = payload.url || msg.url;
+      const targetFileName = payload.fileName || msg.fileName || '';
+      activeRequestId = inboundReqId ? String(inboundReqId) : null;
+      if (!targetUrl) {
+        emitLoadError('Invalid LOAD_URL payload: missing url', activeRequestId);
+        return true;
+      }
+      if (options.onLoadUrl) {
+        options.onLoadUrl({ url: targetUrl, fileName: targetFileName, requestId: activeRequestId, raw: msg });
+      }
+      return true;
+    }
+
+    if (cmd === 'SET_THEME') {
+      const nextTheme = String(payload.theme || msg.theme || 'dark').toLowerCase() === 'light' ? 'light' : 'dark';
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.setAttribute('data-theme', nextTheme);
+      }
+      store.set('theme', nextTheme);
+      requestRender(3);
+      return true;
+    }
+
+    if (cmd === 'HOST_LAYOUT') {
+      const w = Number(payload.width) || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+      const h = Number(payload.height) || (typeof window !== 'undefined' ? window.innerHeight : 800);
+      const dpi = Number(payload.dpiScale) || (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
+      if (renderer) {
+        renderer.setPixelRatio(Math.min(Math.max(dpi, 1), 2.0));
+        renderer.setSize(Math.max(1, w), Math.max(1, h));
+        ssaoPipeline.resize(w * renderer.getPixelRatio(), h * renderer.getPixelRatio());
+      }
+      cameraFraming.handleResize(w, h);
+      requestRender(3);
+      return true;
+    }
+
+    if (cmd === 'RESET_SCENE' || cmd === 'CANCEL' || cmd === 'DISPOSE') {
+      activeLoadId++;
+      activeRequestId = null;
+      clearModel();
+      store.resetForNewModel();
+      requestRender(2);
+      return true;
+    }
+
+    if (cmd === 'APP_VERSION') {
+      const ver = String(payload.version || msg.version || '');
+      if (ver && options.onAppVersion) options.onAppVersion(ver);
+      return true;
+    }
+
+    if (cmd === 'RESET_VIEW') {
+      cameraFraming.fitView();
+      return true;
+    }
+
+    if (cmd === 'TOGGLE_WIREFRAME') {
+      const next = displayModes.getDisplayMode() === 'wireframe' ? 'shaded_edges' : 'wireframe';
+      displayModes.setDisplayMode(next);
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Attach a SINGLE unified chrome.webview 'message' listener (idempotent — zero duplicates!).
+   */
+  function attachIpcRouter() {
+    const wv = getWebviewTarget();
+    if (!wv || typeof wv.addEventListener !== 'function') return false;
+    if (boundWebviewListener && boundWebviewTarget === wv) {
+      return true; // Already attached, never duplicate
+    }
+    detachIpcRouter();
+    boundWebviewListener = (e) => handleHostMessage(e && e.data !== undefined ? e.data : e);
+    boundWebviewTarget = wv;
+    wv.addEventListener('message', boundWebviewListener);
+    return true;
+  }
+
+  function detachIpcRouter() {
+    if (boundWebviewListener && boundWebviewTarget && typeof boundWebviewTarget.removeEventListener === 'function') {
+      boundWebviewTarget.removeEventListener('message', boundWebviewListener);
+    }
+    boundWebviewListener = null;
+    boundWebviewTarget = null;
+  }
+
+  // =============================================================
+  // Model Ingestion (Save Intact Raw Arrays to Cache BEFORE Stripping!)
+  // =============================================================
+  /**
+   * Ingest tessellated geometry from ANY format (STEP, STL, SolidWorks, Mesh).
+   * 1. Saves intact raw { normal, vertexColors } arrays + metadata to modelCacheAdapter BEFORE stripping.
+   * 2. Builds Three.js BufferGeometry + Mesh objects with BVH bounds tree support.
+   * 3. Opens multi-body drawer (if >1 body) BEFORE autoFitCamera() so models never start tucked under drawer.
+   * 4. Emits MODEL_READY echoing activeRequestId.
+   *
+   * @param {any} data
+   * @param {{ cacheKey?: string, buffer?: ArrayBuffer | Uint8Array | null, requestId?: string | null, stripRawAttributes?: boolean }} [ingestOpts]
+   */
+  function ingestTessellatedModel(data, ingestOpts = {}) {
+    if (!data) return null;
+    if (data.loadId && activeLoadId > 0 && data.loadId !== activeLoadId) return null;
+
+    if (ingestOpts.requestId !== undefined) {
+      activeRequestId = ingestOpts.requestId;
+    }
+    if (data.fileName) activeFileName = data.fileName;
+    activeCadFormat = data.format || detectCadFormat(activeFileName);
+
+    const stripRaw = ingestOpts.stripRawAttributes !== false;
+
+    // STEP 1: Save INTACT raw { normal, vertexColors } arrays + metadata to cache BEFORE stripping!
+    if (!data.isCached && modelCacheAdapter && typeof modelCacheAdapter.saveModel === 'function' && Array.isArray(data.meshes) && data.meshes.length > 0) {
+      const key = ingestOpts.cacheKey
+        || data.cacheKey
+        || data._cacheKey
+        || (typeof modelCacheAdapter.generateCacheKey === 'function'
+            ? modelCacheAdapter.generateCacheKey(activeFileName || 'model', ingestOpts.buffer || null)
+            : `${activeFileName || 'model'}_${data.bufferSize || 0}_v4`);
+      const intactPayload = buildIntactCachePayload(data, activeCadFormat, activeFileName);
+      try {
+        modelCacheAdapter.saveModel(key, intactPayload, {
+          format: intactPayload.format,
+          fileName: intactPayload.fileName,
+          bufferSize: intactPayload.bufferSize
+        });
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[RendererCore] ModelCache save skipped:', err && err.message ? err.message : err);
+        }
+      }
+    }
+
+    clearModel();
+
+    if (!Array.isArray(data.meshes) || data.meshes.length === 0) {
+      emitModelReady({ meshCount: 0, triangles: 0, elapsedMs: data.elapsedMs || 0 });
+      return { meshCount: 0, triangles: 0, bodies: [] };
+    }
+
+    let totalTriangles = 0;
+    let totalAreaMm2 = 0;
+    let totalVolMm3 = 0;
+    const activeClips = sectionEngine.getActiveSectionPlanes();
+
+    for (let i = 0; i < data.meshes.length; i++) {
+      const m = data.meshes[i];
+      const geometry = new THREE.BufferGeometry();
+
+      const posTyped = m.position instanceof Float32Array ? m.position : new Float32Array(m.position || []);
+      geometry.setAttribute('position', new THREE.BufferAttribute(posTyped, 3));
+
+      if (m.normal) {
+        const normTyped = m.normal instanceof Float32Array ? m.normal : new Float32Array(m.normal);
+        geometry.setAttribute('normal', new THREE.BufferAttribute(normTyped, 3));
+        if (stripRaw) m.normal = null;
+      } else {
+        geometry.computeVertexNormals();
+      }
+
+      let numTris = 0;
+      if (m.index) {
+        const idxTyped = (m.index instanceof Uint32Array || m.index instanceof Uint16Array)
+          ? m.index
+          : new Uint32Array(m.index);
+        geometry.setIndex(new THREE.BufferAttribute(idxTyped, 1));
+        numTris = idxTyped.length / 3;
+      } else {
+        numTris = posTyped.length / 9;
+      }
+      totalTriangles += numTris;
+
+      const areaMm2 = typeof m.areaMm2 === 'number' && Number.isFinite(m.areaMm2) ? m.areaMm2 : 0;
+      const volMm3 = typeof m.volumeMm3 === 'number' && Number.isFinite(m.volumeMm3) ? Math.abs(m.volumeMm3) : 0;
+      totalAreaMm2 += areaMm2;
+      totalVolMm3 += volMm3;
+
+      const meshColor = m.color ? resolveThreeColor(m.color) : new THREE.Color(0xb8c0cc);
+      let hasOriginalFaceColors = false;
+
+      if (m.vertexColors && m.vertexColors.length >= geometry.attributes.position.count * 3) {
+        const vcTyped = m.vertexColors instanceof Float32Array ? m.vertexColors : new Float32Array(m.vertexColors);
+        geometry.setAttribute('color', new THREE.BufferAttribute(vcTyped, 3));
+        if (stripRaw) m.vertexColors = null;
+        hasOriginalFaceColors = true;
+      }
+
+      const material = new THREE.MeshStandardMaterial({
+        color: hasOriginalFaceColors ? new THREE.Color(0xffffff) : meshColor,
+        vertexColors: hasOriginalFaceColors,
+        metalness: realViewEngine.isActive() ? 0.65 : 0.35,
+        roughness: realViewEngine.isActive() ? 0.18 : 0.34,
+        envMapIntensity: realViewEngine.isActive() ? 2.5 : 1.0,
+        side: THREE.DoubleSide,
+        wireframe: displayModes.isWireframeActive(),
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+        clippingPlanes: activeClips
+      });
+
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.name = m.name || `Body_${i + 1}`;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData = {
+        bodyId: i,
+        name: mesh.name,
+        originalColor: meshColor.clone(),
+        hasOriginalFaceColors,
+        isGhosted: false,
+        isHidden: Boolean(m.isHidden),
+        volumeMm3: volMm3,
+        areaMm2
+      };
+
+      const edgesMat = new THREE.LineBasicMaterial({
+        color: 0x0f172a,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: true,
+        depthWrite: false,
+        clippingPlanes: activeClips
+      });
+      let edgeLines = null;
+      if (m.edgeIndices && m.edgeIndices.length > 0) {
+        const edgesGeom = new THREE.BufferGeometry();
+        edgesGeom.setAttribute('position', geometry.attributes.position);
+        const edgeIdxTyped = (m.edgeIndices instanceof Uint32Array || m.edgeIndices instanceof Uint16Array)
+          ? m.edgeIndices
+          : new Uint32Array(m.edgeIndices);
+        edgesGeom.setIndex(new THREE.BufferAttribute(edgeIdxTyped, 1));
+        edgeLines = new THREE.LineSegments(edgesGeom, edgesMat);
+      } else {
+        edgeLines = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 28), edgesMat);
+      }
+      edgeLines.name = 'solidworks_edges';
+      edgeLines.visible = displayModes.isEdgesActive() && !displayModes.isWireframeActive();
+      mesh.add(edgeLines);
+      mesh.userData.edgeLines = edgeLines;
+
+      modelGroup.add(mesh);
+
+      modelBodies.push({
+        id: i,
+        name: mesh.name,
+        mesh,
+        edgeMesh: edgeLines,
+        data: m,
+        isGhosted: false,
+        isHidden: Boolean(m.isHidden),
+        material,
+        edgesMat,
+        originalColor: meshColor.clone(),
+        customColor: null,
+        materialPreset: null,
+        materialDensity: null
+      });
+    }
+
+    store.set('modelBodies', modelBodies, { silent: true });
+
+    const box = new THREE.Box3().setFromObject(modelGroup);
+    const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
+    store.set('modelPhysicalProps', {
+      volumeMm3: totalVolMm3,
+      areaMm2: totalAreaMm2,
+      bbox: { x: size.x, y: size.y, z: size.z },
+      triangles: totalTriangles
+    }, { silent: true });
+
+    ssaoPipeline.evaluateAutoSsao(totalTriangles, realViewEngine.isActive());
+
+    // Default to Orthographic Camera on model load
+    if (camera && !/** @type {any} */ (camera).isOrthographicCamera) {
+      cameraFraming.setProjectionMode('ortho');
+    }
+
+    // STEP 2: Sequence multi-body drawer auto-open BEFORE autoFitCamera() so models never start tucked under the drawer!
+    const meshCount = data.meshCount || data.meshes.length;
+    let drawerInsetPx = 0;
+    if (meshCount > 1 && typeof options.onMultiBodyDrawerOpen === 'function') {
+      const returnedInset = options.onMultiBodyDrawerOpen(meshCount);
+      if (typeof returnedInset === 'number' && returnedInset > 0) {
+        drawerInsetPx = returnedInset;
+      }
+    }
+
+    // STEP 3: Auto-fit camera with the active drawer inset already applied
+    if (camera && controls) {
+      cameraFraming.autoFitCamera(drawerInsetPx > 0 ? { insetPx: drawerInsetPx } : undefined);
+    }
+
+    store.emit('modelLoaded', {
+      format: activeCadFormat,
+      fileName: activeFileName,
+      meshCount,
+      triangles: totalTriangles
+    });
+
+    emitModelReady({
+      meshCount,
+      triangles: totalTriangles,
+      elapsedMs: typeof data.elapsedMs === 'number' ? data.elapsedMs : 0
+    });
+
+    requestRender(4);
+    return { meshCount, triangles: totalTriangles, bodies: modelBodies };
+  }
+
+  function clearModel() {
+    explodedView.resetExplodedView();
+    if (sectionEngine.getState().isSectionActive) {
+      sectionEngine.toggleSectionView(false);
+    }
+    realViewEngine.disposeRealViewFloor();
+
+    if (contactShadowMesh && scene) {
+      scene.remove(contactShadowMesh);
+      if (contactShadowMesh.geometry) contactShadowMesh.geometry.dispose();
+      contactShadowMesh = null;
+    }
+    if (gridHelper && scene) {
+      scene.remove(gridHelper);
+      gridHelper = null;
+    }
+
+    for (const b of modelBodies) {
+      if (b.material) b.material.dispose();
+      if (b.edgesMat) b.edgesMat.dispose();
+    }
+    modelBodies = [];
+    store.set('modelBodies', modelBodies, { silent: true });
+
+    while (modelGroup.children.length > 0) {
+      const obj = modelGroup.children[0];
+      obj.traverse((child) => {
+        const c = /** @type {any} */ (child);
+        if (c.geometry) c.geometry.dispose();
+        if (c.material) {
+          if (Array.isArray(c.material)) c.material.forEach((m) => m.dispose());
+          else c.material.dispose();
+        }
+      });
+      modelGroup.remove(obj);
+    }
+
+    ssaoPipeline.evaluateAutoSsao(0, realViewEngine.isActive());
+    if (renderer && renderer.renderLists) renderer.renderLists.dispose();
+    requestRender(2);
+  }
+
+  function hasCameraChanged() {
+    if (!camera) return false;
+    const posDiff = camera.position.distanceToSquared(lastCameraPos);
+    const quatDot = Math.abs(camera.quaternion.dot(lastCameraQuat));
+    const curZoom = /** @type {any} */ (camera).zoom || 1;
+    const zoomDiff = Math.abs(curZoom - lastCameraZoom);
+    if (posDiff > 1e-8 || (1.0 - quatDot) > 1e-7 || zoomDiff > 1e-6) {
+      lastCameraPos.copy(camera.position);
+      lastCameraQuat.copy(camera.quaternion);
+      lastCameraZoom = curZoom;
+      return true;
+    }
+    return false;
+  }
+
+  function renderFrame() {
+    if (!renderer || !scene || !camera) return;
+    ssaoPipeline.renderFrame(renderer, scene, camera, {
+      displayMode: displayModes.getDisplayMode()
+    });
+  }
+
+  function animateLoop() {
+    if (typeof requestAnimationFrame !== 'function') return;
+    animFrameId = requestAnimationFrame(animateLoop);
+
+    cameraFraming.stepInsetAnimation();
+    const controlsChanged = controls ? Boolean(controls.update()) : false;
+    const camMoved = hasCameraChanged();
+    const activeAnim = Boolean(
+      cameraFraming.isAutoRotateActive() ||
+      cameraFraming.isTweenActive() ||
+      cameraFraming.isInsetAnimating() ||
+      explodedView.isAnimating() ||
+      sectionEngine.isDragging()
+    );
+
+    if (!controlsChanged && !camMoved && !activeAnim && renderDirtyFrames <= 0) {
+      return;
+    }
+    if (renderDirtyFrames > 0) renderDirtyFrames--;
+
+    renderFrame();
+    viewCubeEngine.update();
+  }
+
+  /**
+   * Initialize the Three.js WebGL2 viewport, lighting rig, OrbitControls, DPR watcher, and IPC router.
+   * @param {HTMLElement | null} [container]
+   */
+  function initViewport(container) {
+    configureThreeGlobals();
+
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x191c22);
+    scene.add(modelGroup);
+    scene.add(measureGroup);
+    scene.add(explodeTrailsGroup);
+    scene.add(sectionStencilGroup);
+
+    const w = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
+    const h = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
+
+    perspCamera = new THREE.PerspectiveCamera(45, w / h, 0.1, 50000);
+    perspCamera.position.set(100, 100, 100);
+    camera = perspCamera;
+
+    renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true,
+      stencil: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true
+    });
+    renderer.setPixelRatio(Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2.0));
+    renderer.setSize(w, h);
+    renderer.toneMapping = THREE.AgXToneMapping;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMappingExposure = 1.08;
+    renderer.localClippingEnabled = true;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = true;
+
+    if (container && typeof container.appendChild === 'function') {
+      container.appendChild(renderer.domElement);
+    }
+
+    studioEnvTexture = generatePmremFromProceduralDome(renderer, false);
+    if (studioEnvTexture) scene.environment = studioEnvTexture;
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.screenSpacePanning = true;
+    controls.addEventListener('change', () => requestRender(3));
+
+    ambientLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.35);
+    scene.add(ambientLight);
+
+    keyLight = new THREE.DirectionalLight(0xfffbeb, 1.05);
+    keyLight.position.set(1.2, 2.0, 1.5).normalize();
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.width = 2048;
+    keyLight.shadow.mapSize.height = 2048;
+    keyLight.shadow.bias = -0.00015;
+    keyLight.shadow.normalBias = 0.02;
+    scene.add(keyLight);
+    scene.add(keyLight.target);
+
+    fillLight = new THREE.DirectionalLight(0x93c5fd, 0.42);
+    fillLight.position.set(-1.5, -0.6, -1.2).normalize();
+    scene.add(fillLight);
+
+    rimLight = new THREE.DirectionalLight(0xe2e8f0, 0.38);
+    rimLight.position.set(-1.0, 1.5, -2.0).normalize();
+    scene.add(rimLight);
+
+    store.patch({ scene, camera, renderer, controls, modelGroup }, { silent: true });
+
+    // Watch monitor DPR changes via matchMedia
+    stopDprWatcher = watchDevicePixelRatio((dpr) => {
+      if (!renderer) return;
+      renderer.setPixelRatio(dpr);
+      const size = new THREE.Vector2();
+      renderer.getSize(size);
+      ssaoPipeline.resize(size.x * dpr, size.y * dpr);
+      requestRender(2);
+    });
+
+    // Attach single unified WebView2 IPC router
+    attachIpcRouter();
+    notifyHost({ type: 'VIEWPORT_READY' });
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onWinResize = () => {
+        if (!renderer) return;
+        const rw = window.innerWidth || 1280;
+        const rh = window.innerHeight || 800;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+        renderer.setPixelRatio(dpr);
+        renderer.setSize(rw, rh);
+        ssaoPipeline.resize(rw * dpr, rh * dpr);
+        cameraFraming.handleResize(rw, rh);
+      };
+      window.addEventListener('resize', onWinResize);
+      unsubscribers.push(() => window.removeEventListener('resize', onWinResize));
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      animateLoop();
+    }
+
+    return { scene, renderer, camera, controls };
+  }
+
+  function dispose() {
+    if (animFrameId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(animFrameId);
+      animFrameId = null;
+    }
+    if (stopDprWatcher) {
+      stopDprWatcher();
+      stopDprWatcher = null;
+    }
+    detachIpcRouter();
+    while (unsubscribers.length > 0) {
+      const u = unsubscribers.pop();
+      if (u) u();
+    }
+    clearModel();
+    ssaoPipeline.dispose();
+    realViewEngine.dispose();
+    sectionEngine.dispose();
+    viewCubeEngine.dispose();
+    displayModes.dispose();
+    if (studioEnvTexture) {
+      studioEnvTexture.dispose();
+      studioEnvTexture = null;
+    }
+    if (controls) {
+      controls.dispose();
+      controls = null;
+    }
+    if (renderer) {
+      if (renderer.renderLists) renderer.renderLists.dispose();
+      renderer.dispose();
+      renderer = null;
+    }
+    scene = null;
+    camera = null;
+  }
+
+  return {
+    initViewport,
+    dispose,
+    requestRender,
+    renderFrame,
+    clearModel,
+    ingestTessellatedModel,
+    setModelCacheAdapter,
+    getModelCacheAdapter: () => modelCacheAdapter,
+    attachIpcRouter,
+    detachIpcRouter,
+    handleHostMessage,
+    notifyHost,
+    emitModelReady,
+    emitLoadError,
+    getActiveRequestId: () => activeRequestId,
+    setActiveRequestId: (id) => { activeRequestId = id; },
+    getScene: () => scene,
+    getRenderer: () => renderer,
+    getCamera: () => camera,
+    getControls: () => controls,
+    getModelGroup: () => modelGroup,
+    getModelBodies: () => modelBodies,
+    // Sub-engine APIs
+    cameraFraming,
+    ssaoPipeline,
+    realViewEngine,
+    displayModes,
+    sectionEngine,
+    explodedView,
+    viewCubeEngine,
+    materialsEngine
+  };
+}
