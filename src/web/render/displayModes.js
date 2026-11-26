@@ -144,7 +144,7 @@ export function getZebraDisplayMaterial() {
       uStripeFreq: { value: 22.0 },
       uLightColor: { value: new THREE.Color(0xf8fafc) },
       uDarkColor: { value: new THREE.Color(0x0f172a) },
-      uAccentColor: { value: new THREE.Color(0x38bdf8) }
+      uAccentColor: { value: new THREE.Color(0xf97316) }
     },
     vertexShader: /* glsl */ `
       #include <common>

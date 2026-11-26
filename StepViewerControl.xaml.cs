@@ -499,6 +499,18 @@ namespace QuickLook.Plugin.StepViewer
             WebViewEnvironmentManager.HandleWebResourceRequested(core, e, _assetsDir, _streamTokens, _activeStreamTokenId);
         }
 
+        private void FocusWebViewIfVisible()
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_isDisposed && WebViewControl != null && WebViewControl.IsVisible)
+                {
+                    WebViewControl.Focus();
+                    Keyboard.Focus(WebViewControl);
+                }
+            }));
+        }
+
         private void CoreWebView2_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             if (_isDisposed)
@@ -523,6 +535,7 @@ namespace QuickLook.Plugin.StepViewer
                             WebViewControl?.CoreWebView2,
                             SetThemeCommand.Create(_hostTheme, readyMsg.RequestId));
                         NotifyHostLayoutChanged(VisualTreeHelper.GetDpi(this).DpiScaleX);
+                        FocusWebViewIfVisible();
                         OnReady?.Invoke(this, EventArgs.Empty);
 
                         if (!string.IsNullOrEmpty(_pendingFilePath))
@@ -544,6 +557,7 @@ namespace QuickLook.Plugin.StepViewer
                         LoadingOverlay.Visibility = Visibility.Collapsed;
                         ErrorOverlay.Visibility = Visibility.Collapsed;
                         _hasLoadedModel = true;
+                        FocusWebViewIfVisible();
                         OnModelLoaded?.Invoke(this, EventArgs.Empty);
                         break;
 

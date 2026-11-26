@@ -34,6 +34,35 @@ import { createMaterialsEngine } from './materialsEngine.js';
  */
 
 /**
+ * Configure CAD-standard mouse navigation on OrbitControls (Left/Right: PAN, Middle: ROTATE)
+ * and suppress the browser context menu on the viewport canvas.
+ * @param {any} controls
+ * @param {EventTarget | null} [domElement]
+ * @returns {() => void} cleanup function
+ */
+export function applyCadMouseNavigation(controls, domElement) {
+  if (controls) {
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.PAN,
+      MIDDLE: THREE.MOUSE.ROTATE,
+      RIGHT: THREE.MOUSE.PAN
+    };
+  }
+  if (domElement && typeof domElement.addEventListener === 'function') {
+    const onContextMenu = (e) => {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    };
+    domElement.addEventListener('contextmenu', onContextMenu);
+    return () => {
+      if (typeof domElement.removeEventListener === 'function') {
+        domElement.removeEventListener('contextmenu', onContextMenu);
+      }
+    };
+  }
+  return () => {};
+}
+
+/**
  * Enable Three.js 0.187 color management and patch global three-mesh-bvh accelerated raycasting.
  */
 export function configureThreeGlobals() {
@@ -139,6 +168,7 @@ export function buildIntactCachePayload(data, activeFormat, fileName) {
       : (m.index ? new Uint32Array(m.index) : null),
     color: Array.isArray(m.color) ? m.color.slice() : null,
     colorSpace: m.colorSpace || 'srgb',
+    opacity: typeof m.opacity === 'number' && Number.isFinite(m.opacity) ? m.opacity : 1.0,
     vertexColors: m.vertexColors instanceof Float32Array
       ? m.vertexColors
       : (m.vertexColors ? new Float32Array(m.vertexColors) : null),
@@ -625,10 +655,11 @@ export function createRendererCore(options = {}) {
 
     for (let i = 0; i < data.meshes.length; i++) {
       const m = data.meshes[i];
-      const geometry = new THREE.BufferGeometry();
+      let geometry = new THREE.BufferGeometry();
 
       const posTyped = m.position instanceof Float32Array ? m.position : new Float32Array(m.position || []);
       geometry.setAttribute('position', new THREE.BufferAttribute(posTyped, 3));
+      const origPosAttr = geometry.attributes.position;
 
       if (m.normal) {
         const normTyped = m.normal instanceof Float32Array ? m.normal : new Float32Array(m.normal);
@@ -659,11 +690,73 @@ export function createRendererCore(options = {}) {
       let hasOriginalFaceColors = false;
 
       if (m.vertexColors && m.vertexColors.length >= geometry.attributes.position.count * 3) {
-        const vcTyped = m.vertexColors instanceof Float32Array ? m.vertexColors : new Float32Array(m.vertexColors);
+        const vcRaw = m.vertexColors instanceof Float32Array ? m.vertexColors : new Float32Array(m.vertexColors);
+        const vcTyped = new Float32Array(vcRaw.length);
+        if (m.colorSpace === 'linear') {
+          vcTyped.set(vcRaw);
+        } else {
+          const tmpColor = new THREE.Color();
+          for (let k = 0; k + 2 < vcRaw.length; k += 3) {
+            tmpColor.setRGB(vcRaw[k], vcRaw[k + 1], vcRaw[k + 2], THREE.SRGBColorSpace);
+            vcTyped[k] = tmpColor.r;
+            vcTyped[k + 1] = tmpColor.g;
+            vcTyped[k + 2] = tmpColor.b;
+          }
+        }
         geometry.setAttribute('color', new THREE.BufferAttribute(vcTyped, 3));
         if (stripRaw) m.vertexColors = null;
         hasOriginalFaceColors = true;
+      } else if (
+        Array.isArray(m.brepFaces) &&
+        m.brepFaces.some((bf) => bf && Array.isArray(bf.color) && bf.color.length >= 3)
+      ) {
+        if (geometry.index) {
+          const nonIndexed = geometry.toNonIndexed();
+          if (!nonIndexed.attributes.normal) {
+            nonIndexed.computeVertexNormals();
+          }
+          geometry.dispose();
+          geometry = nonIndexed;
+        }
+        const posCount = geometry.attributes.position.count;
+        const vc = new Float32Array(posCount * 3);
+        for (let v = 0; v < posCount; v++) {
+          const off = v * 3;
+          vc[off] = meshColor.r;
+          vc[off + 1] = meshColor.g;
+          vc[off + 2] = meshColor.b;
+        }
+        const maxTri = Math.floor(posCount / 3);
+        for (let fi = 0; fi < m.brepFaces.length; fi++) {
+          const bf = m.brepFaces[fi];
+          if (!bf || !Array.isArray(bf.color) || bf.color.length < 3) continue;
+          const fc = resolveThreeColor(bf.color);
+          if (Array.isArray(bf.triangles)) {
+            for (let ti = 0; ti < bf.triangles.length; ti++) {
+              const t = bf.triangles[ti];
+              if (typeof t !== 'number' || t < 0 || t >= maxTri) continue;
+              const base = t * 9;
+              vc[base] = fc.r; vc[base + 1] = fc.g; vc[base + 2] = fc.b;
+              vc[base + 3] = fc.r; vc[base + 4] = fc.g; vc[base + 5] = fc.b;
+              vc[base + 6] = fc.r; vc[base + 7] = fc.g; vc[base + 8] = fc.b;
+            }
+          } else if (typeof bf.first === 'number' && typeof bf.last === 'number') {
+            const startT = Math.max(0, Math.floor(bf.first));
+            const endT = Math.min(maxTri - 1, Math.floor(bf.last));
+            for (let t = startT; t <= endT; t++) {
+              const base = t * 9;
+              vc[base] = fc.r; vc[base + 1] = fc.g; vc[base + 2] = fc.b;
+              vc[base + 3] = fc.r; vc[base + 4] = fc.g; vc[base + 5] = fc.b;
+              vc[base + 6] = fc.r; vc[base + 7] = fc.g; vc[base + 8] = fc.b;
+            }
+          }
+        }
+        geometry.setAttribute('color', new THREE.BufferAttribute(vc, 3));
+        hasOriginalFaceColors = true;
       }
+
+      const hasOpticalTransparency = typeof m.opacity === 'number' && Number.isFinite(m.opacity) && m.opacity < 0.999;
+      const materialOpacity = hasOpticalTransparency ? Math.max(0.05, m.opacity) : 1.0;
 
       const material = new THREE.MeshStandardMaterial({
         color: hasOriginalFaceColors ? new THREE.Color(0xffffff) : meshColor,
@@ -673,6 +766,9 @@ export function createRendererCore(options = {}) {
         envMapIntensity: realViewEngine.isActive() ? 2.5 : 1.0,
         side: THREE.DoubleSide,
         wireframe: displayModes.isWireframeActive(),
+        transparent: hasOpticalTransparency,
+        opacity: materialOpacity,
+        depthWrite: hasOpticalTransparency ? materialOpacity > 0.85 : true,
         polygonOffset: true,
         polygonOffsetFactor: 1,
         polygonOffsetUnits: 1,
@@ -705,7 +801,7 @@ export function createRendererCore(options = {}) {
       let edgeLines = null;
       if (m.edgeIndices && m.edgeIndices.length > 0) {
         const edgesGeom = new THREE.BufferGeometry();
-        edgesGeom.setAttribute('position', geometry.attributes.position);
+        edgesGeom.setAttribute('position', origPosAttr);
         const edgeIdxTyped = (m.edgeIndices instanceof Uint32Array || m.edgeIndices instanceof Uint16Array)
           ? m.edgeIndices
           : new Uint32Array(m.edgeIndices);
@@ -926,6 +1022,7 @@ export function createRendererCore(options = {}) {
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.screenSpacePanning = true;
+    unsubscribers.push(applyCadMouseNavigation(controls, renderer.domElement));
     controls.addEventListener('change', () => requestRender(3));
 
     ambientLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.35);

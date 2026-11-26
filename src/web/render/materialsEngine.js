@@ -565,6 +565,56 @@ export function formatVolumeValue(volMm3, unit) {
   return formatVolume(volMm3, unit || cadStore.get('currentUnit'));
 }
 
+const STORAGE_CUSTOM_MATERIALS_KEY = 'quicklook_custom_materials_v1';
+const STORAGE_INFILL_KEY = 'quicklook_infill_v1';
+
+/** @returns {MaterialDef[]} */
+function loadPersistedCustomMaterials() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return [];
+    const raw = localStorage.getItem(STORAGE_CUSTOM_MATERIALS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((m) => m && typeof m.id === 'string' && typeof m.name === 'string' && Number.isFinite(Number(m.density)) && Number(m.density) > 0);
+  } catch (_) {
+    return [];
+  }
+}
+
+/** @param {MaterialDef[]} list */
+function savePersistedCustomMaterials(list) {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    localStorage.setItem(STORAGE_CUSTOM_MATERIALS_KEY, JSON.stringify(list));
+  } catch (_) {
+    // Ignore storage quota / sandbox errors
+  }
+}
+
+/** @param {number} fallback */
+function loadPersistedInfill(fallback = 20) {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return fallback;
+    const raw = localStorage.getItem(STORAGE_INFILL_KEY);
+    if (raw === null || raw === '') return fallback;
+    const num = Number(raw);
+    return Number.isFinite(num) ? clampInfill(num) : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+/** @param {number} pct */
+function savePersistedInfill(pct) {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    localStorage.setItem(STORAGE_INFILL_KEY, String(clampInfill(pct)));
+  } catch (_) {
+    // Ignore storage quota / sandbox errors
+  }
+}
+
 /**
  * Create a stateful Materials Engine instance bound to cadStore.
  * @param {{ store?: typeof cadStore, requestRender?: (frames?: number) => void }} [deps]
@@ -575,8 +625,13 @@ export function createMaterialsEngine(deps = {}) {
 
   let selectedMaterialId = 'al_6061';
   /** @type {MaterialDef[]} */
-  let customMaterials = [];
-  let currentInfillPercent = 20;
+  let customMaterials = loadPersistedCustomMaterials();
+  let currentInfillPercent = loadPersistedInfill(20);
+  let isMassPanelInitialized = false;
+  /** @type {{ onMaterialApplied?: (mat: MaterialDef) => void, showToast?: (msg: string, level?: string) => void }} */
+  let panelOpts = {};
+  /** @type {Array<() => void>} */
+  const panelCleanups = [];
 
   function getAllMaterials() {
     return [...customMaterials, ...STANDARD_MATERIALS];
@@ -678,6 +733,7 @@ export function createMaterialsEngine(deps = {}) {
     };
     customMaterials.unshift(newMat);
     selectedMaterialId = newMat.id;
+    savePersistedCustomMaterials(customMaterials);
     return newMat;
   }
 
@@ -685,12 +741,275 @@ export function createMaterialsEngine(deps = {}) {
   function deleteCustomMaterial(id) {
     customMaterials = customMaterials.filter((m) => m.id !== id);
     if (selectedMaterialId === id) selectedMaterialId = 'al_6061';
+    savePersistedCustomMaterials(customMaterials);
   }
 
   /** @param {number} pct */
   function setInfill(pct) {
     currentInfillPercent = clampInfill(pct);
+    savePersistedInfill(currentInfillPercent);
     return currentInfillPercent;
+  }
+
+  function resolveTargetPhysicalInputs() {
+    const props = store.get('modelPhysicalProps');
+    const bodies = store.get('modelBodies') || [];
+    const targetIdx = store.get('selectedBodyForProps');
+
+    if (typeof targetIdx === 'number' && targetIdx >= 0) {
+      const body = bodies.find((b) => b && b.id === targetIdx);
+      if (body) {
+        const volMm3 = typeof body.data?.volumeMm3 === 'number'
+          ? Math.abs(body.data.volumeMm3)
+          : (typeof body.mesh?.userData?.volumeMm3 === 'number' ? Math.abs(body.mesh.userData.volumeMm3) : 0);
+        const areaMm2 = typeof body.data?.areaMm2 === 'number'
+          ? body.data.areaMm2
+          : (typeof body.mesh?.userData?.areaMm2 === 'number' ? body.mesh.userData.areaMm2 : 0);
+        let bboxMm = props ? props.bbox : { x: 0, y: 0, z: 0 };
+        if (body.mesh) {
+          const box = new THREE.Box3().setFromObject(body.mesh);
+          if (!box.isEmpty()) {
+            const s = box.getSize(new THREE.Vector3());
+            bboxMm = { x: s.x, y: s.y, z: s.z };
+          }
+        }
+        return { volMm3, areaMm2, bboxMm };
+      }
+    }
+
+    return {
+      volMm3: props ? Math.abs(Number(props.volumeMm3) || 0) : 0,
+      areaMm2: props ? Math.max(0, Number(props.areaMm2) || 0) : 0,
+      bboxMm: props && props.bbox ? props.bbox : { x: 0, y: 0, z: 0 }
+    };
+  }
+
+  /**
+   * Render searchable material list into #mat-list with density and estimated mass.
+   * @param {number} [volCm3]
+   */
+  function renderMaterialsUI(volCm3) {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return [];
+    const listEl = document.getElementById('mat-list');
+    if (!listEl) return [];
+
+    const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('mat-search'));
+    const query = searchInput && typeof searchInput.value === 'string'
+      ? searchInput.value.trim().toLowerCase()
+      : '';
+
+    const effectiveVolCm3 = typeof volCm3 === 'number' && Number.isFinite(volCm3)
+      ? Math.max(0, volCm3)
+      : (resolveTargetPhysicalInputs().volMm3 / 1000.0);
+
+    const unit = store.get('currentUnit') || 'mm';
+    const filtered = getAllMaterials().filter((m) => {
+      if (!query) return true;
+      if (m.name.toLowerCase().includes(query)) return true;
+      if (m.id.toLowerCase().includes(query)) return true;
+      if (m.std && m.std.toLowerCase().includes(query)) return true;
+      if (m.category && m.category.toLowerCase().includes(query)) return true;
+      if (Array.isArray(m.aliases) && m.aliases.some((a) => a.toLowerCase().includes(query))) return true;
+      return false;
+    });
+
+    listEl.innerHTML = '';
+    for (const mat of filtered) {
+      const item = document.createElement('div');
+      item.className = mat.id === selectedMaterialId ? 'mat-item active' : 'mat-item';
+      if (item.dataset) item.dataset.matId = mat.id;
+
+      const left = document.createElement('div');
+      left.className = 'mat-item-info';
+      const title = document.createElement('div');
+      title.className = 'mat-item-name';
+      title.textContent = mat.name;
+      const meta = document.createElement('div');
+      meta.className = 'mat-item-meta';
+      meta.textContent = `${formatDensityValue(mat.density, unit)}${mat.std ? ` • ${mat.std}` : ''}`;
+      left.appendChild(title);
+      left.appendChild(meta);
+
+      const right = document.createElement('div');
+      right.className = 'mat-item-weight';
+      right.textContent = formatWeightValue(effectiveVolCm3 * mat.density, unit);
+
+      item.appendChild(left);
+      item.appendChild(right);
+
+      if (typeof item.addEventListener === 'function') {
+        item.addEventListener('click', () => {
+          const applied = selectMaterial(mat.id);
+          updatePhysicalPropertiesCard();
+          if (applied && typeof panelOpts.onMaterialApplied === 'function') {
+            panelOpts.onMaterialApplied(applied);
+          }
+        });
+      }
+
+      listEl.appendChild(item);
+    }
+
+    return filtered;
+  }
+
+  /**
+   * Populate physical properties & mass DOM card using canonical cadStore units.
+   */
+  function updatePhysicalPropertiesCard() {
+    const { volMm3, areaMm2, bboxMm } = resolveTargetPhysicalInputs();
+    const activeMat = getSelectedMaterial();
+    const density = activeMat ? activeMat.density : 2.70;
+    const unit = store.get('currentUnit') || 'mm';
+
+    const metrics = computePhysicalProperties({
+      volumeMm3: volMm3,
+      areaMm2,
+      bboxMm,
+      densityGPerCm3: density,
+      infillPercent: 100,
+      unit
+    });
+    const printMetrics = computePhysicalProperties({
+      volumeMm3: volMm3,
+      areaMm2,
+      bboxMm,
+      densityGPerCm3: density,
+      infillPercent: currentInfillPercent,
+      unit
+    });
+
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const setText = (id, text) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = text;
+      };
+
+      setText('prop-volume', metrics.formatted.volume);
+      setText('prop-vol', metrics.formatted.volume);
+      setText('prop-area', metrics.formatted.area);
+      setText('prop-weight', metrics.formatted.mass);
+      setText('active-mat-weight', metrics.formatted.mass);
+      setText('prop-dims', metrics.formatted.bbox);
+      setText('prop-bbox', metrics.formatted.bbox);
+      setText('active-mat-name', activeMat ? activeMat.name : '');
+      setText('active-mat-density', metrics.formatted.density);
+      setText('infill-val', `${currentInfillPercent}%`);
+      setText('print-est-mass', printMetrics.formatted.mass);
+      setText('print-est-length', `${printMetrics.filamentLengthMeters.toFixed(2)} m`);
+      setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}%`);
+
+      renderMaterialsUI(volMm3 / 1000.0);
+    }
+
+    return { metrics, printMetrics };
+  }
+
+  /**
+   * Idempotently wire Mass & Materials panel DOM controls (search, infill, custom materials).
+   * @param {{ onMaterialApplied?: (mat: MaterialDef) => void, showToast?: (msg: string, level?: string) => void }} [opts]
+   */
+  function initMassPanel(opts = {}) {
+    panelOpts = opts || {};
+    if (isMassPanelInitialized) {
+      updatePhysicalPropertiesCard();
+      return () => {};
+    }
+    isMassPanelInitialized = true;
+
+    /**
+     * @param {EventTarget | null | undefined} el
+     * @param {string} type
+     * @param {EventListener} handler
+     */
+    const addListener = (el, type, handler) => {
+      if (!el || typeof el.addEventListener !== 'function') return;
+      el.addEventListener(type, handler);
+      panelCleanups.push(() => {
+        if (typeof el.removeEventListener === 'function') {
+          el.removeEventListener(type, handler);
+        }
+      });
+    };
+
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('mat-search'));
+      addListener(searchInput, 'input', () => {
+        renderMaterialsUI();
+      });
+
+      const infillSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('infill-slider'));
+      if (infillSlider) {
+        infillSlider.value = String(currentInfillPercent);
+      }
+      addListener(infillSlider, 'input', () => {
+        if (!infillSlider) return;
+        setInfill(Number(infillSlider.value));
+        const valEl = document.getElementById('infill-val');
+        if (valEl) valEl.textContent = `${currentInfillPercent}%`;
+        updatePhysicalPropertiesCard();
+      });
+
+      const customForm = document.getElementById('custom-mat-form');
+      const customName = /** @type {HTMLInputElement | null} */ (document.getElementById('custom-mat-name'));
+      const customDensity = /** @type {HTMLInputElement | null} */ (document.getElementById('custom-mat-density'));
+
+      addListener(document.getElementById('btn-toggle-custom'), 'click', () => {
+        if (!customForm) return;
+        const isHidden = !customForm.style || customForm.style.display === 'none' || customForm.style.display === '';
+        if (customForm.style) customForm.style.display = isHidden ? 'flex' : 'none';
+      });
+
+      addListener(document.getElementById('btn-cancel-custom'), 'click', () => {
+        if (customForm && customForm.style) customForm.style.display = 'none';
+      });
+
+      addListener(document.getElementById('btn-save-custom'), 'click', () => {
+        const nameVal = customName && typeof customName.value === 'string' ? customName.value.trim() : '';
+        const densVal = customDensity ? Number(customDensity.value) : NaN;
+        if (!nameVal || !Number.isFinite(densVal) || densVal <= 0) {
+          if (typeof panelOpts.showToast === 'function') {
+            panelOpts.showToast('Enter a valid material name and positive density (g/cm³).', 'warning');
+          }
+          return;
+        }
+        const created = addCustomMaterial(nameVal, densVal);
+        if (created) {
+          selectMaterial(created.id);
+          if (customName) customName.value = '';
+          if (customDensity) customDensity.value = '';
+          if (customForm && customForm.style) customForm.style.display = 'none';
+          updatePhysicalPropertiesCard();
+          if (typeof panelOpts.onMaterialApplied === 'function') {
+            panelOpts.onMaterialApplied(created);
+          }
+          if (typeof panelOpts.showToast === 'function') {
+            panelOpts.showToast(`Saved custom material: ${created.name}`, 'success');
+          }
+        }
+      });
+
+      const bodySelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('props-body-select'));
+      addListener(bodySelect, 'change', () => {
+        if (!bodySelect) return;
+        const idx = Number(bodySelect.value);
+        store.set('selectedBodyForProps', Number.isFinite(idx) ? idx : -1);
+        updatePhysicalPropertiesCard();
+      });
+    }
+
+    panelCleanups.push(store.on('unitChanged', () => updatePhysicalPropertiesCard()));
+    panelCleanups.push(store.on('modelLoaded', () => updatePhysicalPropertiesCard()));
+
+    updatePhysicalPropertiesCard();
+
+    return () => {
+      while (panelCleanups.length > 0) {
+        const fn = panelCleanups.pop();
+        if (fn) fn();
+      }
+      isMassPanelInitialized = false;
+    };
   }
 
   /**
@@ -729,6 +1048,9 @@ export function createMaterialsEngine(deps = {}) {
     setInfill,
     getInfill: () => currentInfillPercent,
     getPrintMetrics,
+    updatePhysicalPropertiesCard,
+    renderMaterialsUI,
+    initMassPanel,
     computePhysicalProperties,
     computeTriplanarScale,
     getTriplanarMicroSurfaceMaps,

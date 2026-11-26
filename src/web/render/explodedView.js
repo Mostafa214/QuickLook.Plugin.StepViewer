@@ -158,7 +158,7 @@ export function createExplodedView(ctx = {}) {
       b.explodeOffset = dir.multiplyScalar(maxDist);
 
       const trailMat = new THREE.LineDashedMaterial({
-        color: 0x38bdf8,
+        color: 0xf97316,
         dashSize,
         gapSize,
         transparent: true,
@@ -343,6 +343,34 @@ export function createExplodedView(ctx = {}) {
     animId = requestAnimationFrame(step);
   }
 
+  /**
+   * Return the human-readable next-stage button label for the 2-stage explode cycle.
+   * @returns {'Explode 25%' | 'Explode 100%' | 'Collapse 0%'}
+   */
+  function getStageLabel() {
+    if (currentPercent < 20) return 'Explode 25%';
+    if (currentPercent < 90) return 'Explode 100%';
+    return 'Collapse 0%';
+  }
+
+  /**
+   * 2-stage explode cycle: 0% -> 25% -> 100% -> 0%.
+   * @param {number} [duration=600]
+   * @returns {number} target percent
+   */
+  function cycleExplodeStage(duration = 600) {
+    let target = 0;
+    if (currentPercent < 20) {
+      target = 25;
+    } else if (currentPercent < 90) {
+      target = 100;
+    } else {
+      target = 0;
+    }
+    animateExplodeTo(target, duration);
+    return target;
+  }
+
   function resetExplodedView() {
     if (animId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animId);
@@ -372,6 +400,8 @@ export function createExplodedView(ctx = {}) {
     isTrailsActive: () => isTrailsActive,
     isAnimating: () => animId !== null,
     animateExplodeTo,
+    cycleExplodeStage,
+    getStageLabel,
     resetExplodedView,
     getTrailsGroup: () => trailsGroup,
     getAnchorBodyId: () => anchorBodyId

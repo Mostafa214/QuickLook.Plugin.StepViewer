@@ -648,6 +648,329 @@ test('rendererCore: ColorManagement, BVH raycast, unified IPC requestId echo & r
 });
 
 // =============================================================
+// 10. rendererCore: per-face brepFaces -> geometry.attributes.color + intact edgeIndices + mouseButtons
+// =============================================================
+test('rendererCore: per-face brepFaces paints 3 distinct colors without bleeding & preserves edgeIndices', async () => {
+  const THREE = await import('three');
+  const { createRendererCore, applyCadMouseNavigation } = await renderMod('rendererCore.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  const core = createRendererCore({ store, webview: null });
+
+  // Indexed mesh with 4 shared vertices forming 3 triangles (shared vertex 0 across all 3 faces)
+  const positions = new Float32Array([
+    0, 0, 0,   // v0
+    10, 0, 0,  // v1
+    0, 10, 0,  // v2
+    0, 0, 10,  // v3
+    10, 10, 0  // v4
+  ]);
+  const indices = new Uint32Array([
+    0, 1, 2, // tri 0 -> Red
+    0, 2, 3, // tri 1 -> Green
+    0, 1, 4  // tri 2 -> Blue
+  ]);
+  const edgeIndices = new Uint32Array([0, 1, 1, 4, 0, 3]);
+
+  const res = core.ingestTessellatedModel({
+    format: 'STEP',
+    fileName: 'colored_part.step',
+    meshes: [{
+      name: 'MultiColorPart',
+      position: positions,
+      index: indices,
+      edgeIndices,
+      opacity: 0.7,
+      brepFaces: [
+        { first: 0, last: 0, color: [1, 0, 0] },
+        { triangles: [1], color: [0, 1, 0] },
+        { first: 2, last: 2, color: [0, 0, 1] }
+      ]
+    }]
+  });
+
+  assert.equal(res.bodies.length, 1);
+  const body = res.bodies[0];
+  const geom = body.mesh.geometry;
+  assert.equal(geom.index, null, 'indexed mesh with per-face colors must be converted to non-indexed');
+  assert.ok(geom.attributes.color, 'geometry.attributes.color must be populated');
+  assert.equal(geom.attributes.color.count, 9, '3 triangles * 3 vertices = 9 color entries');
+  assert.equal(body.material.vertexColors, true);
+  assert.equal(body.material.transparent, true);
+  near(body.material.opacity, 0.7);
+  assert.equal(body.material.depthWrite, false);
+
+  const col = geom.attributes.color;
+  // Tri 0 (vertices 0..2): pure red (r > 0.9, g < 0.05, b < 0.05)
+  assert.ok(col.getX(0) > 0.9 && col.getY(0) < 0.05 && col.getZ(0) < 0.05, 'tri 0 must be red');
+  // Tri 1 (vertices 3..5): pure green (no bleed from shared v0!)
+  assert.ok(col.getX(3) < 0.05 && col.getY(3) > 0.9 && col.getZ(3) < 0.05, 'tri 1 must be green');
+  // Tri 2 (vertices 6..8): pure blue (no bleed from shared v0!)
+  assert.ok(col.getX(6) < 0.05 && col.getY(6) < 0.05 && col.getZ(6) > 0.9, 'tri 2 must be blue');
+
+  // edgeIndices must still reference original pre-split positions (count === 5)
+  assert.equal(body.edgeMesh.geometry.attributes.position.count, 5, 'edgeLines must keep original pre-split position attribute');
+  assert.equal(body.edgeMesh.geometry.index.count, 6);
+
+  // Verify CAD mouse navigation mapping (LEFT: PAN, MIDDLE: ROTATE, RIGHT: PAN) + contextmenu preventDefault
+  const mockControls = { mouseButtons: null };
+  let ctxHandler = null;
+  let prevented = false;
+  const mockDom = {
+    addEventListener(ev, fn) { if (ev === 'contextmenu') ctxHandler = fn; },
+    removeEventListener(ev, fn) { if (ev === 'contextmenu' && ctxHandler === fn) ctxHandler = null; }
+  };
+  const cleanupNav = applyCadMouseNavigation(mockControls, /** @type {any} */ (mockDom));
+  assert.equal(mockControls.mouseButtons.LEFT, THREE.MOUSE.PAN);
+  assert.equal(mockControls.mouseButtons.MIDDLE, THREE.MOUSE.ROTATE);
+  assert.equal(mockControls.mouseButtons.RIGHT, THREE.MOUSE.PAN);
+  assert.ok(typeof ctxHandler === 'function');
+  ctxHandler({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  cleanupNav();
+  assert.equal(ctxHandler, null);
+
+  core.dispose();
+});
+
+// =============================================================
+// 11. explodedView: cycleExplodeStage (0 -> 25 -> 100 -> 0) & Engineering Orange trails
+// =============================================================
+test('explodedView: cycleExplodeStage cycles 0 -> 25 -> 100 -> 0 with labels and orange trails', async () => {
+  const THREE = await import('three');
+  const { createExplodedView } = await renderMod('explodedView.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  const b0 = { id: 0, name: 'Base', ...createCubeMesh(THREE, 40, [0, 0, 0]), data: { volumeMm3: 64000 } };
+  const b1 = { id: 1, name: 'Cap', ...createCubeMesh(THREE, 10, [30, 0, 0]), data: { volumeMm3: 1000 } };
+  const exp = createExplodedView({ store, getModelBodies: () => [b0, b1] });
+  exp.initExplodeVectors();
+
+  assert.equal(b1.trailLine.material.color.getHex(), 0xf97316, 'trail color must be Engineering Orange 0xf97316');
+
+  assert.equal(exp.getStageLabel(), 'Explode 25%');
+  assert.equal(exp.cycleExplodeStage(0), 25);
+  assert.equal(exp.getExplodePercent(), 25);
+
+  assert.equal(exp.getStageLabel(), 'Explode 100%');
+  assert.equal(exp.cycleExplodeStage(0), 100);
+  assert.equal(exp.getExplodePercent(), 100);
+
+  assert.equal(exp.getStageLabel(), 'Collapse 0%');
+  assert.equal(exp.cycleExplodeStage(0), 0);
+  assert.equal(exp.getExplodePercent(), 0);
+  assert.equal(exp.getStageLabel(), 'Explode 25%');
+});
+
+// =============================================================
+// 12. sectionEngine: cap/plane toggles, centerSectionPlane & DOM binding
+// =============================================================
+test('sectionEngine: cap/plane visibility toggles, centerSectionPlane & DOM bindings', async () => {
+  const THREE = await import('three');
+  const { createSectionEngine } = await renderMod('sectionEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const createMockEl = (id, value = '') => {
+    const classes = new Set();
+    const listeners = {};
+    return {
+      id,
+      value,
+      textContent: '',
+      step: '0.5',
+      style: {},
+      classList: {
+        toggle(c, force) { if (force) classes.add(c); else classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      removeEventListener(ev, fn) {
+        if (!listeners[ev]) return;
+        listeners[ev] = listeners[ev].filter((f) => f !== fn);
+      },
+      dispatch(ev, payload = {}) {
+        (listeners[ev] || []).forEach((fn) => fn(payload));
+      },
+      blur() {}
+    };
+  };
+
+  const elements = {
+    'btn-sec-x': createMockEl('btn-sec-x'),
+    'btn-sec-y': createMockEl('btn-sec-y'),
+    'btn-sec-z': createMockEl('btn-sec-z'),
+    'btn-sec-flip': createMockEl('btn-sec-flip'),
+    'btn-sec-center': createMockEl('btn-sec-center'),
+    'sec-slider': createMockEl('sec-slider', '50'),
+    'sec-offset-input': createMockEl('sec-offset-input', '0.00'),
+    'sec-offset-unit': createMockEl('sec-offset-unit'),
+    'sec-offset-val': createMockEl('sec-offset-val'),
+    'btn-sec-cap': createMockEl('btn-sec-cap'),
+    'btn-sec-plane': createMockEl('btn-sec-plane')
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = /** @type {any} */ ({
+    activeElement: null,
+    getElementById: (id) => elements[id] || null
+  });
+
+  try {
+    const store = createCadStore();
+    const sec = createSectionEngine({ store });
+    sec.setSectionBox(new THREE.Box3(new THREE.Vector3(-50, -50, -50), new THREE.Vector3(50, 50, 50)));
+    sec.toggleSectionView(true);
+
+    const unbind = sec.bindDomAndGizmo(null);
+    assert.equal(sec.isCapVisible(), true);
+    assert.equal(sec.isPlaneHelperVisible(), true);
+    assert.equal(elements['btn-sec-cap'].classList.contains('active'), true);
+    assert.equal(elements['btn-sec-plane'].classList.contains('active'), true);
+
+    elements['btn-sec-cap'].dispatch('click');
+    assert.equal(sec.isCapVisible(), false);
+    assert.equal(elements['btn-sec-cap'].classList.contains('active'), false);
+
+    elements['btn-sec-plane'].dispatch('click');
+    assert.equal(sec.isPlaneHelperVisible(), false);
+    assert.equal(elements['btn-sec-plane'].classList.contains('active'), false);
+
+    elements['btn-sec-y'].dispatch('click');
+    assert.equal(sec.getState().sectionAxis, 'y');
+    assert.equal(elements['btn-sec-y'].classList.contains('active'), true);
+
+    elements['sec-slider'].value = '80';
+    elements['sec-slider'].dispatch('input');
+    near(sec.getState().sectionRatio, 0.8);
+
+    elements['btn-sec-center'].dispatch('click');
+    near(sec.getState().sectionRatio, 0.5);
+    assert.equal(elements['sec-slider'].value, '50');
+    assert.equal(elements['sec-offset-unit'].textContent, 'mm');
+
+    unbind();
+    sec.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// =============================================================
+// 13. materialsEngine: updatePhysicalPropertiesCard & initMassPanel
+// =============================================================
+test('materialsEngine: updatePhysicalPropertiesCard & initMassPanel wire DOM & custom materials', async () => {
+  const { createMaterialsEngine } = await renderMod('materialsEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const createMockNode = (tag, id = '') => {
+    const listeners = {};
+    const children = [];
+    return {
+      tagName: tag,
+      id,
+      value: '',
+      textContent: '',
+      className: '',
+      dataset: {},
+      style: { display: 'none' },
+      children,
+      set innerHTML(v) { if (v === '') children.length = 0; },
+      get innerHTML() { return ''; },
+      appendChild(child) { children.push(child); return child; },
+      addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
+      removeEventListener(ev, fn) {
+        if (!listeners[ev]) return;
+        listeners[ev] = listeners[ev].filter((f) => f !== fn);
+      },
+      dispatch(ev, payload = {}) {
+        (listeners[ev] || []).forEach((fn) => fn(payload));
+      }
+    };
+  };
+
+  const els = {
+    'prop-volume': createMockNode('strong', 'prop-volume'),
+    'prop-vol': createMockNode('strong', 'prop-vol'),
+    'prop-area': createMockNode('strong', 'prop-area'),
+    'prop-weight': createMockNode('strong', 'prop-weight'),
+    'active-mat-weight': createMockNode('strong', 'active-mat-weight'),
+    'prop-dims': createMockNode('strong', 'prop-dims'),
+    'prop-bbox': createMockNode('strong', 'prop-bbox'),
+    'active-mat-name': createMockNode('span', 'active-mat-name'),
+    'active-mat-density': createMockNode('span', 'active-mat-density'),
+    'infill-slider': createMockNode('input', 'infill-slider'),
+    'infill-val': createMockNode('span', 'infill-val'),
+    'print-est-mass': createMockNode('strong', 'print-est-mass'),
+    'print-est-length': createMockNode('strong', 'print-est-length'),
+    'print-est-spool': createMockNode('strong', 'print-est-spool'),
+    'mat-search': createMockNode('input', 'mat-search'),
+    'mat-list': createMockNode('div', 'mat-list'),
+    'btn-toggle-custom': createMockNode('button', 'btn-toggle-custom'),
+    'custom-mat-form': createMockNode('div', 'custom-mat-form'),
+    'custom-mat-name': createMockNode('input', 'custom-mat-name'),
+    'custom-mat-density': createMockNode('input', 'custom-mat-density'),
+    'btn-cancel-custom': createMockNode('button', 'btn-cancel-custom'),
+    'btn-save-custom': createMockNode('button', 'btn-save-custom')
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = /** @type {any} */ ({
+    getElementById: (id) => els[id] || null,
+    createElement: (tag) => createMockNode(tag)
+  });
+
+  try {
+    const store = createCadStore();
+    store.set('modelPhysicalProps', {
+      volumeMm3: 100000, // 100 cm^3
+      areaMm2: 10000,
+      bbox: { x: 100, y: 50, z: 20 },
+      triangles: 120
+    }, { silent: true });
+
+    const toasts = [];
+    const appliedMats = [];
+    const matEng = createMaterialsEngine({ store });
+    const cleanup = matEng.initMassPanel({
+      showToast: (msg, lvl) => toasts.push({ msg, lvl }),
+      onMaterialApplied: (m) => appliedMats.push(m)
+    });
+
+    // Aluminum 6061-T6 default (2.70 g/cm^3 * 100 cm^3 = 270.00 g)
+    assert.equal(els['prop-weight'].textContent, '270.00 g');
+    assert.equal(els['prop-volume'].textContent, '100000.0 mm³');
+    assert.ok(els['prop-dims'].textContent.includes('100.00'));
+    assert.ok(els['mat-list'].children.length > 10, '#mat-list should render standard materials');
+
+    // Invalid custom material triggers showToast (never alert)
+    els['custom-mat-name'].value = '';
+    els['custom-mat-density'].value = '-5';
+    els['btn-save-custom'].dispatch('click');
+    assert.equal(toasts.length, 1);
+
+    // Valid custom material saves, selects, and updates mass (5.0 g/cm^3 * 100 cm^3 = 500.00 g)
+    els['custom-mat-name'].value = 'Inconel 718';
+    els['custom-mat-density'].value = '5.0';
+    els['btn-save-custom'].dispatch('click');
+    assert.equal(els['prop-weight'].textContent, '500.00 g');
+    assert.equal(appliedMats.length, 1);
+    assert.equal(appliedMats[0].name, 'Inconel 718');
+
+    // Infill slider updates #infill-val
+    els['infill-slider'].value = '50';
+    els['infill-slider'].dispatch('input');
+    assert.equal(els['infill-val'].textContent, '50%');
+    assert.equal(els['print-est-mass'].textContent, '250.00 g');
+
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// =============================================================
 // Runner
 // =============================================================
 (async () => {

@@ -437,6 +437,10 @@ export function createSectionEngine(ctx = {}) {
 
   /** @type {Array<() => void>} */
   const unsubscribers = [];
+  /** @type {(() => void) | null} */
+  let domGizmoCleanup = null;
+  /** @type {any} */
+  let boundCanvasEl = null;
 
   function isLightTheme() {
     return store.get('theme') === 'light';
@@ -1003,15 +1007,294 @@ export function createSectionEngine(ctx = {}) {
     requestRender(2);
   }
 
-  /** @param {string} [unit] */
-  function getFormattedOffset(unit) {
-    if (sectionBox.isEmpty()) return '0.00 mm';
+  function getCurrentOffsetMm() {
+    if (sectionBox.isEmpty()) return 0;
     const center = sectionBox.getCenter(new THREE.Vector3());
     const min = sectionBox.min[sectionAxis];
     const max = sectionBox.max[sectionAxis];
     const pos = min + (max - min) * sectionRatio;
-    const offsetMm = pos - center[sectionAxis];
-    return formatLength(offsetMm, unit || store.get('currentUnit'));
+    return pos - center[sectionAxis];
+  }
+
+  /** @param {string} [unit] */
+  function getFormattedOffset(unit) {
+    if (sectionBox.isEmpty()) return '0.00 mm';
+    return formatLength(getCurrentOffsetMm(), unit || store.get('currentUnit'));
+  }
+
+  /**
+   * Synchronize section panel DOM controls from internal state (safe in headless Node).
+   */
+  function syncDomFromState() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const unitMeta = getUnitMeta(store.get('currentUnit'));
+    const offsetMm = getCurrentOffsetMm();
+    const offsetInUnit = convertFromMm(offsetMm, unitMeta.id);
+
+    const btnX = document.getElementById('btn-sec-x');
+    const btnY = document.getElementById('btn-sec-y');
+    const btnZ = document.getElementById('btn-sec-z');
+    if (btnX && btnX.classList) btnX.classList.toggle('active', sectionAxis === 'x');
+    if (btnY && btnY.classList) btnY.classList.toggle('active', sectionAxis === 'y');
+    if (btnZ && btnZ.classList) btnZ.classList.toggle('active', sectionAxis === 'z');
+
+    const btnFlip = document.getElementById('btn-sec-flip');
+    if (btnFlip && btnFlip.classList) btnFlip.classList.toggle('active', Boolean(sectionFlipped));
+
+    const btnCap = document.getElementById('btn-sec-cap');
+    if (btnCap && btnCap.classList) btnCap.classList.toggle('active', Boolean(isCappingActive));
+
+    const btnPlane = document.getElementById('btn-sec-plane');
+    if (btnPlane && btnPlane.classList) btnPlane.classList.toggle('active', Boolean(isPlaneHelperActive));
+
+    const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-slider'));
+    if (slider) {
+      slider.value = String(Math.round(sectionRatio * 1000) / 10);
+    }
+
+    const offsetUnit = document.getElementById('sec-offset-unit');
+    if (offsetUnit) {
+      offsetUnit.textContent = unitMeta.label;
+    }
+
+    const offsetInput = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-offset-input'));
+    if (offsetInput) {
+      offsetInput.step = unitMeta.step;
+      if (document.activeElement !== offsetInput) {
+        offsetInput.value = offsetInUnit.toFixed(unitMeta.decimals);
+      }
+    }
+
+    const offsetVal = document.getElementById('sec-offset-val');
+    if (offsetVal) {
+      const sign = offsetInUnit >= 0 ? '+' : '';
+      offsetVal.textContent = `${sectionAxis.toUpperCase()}: ${sign}${offsetInUnit.toFixed(unitMeta.decimals)} ${unitMeta.label}`;
+    }
+  }
+
+  /** @param {boolean} visible */
+  function setCapVisible(visible) {
+    isCappingActive = Boolean(visible);
+    store.set('isSectionCappingActive', isCappingActive, { silent: true });
+    if (isSectionActive) {
+      rebuildSectionStencilMeshes();
+    }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(2);
+    return isCappingActive;
+  }
+
+  function isCapVisible() {
+    return isCappingActive;
+  }
+
+  /** @param {boolean} visible */
+  function setPlaneHelperVisible(visible) {
+    isPlaneHelperActive = Boolean(visible);
+    store.set('isSectionPlaneHelperActive', isPlaneHelperActive, { silent: true });
+    if (isSectionActive) {
+      rebuildSectionStencilMeshes();
+    }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(2);
+    return isPlaneHelperActive;
+  }
+
+  function isPlaneHelperVisible() {
+    return isPlaneHelperActive;
+  }
+
+  function centerSectionPlane() {
+    sectionRatio = 0.5;
+    if (isSectionActive) {
+      updateSectionPlane();
+    }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(2);
+    return sectionRatio;
+  }
+
+  /**
+   * Idempotently bind section panel DOM controls and 3D canvas gizmo hover/drag pointer events.
+   * Cleaned up automatically in dispose().
+   * @param {HTMLElement | EventTarget | null} [canvasEl]
+   * @returns {() => void}
+   */
+  function bindDomAndGizmo(canvasEl) {
+    if (domGizmoCleanup && boundCanvasEl === (canvasEl || null)) {
+      syncDomFromState();
+      return domGizmoCleanup;
+    }
+    if (domGizmoCleanup) {
+      domGizmoCleanup();
+      domGizmoCleanup = null;
+      boundCanvasEl = null;
+    }
+
+    /** @type {Array<() => void>} */
+    const cleanups = [];
+    /**
+     * @param {EventTarget | null | undefined} el
+     * @param {string} type
+     * @param {EventListener} handler
+     */
+    const addListener = (el, type, handler) => {
+      if (!el || typeof el.addEventListener !== 'function') return;
+      el.addEventListener(type, handler);
+      cleanups.push(() => {
+        if (typeof el.removeEventListener === 'function') {
+          el.removeEventListener(type, handler);
+        }
+      });
+    };
+
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      addListener(document.getElementById('btn-sec-x'), 'click', () => {
+        setSectionAxis('x');
+        syncDomFromState();
+      });
+      addListener(document.getElementById('btn-sec-y'), 'click', () => {
+        setSectionAxis('y');
+        syncDomFromState();
+      });
+      addListener(document.getElementById('btn-sec-z'), 'click', () => {
+        setSectionAxis('z');
+        syncDomFromState();
+      });
+      addListener(document.getElementById('btn-sec-flip'), 'click', () => {
+        flipPrimaryPlane();
+        syncDomFromState();
+      });
+      addListener(document.getElementById('btn-sec-center'), 'click', () => {
+        centerSectionPlane();
+      });
+
+      const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-slider'));
+      addListener(slider, 'input', () => {
+        if (!slider) return;
+        const pct = Number(slider.value);
+        if (Number.isFinite(pct)) {
+          setPrimaryOffset(pct / 100);
+          syncDomFromState();
+        }
+      });
+
+      const offsetInput = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-offset-input'));
+      const commitOffsetInput = () => {
+        if (!offsetInput) return;
+        const v = Number(offsetInput.value);
+        if (Number.isFinite(v)) {
+          applyOffsetInUnit(v);
+        }
+        syncDomFromState();
+      };
+      addListener(offsetInput, 'change', commitOffsetInput);
+      addListener(offsetInput, 'keydown', (ev) => {
+        const ke = /** @type {KeyboardEvent} */ (ev);
+        if (ke && ke.key === 'Enter') {
+          commitOffsetInput();
+          if (offsetInput && typeof offsetInput.blur === 'function') offsetInput.blur();
+        }
+      });
+
+      addListener(document.getElementById('btn-sec-cap'), 'click', () => {
+        setCapVisible(!isCappingActive);
+      });
+      addListener(document.getElementById('btn-sec-plane'), 'click', () => {
+        setPlaneHelperVisible(!isPlaneHelperActive);
+      });
+    }
+
+    if (canvasEl && typeof canvasEl.addEventListener === 'function') {
+      const raycaster = new THREE.Raycaster();
+      const pointerNdc = new THREE.Vector2();
+      /** @type {number | null} */
+      let activePointerId = null;
+
+      /** @param {any} ev */
+      const buildRay = (ev) => {
+        const camera = ctx.getCamera ? ctx.getCamera() : null;
+        if (!camera || !ev) return false;
+        const rect = typeof (/** @type {any} */ (canvasEl)).getBoundingClientRect === 'function'
+          ? (/** @type {any} */ (canvasEl)).getBoundingClientRect()
+          : { left: 0, top: 0, width: 1280, height: 800 };
+        const width = rect.width > 0 ? rect.width : 1;
+        const height = rect.height > 0 ? rect.height : 1;
+        pointerNdc.x = ((ev.clientX - rect.left) / width) * 2 - 1;
+        pointerNdc.y = -((ev.clientY - rect.top) / height) * 2 + 1;
+        raycaster.setFromCamera(pointerNdc, camera);
+        return true;
+      };
+
+      const onPointerDown = (ev) => {
+        const pe = /** @type {any} */ (ev);
+        if (!isSectionActive || !gizmoMesh || !gizmoMesh.visible) return;
+        if (typeof pe.button === 'number' && pe.button !== 0) return;
+        if (!buildRay(pe)) return;
+        const hits = raycaster.intersectObjects(gizmoMesh.children, true);
+        if (hits.length > 0) {
+          isDraggingGizmo = true;
+          activePointerId = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+          const controls = ctx.getControls ? ctx.getControls() : null;
+          if (controls) controls.enabled = false;
+          highlightSectionGizmo(true);
+          if (activePointerId !== null && typeof (/** @type {any} */ (canvasEl)).setPointerCapture === 'function') {
+            try { (/** @type {any} */ (canvasEl)).setPointerCapture(activePointerId); } catch (_) { /* ignore */ }
+          }
+          if (typeof pe.stopPropagation === 'function') pe.stopPropagation();
+        }
+      };
+
+      const onPointerMove = (ev) => {
+        const pe = /** @type {any} */ (ev);
+        if (!isSectionActive || !gizmoMesh || !gizmoMesh.visible) return;
+        if (!buildRay(pe)) return;
+        if (isDraggingGizmo) {
+          dragSectionGizmoWithRay(raycaster);
+          syncDomFromState();
+          return;
+        }
+        const hits = raycaster.intersectObjects(gizmoMesh.children, true);
+        const hovered = hits.length > 0;
+        if (hovered !== isGizmoHovered) {
+          highlightSectionGizmo(hovered);
+        }
+      };
+
+      const finishDrag = () => {
+        if (!isDraggingGizmo) return;
+        isDraggingGizmo = false;
+        const controls = ctx.getControls ? ctx.getControls() : null;
+        if (controls) controls.enabled = true;
+        highlightSectionGizmo(false);
+        if (activePointerId !== null && typeof (/** @type {any} */ (canvasEl)).releasePointerCapture === 'function') {
+          try { (/** @type {any} */ (canvasEl)).releasePointerCapture(activePointerId); } catch (_) { /* ignore */ }
+        }
+        activePointerId = null;
+        syncDomFromState();
+      };
+
+      addListener(canvasEl, 'pointerdown', onPointerDown);
+      addListener(canvasEl, 'pointermove', onPointerMove);
+      addListener(canvasEl, 'pointerup', finishDrag);
+      addListener(canvasEl, 'pointercancel', finishDrag);
+    }
+
+    boundCanvasEl = canvasEl || null;
+    domGizmoCleanup = () => {
+      while (cleanups.length > 0) {
+        const fn = cleanups.pop();
+        if (fn) fn();
+      }
+      domGizmoCleanup = null;
+      boundCanvasEl = null;
+    };
+
+    syncDomFromState();
+    return domGizmoCleanup;
   }
 
   /** @param {number} valueInUnit @param {string} [unit] */
@@ -1070,8 +1353,18 @@ export function createSectionEngine(ctx = {}) {
       if (isSectionActive) rebuildSectionStencilMeshes();
     })
   );
+  unsubscribers.push(
+    store.on('unitChanged', () => {
+      syncDomFromState();
+    })
+  );
 
   function dispose() {
+    if (domGizmoCleanup) {
+      domGizmoCleanup();
+      domGizmoCleanup = null;
+      boundCanvasEl = null;
+    }
     while (unsubscribers.length > 0) {
       const u = unsubscribers.pop();
       if (u) u();
@@ -1096,6 +1389,13 @@ export function createSectionEngine(ctx = {}) {
     setSectionTilt,
     snapSectionTilt,
     getSectionTilt: () => sectionTiltDeg,
+    setCapVisible,
+    isCapVisible,
+    setPlaneHelperVisible,
+    isPlaneHelperVisible,
+    centerSectionPlane,
+    syncDomFromState,
+    bindDomAndGizmo,
     updateSectionPlane,
     rebuildSectionStencilMeshes,
     syncSectionStencilTransforms,
