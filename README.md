@@ -165,7 +165,7 @@ When a new version is released:
                                      │
                                      ▼
               QuickLook.Plugin.StepViewer (C# .NET 4.8 / WPF)
-              ├── StepMetadataParser (Fast Header Validation + OpenMcdf OLE2)
+              ├── StepMetadataParser (Fast Header Validation + Native OLE2/CFBF Signature Check)
               ├── WebViewEnvironmentManager (Virtual Host + Sandboxed Sibling Endpoint)
               └── SnapshotExportService (PNG / PDF / SVG / STL / OBJ / GLB)
                                      │
