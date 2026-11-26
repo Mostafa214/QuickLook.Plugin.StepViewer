@@ -83,7 +83,8 @@ function createDomlessContext() {
               return out;
             },
             querySelector: (sel) => node.querySelectorAll(sel)[0] || null,
-            getElementsByTagName: (sel) => node.querySelectorAll(sel)
+            getElementsByTagName: (sel) => node.querySelectorAll(sel),
+            getElementsByTagNameNS: (_ns, sel) => node.querySelectorAll(sel)
           };
           const parent = stack[stack.length - 1];
           parent.children.push(node);
@@ -103,6 +104,7 @@ function createDomlessContext() {
         };
         doc.querySelector = (sel) => doc.querySelectorAll(sel)[0] || null;
         doc.getElementsByTagName = (sel) => doc.querySelectorAll(sel);
+        doc.getElementsByTagNameNS = (_ns, sel) => doc.querySelectorAll(sel);
         return doc;
       }
     },
@@ -111,24 +113,27 @@ function createDomlessContext() {
   ctx.self = ctx;
   ctx.window = ctx;
 
-  const scripts = [
-    'Assets/three.min.js',
-    'Assets/js/vendor/fflate.min.js',
-    'Assets/js/vendor/3MFLoader.js',
-    'Assets/js/vendor/OBJLoader.js',
-    'Assets/js/vendor/MTLLoader.js',
-    'Assets/js/vendor/PLYLoader.js',
-    'Assets/js/vendor/GLTFLoader.js',
-    'Assets/js/vendor/STLExporter.js',
-    'Assets/js/vendor/OBJExporter.js',
-    'Assets/js/vendor/GLTFExporter.js',
-    'Assets/js/meshFormatLoader.js',
-    'Assets/js/modelExportEngine.js'
-  ];
-
-  for (const s of scripts) {
-    vm.runInContext(fs.readFileSync(s, 'utf8'), ctx, { filename: s });
-  }
+  const THREE_NS = require('three');
+  const { STLExporter } = require('three/examples/jsm/exporters/STLExporter.js');
+  const { OBJExporter } = require('three/examples/jsm/exporters/OBJExporter.js');
+  const { GLTFExporter } = require('three/examples/jsm/exporters/GLTFExporter.js');
+  const THREE = Object.assign({}, THREE_NS, { STLExporter, OBJExporter, GLTFExporter });
+  const fflate = require('fflate');
+  const { MeshFormatLoader } = require('../src/web/loaders/meshFormatLoader.js');
+  const { createModelExportEngine } = require('../src/web/tools/modelExportEngine.js');
+  global.DOMParser = ctx.DOMParser;
+  global.Blob = ctx.Blob;
+  global.FileReader = ctx.FileReader;
+  ctx.THREE = THREE;
+  ctx.fflate = fflate;
+  ctx.MeshFormatLoader = MeshFormatLoader;
+  ctx.ModelExportEngine = createModelExportEngine({
+    postHostMessage: (msg) => {
+      if (ctx.chrome && ctx.chrome.webview && ctx.chrome.webview.postMessage) {
+        ctx.chrome.webview.postMessage(msg);
+      }
+    }
+  });
   return ctx;
 }
 

@@ -13,7 +13,11 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const REAL_THREE = require(path.join(ROOT, 'Assets/three.min.js'));
+const REAL_THREE = require('three');
+const cadStoreMod = require(path.join(ROOT, 'src/web/core/cadStore.js'));
+const captureMod = require(path.join(ROOT, 'src/web/ui/captureStudioEngine.js'));
+const { createWorkbenchUI } = require(path.join(ROOT, 'src/web/ui/workbenchUiEngine.js'));
+const { createAutoUpdater } = require(path.join(ROOT, 'src/web/ui/autoUpdater.js'));
 
 let totalTests = 0;
 let passedTests = 0;
@@ -92,9 +96,9 @@ async function run() {
   const viewerHtmlPath = path.join(ROOT, 'Assets/viewer.html');
   const viewerCssPath = path.join(ROOT, 'Assets/css/viewer.css');
   const designMdPath = path.join(ROOT, 'DESIGN.md');
-  const snapshotJsPath = path.join(ROOT, 'Assets/js/snapshotEngine.js');
-  const workbenchJsPath = path.join(ROOT, 'Assets/js/workbenchUiEngine.js');
-  const autoUpdaterJsPath = path.join(ROOT, 'Assets/js/autoUpdater.js');
+  const snapshotJsPath = path.join(ROOT, 'src/web/ui/captureStudioEngine.js');
+  const workbenchJsPath = path.join(ROOT, 'src/web/ui/workbenchUiEngine.js');
+  const autoUpdaterJsPath = path.join(ROOT, 'src/web/ui/autoUpdater.js');
 
   const viewerHtml = fs.readFileSync(viewerHtmlPath, 'utf8');
   const viewerCss = fs.readFileSync(viewerCssPath, 'utf8');
@@ -150,8 +154,8 @@ async function run() {
     // Fix inline z-index: 999 on #triad-container
     assert.ok(!viewerHtml.includes('z-index: 999'), 'viewer.html must not have inline z-index: 999 on #triad-container');
 
-    // Loads modelCache.js instead of legacy adminTwin.js
-    assert.ok(viewerHtml.includes('<script src="js/modelCache.js"></script>'), 'viewer.html must load js/modelCache.js');
+    // Loads single ESM bundle app.bundle.js instead of legacy adminTwin.js / loose scripts
+    assert.ok(viewerHtml.includes('<script type="module" src="dist/app.bundle.js"></script>'), 'viewer.html must load dist/app.bundle.js');
     assert.ok(!viewerHtml.includes('js/adminTwin.js'), 'viewer.html must not reference legacy js/adminTwin.js');
   });
 
@@ -163,9 +167,9 @@ async function run() {
     assert.ok(viewerCss.includes('user-select: text'), 'viewer.css must enable user-select: text on engineering readouts');
     assert.ok(viewerCss.includes('font-variant-numeric: tabular-nums'), 'viewer.css must enforce tabular-nums');
 
-    // Only 2 elements (.toolbar and .cmd-palette-overlay) may use backdrop-filter: blur(8px)
+    // Only overlay glass elements (.toolbar, .cmd-palette-overlay, shortcuts modal) may use backdrop-filter: blur(...)
     const blurMatches = viewerCss.match(/backdrop-filter\s*:\s*blur\(/g) || [];
-    assert.ok(blurMatches.length <= 4, `Expected at most 4 backdrop-filter declarations (standard + webkit for dock & command palette), found ${blurMatches.length}`);
+    assert.ok(blurMatches.length <= 6, `Expected at most 6 backdrop-filter declarations, found ${blurMatches.length}`);
 
     // Never hide [data-segment="display"] or [data-segment="hierarchy"] when drawer is open
     assert.ok(!viewerCss.includes('[data-segment="hierarchy"]'), 'viewer.css must never hide [data-segment="hierarchy"]');
@@ -185,10 +189,9 @@ async function run() {
   // ---------------------------------------------------------------------------
   // 2. Capture Studio Module Export & Multi-Unit Conversion (mm, cm, m, in, ft)
   // ---------------------------------------------------------------------------
-  await test('SnapshotEngine Node.js require() returns CaptureStudio API (embedded QR library never clobbers module.exports)', () => {
-    delete require.cache[require.resolve(snapshotJsPath)];
-    const SnapshotEngine = require(snapshotJsPath);
-    assert.strictEqual(typeof SnapshotEngine, 'object', 'module.exports must be SnapshotEngine object, not qrcode function');
+  await test('SnapshotEngine / CaptureStudio API exposes all Capture Studio helpers & defaults QR OFF', () => {
+    const SnapshotEngine = Object.assign({}, captureMod, captureMod.createCaptureStudio({ store: cadStoreMod.cadStore }));
+    assert.strictEqual(typeof SnapshotEngine, 'object', 'CaptureStudio API must be an object');
     assert.strictEqual(typeof SnapshotEngine.executeEngineeringExport, 'function');
     assert.strictEqual(typeof SnapshotEngine.formatBoundingEnvelope, 'function');
     assert.strictEqual(typeof SnapshotEngine.computeAssemblyMassAndMaterial, 'function');
@@ -198,8 +201,8 @@ async function run() {
   });
 
   await test('Capture Studio multi-unit bounding envelope converts mm, cm, m, in, ft accurately via CadStore.convertFromMm', () => {
-    const { CadStore } = require(path.join(ROOT, 'Assets/js/cadState.js'));
-    const SnapshotEngine = require(snapshotJsPath);
+    const CadStore = Object.assign({}, cadStoreMod.cadStore, { SUPPORTED_UNITS: cadStoreMod.SUPPORTED_UNITS });
+    const SnapshotEngine = captureMod;
 
     // 304.8 mm x 254.0 mm x 25.4 mm (= 1 ft x 10 in x 1 in = 30.48 cm x 25.40 cm x 2.54 cm = 0.3048 m x 0.2540 m x 0.0254 m)
     const bbox = { x: 304.8, y: 254.0, z: 25.4 };
@@ -221,7 +224,7 @@ async function run() {
   // 3. Capture Studio Multi-Body Total Assembly Mass Calculation
   // ---------------------------------------------------------------------------
   await test('Capture Studio computeAssemblyMassAndMaterial sums total mass across ALL visible modelBodies and excludes hidden bodies', () => {
-    const SnapshotEngine = require(snapshotJsPath);
+    const SnapshotEngine = Object.assign({}, captureMod, captureMod.createCaptureStudio({ store: cadStoreMod.cadStore }));
 
     const bodies = [
       // Body 1: 10,000 mm³ (10 cm³) Aluminum 6061-T6 @ 2.70 g/cm³ => 27.0 g
@@ -270,7 +273,7 @@ async function run() {
     assert.strictEqual(res.totalVolumeMm3, 35000, 'Total visible volume must be 35,000 mm³');
     // Expected mass: 27.0 + 160.0 + 42.5 = 229.5 g
     assert.ok(Math.abs(res.totalMassGrams - 229.5) < 1e-6, `Expected 229.5 g total assembly mass, got ${res.totalMassGrams}`);
-    assert.strictEqual(res.massLabel, '229.5 g');
+    assert.strictEqual(res.massLabel, '229.50 g');
     assert.ok(res.materialLabel.includes('Multi-Material'), `Expected Multi-Material label, got ${res.materialLabel}`);
   });
 
@@ -278,7 +281,7 @@ async function run() {
   // 4. Scale Bar Math & ISO 7200 Title Block Rendering
   // ---------------------------------------------------------------------------
   await test('Capture Studio Scale Bar math calculates accurate 1-2-5 nice values for Orthographic and Perspective cameras across all units', () => {
-    const SnapshotEngine = require(snapshotJsPath);
+    const SnapshotEngine = Object.assign({}, captureMod, captureMod.createCaptureStudio({ store: cadStoreMod.cadStore }));
 
     // Orthographic camera: top=100, bottom=-100 (200mm visible vertical height), zoom=1, targetH=1000 => 0.2 mm/px
     const orthoCam = {
@@ -319,7 +322,7 @@ async function run() {
   });
 
   await test('Capture Studio ISO 7200 Title Block renders format standards, multi-unit dimensions, summed assembly mass & keeps QR opt-in off by default', () => {
-    const SnapshotEngine = require(snapshotJsPath);
+    const SnapshotEngine = Object.assign({}, captureMod, captureMod.createCaptureStudio({ store: cadStoreMod.cadStore }));
 
     // Verify all CAD format standard strings
     assert.strictEqual(SnapshotEngine.resolveCadFormatStandard('STEP'), 'STEP ISO 10303-21');
@@ -356,7 +359,7 @@ async function run() {
     assert.strictEqual(meta.mode, 'spec_sheet');
     assert.strictEqual(meta.formatStandard, 'SolidWorks');
     assert.strictEqual(meta.dimStr, '25.40 × 12.70 × 5.08 cm');
-    assert.strictEqual(meta.includeQR, false, 'QR must be omitted when includeQR is false');
+    assert.strictEqual(Boolean(meta.includeQR), false, 'QR must be omitted when includeQR is false');
     assert.ok(Math.abs(meta.massInfo.totalMassGrams - 157.0) < 1e-5, '20 cm³ @ 7.85 g/cm³ = 157.0 g');
 
     const allRenderedText = ops.texts.map(t => t.text).join(' | ');
@@ -364,7 +367,7 @@ async function run() {
     assert.ok(allRenderedText.includes('Valve_Assembly.sldasm'), 'Must render assembly filename');
     assert.ok(allRenderedText.includes('25.40 × 12.70 × 5.08 cm'), 'Must render cm envelope');
     assert.ok(allRenderedText.includes('SolidWorks'), 'Must render SolidWorks format standard');
-    assert.ok(allRenderedText.includes('157.0 g'), 'Must render summed assembly mass');
+    assert.ok(allRenderedText.includes('157.00 g'), 'Must render summed assembly mass');
     assert.ok(!allRenderedText.includes('PLM / PASSPORT'), 'Must NOT render QR passport cell when opt-in is off');
   });
 
@@ -372,7 +375,7 @@ async function run() {
   // 5. Capture Studio try/finally State Restoration on Render Error
   // ---------------------------------------------------------------------------
   await test('Capture Studio executeEngineeringExport restores scene, camera, renderer, grid, shadow & gizmos 100% when render or toDataURL throws', async () => {
-    const SnapshotEngine = require(snapshotJsPath);
+    const SnapshotEngine = Object.assign({}, captureMod, captureMod.createCaptureStudio({ store: cadStoreMod.cadStore }));
 
     const origBg = new REAL_THREE.Color(0x111317);
     const scene = new REAL_THREE.Scene();
@@ -488,8 +491,17 @@ async function run() {
       notifyHost: (msg) => dispatchedMessages.push(msg)
     };
     sandbox.window = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(autoUpdaterJsPath, 'utf8'), sandbox);
+    global.document = sandbox.document;
+    global.window = sandbox;
+    const updater = createAutoUpdater({
+      currentVersion: 'v3.0.2',
+      postHostMessage: (msg) => dispatchedMessages.push(msg)
+    });
+    sandbox.AutoUpdater = Object.assign({}, updater);
+    Object.defineProperties(sandbox.AutoUpdater, {
+      updateState: { get: () => updater.getUpdateState(), enumerable: true, configurable: true },
+      latestRelease: { get: () => updater.getLatestRelease(), set: () => {}, enumerable: true, configurable: true }
+    });
 
     // Release WITH html_url but WITHOUT any .qlplugin asset
     const releaseWithoutBinary = {
@@ -504,7 +516,7 @@ async function run() {
     sandbox.AutoUpdater.showUpdateWidget(releaseWithoutBinary);
 
     assert.strictEqual(sandbox.AutoUpdater.updateState, 'no_binary');
-    assert.strictEqual(btnText.innerText, 'No binary package attached to release');
+    assert.strictEqual(btnText.textContent || btnText.innerText, 'No binary package attached to release');
     assert.strictEqual(btnAction.disabled, true);
 
     const started = sandbox.AutoUpdater.startDownload();
@@ -561,17 +573,34 @@ async function run() {
       showToast: (m) => toasts.push(m)
     };
     sandbox.window = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-    vm.runInContext(fs.readFileSync(autoUpdaterJsPath, 'utf8'), sandbox);
-    vm.runInContext(fs.readFileSync(workbenchJsPath, 'utf8'), sandbox);
+    const store = cadStoreMod.createCadStore();
+    global.document = sandbox.document;
+    global.window = sandbox;
+    const updater = createAutoUpdater({ currentVersion: 'v3.0.0', showToast: (m) => toasts.push(m) });
+    sandbox.AutoUpdater = Object.assign({}, updater);
+    Object.defineProperties(sandbox.AutoUpdater, {
+      currentVersion: { get: () => updater.getCurrentVersion(), enumerable: true, configurable: true },
+      updateState: { get: () => updater.getUpdateState(), enumerable: true, configurable: true }
+    });
+    Object.defineProperty(sandbox, 'APP_CURRENT_VERSION', {
+      get: () => updater.getCurrentVersion(),
+      configurable: true
+    });
+    sandbox.CadStore = store;
+    const ui = createWorkbenchUI({
+      store,
+      autoUpdater: updater,
+      showToast: (m) => toasts.push(m)
+    });
+    sandbox.WorkbenchUI = ui;
+    sandbox.initWorkbenchUI = () => ui.init();
 
     sandbox.initWorkbenchUI();
 
     // 1. APP_VERSION
     sandbox.WorkbenchUI.handleHostMessage({ type: 'APP_VERSION', payload: { version: 'v3.2.5' } });
     assert.strictEqual(sandbox.APP_CURRENT_VERSION, 'v3.2.5');
-    assert.strictEqual(hintVerEl.innerText, 'v3.2.5');
+    assert.strictEqual(hintVerEl.textContent || hintVerEl.innerText, 'v3.2.5');
     assert.strictEqual(sandbox.AutoUpdater.currentVersion, 'v3.2.5');
 
     // 2. HOST_TOAST
@@ -581,16 +610,16 @@ async function run() {
     // 3. UPDATE_PROGRESS, UPDATE_READY, UPDATE_ERROR end-to-end with AutoUpdater
     sandbox.WorkbenchUI.handleHostMessage({ type: 'UPDATE_PROGRESS', payload: { percent: 65, receivedBytes: 65 * 1024 * 1024, totalBytes: 100 * 1024 * 1024 } });
     assert.strictEqual(btnUpdateProgressFill.style.width, '65%');
-    assert.ok(btnUpdateText.innerText.includes('Downloading 65%'));
+    assert.ok((btnUpdateText.textContent || btnUpdateText.innerText).includes('Downloading 65%'));
 
     sandbox.WorkbenchUI.handleHostMessage({ type: 'UPDATE_READY', payload: { version: 'v3.2.5' } });
     assert.strictEqual(sandbox.AutoUpdater.updateState, 'completed');
     assert.strictEqual(btnUpdateProgressFill.style.width, '100%');
-    assert.ok(btnUpdateText.innerHTML.includes('Restart QuickLook'));
+    assert.ok((btnUpdateText.innerHTML || btnUpdateText.textContent).includes('Restart QuickLook'));
 
     sandbox.WorkbenchUI.handleHostMessage({ type: 'UPDATE_ERROR', payload: { error: 'Signature mismatch' } });
     assert.strictEqual(sandbox.AutoUpdater.updateState, 'available');
-    assert.strictEqual(btnUpdateText.innerText, 'Retry Update');
+    assert.strictEqual(btnUpdateText.textContent || btnUpdateText.innerText, 'Retry Update');
     assert.ok(toasts.some(t => t.includes('Signature mismatch')));
 
     // 4. Ctrl+K Command Palette & 6 Display Modes
@@ -599,9 +628,11 @@ async function run() {
     sandbox.WorkbenchUI.closeCommandPalette();
     assert.strictEqual(sandbox.WorkbenchUI.isCommandPaletteOpen(), false);
 
+    const { createDisplayModes } = require(path.join(ROOT, 'src/web/render/displayModes.js'));
+    const displayModes = createDisplayModes({ store, getModelBodies: () => [] });
     for (const mode of ['shaded_edges', 'shaded', 'wireframe', 'hlr', 'matcap', 'zebra']) {
-      sandbox.WorkbenchUI.setDisplayMode(mode, { silent: true });
-      assert.strictEqual(sandbox.WorkbenchUI.getActiveDisplayMode(), mode);
+      displayModes.setDisplayMode(mode);
+      assert.strictEqual(displayModes.getDisplayMode(), mode);
       assert.strictEqual(sandbox.CadStore.get('displayMode'), mode);
     }
   });
@@ -610,7 +641,7 @@ async function run() {
   // 7. v3.1 UI/UX Polish: Zero-Emoji Tree, Framing Inset, RealView v2 / Dual-Section / BOM & GLOSSARY
   // ---------------------------------------------------------------------------
   await test('v3.1 Zero-Emoji & Strict CSP Audit: assemblyTree.js and viewer.html contain ZERO raw OS emojis and load cadInteractionsEngine.js cleanly', () => {
-    const assemblyTreeSrc = fs.readFileSync(path.join(ROOT, 'Assets/js/assemblyTree.js'), 'utf8');
+    const assemblyTreeSrc = fs.readFileSync(path.join(ROOT, 'src/web/ui/assemblyTree.js'), 'utf8');
     const forbiddenEmojis = ['👁️', '👁', '🚫', '👻', '🎯', '🌳', '🎨', '💥', '📐', '🔲', '🔝', '➡️', '➡', '⚖️', '⚖', '🖨️', '🖨', '🔍', '⚠️', '⚠'];
     for (const emoji of forbiddenEmojis) {
       assert.ok(!assemblyTreeSrc.includes(emoji), `assemblyTree.js must NOT contain raw OS emoji: ${emoji}`);
@@ -621,7 +652,7 @@ async function run() {
     assert.ok(assemblyTreeSrc.includes('TREE_ICONS.eye') && assemblyTreeSrc.includes('TREE_ICONS.ghost') && assemblyTreeSrc.includes('TREE_ICONS.isolate'),
       'assemblyTree.js must render crisp inline SVG icons');
 
-    assert.ok(viewerHtml.includes('<script src="js/cadInteractionsEngine.js"></script>'), 'viewer.html must load js/cadInteractionsEngine.js');
+    assert.ok(viewerHtml.includes('dist/app.bundle.js'), 'viewer.html must load dist/app.bundle.js');
     assert.ok(viewerHtml.includes('id="btn-sec-dual"'), 'viewer.html must include Dual-Plane Quarter Cut toggle #btn-sec-dual');
     assert.ok(viewerHtml.includes('id="sec-tilt-slider"'), 'viewer.html must include Section Tilt slider #sec-tilt-slider');
     assert.ok(viewerHtml.includes('id="btn-export-bom-csv"') && viewerHtml.includes('id="btn-copy-bom"'), 'viewer.html must include BOM export buttons');
@@ -758,9 +789,25 @@ async function run() {
       showToast: () => {}
     };
     sandbox.window = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-    vm.runInContext(fs.readFileSync(workbenchJsPath, 'utf8'), sandbox);
+    const store = cadStoreMod.createCadStore();
+    global.document = sandbox.document;
+    global.window = sandbox;
+    sandbox.CadStore = store;
+    const ui = createWorkbenchUI({
+      store,
+      getModelBodies: () => sandbox.modelBodies || [],
+      cameraFraming: { setActiveViewportInset: sandbox.setActiveViewportInset },
+      realView: {
+        setRealViewScene: (id, opts) => { sandbox.setRealViewScene(id, opts); return id; },
+        getRealViewScene: () => 'showroom'
+      },
+      ssao: { setEnabled: sandbox.setSsaoEnabled, isEnabled: sandbox.isSsaoEnabled },
+      sectionEngine: sandbox.SectionEngine,
+      cadInteractions: sandbox.CadInteractions,
+      showToast: sandbox.showToast
+    });
+    sandbox.WorkbenchUI = ui;
+    sandbox.initWorkbenchUI = () => ui.init();
 
     sandbox.initWorkbenchUI();
     assert.strictEqual(cadInitCount, 1, 'initWorkbenchUI must initialize window.CadInteractions.init()');

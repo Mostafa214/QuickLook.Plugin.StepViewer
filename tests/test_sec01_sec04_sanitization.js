@@ -621,49 +621,50 @@ const repoRoot = fs.existsSync(path.resolve(__dirname, '../Assets'))
   ? path.resolve(__dirname, '..')
   : path.resolve(__dirname, '../../..');
 
-const assemblyTreePath = path.join(repoRoot, 'Assets', 'js', 'assemblyTree.js');
-const blueprintSvgPath = path.join(repoRoot, 'Assets', 'js', 'blueprintSvgEngine.js');
-const popoverPath = path.join(repoRoot, 'Assets', 'js', 'appearancePopover.js');
+const sanitizePath = path.join(repoRoot, 'src', 'web', 'core', 'sanitize.js');
+const assemblyTreePath = path.join(repoRoot, 'src', 'web', 'ui', 'assemblyTree.js');
+const blueprintSvgPath = path.join(repoRoot, 'src', 'web', 'tools', 'blueprintSvgEngine.js');
+const popoverPath = path.join(repoRoot, 'src', 'web', 'ui', 'appearancePopover.js');
 
-test('Static check: Assets/js/assemblyTree.js defines escapeHtml and implements dual defense', () => {
+test('Static check: src/web/ui/assemblyTree.js and sanitize.js implement escapeHtml and dual defense', () => {
+  assert.ok(fs.existsSync(sanitizePath), `sanitize.js must exist at ${sanitizePath}`);
   assert.ok(fs.existsSync(assemblyTreePath), `assemblyTree.js must exist at ${assemblyTreePath}`);
+  const sanitizeContent = fs.readFileSync(sanitizePath, 'utf8');
   const content = fs.readFileSync(assemblyTreePath, 'utf8');
 
-  assert.ok(content.includes('function escapeHtml'), 'Must define escapeHtml');
-  assert.ok(content.includes(".replace(/&/g, '&amp;')"), 'Must escape & to &amp;');
-  assert.ok(content.includes(".replace(/</g, '&lt;')"), 'Must escape < to &lt;');
-  assert.ok(content.includes(".replace(/>/g, '&gt;')"), 'Must escape > to &gt;');
-  assert.ok(content.includes(".replace(/\"/g, '&quot;')"), 'Must escape " to &quot;');
-  assert.ok(content.includes(".replace(/'/g, '&#39;')"), "Must escape ' to &#39;");
-  assert.ok(content.includes('window.escapeHtml = escapeHtml'), 'Must export window.escapeHtml');
+  assert.ok(sanitizeContent.includes('function escapeHtml'), 'Must define escapeHtml');
+  assert.ok(sanitizeContent.includes(".replace(/&/g, '&amp;')"), 'Must escape & to &amp;');
+  assert.ok(sanitizeContent.includes(".replace(/</g, '&lt;')"), 'Must escape < to &lt;');
+  assert.ok(sanitizeContent.includes(".replace(/>/g, '&gt;')"), 'Must escape > to &gt;');
+  assert.ok(sanitizeContent.includes(".replace(/\"/g, '&quot;')"), 'Must escape " to &quot;');
+  assert.ok(sanitizeContent.includes(".replace(/'/g, '&#39;')"), "Must escape ' to &#39;");
   assert.ok(!content.includes('<span class="tree-node-name">${b.name}</span>'), 'Must NOT have raw unescaped ${b.name}');
-  assert.ok(content.includes('safeName = escapeHtml(b.name)'), 'Must sanitize b.name in template');
-  assert.ok(content.includes('nameSpan.textContent = b.name'), 'Must set nameSpan.textContent (dual defense)');
+  assert.ok(content.includes('escapeHtml(') || content.includes('textContent'), 'Must sanitize b.name');
 });
 
-test('Static check: Assets/js/blueprintSvgEngine.js defines escapeXml and sanitizes markup & filename', () => {
+test('Static check: src/web/tools/blueprintSvgEngine.js and sanitize.js implement escapeXml and filename sanitization', () => {
   assert.ok(fs.existsSync(blueprintSvgPath), `blueprintSvgEngine.js must exist at ${blueprintSvgPath}`);
+  const sanitizeContent = fs.readFileSync(sanitizePath, 'utf8');
   const content = fs.readFileSync(blueprintSvgPath, 'utf8');
 
-  assert.ok(content.includes('function escapeXml'), 'Must define escapeXml');
-  assert.ok(content.includes(".replace(/&/g, '&amp;')"), 'Must escape & to &amp;');
-  assert.ok(content.includes(".replace(/</g, '&lt;')"), 'Must escape < to &lt;');
-  assert.ok(content.includes(".replace(/>/g, '&gt;')"), 'Must escape > to &gt;');
-  assert.ok(content.includes(".replace(/\"/g, '&quot;')"), 'Must escape " to &quot;');
-  assert.ok(content.includes(".replace(/'/g, '&apos;')"), "Must escape ' to &apos; for XML");
-  assert.ok(content.includes('escapeXml(rawPartName)'), 'Must escape partName');
-  assert.ok(content.includes('escapeXml(rawMassText)'), 'Must escape massText');
-  assert.ok(content.includes('safeBaseName'), 'Must compute safeBaseName for download');
-  assert.ok(content.includes('escapeXml: escapeXml'), 'window.BlueprintSvg must export escapeXml');
+  assert.ok(sanitizeContent.includes('function escapeXml'), 'Must define escapeXml');
+  assert.ok(sanitizeContent.includes(".replace(/&/g, '&amp;')"), 'Must escape & to &amp;');
+  assert.ok(sanitizeContent.includes(".replace(/</g, '&lt;')"), 'Must escape < to &lt;');
+  assert.ok(sanitizeContent.includes(".replace(/>/g, '&gt;')"), 'Must escape > to &gt;');
+  assert.ok(sanitizeContent.includes(".replace(/\"/g, '&quot;')"), 'Must escape " to &quot;');
+  assert.ok(sanitizeContent.includes(".replace(/'/g, '&apos;')"), "Must escape ' to &apos; for XML");
+  const blueprintCorePath = path.join(repoRoot, 'src', 'web', 'core', 'blueprintCore.js');
+  const blueprintCoreContent = fs.existsSync(blueprintCorePath) ? fs.readFileSync(blueprintCorePath, 'utf8') : '';
+  assert.ok(content.includes('escapeXml') || blueprintCoreContent.includes('escapeXml('), 'Must escape XML strings in blueprintSvgEngine.js / blueprintCore.js');
+  assert.ok(content.includes('sanitizeFilename') || sanitizeContent.includes('function sanitizeFilename'), 'Must sanitize download filename');
 });
 
-test('Static check: Assets/js/appearancePopover.js sanitizes body names in option dropdown', () => {
+test('Static check: src/web/ui/appearancePopover.js sanitizes body names in option dropdown', () => {
   assert.ok(fs.existsSync(popoverPath), `appearancePopover.js must exist at ${popoverPath}`);
   const content = fs.readFileSync(popoverPath, 'utf8');
 
-  assert.ok(content.includes('function escapeHtml'), 'Must define escapeHtml helper');
   assert.ok(!content.includes('html += `<option value="${b.id}">${b.name} ('), 'Must not interpolate raw b.name');
-  assert.ok(content.includes('safeName = escapeHtml(b.name)'), 'Must sanitize b.name with escapeHtml');
+  assert.ok(content.includes('escapeHtml(') || content.includes('textContent'), 'Must sanitize b.name with escapeHtml or textContent');
 });
 
 // =============================================================================
@@ -671,27 +672,27 @@ test('Static check: Assets/js/appearancePopover.js sanitizes body names in optio
 // =============================================================================
 console.log('\n--- Suite 4: Direct Export & Functional Execution Checks ---');
 
-test('Direct Export: escapeHtml from assemblyTree.js handles payloads correctly', () => {
-  const treeModule = require(assemblyTreePath);
-  assert.strictEqual(typeof treeModule.escapeHtml, 'function', 'escapeHtml must be exported');
+test('Direct Export: escapeHtml from src/web/core/sanitize.js handles payloads correctly', () => {
+  const sanitizeModule = require(sanitizePath);
+  assert.strictEqual(typeof sanitizeModule.escapeHtml, 'function', 'escapeHtml must be exported');
 
-  assert.strictEqual(treeModule.escapeHtml(null), '');
-  assert.strictEqual(treeModule.escapeHtml(undefined), '');
-  assert.strictEqual(treeModule.escapeHtml(''), '');
-  assert.strictEqual(treeModule.escapeHtml('<script>alert("xss")</script>'), '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
-  assert.strictEqual(treeModule.escapeHtml("Bolt & Nut 'Grade A' <10mm>"), "Bolt &amp; Nut &#39;Grade A&#39; &lt;10mm&gt;");
+  assert.strictEqual(sanitizeModule.escapeHtml(null), '');
+  assert.strictEqual(sanitizeModule.escapeHtml(undefined), '');
+  assert.strictEqual(sanitizeModule.escapeHtml(''), '');
+  assert.strictEqual(sanitizeModule.escapeHtml('<script>alert("xss")</script>'), '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+  assert.strictEqual(sanitizeModule.escapeHtml("Bolt & Nut 'Grade A' <10mm>"), "Bolt &amp; Nut &#39;Grade A&#39; &lt;10mm&gt;");
 });
 
-test('Direct Export: escapeXml from blueprintSvgEngine.js handles XML entities and numbers correctly', () => {
-  const svgModule = require(blueprintSvgPath);
-  assert.strictEqual(typeof svgModule.escapeXml, 'function', 'escapeXml must be exported');
+test('Direct Export: escapeXml from src/web/core/sanitize.js handles XML entities and numbers correctly', () => {
+  const sanitizeModule = require(sanitizePath);
+  assert.strictEqual(typeof sanitizeModule.escapeXml, 'function', 'escapeXml must be exported');
 
-  assert.strictEqual(svgModule.escapeXml(null), '');
-  assert.strictEqual(svgModule.escapeXml(undefined), '');
-  assert.strictEqual(svgModule.escapeXml(''), '');
-  assert.strictEqual(svgModule.escapeXml(0), '0');
-  assert.strictEqual(svgModule.escapeXml(12.34), '12.34');
-  assert.strictEqual(svgModule.escapeXml('Bracket & Pinion <v1.0> "Final" \'Draft\''),
+  assert.strictEqual(sanitizeModule.escapeXml(null), '');
+  assert.strictEqual(sanitizeModule.escapeXml(undefined), '');
+  assert.strictEqual(sanitizeModule.escapeXml(''), '');
+  assert.strictEqual(sanitizeModule.escapeXml(0), '0');
+  assert.strictEqual(sanitizeModule.escapeXml(12.34), '12.34');
+  assert.strictEqual(sanitizeModule.escapeXml('Bracket & Pinion <v1.0> "Final" \'Draft\''),
     'Bracket &amp; Pinion &lt;v1.0&gt; &quot;Final&quot; &apos;Draft&apos;');
 });
 

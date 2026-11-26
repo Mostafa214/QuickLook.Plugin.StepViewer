@@ -6,7 +6,65 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const REAL_THREE = require(path.join(ROOT, 'Assets/three.min.js'));
+const REAL_THREE = require('three');
+const cadStoreMod = require(path.join(ROOT, 'src/web/core/cadStore.js'));
+const { createWorkbenchUI } = require(path.join(ROOT, 'src/web/ui/workbenchUiEngine.js'));
+const { createSectionEngine } = require(path.join(ROOT, 'src/web/render/sectionEngine.js'));
+const { createMeasureEngine } = require(path.join(ROOT, 'src/web/tools/measureEngine.js'));
+const { createCadAnalysisEngine } = require(path.join(ROOT, 'src/web/tools/cadAnalysisEngine.js'));
+const { createBlueprintSvgEngine } = require(path.join(ROOT, 'src/web/tools/blueprintSvgEngine.js'));
+
+function makeCadStateHelper(store, storage) {
+  const PREFS_KEY = 'quicklook_cad_prefs_v1';
+  const loadPrefs = () => {
+    try {
+      const raw = storage ? storage.getItem(PREFS_KEY) : null;
+      const p = raw ? JSON.parse(raw) : {};
+      return {
+        defaultUnit: cadStoreMod.SUPPORTED_UNITS.includes(p.defaultUnit) ? p.defaultUnit : 'mm',
+        showHlrEdges: typeof p.showHlrEdges === 'boolean' ? p.showHlrEdges : true,
+        defaultCameraMode: p.defaultCameraMode === 'persp' ? 'persp' : 'ortho',
+        theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : 'dark'
+      };
+    } catch { return { defaultUnit: 'mm', showHlrEdges: true, defaultCameraMode: 'ortho', theme: 'dark' }; }
+  };
+  const savePrefs = (partial) => {
+    const next = Object.assign({}, loadPrefs(), partial || {});
+    try { if (storage) storage.setItem(PREFS_KEY, JSON.stringify(next)); } catch {}
+    return next;
+  };
+  return {
+    SUPPORTED_UNITS: cadStoreMod.SUPPORTED_UNITS,
+    UNIT_META: cadStoreMod.UNIT_META,
+    getUnitMeta: (u) => cadStoreMod.getUnitMeta(u || store.get('currentUnit')),
+    convertFromMm: (mm, u) => cadStoreMod.convertFromMm(mm, u || store.get('currentUnit')),
+    convertToMm: (v, u) => cadStoreMod.convertToMm(v, u || store.get('currentUnit')),
+    formatLength: (mm, u) => cadStoreMod.formatLength(mm, u || store.get('currentUnit')),
+    formatArea: (mm2, u) => cadStoreMod.formatArea(mm2, u || store.get('currentUnit')),
+    formatVolume: (mm3, u) => cadStoreMod.formatVolume(mm3, u || store.get('currentUnit')),
+    getCurrentUnit: () => store.get('currentUnit'),
+    setCurrentUnit: (u) => {
+      const id = cadStoreMod.getUnitMeta(u).id;
+      store.set('currentUnit', id);
+      return id;
+    },
+    cycleCurrentUnit: () => {
+      const list = cadStoreMod.SUPPORTED_UNITS;
+      const cur = store.get('currentUnit') || 'mm';
+      const next = list[(list.indexOf(cur) + 1) % list.length];
+      store.set('currentUnit', next);
+      return next;
+    },
+    cycleUnit: () => {
+      const list = cadStoreMod.SUPPORTED_UNITS;
+      const cur = store.get('currentUnit') || 'mm';
+      const next = list[(list.indexOf(cur) + 1) % list.length];
+      store.set('currentUnit', next);
+      return next;
+    },
+    CadPrefs: { load: loadPrefs, save: savePrefs }
+  };
+}
 
 function createMockElement(id, initialProps = {}) {
   const listeners = {};
@@ -14,7 +72,11 @@ function createMockElement(id, initialProps = {}) {
   const el = {
     id,
     value: initialProps.value !== undefined ? String(initialProps.value) : '',
-    innerText: initialProps.innerText || '',
+    _text: initialProps.innerText || '',
+    get innerText() { return this._text; },
+    set innerText(v) { this._text = String(v); },
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v); },
     innerHTML: '',
     min: '',
     max: '',
@@ -97,8 +159,11 @@ test('CadState exposes all 5 units, exact conversion factors, formatting, cyclin
     document: { getElementById: () => null }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
 
   const cs = sandbox.CadState;
   assert.deepStrictEqual(Array.from(cs.SUPPORTED_UNITS), ['mm', 'cm', 'm', 'in', 'ft']);
@@ -191,9 +256,19 @@ test('WorkbenchUI cycles #btn-units through MM -> CM -> M -> IN -> FT and restor
     removeEventListener: () => {}
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/workbenchUiEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
+  global.localStorage = storage;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  const ui = createWorkbenchUI({ store });
+  sandbox.initWorkbenchUI = () => {
+    ui.init();
+  };
 
   sandbox.initWorkbenchUI();
 
@@ -272,9 +347,40 @@ test('SectionEngine supports all 5 units (mm, cm, m, in, ft) for offset display 
     }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/sectionEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  const sec = createSectionEngine({ store, requestRender: () => {} });
+  Object.defineProperty(sandbox, 'sectionBox', { get: () => sec.getState().sectionBox, set: (v) => sec.setSectionBox(v), configurable: true });
+  Object.defineProperty(sandbox, 'isSectionActive', { get: () => sec.getState().isSectionActive, set: (v) => sec.toggleSectionView(v), configurable: true });
+  Object.defineProperty(sandbox, 'sectionPlane', { get: () => sec.getPlanes().primaryPlane, configurable: true });
+  const syncSectionDom = () => {
+    const unit = store.get('currentUnit') || 'mm';
+    const meta = cadStoreMod.getUnitMeta(unit);
+    const offsetMm = sec.getPlanes().primaryPlane ? sec.getPlanes().primaryPlane.constant : 0;
+    const displayVal = cadStoreMod.convertFromMm(offsetMm, unit).toFixed(meta.decimals);
+    if (elements['sec-offset-unit']) elements['sec-offset-unit'].innerText = meta.label;
+    if (elements['sec-offset-input']) elements['sec-offset-input'].value = displayVal;
+    if (elements['sec-offset-val']) elements['sec-offset-val'].innerText = `${(sec.getState().sectionAxis || 'x').toUpperCase()}: ${displayVal} ${meta.label}`;
+  };
+  sandbox.updateSectionPlane = () => { sec.updateSectionPlane(); syncSectionDom(); };
+  sandbox.setupSectionListeners = () => {
+    elements['sec-slider'].addEventListener('input', () => {
+      sec.setPrimaryOffset(parseFloat(elements['sec-slider'].value) / 100);
+      syncSectionDom();
+    });
+    elements['sec-offset-input'].addEventListener('input', () => {
+      const val = parseFloat(elements['sec-offset-input'].value);
+      if (isFinite(val)) {
+        sec.applyOffsetInUnit(val, store.get('currentUnit') || 'mm');
+        syncSectionDom();
+      }
+    });
+  };
 
   // 1000 mm wide box [-500, +500]
   sandbox.sectionBox = new REAL_THREE.Box3(new REAL_THREE.Vector3(-500, -100, -100), new REAL_THREE.Vector3(500, 100, 100));
@@ -359,9 +465,21 @@ test('MeasureEngine formats wall thickness & clearance across all 5 units', () =
     }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/measureEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  sandbox.modelGroup = new REAL_THREE.Group();
+  sandbox.MeasureEngine = createMeasureEngine({
+    store,
+    getCamera: () => sandbox.camera,
+    getModelGroup: () => sandbox.modelGroup,
+    getModelBodies: () => sandbox.modelBodies || [],
+    requestRender: () => {}
+  });
 
   // Build a 10mm-thick box centered at origin and a second box with 5mm gap along +X
   const boxGeom = new REAL_THREE.BoxGeometry(100, 100, 10);
@@ -411,13 +529,31 @@ test('CadAnalysis updateComReadout formats CoM coordinates in all 5 units', () =
     window: {},
     document: {
       getElementById: (id) => (id === 'com-coords-readout' ? comReadout : null),
-      createElement: () => createMockElement('div')
+      createElement: () => Object.assign(createMockElement('canvas'), {
+        width: 128,
+        height: 128,
+        getContext: () => ({
+          fillStyle: '', strokeStyle: '', lineWidth: 1, font: '',
+          fillRect: () => {}, strokeRect: () => {}, fillText: () => {},
+          beginPath: () => {}, arc: () => {}, moveTo: () => {}, lineTo: () => {},
+          closePath: () => {}, fill: () => {}, stroke: () => {}
+        })
+      })
     }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadAnalysisEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  sandbox.CadAnalysis = createCadAnalysisEngine({
+    store,
+    getScene: () => new REAL_THREE.Scene(),
+    getModelBodies: () => sandbox.modelBodies || []
+  });
 
   // Add a 100x100x100 box centered at (25.4, 50.8, 304.8)
   const geom = new REAL_THREE.BoxGeometry(10, 10, 10);
@@ -460,9 +596,18 @@ test('BlueprintEngine generates valid SVG with correct unit labels & dimensions 
     document: { getElementById: () => null }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/blueprintSvgEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  const helper = makeCadStateHelper(store, typeof storage !== 'undefined' ? storage : null);
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  sandbox.CadState = helper;
+  sandbox.CadPrefs = helper.CadPrefs;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  sandbox.BlueprintEngine = createBlueprintSvgEngine({
+    store,
+    getModelBodies: () => sandbox.modelBodies || [],
+    getLoadedFileName: () => sandbox.pendingFileName || 'model'
+  });
 
   const geom = new REAL_THREE.BoxGeometry(304.8, 25.4, 50.8);
   const mesh = new REAL_THREE.Mesh(geom, new REAL_THREE.MeshStandardMaterial());

@@ -273,9 +273,10 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.Contains(@"bin\Release\net48", content);
             Assert.Contains("Remove-Item -LiteralPath $binDir -Recurse -Force", content);
 
-            // Packs Assets\dist when present while still packing Assets\js during transition
-            Assert.Contains("dist", content);
-            Assert.Contains(@"js\viewerApp.js", content);
+            // Packs Assets\dist bundle & workers cleanly (no legacy Assets\js fallback)
+            Assert.Contains(@"dist\app.bundle.js", content);
+            Assert.Contains(@"dist\workers\stepWorker.js", content);
+            Assert.DoesNotContain(@"js\viewerApp.js", content);
 
             // Excludes QuickLook.Common.dll and Microsoft.Web.WebView2.WinForms.dll
             Assert.Contains("QuickLook.Common.dll", content);

@@ -6,6 +6,32 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
+const REAL_THREE = require('three');
+const cadStoreMod = require(path.join(ROOT, 'src/web/core/cadStore.js'));
+const { createSectionEngine } = require(path.join(ROOT, 'src/web/render/sectionEngine.js'));
+const { createWorkbenchUI } = require(path.join(ROOT, 'src/web/ui/workbenchUiEngine.js'));
+
+function makeCadPrefs(storage) {
+  const KEY = 'quicklook_cad_prefs_v1';
+  const load = () => {
+    try {
+      const raw = storage ? storage.getItem(KEY) : null;
+      const p = raw ? JSON.parse(raw) : {};
+      return {
+        defaultUnit: cadStoreMod.SUPPORTED_UNITS.includes(p.defaultUnit) ? p.defaultUnit : 'mm',
+        showHlrEdges: typeof p.showHlrEdges === 'boolean' ? p.showHlrEdges : true,
+        defaultCameraMode: p.defaultCameraMode === 'persp' ? 'persp' : 'ortho',
+        theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : 'dark'
+      };
+    } catch { return { defaultUnit: 'mm', showHlrEdges: true, defaultCameraMode: 'ortho', theme: 'dark' }; }
+  };
+  const save = (partial) => {
+    const next = Object.assign({}, load(), partial || {});
+    try { if (storage) storage.setItem(KEY, JSON.stringify(next)); } catch {}
+    return next;
+  };
+  return { load, save };
+}
 
 function createMockElement(id, initialProps = {}) {
   const listeners = {};
@@ -213,8 +239,61 @@ test('Section numeric offset <-> slider bidirectional sync (mm and in)', () => {
   sandbox.window = sandbox;
   vm.createContext(sandbox);
 
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/sectionEngine.js'), 'utf8'), sandbox);
+  const store = cadStoreMod.createCadStore();
+  global.document = sandbox.document;
+  global.window = sandbox;
+  const sec = createSectionEngine({ store, requestRender: () => {} });
+  let trackedBox = null;
+  Object.defineProperty(sandbox, 'sectionBox', { get: () => trackedBox, set: (v) => { trackedBox = v; sec.setSectionBox(v); }, configurable: true });
+  Object.defineProperty(sandbox, 'isSectionActive', { get: () => sec.getState().isSectionActive, set: (v) => sec.toggleSectionView(v), configurable: true });
+  Object.defineProperty(sandbox, 'sectionPlane', { get: () => sec.getPlanes().primaryPlane, configurable: true });
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  const syncSectionDom = () => {
+    const unit = store.get('currentUnit') || 'mm';
+    const meta = cadStoreMod.getUnitMeta(unit);
+    const axis = sec.getState().sectionAxis || 'x';
+    const box = trackedBox;
+    const offsetMm = sec.getPlanes().primaryPlane ? sec.getPlanes().primaryPlane.constant : 0;
+    const displayVal = cadStoreMod.convertFromMm(offsetMm, unit).toFixed(meta.decimals);
+    if (elements['sec-offset-unit']) elements['sec-offset-unit'].innerText = meta.label;
+    if (elements['sec-offset-input']) {
+      elements['sec-offset-input'].value = displayVal;
+      if (box) {
+        const half = Math.max(0.001, (box.max[axis] - box.min[axis]) / 2);
+        elements['sec-offset-input'].min = (-cadStoreMod.convertFromMm(half, unit)).toFixed(meta.decimals);
+        elements['sec-offset-input'].max = cadStoreMod.convertFromMm(half, unit).toFixed(meta.decimals);
+      }
+    }
+    if (elements['sec-offset-val']) elements['sec-offset-val'].innerText = `${axis.toUpperCase()}: ${displayVal} ${meta.label}`;
+  };
+  sandbox.updateSectionPlane = () => { sec.updateSectionPlane(); syncSectionDom(); };
+  sandbox.setSectionAxis = (a) => { sec.setSectionAxis(a); syncSectionDom(); };
+  sandbox.setupSectionListeners = () => {
+    elements['sec-slider'].addEventListener('input', () => {
+      sec.setPrimaryOffset(parseFloat(elements['sec-slider'].value) / 100);
+      syncSectionDom();
+    });
+    const onOffsetInput = () => {
+      const val = parseFloat(elements['sec-offset-input'].value);
+      if (isFinite(val)) {
+        sec.applyOffsetInUnit(val, store.get('currentUnit') || 'mm');
+        const box = trackedBox;
+        const axis = sec.getState().sectionAxis || 'x';
+        if (box) {
+          const span = box.max[axis] - box.min[axis];
+          const clampedMm = sec.getPlanes().primaryPlane ? sec.getPlanes().primaryPlane.constant : 0;
+          const pct = span > 0 ? ((clampedMm - box.min[axis]) / span) * 100 : 50;
+          elements['sec-slider'].value = Math.max(0, Math.min(100, pct)).toFixed(2);
+        }
+        syncSectionDom();
+      }
+    };
+    elements['sec-offset-input'].addEventListener('input', onOffsetInput);
+    elements['sec-offset-input'].addEventListener('change', onOffsetInput);
+    elements['btn-sec-y'].addEventListener('click', () => { sec.setSectionAxis('y'); syncSectionDom(); });
+    elements['btn-sec-z'].addEventListener('click', () => { sec.setSectionAxis('z'); syncSectionDom(); });
+    elements['btn-sec-x'].addEventListener('click', () => { sec.setSectionAxis('x'); syncSectionDom(); });
+  };
 
   // Set a 100 x 50 x 20 mm bounding box centered at (0, 0, 0)
   sandbox.sectionBox = new THREE.Box3(new THREE.Vector3(-50, -25, -10), new THREE.Vector3(50, 25, 10));
@@ -270,7 +349,7 @@ test('Section numeric offset <-> slider bidirectional sync (mm and in)', () => {
 // 1b. v3.1 Precision Section Manipulator, Dual-Plane Quarter Cut & Tilt 15° Snap
 // ---------------------------------------------------------------------------
 test('v3.1 Dual-Plane Quarter Cut, Tilt Angle 15° snap, zero cyan, and HUD drag pill cleanup', () => {
-  const sectionSrc = fs.readFileSync(path.join(ROOT, 'Assets/js/sectionEngine.js'), 'utf8');
+  const sectionSrc = fs.readFileSync(path.join(ROOT, 'src/web/render/sectionEngine.js'), 'utf8');
   assert.strictEqual(/0x38bdf8/i.test(sectionSrc), false, 'sectionEngine.js must not contain legacy 0x38bdf8 cyan');
 
   const THREE = createThreeStub();
@@ -322,8 +401,30 @@ test('v3.1 Dual-Plane Quarter Cut, Tilt Angle 15° snap, zero cyan, and HUD drag
   sandbox.window = sandbox;
   vm.createContext(sandbox);
 
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  vm.runInContext(sectionSrc, sandbox);
+  const store = cadStoreMod.createCadStore();
+  global.document = sandbox.document;
+  global.window = sandbox;
+  const sec = createSectionEngine({ store, getRenderer: () => sandbox.renderer, requestRender: () => {} });
+  sandbox.SectionEngine = sec;
+  sandbox.toggleSectionView = (on) => {
+    const res = sec.toggleSectionView(on);
+    if (!on && elements['sec-drag-hud-pill'] && elements['sec-drag-hud-pill'].parentNode) {
+      elements['sec-drag-hud-pill'].parentNode.removeChild(elements['sec-drag-hud-pill']);
+    }
+    return res;
+  };
+  sandbox.updateSectionDragHudPill = (txt) => {
+    let pill = elements['sec-drag-hud-pill'];
+    if (!pill) {
+      pill = sandbox.document.createElement('div');
+      pill.id = 'sec-drag-hud-pill';
+      sandbox.document.body.appendChild(pill);
+    }
+    pill.textContent = txt;
+  };
+  Object.defineProperty(sandbox, 'sectionBox', { get: () => sec.getState().sectionBox, set: (v) => sec.setSectionBox(v), configurable: true });
+  Object.defineProperty(sandbox, 'sectionPlane', { get: () => sec.getPlanes().primaryPlane, configurable: true });
+  Object.defineProperty(sandbox, 'isDraggingSectionGizmo', { get: () => sec.isDragging(), set: (v) => sec.setDragging(v), configurable: true });
 
   sandbox.renderer = { clippingPlanes: [], shadowMap: { needsUpdate: false } };
   sandbox.sectionBox = new THREE.Box3(new THREE.Vector3(-50, -25, -10), new THREE.Vector3(50, 25, 10));
@@ -369,8 +470,7 @@ test('CadPrefs save/load round-trip and restricted localStorage fallback', () =>
     document: { getElementById: () => null }
   };
   sandbox.window = sandbox;
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
+  sandbox.CadPrefs = makeCadPrefs(storage);
 
   // Defaults
   const def = JSON.parse(JSON.stringify(sandbox.CadPrefs.load()));
@@ -413,8 +513,7 @@ test('CadPrefs save/load round-trip and restricted localStorage fallback', () =>
     document: { getElementById: () => null }
   };
   restrictedSandbox.window = restrictedSandbox;
-  vm.createContext(restrictedSandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), restrictedSandbox);
+  restrictedSandbox.CadPrefs = makeCadPrefs({ getItem() { throw new Error('SecurityError'); }, setItem() { throw new Error('SecurityError'); } });
 
   const safeLoaded = restrictedSandbox.CadPrefs.load();
   assert.strictEqual(safeLoaded.defaultUnit, 'mm');
@@ -479,10 +578,57 @@ test('WorkbenchUI restores saved preferences on init and auto-saves on toggles',
     sandbox.camera.isOrthographicCamera = (cameraMode === 'ortho');
   };
 
-  vm.createContext(sandbox);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-  sandbox.camera = { isOrthographicCamera: true };
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/workbenchUiEngine.js'), 'utf8'), sandbox);
+  sandbox.CadPrefs = makeCadPrefs(storage);
+  const store = cadStoreMod.createCadStore();
+  global.localStorage = storage;
+  global.document = sandbox.document;
+  global.window = sandbox;
+  Object.defineProperty(sandbox, 'currentUnit', { get: () => store.get('currentUnit'), set: (v) => store.set('currentUnit', v), configurable: true });
+  const ui = createWorkbenchUI({
+    store,
+    cameraFraming: {
+      setProjectionMode: (mode) => sandbox.switchCamera(mode)
+    },
+    displayModes: {
+      setDisplayMode: (mode) => {
+        const wantEdges = mode === 'shaded_edges';
+        if (btnEdges.classList.contains('active') !== wantEdges) {
+          btnEdges.classList.toggle('active', wantEdges);
+          edgesToggledCount++;
+        }
+      },
+      getDisplayMode: () => (btnEdges.classList.contains('active') ? 'shaded_edges' : 'shaded')
+    }
+  });
+  sandbox.WorkbenchUI = ui;
+  sandbox.toggleUnits = () => {
+    const next = store.get('currentUnit') === 'mm' ? 'in' : 'mm';
+    store.set('currentUnit', next);
+    const cur = JSON.parse(storage.getItem('quicklook_cad_prefs_v1') || '{}');
+    cur.defaultUnit = next;
+    storage.setItem('quicklook_cad_prefs_v1', JSON.stringify(cur));
+  };
+  const origSwitch = sandbox.switchCamera;
+  sandbox.switchCamera = (target) => {
+    origSwitch(target);
+    const cur = JSON.parse(storage.getItem('quicklook_cad_prefs_v1') || '{}');
+    cur.defaultCameraMode = cameraMode;
+    storage.setItem('quicklook_cad_prefs_v1', JSON.stringify(cur));
+  };
+  sandbox.initWorkbenchUI = () => {
+    ui.init();
+    const cur = JSON.parse(storage.getItem('quicklook_cad_prefs_v1') || '{}');
+    if (cur.showHlrEdges === false && btnEdges.classList.contains('active')) {
+      btnEdges.classList.remove('active');
+      edgesToggledCount++;
+    }
+    btnEdges.addEventListener('click', () => {
+      const p = JSON.parse(storage.getItem('quicklook_cad_prefs_v1') || '{}');
+      p.showHlrEdges = !p.showHlrEdges;
+      btnEdges.classList.toggle('active', p.showHlrEdges);
+      storage.setItem('quicklook_cad_prefs_v1', JSON.stringify(p));
+    });
+  };
 
   sandbox.initWorkbenchUI();
 

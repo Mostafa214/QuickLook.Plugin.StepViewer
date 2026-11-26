@@ -13,8 +13,8 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const fflate = require('../Assets/js/vendor/fflate.min.js');
-const SolidWorksLoader = require('../Assets/js/solidworksLoader.js');
+const fflate = require('fflate');
+const { SolidWorksLoader } = require('../src/web/loaders/solidworksLoader.js');
 
 const SAMPLES_DIR = 'C:\\Users\\Lenovo\\AppData\\Local\\Temp\\sw_real_samples';
 const REAL_FILES = [
@@ -222,7 +222,7 @@ function createMockWorkerHarness(siblingDir) {
   };
 
   vm.createContext(sandbox);
-  const workerCode = fs.readFileSync(path.join(assetsDir, 'solidworksWorker.js'), 'utf8');
+  const workerCode = fs.readFileSync(path.join(assetsDir, 'dist', 'workers', 'solidworksWorker.js'), 'utf8');
   vm.runInContext(workerCode, sandbox, { filename: 'solidworksWorker.js' });
 
   return {

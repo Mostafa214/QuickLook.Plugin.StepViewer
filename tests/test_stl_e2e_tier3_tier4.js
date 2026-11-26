@@ -55,9 +55,9 @@ const {
   computeFaceNormal
 } = require('./stl_test_fixtures.js');
 
-const StlLoader = require(path.join(__dirname, '../Assets/js/stlLoader.js'));
-const MeshFeatureDetector = require(path.join(__dirname, '../Assets/js/meshFeatureDetector.js'));
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const { StlLoader } = require(path.join(__dirname, '../src/web/loaders/stlLoader.js'));
+const { MeshFeatureDetector } = require(path.join(__dirname, '../src/web/loaders/meshFeatureDetector.js'));
+const THREE = require('three');
 
 console.log('================================================================================');
 console.log('  TIER 3 (PAIRWISE) & TIER 4 (REAL-WORLD SCENARIOS) E2E TEST SUITE              ');

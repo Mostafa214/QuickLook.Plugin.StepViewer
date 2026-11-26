@@ -20,7 +20,7 @@
 const path = require('path');
 let THREE = null;
 try {
-  THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+  THREE = require('three');
 } catch (e) {
   // Graceful fallback if THREE is loaded in environment
 }

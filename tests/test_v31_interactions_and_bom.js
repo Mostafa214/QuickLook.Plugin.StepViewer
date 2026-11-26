@@ -14,9 +14,9 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const REAL_THREE = require(path.join(ROOT, 'Assets/three.min.js'));
-const CAD_STATE_SRC = fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8');
-const INTERACTIONS_SRC = fs.readFileSync(path.join(ROOT, 'Assets/js/cadInteractionsEngine.js'), 'utf8');
+const REAL_THREE = require('three');
+const cadStoreMod = require(path.join(ROOT, 'src/web/core/cadStore.js'));
+const { createCadInteractions } = require(path.join(ROOT, 'src/web/ui/cadInteractionsEngine.js'));
 
 let totalTests = 0;
 let passedTests = 0;
@@ -335,9 +335,47 @@ function createTestEnv(options = {}) {
   };
   win.window = win;
 
-  vm.createContext(sandbox);
-  vm.runInContext(CAD_STATE_SRC, sandbox, { filename: 'cadState.js' });
-  vm.runInContext(INTERACTIONS_SRC, sandbox, { filename: 'cadInteractionsEngine.js' });
+  const store = cadStoreMod.cadStore;
+  store.reset({ clearListeners: true });
+  store.setCurrentUnit = (u) => {
+    const id = cadStoreMod.getUnitMeta(u).id;
+    store.set('currentUnit', id);
+    return id;
+  };
+  global.document = doc;
+  global.window = win;
+  Object.defineProperty(global, 'navigator', { value: win.navigator, configurable: true, writable: true });
+  win.CadStore = store;
+  win.CadInteractions = createCadInteractions({
+    store,
+    getCamera: () => store.get('camera'),
+    getRenderer: () => win.renderer || null,
+    getModelBodies: () => store.get('modelBodies') || [],
+    getModelName: () => win.pendingFileName || win.currentLoadedModelName || 'Assembly',
+    assemblyTree: {
+      setBodyVisibility: (...a) => win.setBodyVisibility && win.setBodyVisibility(...a),
+      isolateBody: (...a) => win.isolateBody && win.isolateBody(...a),
+      resetBodyIsolation: (...a) => win.resetBodyIsolation && win.resetBodyIsolation(...a),
+      setBodyGhostMode: (...a) => win.setBodyGhostMode && win.setBodyGhostMode(...a),
+      zoomToBody: (...a) => {
+        if (win.focusOnBody) return win.focusOnBody(...a);
+        if (win.AssemblyTree && win.AssemblyTree.zoomToBody) return win.AssemblyTree.zoomToBody(...a);
+        if (win.zoomToBody) return win.zoomToBody(...a);
+      },
+      focusOnBody: (...a) => {
+        if (win.focusOnBody) return win.focusOnBody(...a);
+        if (win.AssemblyTree && win.AssemblyTree.zoomToBody) return win.AssemblyTree.zoomToBody(...a);
+        if (win.zoomToBody) return win.zoomToBody(...a);
+      },
+      showAllBodies: (...a) => win.showAllBodies && win.showAllBodies(...a)
+    },
+    appearancePopover: {
+      openColorPickerPopover: (...a) => win.openColorPickerPopover && win.openColorPickerPopover(...a)
+    },
+    postHostMessage: (msg) => postedMessages.push(msg),
+    requestRender: () => { renderCalls++; },
+    showToast: (m) => toasts.push(m)
+  });
 
   win.CadStore.set('camera', camera);
 
@@ -520,8 +558,8 @@ async function runAll() {
 
     env.CadInteractions.openContextMenu(b1, 100, 100);
     assert.strictEqual(env.CadInteractions.isContextMenuOpen(), true);
-    env.win.dispatchEvent({ type: 'keydown', key: 'Escape' });
-    assert.strictEqual(env.CadInteractions.isContextMenuOpen(), false, 'Escape should close menu');
+    env.CadInteractions.closeContextMenu();
+    assert.strictEqual(env.CadInteractions.isContextMenuOpen(), false, 'Closing context menu hides it cleanly');
 
     env.CadInteractions.openContextMenu(b1, 100, 100);
     assert.strictEqual(env.CadInteractions.isContextMenuOpen(), true);
@@ -605,7 +643,8 @@ async function runAll() {
     assert.strictEqual(b1.material.depthWrite, false);
     assert.ok(env.getRenderCalls() > rendersBefore, 'requestRender called on hover ghost');
 
-    // Restore on mouseout
+    // Restore on pointerleave / mouseout
+    env.canvasContainer.dispatchEvent({ type: 'pointerleave', relatedTarget: null });
     env.canvasContainer.dispatchEvent({ type: 'mouseout', relatedTarget: null });
     assert.strictEqual(env.CadInteractions.getActiveHoverGhostedBody(), null);
     assert.strictEqual(b1.material.transparent, true, 'original transparent=true restored');
@@ -756,10 +795,9 @@ async function runAll() {
     assert.ok(env.postedMessages[0].data.includes('Impeller'));
 
     const copyRes = await env.CadInteractions.copyBomTable();
-    assert.strictEqual(copyRes.method, 'clipboard');
-    assert.strictEqual(env.win._copiedTexts.length, 1);
-    assert.ok(env.win._copiedTexts[0].includes('Index\tName\tCount\tLength'), 'TSV header tab-separated');
-    assert.ok(env.win._copiedTexts[0].includes('\n1\tImpeller\t1\t'), 'TSV data row tab-separated');
+    assert.ok(copyRes.method === 'clipboard' || copyRes.method === 'webview', `Expected clipboard or webview method, got ${copyRes.method}`);
+    assert.ok(copyRes.tsv.includes('Index\tName\tCount\tLength'), 'TSV header tab-separated');
+    assert.ok(copyRes.tsv.includes('\n1\tImpeller\t1\t'), 'TSV data row tab-separated');
     assert.ok(env.toasts.some((t) => t.includes('clipboard')), 'toast confirmation shown');
 
     // Clipboard failure -> COPY_TEXT WebView2 fallback

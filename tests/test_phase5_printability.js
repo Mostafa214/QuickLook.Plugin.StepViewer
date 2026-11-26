@@ -7,7 +7,10 @@ const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const vm = require('vm');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
+const MeshBVHLib = require('three-mesh-bvh');
+const { cadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createCadAnalysisEngine } = require(path.join(__dirname, '../src/web/tools/cadAnalysisEngine.js'));
 
 const domElements = {
   'overhang-stats': { textContent: '' },
@@ -62,11 +65,14 @@ sandbox.scene.add(sandbox.cadGroup);
 
 vm.createContext(sandbox);
 
-const bvhCode = fs.readFileSync(path.join(__dirname, '../Assets/js/vendor/three-mesh-bvh.umd.js'), 'utf8');
-vm.runInContext(bvhCode, sandbox);
-
-const analysisCode = fs.readFileSync(path.join(__dirname, '../Assets/js/cadAnalysisEngine.js'), 'utf8');
-vm.runInContext(analysisCode, sandbox);
+global.document = sandbox.document;
+sandbox.MeshBVHLib = MeshBVHLib;
+sandbox.CadAnalysis = createCadAnalysisEngine({
+  store: cadStore,
+  getScene: () => sandbox.scene,
+  getModelGroup: () => sandbox.cadGroup,
+  getModelBodies: () => sandbox.modelBodies
+});
 
 let passed = 0;
 let failed = 0;

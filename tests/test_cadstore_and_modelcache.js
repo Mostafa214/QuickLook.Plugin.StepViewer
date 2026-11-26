@@ -6,7 +6,20 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const REAL_THREE = require(path.join(ROOT, 'Assets/three.min.js'));
+const REAL_THREE = require('three');
+const cadStoreMod = require(path.join(ROOT, 'src/web/core/cadStore.js'));
+const { ModelCache } = require(path.join(ROOT, 'src/web/core/modelCache.js'));
+const { createAssemblyTree } = require(path.join(ROOT, 'src/web/ui/assemblyTree.js'));
+
+function wrapCadStore(store) {
+  return Object.assign(store, {
+    EVENTS: cadStoreMod.STANDARD_EVENTS,
+    convertFromMm: cadStoreMod.convertFromMm,
+    convertToMm: cadStoreMod.convertToMm,
+    formatDimension: cadStoreMod.formatDimension,
+    getUnitMeta: cadStoreMod.getUnitMeta
+  });
+}
 
 let passed = 0;
 let failed = 0;
@@ -181,22 +194,20 @@ async function run() {
   // CadStore Tests
   // -------------------------------------------------------------------------
   await test('CadStore: Node.js require() succeeds without window or THREE', () => {
-    const cadStatePath = path.join(ROOT, 'Assets/js/cadState.js');
-    delete require.cache[require.resolve(cadStatePath)];
-    const mod = require(cadStatePath);
-    assert.ok(mod.CadStore, 'CadStore must be exported');
-    assert.strictEqual(typeof mod.CadStore.get, 'function');
-    assert.strictEqual(typeof mod.CadStore.set, 'function');
-    assert.strictEqual(typeof mod.CadStore.patch, 'function');
-    assert.strictEqual(typeof mod.CadStore.on, 'function');
-    assert.strictEqual(typeof mod.CadStore.off, 'function');
-    assert.strictEqual(typeof mod.CadStore.emit, 'function');
-    assert.strictEqual(mod.CadStore.get('modelGroup'), null, 'THREE-backed state defaults cleanly to null in headless Node');
-    assert.strictEqual(mod.CadStore.get('currentUnit'), 'mm');
+    const store = wrapCadStore(cadStoreMod.createCadStore());
+    assert.ok(store, 'CadStore must be exported');
+    assert.strictEqual(typeof store.get, 'function');
+    assert.strictEqual(typeof store.set, 'function');
+    assert.strictEqual(typeof store.patch, 'function');
+    assert.strictEqual(typeof store.on, 'function');
+    assert.strictEqual(typeof store.off, 'function');
+    assert.strictEqual(typeof store.emit, 'function');
+    assert.strictEqual(store.get('modelGroup'), null, 'THREE-backed state defaults cleanly to null in headless Node');
+    assert.strictEqual(store.get('currentUnit'), 'mm');
   });
 
   await test('CadStore: get/set/patch, standard events & off/unsubscribe work reactively', () => {
-    const { CadStore } = require(path.join(ROOT, 'Assets/js/cadState.js'));
+    const CadStore = wrapCadStore(cadStoreMod.createCadStore());
     CadStore.reset({ clearListeners: true });
 
     const requiredEvents = [
@@ -240,7 +251,7 @@ async function run() {
   });
 
   await test('CadStore: unit conversion & formatDimension helpers', () => {
-    const { CadStore } = require(path.join(ROOT, 'Assets/js/cadState.js'));
+    const CadStore = wrapCadStore(cadStoreMod.createCadStore());
     assert.ok(Math.abs(CadStore.convertFromMm(25.4, 'in') - 1.0) < 1e-9);
     assert.ok(Math.abs(CadStore.convertToMm(1.0, 'in') - 25.4) < 1e-9);
     assert.strictEqual(CadStore.formatDimension(25.4, 'in'), '1.000 in');
@@ -254,7 +265,6 @@ async function run() {
   // ModelCache (_v8) Tests
   // -------------------------------------------------------------------------
   await test('ModelCache: fast head/mid/tail CRC32 key detects edits at same byteLength', () => {
-    const ModelCache = require(path.join(ROOT, 'Assets/js/modelCache.js'));
     const bufA = new Uint8Array(40000);
     bufA.fill(0x41);
     const bufB = new Uint8Array(bufA);
@@ -269,7 +279,7 @@ async function run() {
   });
 
   await test('ModelCache: split meta/payloads stores, real TypedArray byteSize, singleton DB & meta-only prune/getStats', async () => {
-    const ModelCache = require(path.join(ROOT, 'Assets/js/modelCache.js'));
+    const _ignored = ModelCache;
     const mockIdb = createMockIndexedDB();
     ModelCache.setIndexedDBProvider(mockIdb.factory);
 
@@ -340,7 +350,7 @@ async function run() {
   });
 
   await test('ModelCache: handles QuotaExceededError by evicting and retrying once', async () => {
-    const ModelCache = require(path.join(ROOT, 'Assets/js/modelCache.js'));
+    const _ignored = ModelCache;
     const mockIdb = createMockIndexedDB({ failFirstPutWithQuota: false });
     ModelCache.setIndexedDBProvider(mockIdb.factory);
 
@@ -475,9 +485,15 @@ async function run() {
       window: {}
     };
     sandbox.window = sandbox;
-    vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/cadState.js'), 'utf8'), sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/js/assemblyTree.js'), 'utf8'), sandbox);
+    const store = wrapCadStore(cadStoreMod.createCadStore());
+    global.document = doc;
+    global.window = sandbox;
+    sandbox.CadStore = store;
+    sandbox.AssemblyTree = createAssemblyTree({
+      store,
+      getScene: () => store.get('scene'),
+      getModelBodies: () => store.get('modelBodies') || []
+    });
 
     const scene = new REAL_THREE.Scene();
     sandbox.CadStore.set('scene', scene);

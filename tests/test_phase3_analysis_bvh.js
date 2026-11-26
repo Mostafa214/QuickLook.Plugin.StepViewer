@@ -7,7 +7,10 @@ const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const vm = require('vm');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
+const MeshBVHLib = require('three-mesh-bvh');
+const { cadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createCadAnalysisEngine } = require(path.join(__dirname, '../src/web/tools/cadAnalysisEngine.js'));
 
 const sandbox = {
   THREE,
@@ -51,12 +54,24 @@ sandbox.scene = new THREE.Scene();
 
 vm.createContext(sandbox);
 
-// Load three-mesh-bvh.umd.js before cadAnalysisEngine.js (matching viewer.html)
-const bvhCode = fs.readFileSync(path.join(__dirname, '../Assets/js/vendor/three-mesh-bvh.umd.js'), 'utf8');
-vm.runInContext(bvhCode, sandbox);
-
-const analysisCode = fs.readFileSync(path.join(__dirname, '../Assets/js/cadAnalysisEngine.js'), 'utf8');
-vm.runInContext(analysisCode, sandbox);
+// Wire v4 ESM cadAnalysisEngine + three-mesh-bvh
+global.document = sandbox.document;
+sandbox.MeshBVHLib = MeshBVHLib;
+sandbox.CadAnalysis = createCadAnalysisEngine({
+  store: {
+    get: (k) => (sandbox.CadStore && sandbox.CadStore.get ? sandbox.CadStore.get(k) : cadStore.get(k)),
+    set: (k, v, o) => cadStore.set(k, v, o),
+    emit: (e, p) => cadStore.emit(e, p),
+    on: (e, h) => cadStore.on(e, h)
+  },
+  getScene: () => sandbox.scene,
+  getModelBodies: () => sandbox.modelBodies,
+  materialsEngine: {
+    getSelectedMaterial: () => (sandbox.MaterialsEngine && sandbox.MaterialsEngine.getSelectedMaterial ? sandbox.MaterialsEngine.getSelectedMaterial() : { density: 7.85 }),
+    getBodyDensity: (b) => (sandbox.MaterialsEngine && sandbox.MaterialsEngine.getBodyDensity ? sandbox.MaterialsEngine.getBodyDensity(b) : undefined),
+    getInfill: () => (sandbox.MaterialsEngine && sandbox.MaterialsEngine.getInfill ? sandbox.MaterialsEngine.getInfill() : 100)
+  }
+});
 
 function createClosedLBracketGeometry() {
   const shape = new THREE.Shape();

@@ -1187,7 +1187,9 @@ export function createCaptureStudio(deps = {}) {
     const saveLocal = (/** @type {string} */ k, /** @type {any} */ v) => {
       try {
         localStorage?.setItem(k, String(v));
-      } catch (_) {}
+      } catch (_) {
+        // ignore storage errors
+      }
     };
 
     document.querySelectorAll?.('.snap-mode-btn').forEach((btn) => {

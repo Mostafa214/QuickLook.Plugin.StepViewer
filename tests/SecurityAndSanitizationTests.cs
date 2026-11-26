@@ -480,28 +480,20 @@ namespace QuickLook.Plugin.StepViewer.Tests
 
         #endregion
 
-        private static string LocateWebSourceFile(string primaryRelativePath, string legacyRelativePath)
-        {
-            string primary = LocateRepositoryFile(primaryRelativePath);
-            if (File.Exists(primary))
-                return primary;
-
-            return LocateRepositoryFile(legacyRelativePath);
-        }
-
         #region SEC-01: Assembly Tree Body Name Sanitization
 
         [Fact]
         public void AssemblyTreeJs_ImplementsHtmlEscapingAndDualDefenseSanitization()
         {
-            string jsPath = LocateWebSourceFile(@"src\web\ui\assemblyTree.js", @"Assets\js\assemblyTree.js");
+            string jsPath = LocateRepositoryFile(@"src\web\ui\assemblyTree.js");
             Assert.True(File.Exists(jsPath), $"assemblyTree.js must exist at: {jsPath}");
 
             string content = File.ReadAllText(jsPath);
             string sanitizePath = LocateRepositoryFile(@"src\web\core\sanitize.js");
-            string sanitizeContent = File.Exists(sanitizePath) ? File.ReadAllText(sanitizePath) : content;
+            Assert.True(File.Exists(sanitizePath), $"sanitize.js must exist at: {sanitizePath}");
+            string sanitizeContent = File.ReadAllText(sanitizePath);
 
-            // 1. Verify escapeHtml helper is defined (either locally or in shared src/web/core/sanitize.js)
+            // 1. Verify escapeHtml helper is defined in shared src/web/core/sanitize.js
             Assert.True(sanitizeContent.Contains("function escapeHtml"), "escapeHtml helper function must be defined.");
             Assert.True(sanitizeContent.Contains(".replace(/&/g, '&amp;')"), "escapeHtml must escape '&' to '&amp;'.");
             Assert.True(sanitizeContent.Contains(".replace(/</g, '&lt;')"), "escapeHtml must escape '<' to '&lt;'.");
@@ -519,7 +511,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void AppearancePopoverJs_SanitizesModelBodyNamesInOptionDropdown()
         {
-            string popoverPath = LocateWebSourceFile(@"src\web\ui\appearancePopover.js", @"Assets\js\appearancePopover.js");
+            string popoverPath = LocateRepositoryFile(@"src\web\ui\appearancePopover.js");
             Assert.True(File.Exists(popoverPath), $"appearancePopover.js must exist at: {popoverPath}");
 
             string content = File.ReadAllText(popoverPath);
@@ -538,14 +530,15 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void BlueprintSvgEngineJs_ImplementsXmlEscapingAndSafeFilenameSanitization()
         {
-            string svgJsPath = LocateWebSourceFile(@"src\web\engines\blueprintSvgEngine.js", @"Assets\js\blueprintSvgEngine.js");
+            string svgJsPath = LocateRepositoryFile(@"src\web\tools\blueprintSvgEngine.js");
             Assert.True(File.Exists(svgJsPath), $"blueprintSvgEngine.js must exist at: {svgJsPath}");
 
             string content = File.ReadAllText(svgJsPath);
             string sanitizePath = LocateRepositoryFile(@"src\web\core\sanitize.js");
-            string sanitizeContent = File.Exists(sanitizePath) ? File.ReadAllText(sanitizePath) : content;
+            Assert.True(File.Exists(sanitizePath), $"sanitize.js must exist at: {sanitizePath}");
+            string sanitizeContent = File.ReadAllText(sanitizePath);
 
-            // 1. Verify escapeXml helper is defined (either locally or in shared src/web/core/sanitize.js)
+            // 1. Verify escapeXml helper is defined in shared src/web/core/sanitize.js
             Assert.True(sanitizeContent.Contains("function escapeXml"), "escapeXml helper function must be defined.");
             Assert.True(sanitizeContent.Contains(".replace(/&/g, '&amp;')"), "escapeXml must escape '&' to '&amp;'.");
             Assert.True(sanitizeContent.Contains(".replace(/</g, '&lt;')"), "escapeXml must escape '<' to '&lt;'.");
@@ -553,9 +546,12 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.True(sanitizeContent.Contains(".replace(/\"/g, '&quot;')"), "escapeXml must escape '\"' to '&quot;'.");
             Assert.True(sanitizeContent.Contains(".replace(/'/g, '&apos;')"), "escapeXml must escape ''' to '&apos;'.");
 
+            string blueprintCorePath = LocateRepositoryFile(@"src\web\core\blueprintCore.js");
+            string blueprintCoreContent = File.Exists(blueprintCorePath) ? File.ReadAllText(blueprintCorePath) : string.Empty;
+
             // 2. Verify partName and metadata text interpolations are escaped
-            Assert.True(content.Contains("escapeXml("),
-                "blueprintSvgEngine.js must sanitize part/metadata text via escapeXml.");
+            Assert.True(content.Contains("escapeXml(") || blueprintCoreContent.Contains("escapeXml("),
+                "blueprintSvgEngine.js / blueprintCore.js must sanitize part/metadata text via escapeXml.");
 
             // 3. Verify safe export filename sanitization against path traversal and forbidden characters
             Assert.True(

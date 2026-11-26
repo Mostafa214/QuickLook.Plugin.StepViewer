@@ -27,6 +27,7 @@ This document standardizes all technical, mechanical engineering, 3D graphics, a
 * **Watertight Stencil Capping:** A GPU multi-pass stencil buffer technique that renders a solid cross-hatched planar fill across clipped cavities, preventing the hollow-polygon illusion.
 * **Section Frame Manipulator:** A precision planar frame gizmo with corner brackets and an edge-mounted slider handle that repositions and tilts the active cross-section plane directly in the 3D viewport without obstructing the cut geometry.
 * **Dual-Plane Quarter Cut:** An orthogonal two-plane cross-section mode combining a primary cutting plane with a perpendicular secondary plane and synchronized cross-clipped stencil capping to reveal internal multi-axis cavities.
+* **Dual-Plane Stencil Bitmask:** Disjoint stencil bit allocation (`STENCIL_MASK_PRIMARY = 0x01`, `STENCIL_MASK_SECONDARY = 0x02`) isolating the primary and secondary cross-section stencil passes so quarter-cut hatch caps never bleed or overwrite each other on the GPU.
 * **Ray-Plane Mathematical Projection:** Projecting mouse rays against an invisible camera-facing planar surface to compute jitter-free 1D displacements along a 3D axis.
 * **Active Viewport Framing:** Dynamic camera frustum offsetting that centers the 3D model within the unobstructed viewport area whenever the right-hand Inspector Drawer opens or closes.
 * **RealView v2 Studio Pipeline:** High-dynamic-range studio lighting and reflection pipeline featuring selectable studio presets (3-Point Light, Dark Studio, Showroom), reflective ground contact shadows, and screen-space ambient occlusion (SSAO).
@@ -53,7 +54,10 @@ This document standardizes all technical, mechanical engineering, 3D graphics, a
 * **Morphing Pill Button:** A compact UI widget that seamlessly transforms its layout and role from an announcement button `[ Update to vX.X ]` into a real-time progress bar, and finally into a restart prompt `[ ↻ Restart QuickLook ]`.
 * **Single-Line Highlights Drawer (`[ ⓘ ]`):** A compact UI drawer that toggles a one-line summary extracted from release notes following the format `Highlights: <summary>`.
 * **Detached PowerShell Deployer:** A temporary standalone `.ps1` script spawned in a background process with `-WindowStyle Hidden` that shuts down QuickLook, unpacks `.qlplugin` via .NET `ZipFile`, atomically overwrites installation paths, restarts QuickLook, and self-deletes.
-* **Unified Engineering Workbench (v2.0):** The target UI architecture featuring a bottom floating Command Dock, right-docked collapsible multi-tab Inspector Drawer, and top-right 3D NavCube.
+* **Unified Engineering Workbench (v4.0):** The modular ES-module UI architecture featuring a bottom floating Command Dock, right-docked collapsible multi-tab Inspector Drawer, and top-right 3D NavCube.
+* **Persistent WebView2 Profile:** A single stable WebView2 user-data directory (`%LOCALAPPDATA%\QuickLook.Plugin.StepViewer\WebView2_Profile`) shared across preview sessions so IndexedDB `ModelCache_v8`, OpenCASCADE WASM bytecode cache, and `localStorage` preferences persist across QuickLook restarts.
+* **Hierarchical Escape Handshake:** A deterministic layered `Esc` dismissal protocol (`Context Menu → Popovers → Modals → Command Palette → Inspector Drawer → Active Tools → REQUEST_CLOSE_PREVIEW` to WPF host) that prevents accidental preview closure while preserving instant `Spacebar` close when no text input is focused.
+* **ES Module Lazy Chunking:** Bundling `src/web/main.js` with `esbuild` (`splitting: true`) into `Assets/dist/app.bundle.js` plus on-demand dynamic `import()` chunks (`Assets/dist/chunks/*`, e.g., 3D model export) and standalone IIFE Web Workers (`Assets/dist/workers/*`) to minimize cold-start parse time.
 
 ---
 

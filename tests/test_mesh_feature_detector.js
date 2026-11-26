@@ -22,7 +22,7 @@ const assert = require('assert');
 // 1. Environment Bootstrap & Module Loading
 // ---------------------------------------------------------------------------
 const vm = require('vm');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
 global.THREE = THREE;
 global.window = global;
 global.document = {
@@ -36,12 +36,11 @@ global.document = {
   getElementById: () => null
 };
 
-// Load cadState and measureEngine in global scope
-vm.runInThisContext(fs.readFileSync(path.join(__dirname, '../Assets/js/cadState.js'), 'utf8'));
-vm.runInThisContext(fs.readFileSync(path.join(__dirname, '../Assets/js/measureEngine.js'), 'utf8'));
-
-const MeshFeatureDetector = require(path.join(__dirname, '../Assets/js/meshFeatureDetector.js'));
+const { cadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createMeasureEngine } = require(path.join(__dirname, '../src/web/tools/measureEngine.js'));
+const { MeshFeatureDetector } = require(path.join(__dirname, '../src/web/loaders/meshFeatureDetector.js'));
 global.window.MeshFeatureDetector = MeshFeatureDetector;
+const measureEngine = createMeasureEngine({ store: cadStore });
 
 // Test Runner Harness
 let passedCount = 0;
@@ -477,12 +476,12 @@ runTest('Fixture 5: Snapping Integration (modelCadVertices & Hole Pitch)', () =>
     edgeIndices: result.edgeIndices
   };
 
-  // Populate cadState modelEdgeFeatures
-  modelEdgeFeatures = [];
-  modelEdgeFeatures.push(...result.edgeFeatures);
+  // Populate cadStore modelEdgeFeatures
+  cadStore.set('modelEdgeFeatures', [...result.edgeFeatures], { silent: true });
 
-  // Invoke indexModelVertices from measureEngine.js
-  indexModelVertices([mockMesh]);
+  // Invoke indexModelVertices from measureEngine
+  measureEngine.indexModelVertices([mockMesh]);
+  const modelCadVertices = cadStore.get('modelCadVertices');
 
   assert(Array.isArray(modelCadVertices), 'modelCadVertices must be populated');
   assert(modelCadVertices.length > 0, 'modelCadVertices must not be empty');
@@ -508,7 +507,6 @@ runTest('Fixture 5: Snapping Integration (modelCadVertices & Hole Pitch)', () =>
   assert(h2Center, 'Hole 2 center point must exist in modelCadVertices');
 
   // Verify measureEngine entity resolution functions
-  // Simulate Priority 1 snap target return object from measureEngine:293
   const snap1 = {
     type: 'point',
     subType: h1Center.subType || h1Center.type,
@@ -526,12 +524,12 @@ runTest('Fixture 5: Snapping Integration (modelCadVertices & Hole Pitch)', () =>
   };
 
   // Check isHoleEntity
-  assert.strictEqual(isHoleEntity(snap1), true, 'snap1 must be recognized as hole entity');
-  assert.strictEqual(isHoleEntity(snap2), true, 'snap2 must be recognized as hole entity');
+  assert.strictEqual(measureEngine.isHoleEntity(snap1), true, 'snap1 must be recognized as hole entity');
+  assert.strictEqual(measureEngine.isHoleEntity(snap2), true, 'snap2 must be recognized as hole entity');
 
   // Check getHoleInfo
-  const info1 = getHoleInfo(snap1);
-  const info2 = getHoleInfo(snap2);
+  const info1 = measureEngine.getHoleInfo(snap1);
+  const info2 = measureEngine.getHoleInfo(snap2);
 
   assert(info1, 'getHoleInfo(snap1) must return valid hole info object');
   assert(info2, 'getHoleInfo(snap2) must return valid hole info object');

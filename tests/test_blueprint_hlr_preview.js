@@ -6,17 +6,17 @@
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
+const MeshBVHLib = require('three-mesh-bvh');
+const { cadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createBlueprintSvgEngine } = require(path.join(__dirname, '../src/web/tools/blueprintSvgEngine.js'));
 
 let totalTests = 0;
 let passedTests = 0;
 let failedTests = 0;
 
-// Load MeshBVH UMD into global scope just like viewer.html does
 global.THREE = THREE;
-const bvhPath = path.join(__dirname, '../Assets/js/vendor/three-mesh-bvh.umd.js');
-const bvhCode = fs.readFileSync(bvhPath, 'utf8');
-new Function('THREE', 'var globalThis = global; var self = global; ' + bvhCode.replace(/typeof exports === 'object'/g, 'false'))(THREE);
+global.MeshBVHLib = MeshBVHLib;
 
 // Mock DOM elements for Preview Studio tests
 const mockElements = {
@@ -54,10 +54,20 @@ global.window = {
   }
 };
 
-// Load blueprintSvgEngine.js
-const blueprintEnginePath = path.join(__dirname, '../Assets/js/blueprintSvgEngine.js');
-const blueprintCode = fs.readFileSync(blueprintEnginePath, 'utf8');
-eval(blueprintCode);
+// Wire v4 ESM blueprintSvgEngine
+const bpEngine = createBlueprintSvgEngine({
+  store: cadStore,
+  getModelBodies: () => global.window.modelBodies,
+  getLoadedFileName: () => global.window.pendingFileName,
+  materialsEngine: global.window.MaterialsEngine
+});
+global.window.BlueprintEngine = bpEngine;
+global.window.BlueprintSvg = bpEngine;
+Object.defineProperty(global.window, 'currentUnit', {
+  get: () => cadStore.get('currentUnit'),
+  set: (v) => cadStore.set('currentUnit', v),
+  configurable: true
+});
 
 // Build a 2-body overlapping assembly so hidden lines are guaranteed to exist
 function createTestAssembly() {
@@ -245,8 +255,8 @@ runTest('Test 8 (Wave 3): Proper JPEG SOF marker walker skips APP1 fake 0xFFC0 &
   assert.strictEqual(dims.width, 1920, `Must skip fake APP1 0xFFC0 and read real width 1920, got ${dims.width}`);
   assert.strictEqual(dims.height, 1080, `Must read real height 1080, got ${dims.height}`);
 
-  // Verify blueprintWorker.js directly in Node
-  const workerCore = require(path.join(__dirname, '../Assets/blueprintWorker.js'));
+  // Verify blueprintCore.js directly in Node
+  const workerCore = require(path.join(__dirname, '../src/web/core/blueprintCore.js'));
   const boxGeom = new THREE.BoxGeometry(30, 20, 10);
   const wSvg = workerCore.generateBlueprintFromSerialized({
     bodies: [{

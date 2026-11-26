@@ -47,9 +47,9 @@ const {
   computeFaceNormal
 } = require('./stl_test_fixtures.js');
 
-const StlLoader = require(path.join(__dirname, '../Assets/js/stlLoader.js'));
-const MeshFeatureDetector = require(path.join(__dirname, '../Assets/js/meshFeatureDetector.js'));
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const { StlLoader } = require(path.join(__dirname, '../src/web/loaders/stlLoader.js'));
+const { MeshFeatureDetector } = require(path.join(__dirname, '../src/web/loaders/meshFeatureDetector.js'));
+const THREE = require('three');
 
 console.log('================================================================================');
 console.log('  TIER 1: FEATURE COVERAGE E2E TEST SUITE (F1 - F9)                             ');
@@ -581,7 +581,7 @@ describe('F7: Measure Engine Snap Index Integration', () => {
     const distEl = env.document.getElementById('measure-dist');
     const deltasEl = env.document.getElementById('measure-deltas');
 
-    assertEqual(titleEl.innerText, '⭕ Center-to-Center Holes (Pitch)', 'Card title indicates hole pitch analysis');
+    assertTrue(titleEl.innerText.includes('Center-to-Center Holes (Pitch)'), 'Card title indicates hole pitch analysis');
     assertEqual(distEl.innerText, 'Pitch: 50.00 mm', 'Center pitch is 50.00 mm via measureEngine');
     assertTrue(deltasEl.innerHTML.includes('30.00') && deltasEl.innerHTML.includes('40.00'), 'Deltas contain ΔX: 30.00 and ΔY: 40.00');
   });

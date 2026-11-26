@@ -2,6 +2,22 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.0.0] - 2026-11-26
+
+### Added & Overhauled
+- **ES Module + `esbuild` + Three.js 0.187.0 Architecture:**
+  - Migrated the entire web client from legacy global scripts (`Assets/js/`, Three.js r128) to modular ES2022 sources under `src/web/` (`core/`, `loaders/`, `render/`, `tools/`, `ui/`, `workers/`, and unified entry `src/web/main.js`) with `tsc --noEmit` JSDoc type-checking, `esbuild` code-splitting (`Assets/dist/app.bundle.js` + lazy chunks in `Assets/dist/chunks/`), and 6 standalone IIFE Web Workers (`Assets/dist/workers/`).
+  - Upgraded to **Three.js 0.187.0**, **three-mesh-bvh 0.10.0**, and **fflate 0.8.3** with `THREE.ColorManagement.enabled = true`, native `THREE.AgXToneMapping`, `THREE.SRGBColorSpace`, and MSAA + depth-aware bilateral **SSAO** compositing.
+- **Persistent WebView2 Profile & C# Host Hardening:**
+  - Replaced per-PID ephemeral temp profiles with a **Persistent WebView2 Profile** (`%LOCALAPPDATA%\QuickLook.Plugin.StepViewer\WebView2_Profile`) so `ModelCache_v8`, OpenCASCADE WASM bytecode cache, and user preferences survive across QuickLook launches.
+  - Added single-owner `RequestId` IPC correlation, bounded `cad-stream.local` streaming, hardened TLS 1.2/1.3 per-handler `PluginUpdateService` with 150 MB download cap, Zip-Bomb/Zip-Slip validation, SHA-256 sidecar verification, and atomic hidden PowerShell staging swap with rollback.
+- **Dual-Plane Stencil Bitmasks, Hierarchical Escape & Pro Workbench Tools:**
+  - Isolated primary (`0x01`) and secondary (`0x02`) section-cap stencil passes via **Dual-Plane Stencil Bitmasks** for clean Quarter Cut hatching.
+  - Implemented **Hierarchical Escape Handshake** (`Context Menu → Popovers → Modals → Command Palette → Drawer → Tools → REQUEST_CLOSE_PREVIEW`), restored all 8 toolbar buttons & hotkeys (`1–4`, `E`, `W`, `R`, `F`, `O`, `U`, `B`, `?`), and surfaced pro tools (3-Point Angle, Arc/Fillet Radius, Axial X/Y/Z Explode, Secondary Section Plane offset/flip, categorized `?` Shortcuts Overlay, and WYSIWYG Capture Studio framing).
+  - Upgraded IndexedDB cache to split-store **`ModelCache_v8`** preserving intact `{ normal, vertexColors }` and metadata across all 11 supported CAD/mesh formats.
+- **CI/CD & Full Automated Verification:**
+  - Added `.github/workflows/ci.yml` (`windows-latest`) running `npm run check`, `npm run build`, `npm test`, `dotnet test`, Release `net48` build, and `pack-plugin.ps1` `.qlplugin` + `.sha256` artifact verification.
+
 ## [3.0.2] - 2026-11-19
 
 ### Added & Improved
@@ -26,7 +42,7 @@ All notable changes to **QuickLook.Plugin.StepViewer** are documented in this fi
 
 ### Added
 - **Phase 6 — Native SolidWorks Support (`.SLDPRT` & `.SLDASM`):**
-  - Registered `.sldprt` and `.sldasm` in `Plugin.cs`, `QuickLook.Plugin.Metadata.config`, and `StepMetadataParser.cs` with fast OLE2 (`OpenMcdf` / `__ZLB`) and modern SolidWorks block header detection (`14 00 06 00 08 00`), plus XML metadata extraction.
+  - Registered `.sldprt` and `.sldasm` in `Plugin.cs`, `QuickLook.Plugin.Metadata.config`, and `StepMetadataParser.cs` with fast OLE2 (clean-room CFBF / `__ZLB`) and modern SolidWorks block header detection (`14 00 06 00 08 00`), plus XML metadata extraction.
   - Added sandboxed same-directory `https://cad-stream.local/cad-sibling` endpoint in `WebViewEnvironmentManager.cs` to resolve external sibling `.SLDPRT` components in `.SLDASM` assemblies without path traversal.
   - Implemented `Assets/js/solidworksWorker.js` and `Assets/js/solidworksLoader.js` to decode `Contents/DisplayLists` (`uoTempBodyTessData_c` / `uoTempFaceTessData_c`) triangle strips with preserved body/face colors, parse `swXmlContents/COMPINSTANCETREE` transforms, and fall back gracefully to embedded `PreviewPNG` thumbnails when cached tessellation is absent.
 - **Phase 5 — Smart Measure v2, 3D Printability & Precision Controls:**

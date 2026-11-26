@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-test-pack:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Type-check web modules (tsc --noEmit)
+        run: npm run check
+
+      - name: Build web bundles and workers
+        run: npm run build
+
+      - name: Run Node.js test suites
+        run: npm test
+
+      - name: Run C# xUnit test suite
+        run: dotnet test tests/QuickLook.Plugin.StepViewer.Tests.csproj --verbosity minimal
+
+      - name: Build Release plugin assembly (net48)
+        run: dotnet build QuickLook.Plugin.StepViewer.csproj -c Release
+
+      - name: Package .qlplugin & SHA-256 checksum
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File .\pack-plugin.ps1
+
+      - name: Verify packaged artifacts
+        shell: powershell
+        run: |
+          if (-not (Test-Path -LiteralPath 'QuickLook.Plugin.StepViewer.qlplugin')) {
+            throw 'Missing QuickLook.Plugin.StepViewer.qlplugin'
+          }
+          if (-not (Test-Path -LiteralPath 'QuickLook.Plugin.StepViewer.qlplugin.sha256')) {
+            throw 'Missing QuickLook.Plugin.StepViewer.qlplugin.sha256'
+          }
+          Get-Item 'QuickLook.Plugin.StepViewer.qlplugin', 'QuickLook.Plugin.StepViewer.qlplugin.sha256' | Format-Table Name, Length

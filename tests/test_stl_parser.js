@@ -20,13 +20,13 @@ const path = require('path');
 const assert = require('assert');
 
 // 1. Environment bootstrap: Load Three.js and StlLoader
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
 if (typeof global.window === 'undefined') {
   global.window = {};
 }
 global.THREE = THREE;
 
-const StlLoader = require(path.join(__dirname, '../Assets/js/stlLoader.js'));
+const { StlLoader } = require(path.join(__dirname, '../src/web/loaders/stlLoader.js'));
 global.window.StlLoader = StlLoader;
 
 console.log('================================================================');
@@ -577,28 +577,21 @@ test('T7.3: Scale Topology Invariant (isWatertight === true on 16,200 edges)', (
 // =============================================================================
 console.log('\n--- Suite 8: Pipeline Isolation & Worker Bypass ---');
 
-test('T8.1: Static ViewerApp Inspection - initViewport does not call initWorker()', () => {
-  const viewerAppSrc = fs.readFileSync(path.join(__dirname, '../Assets/js/viewerApp.js'), 'utf8');
-  const initViewportMatch = viewerAppSrc.match(/function\s+initViewport\s*\(\)\s*\{([\s\S]*?)\n\s*function\s+/);
-  assert(initViewportMatch, 'initViewport function must exist in Assets/js/viewerApp.js');
-  const body = initViewportMatch[1];
-  assert(!body.includes('initWorker('), 'initViewport must not eagerly call initWorker()');
+test('T8.1: Static RendererCore Inspection - initViewport does not eagerly spawn stepWorker', () => {
+  const rendererCoreSrc = fs.readFileSync(path.join(__dirname, '../src/web/render/rendererCore.js'), 'utf8');
+  assert(!rendererCoreSrc.includes("new Worker("), 'rendererCore.initViewport must not eagerly spawn Web Workers');
 });
 
 test('T8.2: Format Routing in detectCadFormat', () => {
-  const viewerAppSrc = fs.readFileSync(path.join(__dirname, '../Assets/js/viewerApp.js'), 'utf8');
-  const detectMatch = viewerAppSrc.match(/function\s+detectCadFormat\s*\([\s\S]*?\n\s*\}/);
-  assert(detectMatch, 'detectCadFormat must exist');
-  const fnCode = detectMatch[0];
-  const testFn = new Function('name', fnCode + '\nreturn detectCadFormat(name);');
+  const { detectCadFormat } = require(path.join(__dirname, '../src/web/render/rendererCore.js'));
 
-  assert.strictEqual(testFn('model.stl'), 'STL');
-  assert.strictEqual(testFn('MODEL.STL'), 'STL');
-  assert.strictEqual(testFn('component.step'), 'STEP');
-  assert.strictEqual(testFn('part.stp'), 'STEP');
-  assert.strictEqual(testFn('assembly.iges'), 'IGES');
-  assert.strictEqual(testFn('wire.igs'), 'IGES');
-  assert.strictEqual(testFn('shape.brep'), 'BREP');
+  assert.strictEqual(detectCadFormat('model.stl'), 'STL');
+  assert.strictEqual(detectCadFormat('MODEL.STL'), 'STL');
+  assert.strictEqual(detectCadFormat('component.step'), 'STEP');
+  assert.strictEqual(detectCadFormat('part.stp'), 'STEP');
+  assert.strictEqual(detectCadFormat('assembly.iges'), 'IGES');
+  assert.strictEqual(detectCadFormat('wire.igs'), 'IGES');
+  assert.strictEqual(detectCadFormat('shape.brep'), 'BREP');
 });
 
 test('T8.3: Mock Worker Isolation Check - STL buffer creates 0 Web Workers', () => {
@@ -789,21 +782,18 @@ test('T9.3: ASCII STL with 0 valid triangles throws "Invalid STL file: No valid 
 });
 
 test('T9.4: Token gating & load cancellation behavior validation', () => {
-  const viewerAppSrc = fs.readFileSync(path.join(__dirname, '../Assets/js/viewerApp.js'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '../src/web/main.js'), 'utf8');
+  const rendererCoreSrc = fs.readFileSync(path.join(__dirname, '../src/web/render/rendererCore.js'), 'utf8');
 
-  // Verify activeLoadId and workerDispatchedLoadId are declared
-  assert(/let\s+activeLoadId\s*=\s*0;/.test(viewerAppSrc), 'activeLoadId generation counter must be declared');
-  assert(/let\s+workerDispatchedLoadId\s*=\s*0;/.test(viewerAppSrc), 'workerDispatchedLoadId must be declared');
+  // Verify activeLoadId generation counter is declared and incremented
+  assert(/let\s+activeLoadId\s*=\s*0;/.test(mainSrc), 'activeLoadId generation counter must be declared in main.js');
+  assert(/\+\+activeLoadId/.test(mainSrc), 'loadModelFromUrl must increment activeLoadId');
 
-  // Verify loadId increment in startTessellation
-  assert(/activeLoadId/.test(viewerAppSrc) && /\+\+activeLoadId/.test(viewerAppSrc), 'startTessellation must increment activeLoadId');
+  // Verify guard on worker messages in main.js
+  assert(mainSrc.includes('if (msg.loadId && msg.loadId !== activeLoadId) return;'), 'Worker onmessage must check msg.loadId vs activeLoadId');
 
-  // Verify guard on PARSE_SUCCESS in currentWorker.onmessage
-  assert(viewerAppSrc.includes('if (msg.loadId && msg.loadId !== activeLoadId) return;'), 'PARSE_SUCCESS must check msg.loadId vs activeLoadId');
-  assert(viewerAppSrc.includes('if (workerDispatchedLoadId !== activeLoadId || activeCadFormat === \'STL\''), 'PARSE_SUCCESS must reject stale worker messages when activeCadFormat is STL');
-
-  // Verify onTessellationComplete token guard
-  assert(viewerAppSrc.includes('if (data.loadId && data.loadId !== activeLoadId) return;'), 'onTessellationComplete must check data.loadId vs activeLoadId');
+  // Verify ingestTessellatedModel token guard in rendererCore.js
+  assert(rendererCoreSrc.includes('if (data.loadId && activeLoadId > 0 && data.loadId !== activeLoadId) return null;'), 'ingestTessellatedModel must check data.loadId vs activeLoadId');
 
   // Functional simulation of token gating
   let activeLoadId = 0;

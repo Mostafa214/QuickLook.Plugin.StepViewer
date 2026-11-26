@@ -22,8 +22,8 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const fflate = require('../Assets/js/vendor/fflate.min.js');
-const SolidWorksLoader = require('../Assets/js/solidworksLoader.js');
+const fflate = require('fflate');
+const { SolidWorksLoader } = require('../src/web/loaders/solidworksLoader.js');
 
 const PHOTOBOOTH_DIR = 'F:/Projects/PhotoBooth/PhotoBooth - Structure';
 

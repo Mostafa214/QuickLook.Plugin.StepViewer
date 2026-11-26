@@ -18,13 +18,12 @@ $outputZip = Join-Path $baseDir $packageName
 $outputSha256 = $outputZip + ".sha256"
 
 # ------------------------------------------------------------------------------
-# 0. Version Consistency Check (.csproj, Metadata.config, cadStore.js / cadState.js)
+# 0. Version Consistency Check (.csproj, Metadata.config, src\web\core\cadStore.js)
 # ------------------------------------------------------------------------------
 Write-Host "`n[0/5] Verifying version consistency across project files..." -ForegroundColor Yellow
 $csprojPath = Join-Path $baseDir "QuickLook.Plugin.StepViewer.csproj"
 $metadataPath = Join-Path $baseDir "QuickLook.Plugin.Metadata.config"
-$cadStorePath = Join-Path $baseDir "src\web\core\cadStore.js"
-$cadStatePath = if (Test-Path -LiteralPath $cadStorePath) { $cadStorePath } else { Join-Path $baseDir "Assets\js\cadState.js" }
+$cadStatePath = Join-Path $baseDir "src\web\core\cadStore.js"
 $cadStateLabel = Split-Path -Leaf $cadStatePath
 
 [xml]$csprojXml = Get-Content -Path $csprojPath -Raw
@@ -95,31 +94,24 @@ foreach ($f in $requiredFiles) {
 }
 
 $sourceAssetsDir = Join-Path $baseDir "Assets"
-$hasJsAssets = Test-Path -LiteralPath (Join-Path $sourceAssetsDir "js")
-$hasDistAssets = Test-Path -LiteralPath (Join-Path $sourceAssetsDir "dist")
+$sourceDistDir = Join-Path $sourceAssetsDir "dist"
+if (-not (Test-Path -LiteralPath $sourceDistDir)) {
+    throw "Required Assets\dist bundle directory is missing. Run 'npm run build' before packaging."
+}
 
 $requiredAssets = @(
     "viewer.html",
-    "stepWorker.js",
-    "stlWorker.js",
-    "solidworksWorker.js",
-    "three.min.js",
-    "OrbitControls.js",
     "occt-import-js.js",
     "occt-import-js.wasm",
-    "css\viewer.css"
+    "css\viewer.css",
+    "dist\app.bundle.js",
+    "dist\workers\stepWorker.js",
+    "dist\workers\stlWorker.js",
+    "dist\workers\solidworksWorker.js",
+    "dist\workers\meshWorker.js",
+    "dist\workers\blueprintWorker.js",
+    "dist\workers\exportWorker.js"
 )
-if ($hasJsAssets) {
-    # Transitional: classic Assets\js scripts are still shipped alongside the bundled Assets\dist output.
-    $requiredAssets += @(
-        "js\viewerApp.js",
-        "js\stlLoader.js",
-        "js\solidworksLoader.js",
-        "js\meshFeatureDetector.js",
-        "js\meshFormatLoader.js",
-        "js\modelExportEngine.js"
-    )
-}
 
 $assetsPath = Join-Path $binDir "Assets"
 foreach ($a in $requiredAssets) {
@@ -129,18 +121,16 @@ foreach ($a in $requiredAssets) {
     }
 }
 
-if ($hasDistAssets) {
-    $sourceDistCount = @(Get-ChildItem -LiteralPath (Join-Path $sourceAssetsDir "dist") -Recurse -File).Count
-    $outputDistDir = Join-Path $assetsPath "dist"
-    $outputDistCount = 0
-    if (Test-Path -LiteralPath $outputDistDir) {
-        $outputDistCount = @(Get-ChildItem -LiteralPath $outputDistDir -Recurse -File).Count
-    }
-    if ($sourceDistCount -eq 0 -or $outputDistCount -ne $sourceDistCount) {
-        throw "Assets\dist is incomplete in build output (source files: $sourceDistCount, output files: $outputDistCount)"
-    }
-    Write-Host "  -> Assets\dist bundle verified ($outputDistCount files)" -ForegroundColor Green
+$sourceDistCount = @(Get-ChildItem -LiteralPath $sourceDistDir -Recurse -File).Count
+$outputDistDir = Join-Path $assetsPath "dist"
+$outputDistCount = 0
+if (Test-Path -LiteralPath $outputDistDir) {
+    $outputDistCount = @(Get-ChildItem -LiteralPath $outputDistDir -Recurse -File).Count
 }
+if ($sourceDistCount -eq 0 -or $outputDistCount -ne $sourceDistCount) {
+    throw "Assets\dist is incomplete in build output (source files: $sourceDistCount, output files: $outputDistCount)"
+}
+Write-Host "  -> Assets\dist bundle verified ($outputDistCount files)" -ForegroundColor Green
 
 # WebView2Loader.dll per architecture: prefer the build output, fall back to the NuGet package cache.
 $loaderRuntimeIds = @("win-x64", "win-x86", "win-arm64")

@@ -20,13 +20,10 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
-const THREE_PATH = fs.existsSync(path.resolve(__dirname, '../Assets/three.min.js'))
-  ? path.resolve(__dirname, '../Assets/three.min.js')
-  : path.resolve(process.cwd(), 'Assets/three.min.js');
 
 let THREE = null;
 try {
-  THREE = require(THREE_PATH);
+  THREE = require('three');
 } catch (e) {
   // Graceful fallback if THREE is supplied externally
 }
@@ -905,33 +902,365 @@ function createCadEnvironment(options = {}) {
     return false;
   }
 
-  // Conditionally load client modules based on options
+  // Wire real v4 ESM modules from src/web/ onto sandbox & sandbox.window
+  const cadStoreMod = require(path.resolve(ROOT_DIR, 'src/web/core/cadStore.js'));
+  const store = cadStoreMod.createCadStore();
+  store.patch({
+    scene: mockScene,
+    camera: mockCamera,
+    renderer: mockRenderer,
+    modelGroup: THREE ? new THREE.Group() : null,
+    measureGroup: THREE ? new THREE.Group() : null,
+    modelBodies: [],
+    modelEdgeFeatures: [],
+    modelCadVertices: [],
+    currentUnit: 'mm',
+    isMeasureActive: false,
+    isSectionActive: false,
+    selectedCadEntities: [],
+    selectedBodyForProps: -1
+  }, { silent: true });
+
+  const STORE_KEYS = [
+    'scene', 'camera', 'renderer', 'controls', 'modelGroup', 'measureGroup',
+    'modelBodies', 'assemblyTree', 'modelEdgeFeatures', 'modelCadVertices',
+    'modelPhysicalProps', 'currentUnit', 'isMeasureActive', 'isSectionActive',
+    'selectedCadEntities', 'selectedBodyForProps', 'selectedBodyId', 'isolatedBodyId',
+    'currentExplodePercent', 'theme', 'displayMode'
+  ];
+  for (const key of STORE_KEYS) {
+    const desc = {
+      get: () => store.get(key),
+      set: (v) => store.set(key, v),
+      enumerable: true,
+      configurable: true
+    };
+    Object.defineProperty(sandbox, key, desc);
+    Object.defineProperty(sandbox.window, key, desc);
+  }
+
+  function expose(name, val) {
+    sandbox[name] = val;
+    sandbox.window[name] = val;
+  }
+
+  function withMockDoc(fn) {
+    return function (...args) {
+      const prevDoc = global.document;
+      const prevWin = global.window;
+      global.document = mockDocument;
+      global.window = sandbox.window;
+      try {
+        return fn.apply(this, args);
+      } finally {
+        global.document = prevDoc;
+        global.window = prevWin;
+      }
+    };
+  }
+
+  // Always expose CadStore & unit helpers when loadCadState is set
   if (options.loadCadState) {
-    loadScript('Assets/js/cadState.js');
-    if (context.camera === null && mockCamera) context.camera = mockCamera;
-    if (context.scene === null && mockScene) context.scene = mockScene;
-    if (context.renderer === null && mockRenderer) context.renderer = mockRenderer;
-    if (sandbox.window) {
-      sandbox.window.camera = context.camera;
-      sandbox.window.scene = context.scene;
-      sandbox.window.renderer = context.renderer;
+    expose('CadStore', store);
+    expose('APP_CURRENT_VERSION', cadStoreMod.APP_CURRENT_VERSION);
+    expose('SUPPORTED_UNITS', cadStoreMod.SUPPORTED_UNITS);
+    expose('UNIT_META', cadStoreMod.UNIT_META);
+    expose('getUnitMeta', cadStoreMod.getUnitMeta);
+    expose('convertFromMm', cadStoreMod.convertFromMm);
+    expose('convertToMm', cadStoreMod.convertToMm);
+    expose('formatLength', (mm, u) => cadStoreMod.formatLength(mm, u || store.get('currentUnit')));
+    expose('formatArea', (mm2, u) => cadStoreMod.formatArea(mm2, u || store.get('currentUnit')));
+    expose('formatVolume', (mm3, u) => cadStoreMod.formatVolume(mm3, u || store.get('currentUnit')));
+    expose('toggleUnits', () => {
+      const next = store.get('currentUnit') === 'mm' ? 'in' : 'mm';
+      store.set('currentUnit', next);
+      return next;
+    });
+  }
+
+  if (options.loadStlLoader) {
+    const { StlLoader } = require(path.resolve(ROOT_DIR, 'src/web/loaders/stlLoader.js'));
+    expose('StlLoader', StlLoader);
+  }
+  if (options.loadFeatureDetector) {
+    const { MeshFeatureDetector } = require(path.resolve(ROOT_DIR, 'src/web/loaders/meshFeatureDetector.js'));
+    expose('MeshFeatureDetector', MeshFeatureDetector);
+  }
+
+  let materialsEngine = null;
+  if (options.loadMaterialsEngine || options.loadMeasureEngine || options.loadBlueprintSvg || options.loadAppearancePopover) {
+    const matMod = require(path.resolve(ROOT_DIR, 'src/web/render/materialsEngine.js'));
+    materialsEngine = matMod.createMaterialsEngine({
+      store,
+      getModelBodies: () => store.get('modelBodies') || [],
+      getModelPhysicalProps: () => store.get('modelPhysicalProps'),
+      requestRender: () => {}
+    });
+    if (typeof materialsEngine.setInfill === 'function') {
+      materialsEngine.setInfill(100);
     }
+    const matWrapper = Object.assign({}, materialsEngine, {
+      getAllMaterials: () => matMod.STANDARD_MATERIALS,
+      clampInfill: matMod.clampInfill,
+      getSelectedMaterialName: () => {
+        const m = materialsEngine.getSelectedMaterial ? materialsEngine.getSelectedMaterial() : matMod.STANDARD_MATERIALS[0];
+        return m ? m.name : '';
+      },
+      selectMaterial: (id) => {
+        const found = materialsEngine.findMaterial ? materialsEngine.findMaterial(id) : matMod.STANDARD_MATERIALS.find((m) => m.id === id || m.name === id);
+        return materialsEngine.selectMaterial(found ? found.id : matMod.STANDARD_MATERIALS[0].id);
+      },
+      getPrintMetrics: () => {
+        const props = store.get('modelPhysicalProps');
+        if (!props) return null;
+        const unit = store.get('currentUnit') || 'mm';
+        const mat = materialsEngine.getSelectedMaterial ? materialsEngine.getSelectedMaterial() : matMod.STANDARD_MATERIALS[0];
+        const infill = typeof materialsEngine.getInfill === 'function' ? materialsEngine.getInfill() : 100;
+        const volMm3 = props.volumeMm3 !== undefined ? props.volumeMm3 : (props.totalVolumeMm3 || 0);
+        const areaMm2 = props.areaMm2 !== undefined ? props.areaMm2 : (props.totalAreaMm2 || 0);
+        const calc = matMod.computePhysicalProperties({
+          volumeMm3: volMm3,
+          areaMm2: areaMm2,
+          densityGPerCm3: mat.density,
+          infillPercent: infill,
+          unit
+        });
+        return Object.assign({}, calc, {
+          massKg: calc.massKg,
+          massGrams: calc.massGrams,
+          effectiveVolMm3: calc.effectiveVolMm3,
+          filamentLengthM: calc.filamentLengthMeters,
+          spoolPercent: calc.spoolFractionPercent
+        });
+      },
+      getTotalMassKg: () => {
+        const m = matWrapper.getPrintMetrics();
+        return m ? m.massKg : 0;
+      }
+    });
+    expose('MaterialsEngine', matWrapper);
+    expose('STANDARD_MATERIALS', matMod.STANDARD_MATERIALS);
+    expose('formatDim', (v, u) => matMod.formatDim(v, u || store.get('currentUnit')));
+    expose('formatVol', (mm3) => {
+      const u = store.get('currentUnit') || 'mm';
+      if (u === 'in') return `${(Number(mm3 || 0) / 16387.064).toFixed(3)} in³`;
+      return `${(Number(mm3 || 0) / 1000).toFixed(2)} cm³`;
+    });
+    expose('formatMass', (kg) => {
+      const g = Number(kg || 0) * 1000;
+      const u = store.get('currentUnit') || 'mm';
+      if (u === 'in' || u === 'ft') {
+        const lb = g / 453.59237;
+        return lb >= 1 ? `${lb.toFixed(2)} lb` : `${(g / 28.349523125).toFixed(2)} oz`;
+      }
+      return g >= 1000 ? `${(g / 1000).toFixed(2)} kg` : `${g.toFixed(1)} g`;
+    });
+    expose('updatePhysicalPropertiesCard', () => {
+      const m = matWrapper.getPrintMetrics();
+      if (!m) return;
+      const volEl = mockDocument.getElementById('prop-vol') || mockDocument.getElementById('props-vol');
+      const areaEl = mockDocument.getElementById('prop-area') || mockDocument.getElementById('props-area');
+      const weightEl = mockDocument.getElementById('prop-weight') || mockDocument.getElementById('props-weight');
+      const bannerWeight = mockDocument.getElementById('active-mat-weight');
+      const printMass = mockDocument.getElementById('print-est-mass');
+      const printLen = mockDocument.getElementById('print-est-length') || mockDocument.getElementById('prop-filament');
+      const printSpool = mockDocument.getElementById('print-est-spool') || mockDocument.getElementById('prop-spool');
+      const formattedMass = sandbox.window.formatMass(m.massKg);
+      if (volEl) volEl.innerText = sandbox.window.formatVol(m.volumeMm3);
+      if (areaEl) areaEl.innerText = cadStoreMod.formatArea(m.areaMm2, store.get('currentUnit'));
+      if (weightEl) weightEl.innerText = formattedMass;
+      if (bannerWeight) bannerWeight.innerText = formattedMass;
+      if (printMass) printMass.innerText = formattedMass;
+      if (printLen) printLen.innerText = `${m.filamentLengthM.toFixed(2)} m`;
+      if (printSpool) printSpool.innerText = `${m.spoolPercent.toFixed(1)}% of 1kg`;
+    });
   }
-  if (options.loadStlLoader) loadScript('Assets/js/stlLoader.js');
-  if (options.loadFeatureDetector) loadScript('Assets/js/meshFeatureDetector.js');
-  if (options.loadMaterialsEngine) loadScript('Assets/js/materialsEngine.js');
+
+  let measureEngine = null;
   if (options.loadMeasureEngine) {
-    loadScript('Assets/js/materialsEngine.js');
-    loadScript('Assets/js/measureEngine.js');
+    const measMod = require(path.resolve(ROOT_DIR, 'src/web/tools/measureEngine.js'));
+    measureEngine = measMod.createMeasureEngine({
+      store,
+      getCamera: () => store.get('camera'),
+      getRenderer: () => store.get('renderer'),
+      getModelGroup: () => store.get('modelGroup'),
+      getModelBodies: () => store.get('modelBodies') || [],
+      getModelEdgeFeatures: () => store.get('modelEdgeFeatures') || [],
+      requestRender: () => {},
+      showToast: sandbox.window.showToast
+    });
+    expose('MeasureEngine', measureEngine);
+    expose('indexModelVertices', withMockDoc(measureEngine.indexModelVertices));
+    expose('findSnapTarget', withMockDoc(measureEngine.findSnapTarget));
+    expose('handleUnifiedClick', withMockDoc(measureEngine.handleUnifiedClick));
+    expose('isPointOccluded', measureEngine.isPointOccluded);
+    expose('isHoleEntity', measureEngine.isHoleEntity);
+    expose('getHoleInfo', measureEngine.getHoleInfo);
+    expose('clearMeasurement', withMockDoc(measureEngine.clearMeasurement));
+    expose('toggleMeasureMode', withMockDoc(measureEngine.toggleMeasureMode));
   }
-  if (options.loadWorkbenchUi) loadScript('Assets/js/workbenchUiEngine.js');
-  if (options.loadBlueprintSvg) loadScript('Assets/js/blueprintSvgEngine.js');
-  if (options.loadSectionEngine) loadScript('Assets/js/sectionEngine.js');
-  if (options.loadExplodedView) loadScript('Assets/js/explodedView.js');
-  if (options.loadAssemblyTree) loadScript('Assets/js/assemblyTree.js');
+
+  let sectionEngine = null;
+  if (options.loadSectionEngine) {
+    const secMod = require(path.resolve(ROOT_DIR, 'src/web/render/sectionEngine.js'));
+    sectionEngine = secMod.createSectionEngine({
+      store,
+      getRenderer: () => store.get('renderer'),
+      getCamera: () => store.get('camera'),
+      getModelGroup: () => store.get('modelGroup'),
+      getModelBodies: () => store.get('modelBodies') || [],
+      requestRender: () => {}
+    });
+    expose('SectionEngine', sectionEngine);
+    expose('toggleSectionView', withMockDoc(sectionEngine.toggleSectionView));
+    expose('setSectionAxis', withMockDoc(sectionEngine.setSectionAxis));
+    expose('updateSectionFromSlider', withMockDoc((pct) => sectionEngine.setPrimaryOffset(pct / 100)));
+    expose('flipSectionDirection', withMockDoc(sectionEngine.flipPrimaryPlane));
+    expose('highlightSectionGizmo', sectionEngine.highlightSectionGizmo);
+    expose('syncSectionStencilTransforms', sectionEngine.syncSectionStencilTransforms);
+    Object.defineProperty(sandbox, 'sectionGizmoMesh', { get: () => sectionEngine.getGizmoMesh(), configurable: true });
+    Object.defineProperty(sandbox, 'sectionPlaneHelperMesh', { get: () => sectionEngine.getHelperMeshes().primaryHelperMesh, configurable: true });
+    Object.defineProperty(sandbox, 'sectionStencilGroup', { get: () => sectionEngine.getStencilGroup(), configurable: true });
+    Object.defineProperty(sandbox, 'sectionPlane', { get: () => sectionEngine.getPlanes().primaryPlane, configurable: true });
+    Object.defineProperty(sandbox, 'sectionBox', { get: () => sectionEngine.getState().sectionBox, set: (v) => sectionEngine.setSectionBox(v), configurable: true });
+  }
+
+  let explodedView = null;
+  if (options.loadExplodedView) {
+    const expMod = require(path.resolve(ROOT_DIR, 'src/web/render/explodedView.js'));
+    explodedView = expMod.createExplodedView({
+      store,
+      getModelBodies: () => store.get('modelBodies') || [],
+      getCamera: () => store.get('camera'),
+      getRenderer: () => store.get('renderer'),
+      computeSafeCameraDistance: sandbox.computeSafeCameraDistance,
+      onSyncSectionStencils: () => {
+        const fn = sandbox.syncSectionStencilTransforms || sandbox.window.syncSectionStencilTransforms;
+        if (typeof fn === 'function') fn();
+      },
+      requestRender: () => {}
+    });
+    expose('ExplodedView', explodedView);
+    expose('initExplodeVectors', explodedView.initExplodeVectors);
+    expose('setExplodeProgress', withMockDoc(explodedView.setExplodeProgress));
+    expose('resetExplodedView', withMockDoc(explodedView.resetExplodedView));
+    expose('toggleExplode', () => {
+      const bodies = store.get('modelBodies') || [];
+      if (bodies.length < 2) {
+        if (typeof sandbox.window.showToast === 'function') {
+          sandbox.window.showToast('Exploded view requires an assembly with multiple parts');
+        }
+        return false;
+      }
+      const cur = explodedView.getExplodePercent ? explodedView.getExplodePercent() : 0;
+      explodedView.setExplodeProgress(cur > 0 ? 0 : 100, false);
+      return true;
+    });
+  }
+
+  let assemblyTree = null;
+  if (options.loadAssemblyTree || options.loadAppearancePopover) {
+    const treeMod = require(path.resolve(ROOT_DIR, 'src/web/ui/assemblyTree.js'));
+    assemblyTree = treeMod.createAssemblyTree({
+      store,
+      getScene: () => store.get('scene'),
+      getCamera: () => store.get('camera'),
+      getModelBodies: () => store.get('modelBodies') || [],
+      showToast: sandbox.window.showToast
+    });
+    expose('AssemblyTree', assemblyTree);
+    expose('buildModelTree', withMockDoc((...args) => {
+      const res = assemblyTree.buildModelTree(...args);
+      const bodies = store.get('modelBodies') || [];
+      const btnExplode = mockDocument.getElementById('btn-explode');
+      if (btnExplode) {
+        if (bodies.length < 2) {
+          btnExplode.style.opacity = '0.45';
+          btnExplode.title = 'Exploded View (Requires Assembly with 2+ parts)';
+        } else {
+          btnExplode.style.opacity = '1';
+          btnExplode.title = 'Exploded Assembly View [X]';
+        }
+      }
+      return res;
+    }));
+    expose('isolateBody', withMockDoc(assemblyTree.isolateBody));
+    expose('setBodyVisibility', withMockDoc(assemblyTree.setBodyVisibility));
+    expose('setBodyGhostMode', withMockDoc(assemblyTree.setBodyGhostMode));
+  }
+
   if (options.loadAppearancePopover) {
-    loadScript('Assets/js/assemblyTree.js');
-    loadScript('Assets/js/appearancePopover.js');
+    const popMod = require(path.resolve(ROOT_DIR, 'src/web/ui/appearancePopover.js'));
+    const popover = popMod.createAppearancePopover({
+      store,
+      getModelBodies: () => store.get('modelBodies') || [],
+      materialsEngine,
+      assemblyTree,
+      requestRender: () => {},
+      showToast: (...a) => sandbox.window.showToast && sandbox.window.showToast(...a)
+    });
+    expose('AppearancePopover', popover);
+    expose('setBodyColor', withMockDoc(popover.setBodyColor));
+    expose('autoColorizeAssembly', withMockDoc(popover.autoColorizeAssembly));
+    expose('openColorPickerPopover', withMockDoc(popover.openColorPickerPopover));
+    expose('closeColorPickerPopover', withMockDoc(popover.closeColorPickerPopover));
+    expose('setupAppearanceListeners', withMockDoc(() => {
+      if (typeof popover.setupListeners === 'function') popover.setupListeners();
+    }));
+  }
+
+  if (options.loadBlueprintSvg) {
+    const bpMod = require(path.resolve(ROOT_DIR, 'src/web/tools/blueprintSvgEngine.js'));
+    const bp = bpMod.createBlueprintSvgEngine({
+      store,
+      getModelBodies: () => store.get('modelBodies') || [],
+      materialsEngine,
+      sectionEngine,
+      showToast: sandbox.window.showToast
+    });
+    expose('BlueprintSvg', bp);
+    expose('BlueprintEngine', bp);
+  }
+
+  if (options.loadWorkbenchUi) {
+    const uiMod = require(path.resolve(ROOT_DIR, 'src/web/ui/workbenchUiEngine.js'));
+    const ui = uiMod.createWorkbenchUI({
+      store,
+      getScene: () => store.get('scene'),
+      getModelGroup: () => store.get('modelGroup'),
+      getModelBodies: () => store.get('modelBodies') || [],
+      materialsEngine,
+      measureEngine,
+      sectionEngine,
+      explodedView,
+      assemblyTree,
+      requestRender: () => {},
+      showToast: sandbox.window.showToast
+    });
+    expose('WorkbenchUI', ui);
+    expose('updateExplodeToolState', () => {
+      const prevDoc = global.document;
+      global.document = mockDocument;
+      try {
+        return ui.updateExplodeToolState();
+      } finally {
+        global.document = prevDoc;
+      }
+    });
+    expose('isSingleBodyStlModel', ui.isSingleBodyStlModel);
+    expose('toggleExplode', () => {
+      const bodies = store.get('modelBodies') || [];
+      if (bodies.length < 2) {
+        sandbox.window.showToast('Exploded View requires an assembly with 2+ parts');
+        return false;
+      }
+      if (explodedView && typeof explodedView.setExplodeProgress === 'function') {
+        const cur = explodedView.getExplodePercent ? explodedView.getExplodePercent() : 0;
+        explodedView.setExplodeProgress(cur > 0 ? 0 : 100, false);
+        return true;
+      }
+      return false;
+    });
   }
 
   return {

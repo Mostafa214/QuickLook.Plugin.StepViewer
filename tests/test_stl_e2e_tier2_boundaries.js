@@ -49,9 +49,9 @@ const {
   toArrayBuffer
 } = require('./stl_test_fixtures.js');
 
-const StlLoader = require(path.join(__dirname, '../Assets/js/stlLoader.js'));
-const MeshFeatureDetector = require(path.join(__dirname, '../Assets/js/meshFeatureDetector.js'));
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const { StlLoader } = require(path.join(__dirname, '../src/web/loaders/stlLoader.js'));
+const { MeshFeatureDetector } = require(path.join(__dirname, '../src/web/loaders/meshFeatureDetector.js'));
+const THREE = require('three');
 
 console.log('================================================================================');
 console.log('  TIER 2: BOUNDARY & CORNER CASES E2E TEST SUITE (F1 - F9)                      ');

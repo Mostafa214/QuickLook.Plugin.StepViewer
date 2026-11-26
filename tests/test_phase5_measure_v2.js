@@ -8,7 +8,10 @@ const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
 const vm = require('vm');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
+const MeshBVHLib = require('three-mesh-bvh');
+const { createCadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createMeasureEngine } = require(path.join(__dirname, '../src/web/tools/measureEngine.js'));
 
 function createMockElement(id) {
   return {
@@ -135,7 +138,11 @@ function createSandbox(withBvh = true) {
     isAutoRotateActive: false,
     initialCameraState: { position: new THREE.Vector3(), target: new THREE.Vector3() },
     currentModelCenter: new THREE.Vector3(),
-    formatDim: (v) => `${Number(v).toFixed(2)} mm`,
+    formatDim: (v) => {
+      const u = (sandbox.CadStore && sandbox.CadStore.get && sandbox.CadStore.get('currentUnit')) || 'mm';
+      if (u === 'in') return `${(Number(v) / 25.4).toFixed(3)} in`;
+      return `${Number(v).toFixed(2)} mm`;
+    },
     formatCoord: (v) => Number(v).toFixed(2),
     document: {
       getElementById: (id) => domElements[id] || null,
@@ -149,15 +156,73 @@ function createSandbox(withBvh = true) {
   sandbox.globalThis = sandbox;
   sandbox._domElements = domElements;
 
-  vm.createContext(sandbox);
+  const store = createCadStore();
+  store.patch({
+    scene: sandbox.scene,
+    camera: sandbox.camera,
+    renderer: sandbox.renderer,
+    modelGroup: sandbox.modelGroup,
+    measureGroup: sandbox.measureGroup,
+    modelBodies: sandbox.modelBodies,
+    modelEdgeFeatures: sandbox.modelEdgeFeatures,
+    modelCadVertices: sandbox.modelCadVertices,
+    currentUnit: sandbox.currentUnit,
+    isMeasureActive: sandbox.isMeasureActive
+  }, { silent: true });
 
-  if (withBvh) {
-    const bvhCode = fs.readFileSync(path.join(__dirname, '../Assets/js/vendor/three-mesh-bvh.umd.js'), 'utf8');
-    vm.runInContext(bvhCode, sandbox);
+  const storeProxy = {
+    get: (k) => (sandbox.CadStore && sandbox.CadStore !== storeProxy ? sandbox.CadStore.get(k) : store.get(k)),
+    set: (k, v, o) => (sandbox.CadStore && sandbox.CadStore !== storeProxy ? sandbox.CadStore.set(k, v, o) : store.set(k, v, o)),
+    patch: (obj, o) => {
+      if (sandbox.CadStore && sandbox.CadStore !== storeProxy) {
+        if (typeof sandbox.CadStore.patch === 'function') return sandbox.CadStore.patch(obj, o);
+        if (obj && typeof obj === 'object') Object.keys(obj).forEach((k) => sandbox.CadStore.set(k, obj[k], o));
+        return;
+      }
+      return store.patch(obj, o);
+    },
+    on: (ev, fn) => (sandbox.CadStore && sandbox.CadStore !== storeProxy ? sandbox.CadStore.on(ev, fn) : store.on(ev, fn)),
+    off: (ev, fn) => (sandbox.CadStore && sandbox.CadStore !== storeProxy ? sandbox.CadStore.off(ev, fn) : store.off(ev, fn)),
+    emit: (ev, p) => (sandbox.CadStore && sandbox.CadStore !== storeProxy ? sandbox.CadStore.emit(ev, p) : store.emit(ev, p)),
+    formatDimension: (mm) => (sandbox.CadStore && sandbox.CadStore !== storeProxy && typeof sandbox.CadStore.formatDimension === 'function' ? sandbox.CadStore.formatDimension(mm) : store.formatDimension(mm)),
+    convertFromMm: (mm) => (sandbox.CadStore && sandbox.CadStore !== storeProxy && typeof sandbox.CadStore.convertFromMm === 'function' ? sandbox.CadStore.convertFromMm(mm) : store.convertFromMm(mm))
+  };
+
+  for (const k of ['isMeasureActive', 'currentUnit', 'snapIndicator', 'modelBodies', 'modelEdgeFeatures', 'modelCadVertices']) {
+    Object.defineProperty(sandbox, k, {
+      get: () => storeProxy.get(k),
+      set: (v) => storeProxy.set(k, v),
+      configurable: true,
+      enumerable: true
+    });
   }
+  Object.defineProperty(sandbox, 'rubberbandLine', {
+    get: () => storeProxy.get('rubberbandLine') || sandbox.measureGroup.children.find((c) => c && c.isLine) || null,
+    set: (v) => storeProxy.set('rubberbandLine', v),
+    configurable: true,
+    enumerable: true
+  });
 
-  const measureCode = fs.readFileSync(path.join(__dirname, '../Assets/js/measureEngine.js'), 'utf8');
-  vm.runInContext(measureCode, sandbox);
+  global.document = sandbox.document;
+  global.window = sandbox;
+  sandbox.MeshBVHLib = withBvh ? MeshBVHLib : null;
+
+  const engine = createMeasureEngine({
+    store: storeProxy,
+    getCamera: () => sandbox.camera,
+    getRenderer: () => sandbox.renderer,
+    getModelGroup: () => sandbox.modelGroup,
+    getMeasureGroup: () => sandbox.measureGroup,
+    getModelBodies: () => storeProxy.get('modelBodies'),
+    getModelEdgeFeatures: () => storeProxy.get('modelEdgeFeatures'),
+    getModelDistance: () => sandbox.currentModelDistance,
+    getActiveSectionPlanes: () => (sandbox.isSectionActive && sandbox.sectionPlane ? [sandbox.sectionPlane] : []),
+    requestRender: () => {}
+  });
+  Object.assign(sandbox, engine);
+  sandbox.MeasureEngine = engine;
+  sandbox.module.exports = engine;
+  sandbox.CadStore = store;
 
   return sandbox;
 }
@@ -452,14 +517,15 @@ runTest('Test 9 (Wave 3): Geometric fixes — hole planar pitch, clamped point-t
 
 runTest('Test 10 (Wave 3): Live CadStore unit refresh on pins, section-plane clipping & Pro Inspection Tools (3-Pt Angle, Arc Radius, Bounding Envelope)', () => {
   const sb = createSandbox(true);
+  sb.MeasureEngine.dispose();
   const listeners = {};
   const storeState = { unit: 'mm', isMeasureActive: false };
   sb.CadStore = {
     on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
     off(ev, fn) { if (listeners[ev]) listeners[ev] = listeners[ev].filter(f => f !== fn); },
     emit(ev, payload) { (listeners[ev] || []).forEach(fn => fn(payload)); },
-    get(k) { return storeState[k]; },
-    set(k, v) { storeState[k] = v; },
+    get(k) { return k === 'currentUnit' ? storeState.unit : storeState[k]; },
+    set(k, v) { if (k === 'currentUnit') storeState.unit = v; storeState[k] = v; },
     formatDimension(mm) {
       return storeState.unit === 'in' ? `${(mm / 25.4).toFixed(3)} in` : `${Number(mm).toFixed(2)} mm`;
     },

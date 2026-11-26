@@ -1,15 +1,15 @@
-# QuickLook.Plugin.StepViewer (v3.0.0)
+# QuickLook.Plugin.StepViewer (v4.0.0)
 
 > **The Ultimate High-Performance 3D CAD, SolidWorks & Mesh Inspection Studio directly in Windows Explorer.**  
 > Built for [QuickLook](https://github.com/QL-Win/QuickLook) — tap **Spacebar** on any `.step`, `.stp`, `.iges`, `.igs`, `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, or `.gltf` file for an instant, zero-lag engineering inspection experience.
 
-[![Version: 3.0.0](https://img.shields.io/badge/Version-3.0.0-00f0ff.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
+[![Version: 4.0.0](https://img.shields.io/badge/Version-4.0.0-00f0ff.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![QuickLook Plugin](https://img.shields.io/badge/QuickLook-Plugin-2ea44f?style=flat-square&logo=windows)](https://github.com/QL-Win/QuickLook)
-[![Formats: STEP | IGES | BREP | STL | 3MF | OBJ | PLY | GLB | SLDPRT | SLDASM](https://img.shields.io/badge/Formats-STEP%20%7C%20IGES%20%7C%20BREP%20%7C%20STL%20%7C%203MF%20%7C%20OBJ%20%7C%20PLY%20%7C%20GLB%20%7C%20SLDPRT%20%7C%20SLDASM-brightgreen?style=flat-square)](#-whats-new-in-version-300)
+[![Formats: STEP | IGES | BREP | STL | 3MF | OBJ | PLY | GLB | SLDPRT | SLDASM](https://img.shields.io/badge/Formats-STEP%20%7C%20IGES%20%7C%20BREP%20%7C%20STL%20%7C%203MF%20%7C%20OBJ%20%7C%20PLY%20%7C%20GLB%20%7C%20SLDPRT%20%7C%20SLDASM-brightgreen?style=flat-square)](#-whats-new-in-version-400)
 [![3D Printing: Slicer Ready](https://img.shields.io/badge/3D%20Printing-Printability%20%26%20Slicer--Grade-orange?style=flat-square)](#-5-smart-measure-v2--3d-printability-diagnostics)
-[![Automated Tests: 431 Passed](https://img.shields.io/badge/Tests-431%20Passed-success?style=flat-square&logo=checkmarx)](tests/)
-[![Target: .NET 4.8 | Three.js](https://img.shields.io/badge/Core-.NET%204.8%20%7C%20Three.js%20r128-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
+[![Automated CI: C# xUnit + Node.js](https://img.shields.io/badge/CI-C%23%20xUnit%20%2B%20Node.js%20ESM-success?style=flat-square&logo=githubactions)](.github/workflows/ci.yml)
+[![Target: .NET 4.8 | Three.js 0.187.0](https://img.shields.io/badge/Core-.NET%204.8%20%7C%20Three.js%200.187.0%20ESM-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 
 ---
 
@@ -17,7 +17,13 @@
 
 ---
 
-## ⚡ What's New in Version 3.0.0
+## ⚡ What's New in Version 4.0.0
+
+### 0. 🚀 Three.js 0.187.0 ES Modules, AgX + MSAA SSAO & Persistent WebView2 Profile
+* **Modern ESM + `esbuild` Architecture (`src/web/`):** Re-architected the entire web studio into typed ES2022 modules (`core/`, `loaders/`, `render/`, `tools/`, `ui/`, `workers/`, and `main.js`) bundled into `Assets/dist/app.bundle.js` with lazy dynamic `import()` chunks (`Assets/dist/chunks/*`) and 6 standalone IIFE Web Workers (`Assets/dist/workers/*`).
+* **Upgraded PBR & AgX Studio Rendering:** Upgraded to **Three.js 0.187.0**, **three-mesh-bvh 0.10.0**, and **fflate 0.8.3** with `THREE.ColorManagement.enabled = true`, native `THREE.AgXToneMapping`, `THREE.SRGBColorSpace`, and MSAA + depth-aware bilateral **SSAO**.
+* **Persistent WebView2 Profile & `ModelCache_v8`:** A stable `%LOCALAPPDATA%\QuickLook.Plugin.StepViewer\WebView2_Profile` preserves the split-store `ModelCache_v8` IndexedDB cache, OpenCASCADE WASM bytecode cache, and user preferences across QuickLook restarts.
+* **Dual-Plane Stencil Bitmasks & Hierarchical Escape Handshake:** Disjoint stencil bitmasks (`0x01` / `0x02`) eliminate Quarter Cut cap bleeding; layered `Esc` dismissal (`Context Menu → Popovers → Modals → Command Palette → Drawer → Tools → REQUEST_CLOSE_PREVIEW`) keeps QuickLook window ergonomics crisp.
 
 ### 1. 🧩 Native SolidWorks Support (`.SLDPRT` & `.SLDASM`)
 Open native SolidWorks parts and assemblies directly from Windows Explorer—no SolidWorks installation required:
@@ -81,7 +87,7 @@ Generate ISO 5457 / ISO 7200 multi-view technical drawings with real-time intera
 
 ## 📊 Feature Comparison
 
-| Feature | **QuickLook StepViewer v3.0.0** | Legacy Viewers | Basic Web/OS Viewers |
+| Feature | **QuickLook StepViewer v4.0.0** | Legacy Viewers | Basic Web/OS Viewers |
 |---|:---:|:---:|:---:|
 | **Supported Formats** | **STEP, IGES, BREP, SLDPRT, SLDASM, STL, 3MF, OBJ, PLY, GLB/GLTF** | STL only | 1–2 formats |
 | **Native SolidWorks Preview** | **✅ DisplayLists + Assembly Tree + PreviewPNG** | ❌ None | ❌ None |

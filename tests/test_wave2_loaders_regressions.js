@@ -6,9 +6,9 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const fflate = require(path.join(ROOT, 'Assets/js/vendor/fflate.min.js'));
-const StlLoader = require(path.join(ROOT, 'Assets/js/stlLoader.js'));
-const SolidWorksLoader = require(path.join(ROOT, 'Assets/js/solidworksLoader.js'));
+const fflate = require('fflate');
+const { StlLoader } = require(path.join(ROOT, 'src/web/loaders/stlLoader.js'));
+const { SolidWorksLoader } = require(path.join(ROOT, 'src/web/loaders/solidworksLoader.js'));
 
 let passed = 0;
 let failed = 0;
@@ -173,7 +173,7 @@ async function run() {
     };
     sandbox.self = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/stepWorker.js'), 'utf8'), sandbox, { filename: 'stepWorker.js' });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/dist/workers/stepWorker.js'), 'utf8'), sandbox, { filename: 'stepWorker.js' });
 
     // Success case
     const stepAb = new ArrayBuffer(128);
@@ -212,8 +212,9 @@ async function run() {
     assert.strictEqual(posted[1].msg.loadId, 88, 'loadId must be echoed in PARSE_ERROR');
 
     // Adaptive tessellation params for large (>25MB) and huge (>75MB) files
-    const pLarge = sandbox.selectAdaptiveTessellationParams(30 * 1024 * 1024, null);
-    const pHuge = sandbox.selectAdaptiveTessellationParams(90 * 1024 * 1024, null);
+    const { selectAdaptiveTessellationParams } = require(path.join(ROOT, 'src/web/workers/stepWorker.js'));
+    const pLarge = selectAdaptiveTessellationParams(30 * 1024 * 1024, null);
+    const pHuge = selectAdaptiveTessellationParams(90 * 1024 * 1024, null);
     assert.ok(pLarge && pLarge.linearDeflection > 0);
     assert.ok(pHuge && pHuge.linearDeflection > pLarge.linearDeflection);
   });
@@ -299,9 +300,9 @@ async function run() {
     };
     sandbox.self = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/stepWorker.js'), 'utf8'), sandbox, { filename: 'stepWorker.js' });
+    vm.runInContext(fs.readFileSync(path.join(ROOT, 'Assets/dist/workers/stepWorker.js'), 'utf8'), sandbox, { filename: 'stepWorker.js' });
 
-    await sandbox.getOcct();
+    await sandbox.self.onmessage({ data: { type: 'INIT' } });
     assert.strictEqual(fetchCount, 1, `Expected exactly 1 WASM network fetch (no double-fetch), got ${fetchCount}`);
     assert.strictEqual(idbClosed, true, 'Opened IndexedDB handle must be closed');
     assert.strictEqual(streamCalled, true, 'instantiateStreaming should be attempted first');
@@ -384,7 +385,7 @@ async function run() {
   // 3. SolidWorks Loader regressions
   // -------------------------------------------------------------------------
   await test('SolidWorks Loader: zero single-model heuristics, UTF-16 decodeStreamText, post-degenerate brepFaces indices & no redundant copy', async () => {
-    const swSrc = fs.readFileSync(path.join(ROOT, 'Assets/js/solidworksLoader.js'), 'utf8');
+    const swSrc = fs.readFileSync(path.join(ROOT, 'src/web/loaders/solidworksLoader.js'), 'utf8');
     assert.ok(!swSrc.includes('maroonColor'), 'Must not contain hardcoded maroonColor heuristic');
     assert.ok(!swSrc.includes('charcoalColor'), 'Must not contain hardcoded charcoalColor heuristic');
     assert.ok(!swSrc.includes('maxZ >= 440'), 'Must not contain hardcoded maxZ >= 440 heuristic');
@@ -584,7 +585,7 @@ async function run() {
     };
     sandbox.self = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(fs.readFileSync(path.join(assetsDir, 'meshWorker.js'), 'utf8'), sandbox, { filename: 'meshWorker.js' });
+    vm.runInContext(fs.readFileSync(path.join(assetsDir, 'dist', 'workers', 'meshWorker.js'), 'utf8'), sandbox, { filename: 'meshWorker.js' });
 
     // A) 3MF with unit="inch" (1x1x1 inch tetrahedron -> 25.4 mm -> volume = 25.4^3 / 6 = 2731.177 mm^3)
     const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -677,11 +678,12 @@ async function run() {
     assert.strictEqual(resPly.result.meshes[0].isWatertight, false, 'Open 3-face tetrahedron must NOT be marked watertight even if signed volume > 0');
 
     // C) Negative-determinant mirrored transform flips winding properly
-    const THREE = sandbox.THREE;
+    const THREE = require('three');
+    const { MeshFormatLoader } = require(path.join(ROOT, 'src/web/loaders/meshFormatLoader.js'));
     const mirrorMesh = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial({ color: 0x00ff00 }));
     mirrorMesh.scale.set(-1, 1, 1);
     mirrorMesh.updateMatrixWorld(true);
-    const normMeshes = sandbox.MeshFormatLoader.normalizeObjectToMeshes(mirrorMesh, 1, 'MirroredBox', { colorSpace: 'linear' });
+    const normMeshes = MeshFormatLoader.normalizeObjectToMeshes(mirrorMesh, 1, 'MirroredBox', { colorSpace: 'linear' });
     assert.strictEqual(normMeshes.length, 1);
     assert.strictEqual(normMeshes[0].colorSpace, 'linear');
     // Check signed volume (without abs) of triangle winding is POSITIVE after flip

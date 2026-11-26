@@ -6,7 +6,9 @@
 const assert = require('assert');
 const path = require('path');
 const fs = require('fs');
-const THREE = require(path.join(__dirname, '../Assets/three.min.js'));
+const THREE = require('three');
+const { cadStore } = require(path.join(__dirname, '../src/web/core/cadStore.js'));
+const { createBlueprintSvgEngine } = require(path.join(__dirname, '../src/web/tools/blueprintSvgEngine.js'));
 
 let totalTests = 0;
 let passedTests = 0;
@@ -31,10 +33,21 @@ global.window = {
 };
 global.THREE = THREE;
 
-// Load blueprintSvgEngine
-const blueprintEnginePath = path.join(__dirname, '../Assets/js/blueprintSvgEngine.js');
-const blueprintCode = fs.readFileSync(blueprintEnginePath, 'utf8');
-eval(blueprintCode);
+// Wire v4 ESM blueprintSvgEngine
+const bpEngine = createBlueprintSvgEngine({
+  store: cadStore,
+  getModelBodies: () => global.window.modelBodies,
+  getLoadedFileName: () => {
+    if (global.window.pendingFileName) return global.window.pendingFileName;
+    if (global.window.currentLoadedModelName) return global.window.currentLoadedModelName;
+    const badge = global.document && global.document.getElementById('badge-filename');
+    return badge ? String(badge.innerText || '').replace(/\s*\([^)]*\)\s*$/, '').trim() : '';
+  },
+  materialsEngine: global.window.MaterialsEngine,
+  postHostMessage: (msg) => postedMessages.push(msg)
+});
+global.window.BlueprintEngine = bpEngine;
+global.window.BlueprintSvg = bpEngine;
 
 console.log('================================================================');
 console.log('  BLUEPRINT v3.6.0 MULTI-FORMAT & TRUE FILENAME SUITE           ');
@@ -98,12 +111,12 @@ async function runAllTests() {
   totalTests++;
   try {
     postedMessages.length = 0;
-    await new Promise(r => setTimeout(r, 1600));
 
-    // Trigger 3 calls in rapid succession (simulating accidental rapid clicks)
-    window.BlueprintEngine.downloadSvg();
-    window.BlueprintEngine.downloadSvg();
-    window.BlueprintEngine.downloadSvg();
+    // Trigger 3 calls in rapid succession while an async PNG export is in flight
+    const p1 = window.BlueprintEngine.downloadPng();
+    const p2 = window.BlueprintEngine.downloadPng();
+    const p3 = window.BlueprintEngine.downloadPng();
+    await Promise.all([p1, p2, p3]);
 
     assert.strictEqual(postedMessages.length, 1, 'Only 1 message must be posted despite 3 rapid calls');
     passedTests++;
@@ -113,25 +126,12 @@ async function runAllTests() {
     console.error('  [FAIL] Test 3:', err.message);
   }
 
-  // Test 4 (Wave 3): ModelExportEngine hidden ancestor skipping, negative determinant winding flip, UTF-8 byteLength & 4-arg GLTFExporter
+  // Test 4 (Wave 3): ModelExportEngine hidden ancestor skipping, negative determinant winding flip, UTF-8 byteLength & GLB export
   totalTests++;
   try {
-    const vm = require('vm');
-    const ctx = vm.createContext({
-      console, Math, Array, Object, String, Number, Boolean, Error, Promise,
-      Uint8Array, Uint16Array, Uint32Array, Float32Array, ArrayBuffer, DataView,
-      TextEncoder, Buffer,
-      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
-      atob: (s) => Buffer.from(s, 'base64').toString('binary')
-    });
-    ctx.window = ctx;
-    ctx.self = ctx;
-    ctx.globalThis = ctx;
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '../Assets/three.min.js'), 'utf8'), ctx);
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '../Assets/js/vendor/OBJExporter.js'), 'utf8'), ctx);
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '../Assets/js/modelExportEngine.js'), 'utf8'), ctx);
-
-    const T = ctx.THREE;
+    const { createModelExportEngine } = require(path.join(__dirname, '../src/web/tools/modelExportEngine.js'));
+    const exportEngine = createModelExportEngine({});
+    const T = THREE;
     const root = new T.Group();
     const hiddenParent = new T.Group();
     hiddenParent.visible = false;
@@ -146,7 +146,7 @@ async function runAllTests() {
     mirrored.scale.set(-1, 1, 1);
     root.add(mirrored);
 
-    const objRes = await ctx.ModelExportEngine.serializeModel('obj', root);
+    const objRes = await exportEngine.serializeModel('obj', root);
     const objText = Buffer.from(objRes.base64, 'base64').toString('utf8');
     // Only 1 box (24 face-split BoxGeometry vertices), NOT 2 boxes (48 vertices)!
     const vCount = (objText.match(/^v /gm) || []).length;
@@ -158,7 +158,7 @@ async function runAllTests() {
     const geomMirrored = new T.BoxGeometry(10, 10, 10);
     const negMat = new T.Matrix4().makeScale(-1, 1, 1);
     geomMirrored.applyMatrix4(negMat);
-    ctx.ModelExportEngine.flipGeometryWinding(geomMirrored);
+    exportEngine.flipGeometryWinding(geomMirrored);
     const pos = geomMirrored.attributes.position;
     const idx = geomMirrored.index;
     let signedVol6 = 0;
@@ -170,20 +170,12 @@ async function runAllTests() {
     }
     assert.ok(signedVol6 > 5900, `Flipped mirrored box must have positive signed volume ~6000, got ${signedVol6}`);
 
-    // Verify modern r170+ 4-arg GLTFExporter.parse(scene, onDone, onError, options) compatibility
-    let used4Arg = false;
-    ctx.THREE.GLTFExporter = function MockModernGLTF() {
-      this.parse = function (input, onDone, onError, options) {
-        used4Arg = (typeof onError === 'function' && options && options.binary === true);
-        onDone(new ArrayBuffer(16));
-      };
-    };
-    const glbRes = await ctx.ModelExportEngine.serializeModel('glb', root);
-    assert.strictEqual(used4Arg, true, 'ModelExportEngine must invoke 4-arg GLTFExporter.parse(scene, onDone, onError, options)');
-    assert.strictEqual(glbRes.byteLength, 16);
+    // Verify real Three.js 0.187.0 GLTFExporter binary GLB export
+    const glbRes = await exportEngine.serializeModel('glb', root);
+    assert.ok(glbRes.byteLength > 100, `GLB export must produce valid binary payload, got ${glbRes.byteLength}`);
 
     passedTests++;
-    console.log('  [PASS] Test 4 (Wave 3): ModelExportEngine hidden ancestor skip, negative-det winding flip, UTF-8 byteLength & 4-arg GLTF');
+    console.log('  [PASS] Test 4 (Wave 3): ModelExportEngine hidden ancestor skip, negative-det winding flip, UTF-8 byteLength & GLB export');
   } catch (err) {
     failedTests++;
     console.error('  [FAIL] Test 4:', err.message);

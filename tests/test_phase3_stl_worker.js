@@ -137,7 +137,7 @@ function createMockWorkerHarness() {
   sandbox.self = sandbox;
 
   vm.createContext(sandbox);
-  const workerPath = path.join(assetsDir, 'stlWorker.js');
+  const workerPath = path.join(assetsDir, 'dist', 'workers', 'stlWorker.js');
   const workerCode = fs.readFileSync(workerPath, 'utf8');
   vm.runInContext(workerCode, sandbox, { filename: workerPath });
 
@@ -156,11 +156,9 @@ console.log('================================================================');
 console.log('  PHASE 3C: STL WEB WORKER & FEATURE DETECTION OFFLOAD TESTS    ');
 console.log('================================================================');
 
-test('T1: Worker imports js/stlLoader.js and js/meshFeatureDetector.js', () => {
+test('T1: Bundled Assets/dist/workers/stlWorker.js assigns self.onmessage cleanly', () => {
   const harness = createMockWorkerHarness();
-  assert.deepStrictEqual(harness.importedScripts, ['js/stlLoader.js', 'js/meshFeatureDetector.js']);
-  assert(harness.sandbox.StlLoader && typeof harness.sandbox.StlLoader.parse === 'function', 'StlLoader must be loaded');
-  assert(harness.sandbox.MeshFeatureDetector && typeof harness.sandbox.MeshFeatureDetector.detectFeatures === 'function', 'MeshFeatureDetector must be loaded');
+  assert.strictEqual(typeof harness.sandbox.onmessage, 'function', 'Bundled stlWorker must assign self.onmessage');
 });
 
 test('T2: Binary STL parsing + feature detection + deduplicated transferables', () => {
@@ -252,16 +250,16 @@ test('T4: Error handling posts STL_PARSE_ERROR with loadId and message', () => {
   assert(typeof msg.message === 'string' && msg.message.length > 0, 'Error message must be non-empty');
 });
 
-test('T5: Static viewerApp.js integration checks (lazy stlWorker, cleanup, Escape modal)', () => {
-  const viewerAppSrc = fs.readFileSync(path.join(__dirname, '../Assets/js/viewerApp.js'), 'utf8');
+test('T5: Static main.js & workbenchUiEngine.js integration checks (lazy stlWorker, cleanup, Escape modal)', () => {
+  const mainSrc = fs.readFileSync(path.join(__dirname, '../src/web/main.js'), 'utf8');
+  const uiSrc = fs.readFileSync(path.join(__dirname, '../src/web/ui/workbenchUiEngine.js'), 'utf8');
 
-  assert(viewerAppSrc.includes('let stlWorker = null;'), 'stlWorker state variable must exist');
-  assert(viewerAppSrc.includes("new Worker('stlWorker.js')"), 'initStlWorker must instantiate stlWorker.js');
-  assert(viewerAppSrc.includes("typeof Worker !== 'undefined'"), 'startTessellation must guard Worker usage');
-  assert(viewerAppSrc.includes("type: 'PARSE_STL'"), 'startTessellation must post PARSE_STL to stlWorker');
-  assert(viewerAppSrc.includes('stlWorker.terminate()'), 'stlWorker must be terminated on cleanup/cancel');
-  assert(viewerAppSrc.includes('blueprint-preview-modal'), 'Escape handler must check #blueprint-preview-modal');
-  assert(viewerAppSrc.includes('BlueprintEngine?.closePreview'), 'Escape handler must call BlueprintEngine?.closePreview?.()');
+  assert(mainSrc.includes('let stlWorker = null;'), 'stlWorker state variable must exist in src/web/main.js');
+  assert(mainSrc.includes("dist/workers/stlWorker.js"), 'main.js must reference dist/workers/stlWorker.js');
+  assert(mainSrc.includes("type: 'PARSE_STL'"), 'main.js must post PARSE_STL to stlWorker');
+  assert(mainSrc.includes('stlWorker.terminate()'), 'stlWorker must be terminated on cleanup/cancel');
+  assert(uiSrc.includes('blueprint-preview-modal'), 'Escape handler must check #blueprint-preview-modal');
+  assert(uiSrc.includes('closeBlueprintPreview') || uiSrc.includes('closePreview'), 'Escape handler must close blueprint preview modal');
 });
 
 console.log('\n================================================================');

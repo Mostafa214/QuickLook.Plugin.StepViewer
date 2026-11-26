@@ -77,6 +77,9 @@ function wrapXmlNode(xmlNode) {
     },
     getElementsByTagName(/** @type {string} */ tagName) {
       return el.querySelectorAll(tagName);
+    },
+    getElementsByTagNameNS(/** @type {string} */ _ns, /** @type {string} */ tagName) {
+      return el.querySelectorAll(tagName);
     }
   };
   return el;
@@ -116,6 +119,9 @@ if (typeof g.DOMParser === 'undefined') {
         return this.querySelectorAll(sel)[0] || null;
       },
       getElementsByTagName(/** @type {string} */ tagName) {
+        return this.querySelectorAll(tagName);
+      },
+      getElementsByTagNameNS(/** @type {string} */ _ns, /** @type {string} */ tagName) {
         return this.querySelectorAll(tagName);
       }
     };
