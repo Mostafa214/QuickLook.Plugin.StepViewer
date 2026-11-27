@@ -719,6 +719,7 @@ export function createCadInteractions(deps = {}) {
         format: 'csv',
         mimeType: 'text/csv;charset=utf-8',
         data: csv,
+        fileName: filename,
         defaultName: filename
       });
       toast(`BOM exported (${filename})`);

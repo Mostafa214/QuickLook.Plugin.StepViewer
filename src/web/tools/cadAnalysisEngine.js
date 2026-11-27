@@ -414,10 +414,14 @@ export function createCadAnalysisEngine(deps = {}) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
   }
 
-  function _emitAnalysisChange(mode, active) {
-    store.emit('analysisModeChanged', { mode, active });
+  function _requestRender() {
     store.emit('renderRequested');
     if (typeof deps.requestRender === 'function') deps.requestRender();
+  }
+
+  function _emitAnalysisChange(mode, active) {
+    store.emit('analysisModeChanged', { mode, active });
+    _requestRender();
   }
 
   function syncClippingPlanes() {
@@ -1288,8 +1292,9 @@ export function createCadAnalysisEngine(deps = {}) {
     const cam = _getCamera();
     if (!cam) return false;
 
-    const container = (typeof document !== 'undefined' && typeof document.getElementById === 'function')
-      ? document.getElementById('canvas-container') : null;
+    const container = boundCanvasEl ||
+      ((typeof document !== 'undefined' && typeof document.getElementById === 'function')
+        ? document.getElementById('canvas-container') : null);
     const rect = container && typeof container.getBoundingClientRect === 'function'
       ? container.getBoundingClientRect()
       : { left: 0, top: 0, width: 800, height: 600 };
@@ -1319,13 +1324,66 @@ export function createCadAnalysisEngine(deps = {}) {
     const worldNormal = extractWorldNormalFromIntersection(hit);
     if (worldNormal) {
       setCustomPullVector(worldNormal, 'CUSTOM');
-      updateDraftPullArrow(hit.point);
       if (!isDraftAngleActive) toggleDraftAngleHeatmap(true);
+      updateDraftPullArrow(hit.point);
       stopFacePicking();
+      _requestRender();
       _showToast(`Pull direction set from face: [${worldNormal.x.toFixed(2)}, ${worldNormal.y.toFixed(2)}, ${worldNormal.z.toFixed(2)}]`);
       return true;
     }
     return false;
+  }
+
+  /** @type {HTMLElement | null} */
+  let boundCanvasEl = null;
+  /** @type {(() => void) | null} */
+  let canvasUnsubscribe = null;
+  const draftPointerState = { active: false, x: 0, y: 0, button: -1 };
+
+  /**
+   * Bind idempotent pointerdown/pointerup (<4px drag threshold) listeners for Draft face picking.
+   * @param {HTMLElement | null} canvasEl
+   * @returns {boolean}
+   */
+  function bindCanvasListeners(canvasEl) {
+    if (!canvasEl || typeof canvasEl.addEventListener !== 'function') return false;
+    if (boundCanvasEl === canvasEl) return true;
+    if (canvasUnsubscribe) {
+      canvasUnsubscribe();
+      canvasUnsubscribe = null;
+    }
+    boundCanvasEl = canvasEl;
+
+    const onPointerDown = (/** @type {PointerEvent} */ e) => {
+      if (!e || e.button !== 0 || !isPickingDraftFace) {
+        draftPointerState.active = false;
+        return;
+      }
+      draftPointerState.active = true;
+      draftPointerState.x = Number(e.clientX) || 0;
+      draftPointerState.y = Number(e.clientY) || 0;
+      draftPointerState.button = e.button;
+    };
+
+    const onPointerUp = (/** @type {PointerEvent} */ e) => {
+      if (!e || e.button !== 0 || !draftPointerState.active) return;
+      const dx = (Number(e.clientX) || 0) - draftPointerState.x;
+      const dy = (Number(e.clientY) || 0) - draftPointerState.y;
+      const distPx = Math.hypot(dx, dy);
+      draftPointerState.active = false;
+
+      if (!isPickingDraftFace || distPx >= 4) return;
+      handleFacePick(e);
+    };
+
+    canvasEl.addEventListener('pointerdown', onPointerDown);
+    canvasEl.addEventListener('pointerup', onPointerUp);
+    canvasUnsubscribe = () => {
+      canvasEl.removeEventListener?.('pointerdown', onPointerDown);
+      canvasEl.removeEventListener?.('pointerup', onPointerUp);
+      if (boundCanvasEl === canvasEl) boundCanvasEl = null;
+    };
+    return true;
   }
 
   function updateDraftPullArrow(customOrigin = null) {
@@ -1950,6 +2008,10 @@ export function createCadAnalysisEngine(deps = {}) {
   }
 
   function dispose() {
+    if (canvasUnsubscribe) {
+      canvasUnsubscribe();
+      canvasUnsubscribe = null;
+    }
     resetAnalysisState();
     while (unsubscribers.length > 0) {
       const fn = unsubscribers.pop();
@@ -2013,6 +2075,7 @@ export function createCadAnalysisEngine(deps = {}) {
     startFacePicking,
     stopFacePicking,
     handleFacePick,
+    bindCanvasListeners,
     isPickingFace: () => isPickingDraftFace,
     getCurrentPullVector: () => currentPullVector.clone(),
     getCurrentPullReference: () => currentPullReference,

@@ -432,7 +432,7 @@ await runTest('P0 #6: Capture Studio clears/restores camera.view, hides RealView
   assert.equal(rvFloorDisc.visible, true, 'realViewFloorDisc visibility must be restored in finally');
   assert.equal(rvReflector.visible, true, 'realViewReflector visibility must be restored in finally');
   assert.equal(secHelper.visible, true, 'sectionPlaneHelperMesh visibility must be restored in finally');
-  assert.equal(ipcMessages[0].type, 'COPY_PNG', 'Clipboard export must dispatch COPY_PNG IPC');
+  assert.equal(ipcMessages[0].type, 'COPY_SNAPSHOT_CLIPBOARD', 'Clipboard export must dispatch COPY_SNAPSHOT_CLIPBOARD IPC');
 });
 
 // -------------------------------------------------------------------------
@@ -1010,6 +1010,71 @@ await runTest('v4 DOM Audit: every interactive HTML element in Assets/viewer.htm
     [],
     `Unreferenced interactive HTML elements in Assets/viewer.html: ${unreferenced.join(', ')}`
   );
+});
+
+// -------------------------------------------------------------------------
+// Test 14: P2 Tools & UI IPC/Method Wiring
+// -------------------------------------------------------------------------
+await runTest('v4 P2 Wiring: SAVE_FILE.fileName, SAVE_SNAPSHOT/COPY_SNAPSHOT_CLIPBOARD & toggleThreePointAngleMode', async () => {
+  const dom = installMockDom([
+    'inspector-drawer',
+    'canvas-container',
+    'btn-measure-angle'
+  ]);
+  try {
+    const store = createCadStore();
+    const ipc = [];
+    const origWindow = globalThis.window;
+    globalThis.window = {
+      chrome: {
+        webview: {
+          postMessage: (m) => ipc.push(m)
+        }
+      }
+    };
+
+    try {
+      const interactions = createCadInteractions({
+        store,
+        postHostMessage: (m) => ipc.push(m)
+      });
+      const bomRes = interactions.exportBomCsv({
+        modelName: 'Bracket.step',
+        rows: [{ index: 1, name: 'Body 1', count: 1, length: 10, width: 10, height: 10, unit: 'mm', material: 'Steel', unitMassG: 5, totalMassG: 5, visible: true }]
+      });
+      assert.equal(bomRes.method, 'webview');
+      const saveFileMsg = ipc.find((m) => m.type === 'SAVE_FILE');
+      assert.ok(saveFileMsg, 'exportBomCsv must send SAVE_FILE IPC');
+      assert.equal(saveFileMsg.fileName, 'Bracket_BOM.csv', 'SAVE_FILE must include fileName at root');
+      assert.equal(saveFileMsg.defaultName, 'Bracket_BOM.csv', 'SAVE_FILE must keep defaultName');
+
+      // Verify captureStudioEngine sends SAVE_SNAPSHOT and COPY_SNAPSHOT_CLIPBOARD types
+      const capSrc = fs.readFileSync(path.join(ROOT, 'src/web/ui/captureStudioEngine.js'), 'utf8');
+      assert.ok(/type:\s*'SAVE_SNAPSHOT'/.test(capSrc), 'captureStudioEngine must send type: SAVE_SNAPSHOT');
+      assert.ok(/type:\s*'COPY_SNAPSHOT_CLIPBOARD'/.test(capSrc), 'captureStudioEngine must send type: COPY_SNAPSHOT_CLIPBOARD');
+      assert.equal(/type:\s*'(SAVE_PNG|COPY_PNG)'/.test(capSrc), false, 'Legacy SAVE_PNG/COPY_PNG types must not remain');
+
+      // Verify #btn-measure-angle calls toggleThreePointAngleMode (not toggleAngleMode)
+      let angleCalls = 0;
+      const ui = createWorkbenchUI({
+        store,
+        measureEngine: {
+          toggleThreePointAngleMode: () => {
+            angleCalls++;
+            return true;
+          }
+        }
+      });
+      ui.init();
+      dom.byId.get('btn-measure-angle').click();
+      assert.equal(angleCalls, 1, '#btn-measure-angle must invoke toggleThreePointAngleMode');
+      ui.dispose();
+    } finally {
+      globalThis.window = origWindow;
+    }
+  } finally {
+    dom.restore();
+  }
 });
 
 console.log(`\nWave 3 UI & Styling Results: ${passed} passed, ${failed} failed.`);

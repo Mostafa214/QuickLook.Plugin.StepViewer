@@ -1405,7 +1405,7 @@ export function createWorkbenchUI(deps = {}) {
     const modeButtons = [
       { id: 'btn-measure-wall', fn: 'toggleWallThicknessMode', altFn: null },
       { id: 'btn-measure-clearance', fn: 'toggleClearanceMode', altFn: null },
-      { id: 'btn-measure-angle', fn: 'toggleThreePointAngleMode', altFn: 'toggleAngleMode' },
+      { id: 'btn-measure-angle', fn: 'toggleThreePointAngleMode', altFn: null },
       { id: 'btn-measure-arc', fn: 'toggleArcRadiusMode', altFn: null }
     ];
     modeButtons.forEach(({ id, fn, altFn }) => {

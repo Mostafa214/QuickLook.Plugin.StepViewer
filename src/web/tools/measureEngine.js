@@ -131,6 +131,8 @@ export function closestPointsBetweenSegments(p1, q1, p2, q2) {
  * @property {() => any} [getRenderer]
  * @property {any} [controls]
  * @property {() => any} [getControls]
+ * @property {THREE.Scene|null} [scene]
+ * @property {() => THREE.Scene|null} [getScene]
  * @property {THREE.Object3D|null} [modelGroup]
  * @property {() => THREE.Object3D|null} [getModelGroup]
  * @property {THREE.Group|null} [measureGroup]
@@ -203,10 +205,22 @@ export function createMeasureEngine(deps = {}) {
   let reusableRubberbandGeom = null;
   /** @type {THREE.LineDashedMaterial|null} */
   let reusableRubberbandMat = null;
+  /** @type {THREE.Group|null} */
+  let fallbackMeasureGroup = null;
+  /** @type {THREE.Object3D|null} */
+  let internalSnapIndicator = null;
+  /** @type {THREE.Line|null} */
+  let internalHoverEdgeMesh = null;
 
   // =========================================================================
   // Dependency & Store Bridges
   // =========================================================================
+  function _getScene() {
+    if (typeof deps.getScene === 'function') return deps.getScene();
+    if (deps.scene) return deps.scene;
+    return store.get('scene') || null;
+  }
+
   function _getCamera() {
     if (typeof deps.getCamera === 'function') return deps.getCamera();
     if (deps.camera) return deps.camera;
@@ -232,9 +246,25 @@ export function createMeasureEngine(deps = {}) {
   }
 
   function _getMeasureGroup() {
-    if (typeof deps.getMeasureGroup === 'function') return deps.getMeasureGroup();
+    if (typeof deps.getMeasureGroup === 'function') {
+      const g = deps.getMeasureGroup();
+      if (g) return g;
+    }
     if (deps.measureGroup) return deps.measureGroup;
-    return store.get('measureGroup') || null;
+    const storeGroup = store.get('measureGroup');
+    if (storeGroup) return storeGroup;
+    const scene = _getScene();
+    if (scene) {
+      if (!fallbackMeasureGroup) {
+        fallbackMeasureGroup = new THREE.Group();
+        fallbackMeasureGroup.name = 'measure_group_fallback';
+      }
+      if (fallbackMeasureGroup.parent !== scene) {
+        scene.add(fallbackMeasureGroup);
+      }
+      return fallbackMeasureGroup;
+    }
+    return null;
   }
 
   function _getModelBodies() {
@@ -251,14 +281,84 @@ export function createMeasureEngine(deps = {}) {
     return Array.isArray(feats) ? feats : [];
   }
 
+  function _ensureHoverEdgeMesh() {
+    const injected = (typeof deps.getHoverEdgeMesh === 'function' ? deps.getHoverEdgeMesh() : null) || store.get('hoverEdgeMesh') || null;
+    if (injected) return injected;
+    if (!internalHoverEdgeMesh) {
+      const geom = new THREE.BufferGeometry();
+      const mat = new THREE.LineBasicMaterial({
+        color: MEASURE_COLORS.primaryHex,
+        linewidth: 2,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95
+      });
+      internalHoverEdgeMesh = new THREE.Line(geom, mat);
+      internalHoverEdgeMesh.renderOrder = 999;
+      internalHoverEdgeMesh.visible = false;
+      internalHoverEdgeMesh.name = 'measure_hover_edge';
+    }
+    const mg = _getMeasureGroup();
+    if (mg && internalHoverEdgeMesh.parent !== mg) {
+      mg.add(internalHoverEdgeMesh);
+    }
+    return internalHoverEdgeMesh;
+  }
+
   function _getHoverEdgeMesh() {
-    if (typeof deps.getHoverEdgeMesh === 'function') return deps.getHoverEdgeMesh();
-    return store.get('hoverEdgeMesh') || null;
+    const injected = (typeof deps.getHoverEdgeMesh === 'function' ? deps.getHoverEdgeMesh() : null) || store.get('hoverEdgeMesh') || null;
+    if (injected) return injected;
+    return internalHoverEdgeMesh || (_getMeasureGroup() ? _ensureHoverEdgeMesh() : null);
+  }
+
+  function _ensureSnapIndicator() {
+    const injected = (typeof deps.getSnapIndicator === 'function' ? deps.getSnapIndicator() : null) || store.get('snapIndicator') || null;
+    if (injected) return injected;
+    if (!internalSnapIndicator) {
+      const group = new THREE.Group();
+      group.name = 'measure_snap_indicator';
+      group.renderOrder = 1000;
+      group.visible = false;
+
+      const coreGeom = new THREE.SphereGeometry(0.5, 16, 12);
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: MEASURE_COLORS.primaryHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95
+      });
+      const coreMesh = new THREE.Mesh(coreGeom, coreMat);
+      coreMesh.renderOrder = 1000;
+      coreMesh.name = 'measure_snap_core';
+      group.add(coreMesh);
+
+      const haloGeom = new THREE.RingGeometry(0.75, 1.05, 32);
+      const haloMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.9
+      });
+      const haloMesh = new THREE.Mesh(haloGeom, haloMat);
+      haloMesh.renderOrder = 1000;
+      haloMesh.name = 'measure_snap_halo';
+      group.add(haloMesh);
+      group.userData.haloMesh = haloMesh;
+
+      internalSnapIndicator = group;
+    }
+    const mg = _getMeasureGroup();
+    if (mg && internalSnapIndicator.parent !== mg) {
+      mg.add(internalSnapIndicator);
+    }
+    return internalSnapIndicator;
   }
 
   function _getSnapIndicator() {
-    if (typeof deps.getSnapIndicator === 'function') return deps.getSnapIndicator();
-    return store.get('snapIndicator') || null;
+    const injected = (typeof deps.getSnapIndicator === 'function' ? deps.getSnapIndicator() : null) || store.get('snapIndicator') || null;
+    if (injected) return injected;
+    return internalSnapIndicator || (_getMeasureGroup() ? _ensureSnapIndicator() : null);
   }
 
   function _getModelDistance() {
@@ -1256,21 +1356,41 @@ export function createMeasureEngine(deps = {}) {
   // 3D Overlay Drawing Helpers (Engineering Orange + Ortho Scaling)
   // =========================================================================
   function updateHoverEdgeGeometry(feat) {
-    const hoverMesh = _getHoverEdgeMesh();
+    const hoverMesh = _ensureHoverEdgeMesh();
     if (!hoverMesh) return;
-    if (!feat || !feat.points || feat.points.length === 0) {
+    if (!feat) {
       hoverMesh.visible = false;
       return;
     }
     const mat = _getFeatureMatrixWorld(feat);
     const pts = [];
-    const pCount = feat.points.length / 3;
-    for (let i = 0; i < pCount; i++) {
-      const p = new THREE.Vector3(feat.points[i * 3], feat.points[i * 3 + 1], feat.points[i * 3 + 2]);
-      if (mat) p.applyMatrix4(mat);
-      pts.push(p);
+    if (feat.points && feat.points.length >= 6) {
+      const pCount = feat.points.length / 3;
+      for (let i = 0; i < pCount; i++) {
+        const p = new THREE.Vector3(feat.points[i * 3], feat.points[i * 3 + 1], feat.points[i * 3 + 2]);
+        if (mat) p.applyMatrix4(mat);
+        pts.push(p);
+      }
+      if (feat.type === 'circle' && pts.length > 1) pts.push(pts[0].clone());
+    } else if (feat.type === 'line' && feat.start && feat.end) {
+      const s = _transformPointByItem(feat.start, feat);
+      const e = _transformPointByItem(feat.end, feat);
+      if (s && e) pts.push(s, e);
+    } else if (feat.type === 'circle' && feat.center && feat.radius > 0) {
+      const cW = _transformPointByItem(feat.center, feat);
+      const nW = _transformDirectionByItem(feat.normal || [0, 0, 1], feat);
+      const rW = feat.radius * _getUniformScaleFromMatrix(mat);
+      const uVec = (Math.abs(nW.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(nW).normalize();
+      const vVec = new THREE.Vector3().crossVectors(nW, uVec).normalize();
+      for (let k = 0; k <= 32; k++) {
+        const ang = (k / 32) * Math.PI * 2;
+        pts.push(cW.clone().addScaledVector(uVec, Math.cos(ang) * rW).addScaledVector(vVec, Math.sin(ang) * rW));
+      }
     }
-    if (feat.type === 'circle' && pts.length > 1) pts.push(pts[0].clone());
+    if (pts.length < 2) {
+      hoverMesh.visible = false;
+      return;
+    }
     if (hoverMesh.geometry) hoverMesh.geometry.dispose();
     hoverMesh.geometry = new THREE.BufferGeometry().setFromPoints(pts);
     hoverMesh.visible = true;
@@ -1370,6 +1490,7 @@ export function createMeasureEngine(deps = {}) {
     pin.scale.set(r, r, r);
 
     mg.add(pin);
+    _requestRender();
     return pin;
   }
 
@@ -1462,6 +1583,7 @@ export function createMeasureEngine(deps = {}) {
       mg.add(sprite);
     }
 
+    _requestRender();
     return { dimLines, edgeLine, worldPerPx, offsetDist };
   }
 
@@ -1502,6 +1624,7 @@ export function createMeasureEngine(deps = {}) {
       mg.add(sprite);
     }
 
+    _requestRender();
     return { leaderLine, worldPerPx, leaderEnd, leaderKnee };
   }
 
@@ -3537,6 +3660,51 @@ export function createMeasureEngine(deps = {}) {
     return nextActive;
   }
 
+  function _formatHoverTooltipText(snap) {
+    if (!snap) return '';
+    if (snap.type === 'circle' && snap.feature) {
+      const mat = _getFeatureMatrixWorld(snap.feature);
+      const rW = (Number(snap.feature.radius) || 0) * _getUniformScaleFromMatrix(mat);
+      const dW = rW * 2;
+      const prefix = snap.feature.isHole === false ? 'Arc / Boss' : 'Hole';
+      return `${prefix} \u00d8 ${_formatDim(dW)}`;
+    }
+    if (snap.type === 'cylinder') {
+      const rW = Number(snap.radius) || 0;
+      const dW = Number(snap.diameter) || rW * 2;
+      return `${snap.isHole ? 'Hole' : 'Cylinder'} \u00d8 ${_formatDim(dW)}`;
+    }
+    if (snap.type === 'line' && snap.feature) {
+      const s = _transformPointByItem(snap.feature.start, snap.feature);
+      const e = _transformPointByItem(snap.feature.end, snap.feature);
+      const len = (s && e) ? s.distanceTo(e) : (Number(snap.feature.length) || 0);
+      return `Edge: ${_formatDim(len)}`;
+    }
+    if (snap.type === 'arc' && snap.feature) {
+      const rW = Number(snap.feature.radius) || 0;
+      return `Arc R ${_formatDim(rW)}`;
+    }
+    if (snap.label) return String(snap.label);
+    if (snap.subType === 'corner') return 'Corner';
+    if (snap.subType === 'midpoint') return 'Midpoint';
+    if (snap.subType === 'center') return 'Center';
+    if (snap.subType === 'surface') return 'Planar Face';
+    return 'Snap Point';
+  }
+
+  function _hideHoverVisuals() {
+    const hoverMesh = _getHoverEdgeMesh();
+    if (hoverMesh) hoverMesh.visible = false;
+    const snapInd = _getSnapIndicator();
+    if (snapInd) snapInd.visible = false;
+    removeRubberband();
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const tooltip = document.getElementById('measure-tooltip');
+      if (tooltip) tooltip.style.display = 'none';
+    }
+    store.set('currentHoverTarget', null, { silent: true });
+  }
+
   function _bindCanvasPointerListeners() {
     const rend = _getRenderer();
     const el =
@@ -3559,13 +3727,62 @@ export function createMeasureEngine(deps = {}) {
     };
 
     const onPointerMove = (/** @type {PointerEvent} */ e) => {
-      if (!e || !_getIsMeasureActive()) return;
+      if (!e || !_getIsMeasureActive()) {
+        _hideHoverVisuals();
+        return;
+      }
       if (pointerDownState.active) {
         const dx = (Number(e.clientX) || 0) - pointerDownState.x;
         const dy = (Number(e.clientY) || 0) - pointerDownState.y;
         if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) return;
       }
-      findSnapTarget(e);
+
+      const snap = findSnapTarget(e);
+      store.set('currentHoverTarget', snap || null, { silent: true });
+
+      if (snap) {
+        const snapInd = _ensureSnapIndicator();
+        if (snapInd && snap.point) {
+          const p = _toVector3(snap.point);
+          snapInd.position.copy(p);
+          const cam = _getCamera();
+          const worldPerPx = computeWorldPerPixel(cam, p, _getViewportHeight(), _getModelDistance());
+          const s = Math.max(worldPerPx * 6, 0.0001);
+          snapInd.scale.set(s, s, s);
+          if (snapInd.userData?.haloMesh && cam?.quaternion) {
+            snapInd.userData.haloMesh.quaternion.copy(cam.quaternion);
+          }
+          snapInd.visible = true;
+        }
+
+        if (snap.feature && (snap.type === 'line' || snap.type === 'circle' || snap.type === 'arc')) {
+          updateHoverEdgeGeometry(snap.feature);
+        } else {
+          const hoverMesh = _getHoverEdgeMesh();
+          if (hoverMesh) hoverMesh.visible = false;
+        }
+
+        if (selectedCadEntities.length === 1 && snap.point) {
+          const lastPoint = getEntityOriginPoint(selectedCadEntities[0]);
+          if (lastPoint) updateRubberband(lastPoint, snap.point);
+        } else {
+          removeRubberband();
+        }
+
+        if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+          const tooltip = document.getElementById('measure-tooltip');
+          if (tooltip) {
+            tooltip.textContent = _formatHoverTooltipText(snap);
+            tooltip.style.left = `${Math.round((Number(e.clientX) || 0) + 14)}px`;
+            tooltip.style.top = `${Math.round((Number(e.clientY) || 0) + 14)}px`;
+            tooltip.style.display = 'block';
+          }
+        }
+        _requestRender();
+      } else {
+        _hideHoverVisuals();
+        _requestRender();
+      }
     };
 
     const onPointerUp = (/** @type {PointerEvent} */ e) => {
@@ -3630,6 +3847,21 @@ export function createMeasureEngine(deps = {}) {
     if (reusableRubberbandGeom) { reusableRubberbandGeom.dispose(); reusableRubberbandGeom = null; }
     if (reusableRubberbandMat) { reusableRubberbandMat.dispose(); reusableRubberbandMat = null; }
     reusableRubberbandLine = null;
+    if (internalSnapIndicator) {
+      if (internalSnapIndicator.parent) internalSnapIndicator.parent.remove(internalSnapIndicator);
+      _disposeObject3D(internalSnapIndicator);
+      internalSnapIndicator = null;
+    }
+    if (internalHoverEdgeMesh) {
+      if (internalHoverEdgeMesh.parent) internalHoverEdgeMesh.parent.remove(internalHoverEdgeMesh);
+      _disposeObject3D(internalHoverEdgeMesh);
+      internalHoverEdgeMesh = null;
+    }
+    if (fallbackMeasureGroup) {
+      if (fallbackMeasureGroup.parent) fallbackMeasureGroup.parent.remove(fallbackMeasureGroup);
+      _disposeObject3D(fallbackMeasureGroup);
+      fallbackMeasureGroup = null;
+    }
     if (sharedPinSphereGeom) { sharedPinSphereGeom.dispose(); sharedPinSphereGeom = null; }
     isInitialized = false;
   }
@@ -3687,6 +3919,8 @@ export function createMeasureEngine(deps = {}) {
     getBoundingEnvelopeBounds,
     getPinnedMeasureGroup: () => pinnedMeasureGroup,
     getBoundingEnvelopeGroup: () => boundingEnvelopeGroup,
+    _getSnapIndicator,
+    _getHoverEdgeMesh,
     isBoundingEnvelopeActive: () => isBoundingEnvelopeActive,
     isThreePointAngleMode: () => isThreePointAngleMode,
     isArcRadiusMode: () => isArcRadiusMode,

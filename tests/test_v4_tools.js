@@ -629,6 +629,183 @@ test('modelExportEngine: clean-material cloning strips ghost/draft/overhang shad
   origMat.dispose();
 });
 
+test('measureEngine: live 3D hover snapIndicator, hoverEdgeMesh, updateRubberband & dimension group attachment', async () => {
+  const THREE = await import('three');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createMeasureEngine } = await loadEsm('src/web/tools/measureEngine.js');
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const cam = new THREE.OrthographicCamera(-50, 50, 50, -50, 0.1, 500);
+  cam.position.set(0, 0, 100);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  cam.updateProjectionMatrix();
+
+  const boxGeom = new THREE.BoxGeometry(10, 10, 10);
+  const boxMat = new THREE.MeshStandardMaterial({ color: 0x8899aa });
+  const boxMesh = new THREE.Mesh(boxGeom, boxMat);
+  const modelGroup = new THREE.Group();
+  modelGroup.add(boxMesh);
+  scene.add(modelGroup);
+
+  const edgeFeatures = [
+    {
+      type: 'line',
+      start: [0, 0, 5],
+      end: [10, 0, 5],
+      points: [0, 0, 5, 10, 0, 5],
+      mesh: boxMesh
+    }
+  ];
+
+  const listeners = new Map();
+  const canvasEl = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = listeners.get(type) || [];
+      listeners.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+    }
+  };
+  const renderer = { domElement: canvasEl };
+  let renderCount = 0;
+
+  const me = createMeasureEngine({
+    store,
+    getScene: () => scene,
+    getCamera: () => cam,
+    getRenderer: () => renderer,
+    getModelGroup: () => modelGroup,
+    getModelEdgeFeatures: () => edgeFeatures,
+    requestRender: () => { renderCount++; }
+  });
+
+  me.toggleMeasureMode(true);
+  // Project midpoint (5, 0, 5) to screen coordinates in 800x600
+  const proj = new THREE.Vector3(5, 0, 5).project(cam);
+  const clientX = (proj.x * 0.5 + 0.5) * 800;
+  const clientY = (-proj.y * 0.5 + 0.5) * 600;
+
+  canvasEl.dispatchEvent({ type: 'pointermove', clientX, clientY });
+
+  const snapInd = me._getSnapIndicator();
+  const hoverEdge = me._getHoverEdgeMesh();
+  assert.ok(snapInd, 'snapIndicator must be created');
+  assert.equal(snapInd.visible, true, 'snapIndicator must be visible on hover');
+  assert.equal(snapInd.renderOrder, 1000, 'snapIndicator renderOrder must be 1000');
+  assert.ok(snapInd.parent && snapInd.parent.parent === scene, 'snapIndicator must attach to measureGroup in scene');
+  assert.ok(hoverEdge, 'hoverEdgeMesh must be created');
+  assert.equal(hoverEdge.visible, true, 'hoverEdgeMesh must be visible when hovering edge feature');
+  assert.equal(hoverEdge.renderOrder, 999, 'hoverEdgeMesh renderOrder must be 999');
+  assert.ok(renderCount > 0, 'hover visual update must request render');
+
+  // Click 1st point, then move to 2nd point to verify rubberband
+  canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX, clientY });
+  canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX, clientY });
+  const proj2 = new THREE.Vector3(0, 0, 5).project(cam);
+  canvasEl.dispatchEvent({
+    type: 'pointermove',
+    clientX: (proj2.x * 0.5 + 0.5) * 800,
+    clientY: (-proj2.y * 0.5 + 0.5) * 600
+  });
+  const mg = snapInd.parent;
+  const rubberband = mg.children.find((c) => c.name === 'rubberband');
+  assert.ok(rubberband && rubberband.visible === true, 'rubberband must be visible after 1st click hover');
+
+  const rendersBeforeDim = renderCount;
+  const dimRes = me.drawCADDimensionLine(new THREE.Vector3(0, 0, 5), new THREE.Vector3(5, 0, 5), 5);
+  assert.ok(dimRes && dimRes.dimLines && dimRes.dimLines.parent === mg, 'drawCADDimensionLine must attach to measureGroup');
+  assert.ok(renderCount > rendersBeforeDim, 'drawCADDimensionLine must request render');
+
+  me.toggleMeasureMode(false);
+  assert.equal(snapInd.visible, false, 'snapIndicator must hide when measure closes');
+  assert.equal(hoverEdge.visible, false, 'hoverEdgeMesh must hide when measure closes');
+  assert.equal(rubberband.visible, false, 'rubberband must hide when measure closes');
+
+  me.dispose();
+  boxGeom.dispose();
+  boxMat.dispose();
+});
+
+test('cadAnalysisEngine: bindCanvasListeners(<4px click) invokes handleFacePick, sets pull direction, arrow & draft heatmap', async () => {
+  const THREE = await import('three');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/cadAnalysisEngine.js');
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(45, 800 / 600, 0.1, 500);
+  cam.position.set(0, 0, 50);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld();
+  cam.updateProjectionMatrix();
+
+  const boxGeom = new THREE.BoxGeometry(10, 10, 10);
+  const boxMat = new THREE.MeshStandardMaterial({ color: 0x8899aa });
+  const boxMesh = new THREE.Mesh(boxGeom, boxMat);
+  boxMesh.updateMatrixWorld(true);
+  const modelGroup = new THREE.Group();
+  modelGroup.add(boxMesh);
+  scene.add(modelGroup);
+
+  const listeners = new Map();
+  const canvasEl = {
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = listeners.get(type) || [];
+      listeners.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+    }
+  };
+
+  let renderCount = 0;
+  const analysis = createCadAnalysisEngine({
+    store,
+    getScene: () => scene,
+    getCamera: () => cam,
+    getModelGroup: () => modelGroup,
+    requestRender: () => { renderCount++; }
+  });
+
+  assert.equal(analysis.bindCanvasListeners(canvasEl), true);
+  assert.equal(analysis.bindCanvasListeners(canvasEl), true, 'bindCanvasListeners must be idempotent');
+
+  analysis.startFacePicking();
+  assert.equal(analysis.isPickingFace(), true);
+
+  // Drag >= 4px should NOT pick
+  canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 300 });
+  canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 410, clientY: 300 });
+  assert.equal(analysis.isPickingFace(), true, 'Drag >= 4px must not trigger face pick');
+
+  // Click (<4px) at center of canvas hits +Z face
+  canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 300 });
+  canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 401, clientY: 301 });
+
+  assert.equal(analysis.isPickingFace(), false, 'Face picking must stop after valid face click');
+  assert.equal(analysis.isDraftActive(), true, 'Draft heatmap must activate after face pick');
+  assert.ok(analysis.getCurrentPullVector().z > 0.9, 'Pull vector must match +Z face normal');
+  assert.ok(scene.children.some((c) => c instanceof THREE.ArrowHelper), '3D pull arrow must be added to scene');
+  assert.ok(renderCount > 0, 'Face pick must request render');
+
+  analysis.dispose();
+  boxGeom.dispose();
+  boxMat.dispose();
+});
+
 // =========================================================================
 // Runner
 // =========================================================================

@@ -917,7 +917,7 @@ export function createCaptureStudio(deps = {}) {
       if (destination === 'clipboard') {
         if (hasHostIpc()) {
           postHost({
-            type: 'COPY_PNG',
+            type: 'COPY_SNAPSHOT_CLIPBOARD',
             action: 'COPY_SNAPSHOT_CLIPBOARD',
             format: formatMeta.ext,
             data: dataUrl
@@ -946,7 +946,7 @@ export function createCaptureStudio(deps = {}) {
       } else if (destination !== 'test' && destination !== 'memory') {
         if (hasHostIpc()) {
           postHost({
-            type: 'SAVE_PNG',
+            type: 'SAVE_SNAPSHOT',
             action: 'SAVE_SNAPSHOT',
             format: formatMeta.ext,
             data: dataUrl,

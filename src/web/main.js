@@ -243,10 +243,13 @@ export function bootstrapCadStudio() {
   // Tools engines
   const measureEngine = createMeasureEngine({
     store: cadStore,
+    getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
     getControls: () => rendererCore.getControls(),
     getRenderer: () => rendererCore.getRenderer(),
     getModelGroup: () => rendererCore.getModelGroup(),
+    getMeasureGroup: () => (/** @type {any} */ (rendererCore)).getMeasureGroup?.() || cadStore.get('measureGroup'),
+    getModelEdgeFeatures: () => (/** @type {any} */ (rendererCore)).getModelEdgeFeatures?.() || cadStore.get('modelEdgeFeatures') || [],
     getModelBodies: () => rendererCore.getModelBodies(),
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
     sectionEngine: rendererCore.sectionEngine,
@@ -317,6 +320,7 @@ export function bootstrapCadStudio() {
     explodedView: rendererCore.explodedView,
     appearancePopover,
     cadAnalysis: cadAnalysisEngine,
+    requestRender: (n) => rendererCore.requestRender(n),
     showToast
   });
 
@@ -406,6 +410,7 @@ export function bootstrapCadStudio() {
       buffer: opts.buffer || null,
       requestId: opts.requestId
     });
+    measureEngine.indexModelVertices();
 
     const bodies = rendererCore.getModelBodies();
     if (data.assemblyTree) {
@@ -610,6 +615,7 @@ export function bootstrapCadStudio() {
   // -------------------------------------------------------------------------
   const container = typeof document !== 'undefined' ? document.getElementById('canvas-container') : null;
   rendererCore.initViewport(container);
+  cadAnalysisEngine.bindCanvasListeners?.(rendererCore.getRenderer()?.domElement || container);
   rendererCore.viewCubeEngine.init();
   measureEngine.initMeasureEngine();
   appearancePopover.setupListeners();
