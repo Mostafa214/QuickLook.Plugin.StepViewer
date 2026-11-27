@@ -895,9 +895,13 @@ export function createMaterialsEngine(deps = {}) {
       setText('active-mat-name', activeMat ? activeMat.name : '');
       setText('active-mat-density', metrics.formatted.density);
       setText('infill-val', `${currentInfillPercent}%`);
+      const isResin = Boolean(activeMat && (activeMat.id === 'resin' || /resin/i.test(activeMat.name || '')));
       setText('print-est-mass', printMetrics.formatted.mass);
-      setText('print-est-length', `${printMetrics.filamentLengthMeters.toFixed(2)} m`);
-      setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}%`);
+      setText(
+        'print-est-length',
+        isResin ? `${printMetrics.effectiveVolCm3.toFixed(2)} mL` : `${printMetrics.filamentLengthMeters.toFixed(2)} m`
+      );
+      setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}% of 1kg spool`);
 
       renderMaterialsUI(volMm3 / 1000.0);
     }
@@ -942,13 +946,40 @@ export function createMaterialsEngine(deps = {}) {
       if (infillSlider) {
         infillSlider.value = String(currentInfillPercent);
       }
+      const presetBtns = typeof document.querySelectorAll === 'function'
+        ? Array.from(document.querySelectorAll('.btn-preset-infill[data-infill]'))
+        : [];
+      const syncPresetButtons = (activeVal) => {
+        for (const btn of presetBtns) {
+          const b = /** @type {any} */ (btn);
+          const bVal = Number(b?.dataset?.infill ?? b?.getAttribute?.('data-infill'));
+          if (b?.classList) b.classList.toggle('active', bVal === activeVal);
+        }
+      };
+      syncPresetButtons(currentInfillPercent);
+
       addListener(infillSlider, 'input', () => {
         if (!infillSlider) return;
         setInfill(Number(infillSlider.value));
         const valEl = document.getElementById('infill-val');
         if (valEl) valEl.textContent = `${currentInfillPercent}%`;
+        syncPresetButtons(currentInfillPercent);
         updatePhysicalPropertiesCard();
       });
+
+      for (const btn of presetBtns) {
+        addListener(btn, 'click', () => {
+          const b = /** @type {any} */ (btn);
+          const val = Number(b?.dataset?.infill ?? b?.getAttribute?.('data-infill'));
+          if (!Number.isFinite(val)) return;
+          setInfill(val);
+          if (infillSlider) infillSlider.value = String(currentInfillPercent);
+          const valEl = document.getElementById('infill-val');
+          if (valEl) valEl.textContent = `${currentInfillPercent}%`;
+          syncPresetButtons(currentInfillPercent);
+          updatePhysicalPropertiesCard();
+        });
+      }
 
       const customForm = document.getElementById('custom-mat-form');
       const customName = /** @type {HTMLInputElement | null} */ (document.getElementById('custom-mat-name'));

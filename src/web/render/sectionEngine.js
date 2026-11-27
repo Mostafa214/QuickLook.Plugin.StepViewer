@@ -398,6 +398,8 @@ export function createSectionEngine(ctx = {}) {
   let isPlaneHelperActive = true;
   let isDraggingGizmo = false;
   let isGizmoHovered = false;
+  /** @type {'primary' | 'secondary'} */
+  let activeDragPlane = 'primary';
 
   const sectionBox = new THREE.Box3();
   const primaryPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
@@ -413,6 +415,8 @@ export function createSectionEngine(ctx = {}) {
   let secondaryHelperMesh = null;
   /** @type {THREE.Group | null} */
   let gizmoMesh = null;
+  /** @type {THREE.Group | null} */
+  let secondaryGizmoMesh = null;
 
   /** @type {THREE.ShaderMaterial | null} */
   let glassMatIdle = null;
@@ -562,6 +566,11 @@ export function createSectionEngine(ctx = {}) {
         secondaryHelperMesh.lookAt(sPos.clone().add(sNormal));
         secondaryHelperMesh.visible = isPlaneHelperActive;
       }
+      if (secondaryGizmoMesh) {
+        secondaryGizmoMesh.position.copy(sPos);
+        secondaryGizmoMesh.lookAt(sPos.clone().add(sNormal));
+        secondaryGizmoMesh.visible = isPlaneHelperActive;
+      }
     }
   }
 
@@ -655,9 +664,11 @@ export function createSectionEngine(ctx = {}) {
     primaryHelperMesh = null;
     secondaryHelperMesh = null;
     gizmoMesh = null;
+    secondaryGizmoMesh = null;
+    activeDragPlane = 'primary';
   }
 
-  function createGizmo(boxSize, dims) {
+  function createGizmo(boxSize, dims, isSecondary = false) {
     const w = dims.width;
     const h = dims.height;
     const maxDim = Math.max(boxSize.x, boxSize.y, boxSize.z, 50);
@@ -665,31 +676,63 @@ export function createSectionEngine(ctx = {}) {
     const pillH = Math.max(maxDim * 0.042, 3.2);
     const pillD = Math.max(maxDim * 0.032, 2.4);
     const handleY = h * 0.5 + pillH * 0.65;
+    const light = isLightTheme();
 
     const gizmo = new THREE.Group();
-    gizmo.name = 'sectionManipulatorGizmo';
-    gizmo.userData = { manipulatorType: 'precision_edge_frame', handleOffsetY: handleY, frameWidth: w, frameHeight: h };
+    gizmo.name = isSecondary ? 'sectionSecondaryManipulatorGizmo' : 'sectionManipulatorGizmo';
+    gizmo.userData = {
+      manipulatorType: 'precision_edge_frame',
+      handleOffsetY: handleY,
+      frameWidth: w,
+      frameHeight: h,
+      planeRole: isSecondary ? 'secondary' : 'primary'
+    };
 
-    gizmoMatNormal = createUnclippedSolidMaterial(SECTION_COLOR_GRAPHITE, 0.96);
+    const bodyColor = isSecondary
+      ? (light ? 0x1e293b : 0xf59e0b)
+      : (light ? SECTION_COLOR_GRAPHITE : SECTION_COLOR_ORANGE);
+    const accentColor = isSecondary
+      ? (light ? 0xf59e0b : 0xf8fafc)
+      : (light ? SECTION_COLOR_ORANGE : 0xf8fafc);
+
+    gizmoMatNormal = createUnclippedSolidMaterial(bodyColor, 0.98);
     gizmoMatHover = createUnclippedSolidMaterial(SECTION_COLOR_ORANGE_HOT, 1.0);
-    bracketMatNormal = createUnclippedSolidMaterial(SECTION_COLOR_ORANGE, 0.95);
+    bracketMatNormal = createUnclippedSolidMaterial(accentColor, 0.98);
     bracketMatHover = createUnclippedSolidMaterial(SECTION_COLOR_ORANGE_HOT, 1.0);
-    chevronMatNormal = createUnclippedSolidMaterial(SECTION_COLOR_CHEVRON_IDLE, 0.96);
+    chevronMatNormal = createUnclippedSolidMaterial(accentColor, 0.98);
     chevronMatHover = createUnclippedSolidMaterial(SECTION_COLOR_ORANGE_HOT, 1.0);
 
     const handleGeom = new THREE.BoxGeometry(pillW, pillH, pillD);
     handleGeom.translate(0, handleY, 0);
     const handleMesh = new THREE.Mesh(handleGeom, gizmoMatNormal);
-    handleMesh.name = 'sectionEdgeSliderHandle';
-    handleMesh.userData = { role: 'handle_body' };
+    handleMesh.name = isSecondary ? 'sectionSecondaryEdgeSliderHandle' : 'sectionEdgeSliderHandle';
+    handleMesh.userData = { role: 'handle_body', planeRole: isSecondary ? 'secondary' : 'primary' };
     handleMesh.renderOrder = 11;
     gizmo.add(handleMesh);
+
+    const accentFrameGeom = new THREE.EdgesGeometry(handleGeom);
+    const accentFrame = new THREE.LineSegments(
+      accentFrameGeom,
+      new THREE.LineBasicMaterial({ color: accentColor, transparent: true, opacity: 0.98, depthTest: false })
+    );
+    accentFrame.name = 'sectionHandleAccentFrame';
+    accentFrame.userData = { role: 'handle_accent', planeRole: isSecondary ? 'secondary' : 'primary' };
+    accentFrame.renderOrder = 12;
+    gizmo.add(accentFrame);
+
+    const chevronGeom = new THREE.BoxGeometry(pillW * 0.42, pillH * 0.24, pillD * 1.15);
+    chevronGeom.translate(0, handleY, 0);
+    const chevronMesh = new THREE.Mesh(chevronGeom, chevronMatNormal);
+    chevronMesh.name = 'sectionHandleChevron';
+    chevronMesh.userData = { role: 'handle_chevron', planeRole: isSecondary ? 'secondary' : 'primary' };
+    chevronMesh.renderOrder = 12;
+    gizmo.add(chevronMesh);
 
     const proxyGeom = new THREE.BoxGeometry(Math.max(w * 0.92, pillW * 2.4), Math.max(pillH * 3.4, maxDim * 0.14), Math.max(pillD * 3.0, maxDim * 0.16));
     proxyGeom.translate(0, handleY, 0);
     const proxyMesh = new THREE.Mesh(proxyGeom, new THREE.MeshBasicMaterial({ visible: false, depthTest: false, depthWrite: false }));
     proxyMesh.name = 'sectionEdgeHandleHitProxy';
-    proxyMesh.userData = { role: 'hit_proxy', isHitProxy: true };
+    proxyMesh.userData = { role: 'hit_proxy', isHitProxy: true, planeRole: isSecondary ? 'secondary' : 'primary' };
     gizmo.add(proxyMesh);
 
     gizmo.renderOrder = 10;
@@ -799,13 +842,17 @@ export function createSectionEngine(ctx = {}) {
         const secGlassMat = createUnclippedGlassMaterial(palette.glassIdleColor, palette.glassSecondaryOpacity);
         secondaryHelperMesh = new THREE.Mesh(secHelperGeom, secGlassMat);
         secondaryHelperMesh.name = 'sectionSecondaryGlassPlane';
+        secondaryHelperMesh.userData = { planeRole: 'secondary' };
         const secEdgeLine = new THREE.LineSegments(
           new THREE.EdgesGeometry(secHelperGeom),
-          new THREE.LineBasicMaterial({ color: SECTION_COLOR_ORANGE, transparent: true, opacity: light ? 0.8 : 0.55 })
+          new THREE.LineBasicMaterial({ color: 0xf59e0b, transparent: true, opacity: light ? 0.85 : 0.72 })
         );
         secondaryHelperMesh.add(secEdgeLine);
         secondaryHelperMesh.renderOrder = 4;
         sectionStencilGroup.add(secondaryHelperMesh);
+
+        secondaryGizmoMesh = createGizmo(boxSize, secDims, true);
+        sectionStencilGroup.add(secondaryGizmoMesh);
       }
     }
 
@@ -831,14 +878,20 @@ export function createSectionEngine(ctx = {}) {
   /**
    * Project tilted gizmo ray drags cleanly along slideDir (tilted plane normal).
    * @param {THREE.Raycaster} raycaster
+   * @param {'primary' | 'secondary'} [targetPlane]
    */
-  function dragSectionGizmoWithRay(raycaster) {
+  function dragSectionGizmoWithRay(raycaster, targetPlane) {
     if (!isSectionActive || sectionBox.isEmpty() || !raycaster) return null;
     const camera = ctx.getCamera ? ctx.getCamera() : null;
     if (!camera) return null;
 
+    const planeKey = targetPlane || activeDragPlane || 'primary';
+    const isSecondary = planeKey === 'secondary' && isDualSectionActive;
+    const activePlane = isSecondary ? secondaryPlane : primaryPlane;
+    const activeGizmo = isSecondary ? secondaryGizmoMesh : gizmoMesh;
+
     const center = sectionBox.getCenter(new THREE.Vector3());
-    const slideDir = primaryPlane.normal.clone().normalize();
+    const slideDir = activePlane.normal.clone().normalize();
     const camDir = camera.getWorldDirection(new THREE.Vector3());
 
     let dragPlaneNormal = new THREE.Vector3().crossVectors(slideDir, camDir).cross(slideDir);
@@ -848,7 +901,7 @@ export function createSectionEngine(ctx = {}) {
       dragPlaneNormal.normalize();
     }
 
-    const planePos = gizmoMesh ? gizmoMesh.position : center;
+    const planePos = activeGizmo ? activeGizmo.position : center;
     const dragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(dragPlaneNormal, planePos);
     const hitPoint = new THREE.Vector3();
 
@@ -862,10 +915,16 @@ export function createSectionEngine(ctx = {}) {
     let normAlongDir = (hitProj - minProj) / span;
     normAlongDir = Math.max(0, Math.min(1, normAlongDir));
 
+    if (isSecondary) {
+      const nextRatio = secondarySectionFlipped ? normAlongDir : (1 - normAlongDir);
+      setSecondaryOffset(nextRatio);
+      return { plane: 'secondary', ratio: secondarySectionRatio, hitPoint: hitPoint.clone(), slideDir: slideDir.clone() };
+    }
+
     // When unflipped, normal points in -axis so higher ratio corresponds to lower projection along normal
     sectionRatio = sectionFlipped ? normAlongDir : (1 - normAlongDir);
     updateSectionPlane();
-    return { ratio: sectionRatio, hitPoint: hitPoint.clone(), slideDir: slideDir.clone() };
+    return { plane: 'primary', ratio: sectionRatio, hitPoint: hitPoint.clone(), slideDir: slideDir.clone() };
   }
 
   /** @param {boolean} [enable] */
@@ -1070,6 +1129,16 @@ export function createSectionEngine(ctx = {}) {
       const sign = offsetInUnit >= 0 ? '+' : '';
       offsetVal.textContent = `${sectionAxis.toUpperCase()}: ${sign}${offsetInUnit.toFixed(unitMeta.decimals)} ${unitMeta.label}`;
     }
+
+    const dualSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-dual-slider'));
+    if (dualSlider) {
+      dualSlider.value = String(Math.round(secondarySectionRatio * 1000) / 10);
+    }
+
+    const dualOffsetVal = document.getElementById('sec-dual-offset-val');
+    if (dualOffsetVal) {
+      dualOffsetVal.textContent = `${Math.round(secondarySectionRatio * 100)}%`;
+    }
   }
 
   /** @param {boolean} visible */
@@ -1229,13 +1298,42 @@ export function createSectionEngine(ctx = {}) {
         return true;
       };
 
+      const collectHitTargets = () => {
+        /** @type {THREE.Object3D[]} */
+        const targets = [];
+        if (gizmoMesh && gizmoMesh.visible) targets.push(...gizmoMesh.children);
+        if (primaryHelperMesh && primaryHelperMesh.visible) targets.push(primaryHelperMesh);
+        if (isDualSectionActive) {
+          if (secondaryGizmoMesh && secondaryGizmoMesh.visible) targets.push(...secondaryGizmoMesh.children);
+          if (secondaryHelperMesh && secondaryHelperMesh.visible) targets.push(secondaryHelperMesh);
+        }
+        return targets;
+      };
+
+      const resolveHitPlaneRole = (hitObj) => {
+        let cur = hitObj;
+        while (cur) {
+          if (cur === secondaryGizmoMesh || cur === secondaryHelperMesh || cur.userData?.planeRole === 'secondary') {
+            return 'secondary';
+          }
+          if (cur === gizmoMesh || cur === primaryHelperMesh || cur.userData?.planeRole === 'primary') {
+            return 'primary';
+          }
+          cur = cur.parent;
+        }
+        return 'primary';
+      };
+
       const onPointerDown = (ev) => {
         const pe = /** @type {any} */ (ev);
-        if (!isSectionActive || !gizmoMesh || !gizmoMesh.visible) return;
+        if (!isSectionActive) return;
+        const targets = collectHitTargets();
+        if (targets.length === 0) return;
         if (typeof pe.button === 'number' && pe.button !== 0) return;
         if (!buildRay(pe)) return;
-        const hits = raycaster.intersectObjects(gizmoMesh.children, true);
+        const hits = raycaster.intersectObjects(targets, true);
         if (hits.length > 0) {
+          activeDragPlane = resolveHitPlaneRole(hits[0].object);
           isDraggingGizmo = true;
           activePointerId = typeof pe.pointerId === 'number' ? pe.pointerId : null;
           const controls = ctx.getControls ? ctx.getControls() : null;
@@ -1250,14 +1348,16 @@ export function createSectionEngine(ctx = {}) {
 
       const onPointerMove = (ev) => {
         const pe = /** @type {any} */ (ev);
-        if (!isSectionActive || !gizmoMesh || !gizmoMesh.visible) return;
+        if (!isSectionActive) return;
+        const targets = collectHitTargets();
+        if (targets.length === 0 && !isDraggingGizmo) return;
         if (!buildRay(pe)) return;
         if (isDraggingGizmo) {
-          dragSectionGizmoWithRay(raycaster);
+          dragSectionGizmoWithRay(raycaster, activeDragPlane);
           syncDomFromState();
           return;
         }
-        const hits = raycaster.intersectObjects(gizmoMesh.children, true);
+        const hits = raycaster.intersectObjects(targets, true);
         const hovered = hits.length > 0;
         if (hovered !== isGizmoHovered) {
           highlightSectionGizmo(hovered);
@@ -1267,6 +1367,7 @@ export function createSectionEngine(ctx = {}) {
       const finishDrag = () => {
         if (!isDraggingGizmo) return;
         isDraggingGizmo = false;
+        activeDragPlane = 'primary';
         const controls = ctx.getControls ? ctx.getControls() : null;
         if (controls) controls.enabled = true;
         highlightSectionGizmo(false);
@@ -1405,6 +1506,7 @@ export function createSectionEngine(ctx = {}) {
     applyOffsetInUnit,
     getStencilGroup: () => sectionStencilGroup,
     getGizmoMesh: () => gizmoMesh,
+    getSecondaryGizmoMesh: () => secondaryGizmoMesh,
     getCapMeshes: () => ({ primaryCapMesh, secondaryCapMesh }),
     getHelperMeshes: () => ({ primaryHelperMesh, secondaryHelperMesh }),
     getPlanes: () => ({ primaryPlane, secondaryPlane }),

@@ -435,5 +435,48 @@ namespace QuickLook.Plugin.StepViewer.Tests
         }
 
         #endregion
+
+        #region Fixture 11: Binary STL Trailing Padding (<= 512 bytes accepted, > 512 or 0-tri padded or truncated rejected)
+
+        [Fact]
+        public void TryInspectStlSingleOpen_Fixture11_TrailingPaddingTolerance()
+        {
+            byte[] validOneTri = CreateBinaryStlBytes("PaddedBinary", 1);
+
+            byte[] padded64 = new byte[validOneTri.Length + 64];
+            Array.Copy(validOneTri, padded64, validOneTri.Length);
+
+            byte[] padded512 = new byte[validOneTri.Length + 512];
+            Array.Copy(validOneTri, padded512, validOneTri.Length);
+
+            byte[] garbage513 = new byte[validOneTri.Length + 513];
+            Array.Copy(validOneTri, garbage513, validOneTri.Length);
+
+            byte[] zeroTriBase = CreateBinaryStlBytes("ZeroTri", 0);
+            byte[] zeroTriPadded = new byte[zeroTriBase.Length + 16];
+            Array.Copy(zeroTriBase, zeroTriPadded, zeroTriBase.Length);
+
+            byte[] truncated = new byte[validOneTri.Length - 10];
+            Array.Copy(validOneTri, truncated, truncated.Length);
+
+            using (var f64 = new DisposableStlTestFile(".stl", padded64))
+            using (var f512 = new DisposableStlTestFile(".stl", padded512))
+            using (var f513 = new DisposableStlTestFile(".stl", garbage513))
+            using (var fZeroPad = new DisposableStlTestFile(".stl", zeroTriPadded))
+            using (var fTrunc = new DisposableStlTestFile(".stl", truncated))
+            {
+                Assert.True(StepMetadataParser.IsBinaryStlFile(f64.Path, out uint tri64, out _));
+                Assert.Equal(1u, tri64);
+
+                Assert.True(StepMetadataParser.IsBinaryStlFile(f512.Path, out uint tri512, out _));
+                Assert.Equal(1u, tri512);
+
+                Assert.False(StepMetadataParser.IsBinaryStlFile(f513.Path, out _, out _));
+                Assert.False(StepMetadataParser.IsBinaryStlFile(fZeroPad.Path, out _, out _));
+                Assert.False(StepMetadataParser.IsBinaryStlFile(fTrunc.Path, out _, out _));
+            }
+        }
+
+        #endregion
     }
 }

@@ -268,8 +268,17 @@ namespace QuickLook.Plugin.StepViewer
             uint count = BitConverter.ToUInt32(headerBuffer, 80);
             long expectedLength = 84L + ((long)count * 50L);
 
-            if (fileLength != expectedLength)
+            if (fileLength < expectedLength)
                 return false;
+            if (count == 0)
+            {
+                if (fileLength != 84L)
+                    return false;
+            }
+            else if ((fileLength - expectedLength) > 512L)
+            {
+                return false;
+            }
 
             triangleCount = count;
             var sb = new StringBuilder();

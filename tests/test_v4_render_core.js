@@ -963,6 +963,206 @@ test('materialsEngine: updatePhysicalPropertiesCard & initMassPanel wire DOM & c
     els['infill-slider'].dispatch('input');
     assert.equal(els['infill-val'].textContent, '50%');
     assert.equal(els['print-est-mass'].textContent, '250.00 g');
+    assert.ok(els['print-est-spool'].textContent.includes('% of 1kg spool'));
+
+    cleanup();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// =============================================================
+// 16. v4-p2-core: rendererCore pooled loadId, measure targets, renderRequested
+// =============================================================
+test('rendererCore: pooled multi-file loadId, measureGroup/modelEdgeFeatures & renderRequested', async () => {
+  const { createRendererCore } = await renderMod('rendererCore.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  const core = createRendererCore({ store });
+
+  // Simulate pooled session: 1st model -> RESET_SCENE -> 2nd model with loadId=2
+  const res1 = core.ingestTessellatedModel({
+    loadId: 1,
+    fileName: 'first.step',
+    meshes: [{
+      name: 'Body1',
+      position: new Float32Array([0, 0, 0, 10, 0, 0, 0, 10, 0]),
+      edgeFeatures: [{ type: 'line', start: [0, 0, 0], end: [10, 0, 0] }]
+    }]
+  });
+  assert.ok(res1 && res1.meshCount === 1);
+  assert.equal(core.getModelEdgeFeatures().length, 1);
+  assert.equal(core.getModelEdgeFeatures()[0].bodyId, 0);
+  assert.ok(core.getModelEdgeFeatures()[0].mesh);
+  assert.equal(store.get('measureGroup'), core.getMeasureGroup());
+  assert.equal(store.get('modelEdgeFeatures').length, 1);
+
+  assert.equal(core.handleHostMessage({ type: 'RESET_SCENE' }), true);
+  assert.equal(core.getModelEdgeFeatures().length, 0);
+
+  const res2 = core.ingestTessellatedModel({
+    loadId: 2,
+    fileName: 'second.stl',
+    meshes: [{
+      name: 'StlMesh',
+      position: new Float32Array([0, 0, 0, 5, 0, 0, 0, 5, 0]),
+      edgeFeatures: [{ type: 'circle', center: [1, 1, 0], radius: 2 }]
+    }]
+  });
+  assert.ok(res2 && res2.meshCount === 1, '2nd file in pooled session must not be dropped by out-of-sync loadId');
+  assert.equal(core.getModelEdgeFeatures().length, 1);
+  assert.equal(core.getModelEdgeFeatures()[0].type, 'circle');
+  core.dispose();
+});
+
+// =============================================================
+// 17. v4-p2-core: explodedView floor-clamped explode (min.y >= asmBox.min.y)
+// =============================================================
+test('explodedView: floor-clamped explode keeps min.y >= asmBox.min.y across all modes', async () => {
+  const THREE = await import('three');
+  const { createExplodedView } = await renderMod('explodedView.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  // Top large anchor at y=[10..30], small bottom body at y=[0..4] (min.y = 0)
+  const topAnchor = createCubeMesh(THREE, 20, [0, 20, 0]);
+  const bottomPart = createCubeMesh(THREE, 4, [0, 2, 0]);
+  const bodies = [
+    { id: 0, name: 'Anchor', ...topAnchor, data: { volumeMm3: 8000 } },
+    { id: 1, name: 'BottomPart', ...bottomPart, data: { volumeMm3: 64 } }
+  ];
+
+  const ex = createExplodedView({ store, getModelBodies: () => bodies });
+  for (const mode of ['radial', 'axial_x', 'axial_y', 'axial_z']) {
+    ex.setExplodeMode(mode);
+    for (const pct of [0, 25, 50, 100]) {
+      ex.setExplodeProgress(pct, false);
+      for (const b of bodies) {
+        const box = new THREE.Box3().setFromObject(b.mesh);
+        assert.ok(box.min.y >= -1e-4, `mode=${mode} pct=${pct} body=${b.name} min.y=${box.min.y} < 0`);
+      }
+    }
+    ex.setExplodeProgress(0, false);
+  }
+  ex.resetExplodedView();
+});
+
+// =============================================================
+// 18. v4-p2-core: sectionEngine dark-mode gizmo contrast & dual-plane 3D drag
+// =============================================================
+test('sectionEngine: dark-mode orange gizmo, secondaryGizmoMesh & syncDomFromState dual slider', async () => {
+  const THREE = await import('three');
+  const { createSectionEngine } = await renderMod('sectionEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const els = {
+    'sec-dual-slider': { value: '50' },
+    'sec-dual-offset-val': { textContent: '50%' }
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = /** @type {any} */ ({ getElementById: (id) => els[id] || null });
+
+  try {
+    const store = createCadStore();
+    store.set('theme', 'dark', { silent: true });
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+    cam.position.set(150, 80, 150);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+
+    const sec = createSectionEngine({ store, getCamera: () => cam });
+    sec.setSectionBox(new THREE.Box3(new THREE.Vector3(-50, -50, -50), new THREE.Vector3(50, 50, 50)));
+    sec.toggleDualSectionPlane(true, 'y');
+
+    const priGizmo = sec.getGizmoMesh();
+    const secGizmo = sec.getSecondaryGizmoMesh();
+    assert.ok(priGizmo, 'primary gizmo must exist');
+    assert.ok(secGizmo, 'secondary gizmo must exist in dual mode');
+    const handle = priGizmo.getObjectByName('sectionEdgeSliderHandle');
+    assert.ok(handle && handle.material?.uniforms?.uColor, 'primary handle must have uColor uniform');
+    const c = handle.material.uniforms.uColor.value;
+    assert.equal(c.getHex(), 0xf97316, 'dark mode gizmo body must be Engineering Orange (0xF97316)');
+
+    // Drag secondary plane via dragSectionGizmoWithRay(..., 'secondary')
+    const rc = new THREE.Raycaster();
+    rc.set(new THREE.Vector3(0, 30, 100), new THREE.Vector3(0, 0, -1));
+    const dragRes = sec.dragSectionGizmoWithRay(rc, 'secondary');
+    assert.ok(dragRes && dragRes.plane === 'secondary');
+
+    sec.setSecondaryOffset(0.75);
+    sec.syncDomFromState();
+    assert.equal(els['sec-dual-slider'].value, '75');
+    assert.equal(els['sec-dual-offset-val'].textContent, '75%');
+    sec.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// =============================================================
+// 19. v4-p2-core: materialsEngine infill preset buttons & resin mL output
+// =============================================================
+test('materialsEngine: preset infill buttons and resin mL print estimate', async () => {
+  const { createMaterialsEngine } = await renderMod('materialsEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const makeEl = (tag, id, extra = {}) => {
+    const listeners = {};
+    const classes = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      id,
+      textContent: '',
+      value: '',
+      children: [],
+      style: {},
+      dataset: extra.dataset || {},
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : (force ? classes.add(c) : classes.delete(c))),
+        contains: (c) => classes.has(c)
+      },
+      appendChild(ch) { this.children.push(ch); },
+      addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+      removeEventListener() {},
+      dispatch(t) { (listeners[t] || []).forEach((fn) => fn({ target: this })); }
+    };
+  };
+
+  const btn15 = makeEl('button', '', { dataset: { infill: '15' } });
+  const btn100 = makeEl('button', '', { dataset: { infill: '100' } });
+  const els = {
+    'infill-slider': makeEl('input', 'infill-slider'),
+    'infill-val': makeEl('span', 'infill-val'),
+    'print-est-mass': makeEl('strong', 'print-est-mass'),
+    'print-est-length': makeEl('strong', 'print-est-length'),
+    'print-est-spool': makeEl('strong', 'print-est-spool')
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = /** @type {any} */ ({
+    getElementById: (id) => els[id] || null,
+    querySelectorAll: (sel) => (sel.includes('btn-preset-infill') ? [btn15, btn100] : []),
+    createElement: (tag) => makeEl(tag, '')
+  });
+
+  try {
+    const store = createCadStore();
+    store.set('modelPhysicalProps', { volumeMm3: 10000, areaMm2: 1000, bbox: { x: 10, y: 10, z: 10 }, triangles: 12 }, { silent: true });
+    const matEng = createMaterialsEngine({ store });
+    const cleanup = matEng.initMassPanel();
+
+    btn15.dispatch('click');
+    assert.equal(els['infill-slider'].value, '15');
+    assert.equal(els['infill-val'].textContent, '15%');
+    assert.equal(btn15.classList.contains('active'), true);
+    assert.ok(els['print-est-length'].textContent.endsWith(' m'));
+    assert.ok(els['print-est-spool'].textContent.includes('% of 1kg spool'));
+
+    matEng.selectMaterial('resin');
+    matEng.updatePhysicalPropertiesCard();
+    assert.ok(els['print-est-length'].textContent.endsWith(' mL'), `expected mL for resin, got ${els['print-est-length'].textContent}`);
 
     cleanup();
   } finally {

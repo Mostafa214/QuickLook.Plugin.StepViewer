@@ -46,6 +46,7 @@ export function createExplodedView(ctx = {}) {
 
   /** @type {{ unexplodedCenter: THREE.Vector3, fullExplodedCenter: THREE.Vector3, baseCamDist: number, fullCamDist: number } | null} */
   let frameState = null;
+  let floorMinY = 0;
 
   function clearTrails() {
     while (trailsGroup.children.length > 0) {
@@ -96,6 +97,7 @@ export function createExplodedView(ctx = {}) {
     const asmCenter = asmBox.getCenter(new THREE.Vector3());
     const asmSize = asmBox.getSize(new THREE.Vector3());
     const maxAsmDim = Math.max(asmSize.x, asmSize.y, asmSize.z, 10);
+    floorMinY = asmBox.isEmpty() ? 0 : asmBox.min.y;
 
     // 2. Identify Anchor Body (largest volume stays grounded at its homePosition)
     let maxVol = -1;
@@ -155,7 +157,17 @@ export function createExplodedView(ctx = {}) {
 
       const spreadFactor = 0.55 + 0.45 * Math.min(1.8, distFromCenter / (maxAsmDim * 0.4));
       const maxDist = maxAsmDim * 0.45 * spreadFactor;
+      if (currentMode === 'radial' && dir.y < 0) {
+        const projectedMinY = bBox.min.y + dir.y * maxDist;
+        if (projectedMinY < floorMinY || (bBox.min.y - floorMinY) < maxAsmDim * 0.1) {
+          dir.y = Math.abs(dir.y);
+          if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0);
+          else dir.normalize();
+        }
+      }
+      b.homeMinY = bBox.min.y;
       b.explodeOffset = dir.multiplyScalar(maxDist);
+      b.explodeOffset.y = Math.max(b.explodeOffset.y, floorMinY - bBox.min.y);
 
       const trailMat = new THREE.LineDashedMaterial({
         color: 0xf97316,
@@ -247,8 +259,14 @@ export function createExplodedView(ctx = {}) {
         continue;
       }
 
-      // Offset strictly relative to body's actual homePosition
+      // Offset strictly relative to body's actual homePosition, never dropping below floorMinY
       b.mesh.position.copy(home).addScaledVector(b.explodeOffset, factor);
+      if (typeof b.homeMinY === 'number') {
+        const currentMinY = b.homeMinY + (b.mesh.position.y - home.y);
+        if (currentMinY < floorMinY) {
+          b.mesh.position.y += (floorMinY - currentMinY);
+        }
+      }
       b.mesh.updateMatrixWorld(true);
 
       if (b.trailLine) {

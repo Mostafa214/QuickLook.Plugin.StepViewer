@@ -189,5 +189,25 @@ namespace QuickLook.Plugin.StepViewer.Tests
                 Assert.Equal("AP214", payload.GetProperty("schema").GetString());
             }
         }
+
+        [Fact]
+        public void Parse_PngAliasesAndSaveFileDefaultName_ParseCorrectly()
+        {
+            var savePng = IpcMessageParser.Parse("{\"type\":\"SAVE_PNG\",\"data\":\"data:image/png;base64,AAA\",\"defaultName\":\"view.png\"}") as SaveSnapshotMessage;
+            Assert.NotNull(savePng);
+            Assert.Equal("view.png", savePng.DefaultName);
+
+            var copyPng = IpcMessageParser.Parse("{\"type\":\"COPY_PNG\",\"data\":\"data:image/png;base64,BBB\"}") as CopySnapshotMessage;
+            Assert.NotNull(copyPng);
+            Assert.Equal("data:image/png;base64,BBB", copyPng.Data);
+
+            var saveFileRootDefault = IpcMessageParser.Parse("{\"type\":\"SAVE_FILE\",\"defaultName\":\"report.csv\",\"data\":\"a,b\"}") as SaveFileMessage;
+            Assert.NotNull(saveFileRootDefault);
+            Assert.Equal("report.csv", saveFileRootDefault.FileName);
+
+            var saveFileEmptyName = IpcMessageParser.Parse("{\"type\":\"SAVE_FILE\",\"fileName\":\"\",\"defaultName\":\"fallback.txt\",\"data\":\"hi\"}") as SaveFileMessage;
+            Assert.NotNull(saveFileEmptyName);
+            Assert.Equal("fallback.txt", saveFileEmptyName.FileName);
+        }
     }
 }

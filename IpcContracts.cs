@@ -682,6 +682,7 @@ namespace QuickLook.Plugin.StepViewer
                         }
 
                         case "SAVE_SNAPSHOT":
+                        case "SAVE_PNG":
                         {
                             var msg = JsonSerializer.Deserialize<SaveSnapshotMessage>(json, IpcJsonOptions.Default);
                             if (msg != null && hasObjectPayload)
@@ -695,6 +696,7 @@ namespace QuickLook.Plugin.StepViewer
                         }
 
                         case "COPY_SNAPSHOT_CLIPBOARD":
+                        case "COPY_PNG":
                         {
                             var msg = JsonSerializer.Deserialize<CopySnapshotMessage>(json, IpcJsonOptions.Default);
                             if (msg != null && hasObjectPayload && string.IsNullOrEmpty(msg.Data))
@@ -735,12 +737,19 @@ namespace QuickLook.Plugin.StepViewer
                         case "SAVE_FILE":
                         {
                             var msg = JsonSerializer.Deserialize<SaveFileMessage>(json, IpcJsonOptions.Default);
-                            if (msg != null && hasObjectPayload)
+                            if (msg != null)
                             {
-                                if (string.IsNullOrEmpty(msg.FileName) && (TryGetString(payload, "fileName", out string fileName) || TryGetString(payload, "defaultName", out fileName))) msg.FileName = fileName;
-                                if (string.IsNullOrEmpty(msg.Data) && (TryGetString(payload, "data", out string data) || TryGetString(payload, "content", out data))) msg.Data = data;
-                                if (string.IsNullOrEmpty(msg.Encoding) && TryGetString(payload, "encoding", out string encoding)) msg.Encoding = encoding;
-                                if (string.IsNullOrEmpty(msg.MimeType) && TryGetString(payload, "mimeType", out string mime)) msg.MimeType = mime;
+                                if (hasObjectPayload)
+                                {
+                                    if (string.IsNullOrEmpty(msg.FileName) && (TryGetString(payload, "fileName", out string fileName) || TryGetString(payload, "defaultName", out fileName))) msg.FileName = fileName;
+                                    if (string.IsNullOrEmpty(msg.Data) && (TryGetString(payload, "data", out string data) || TryGetString(payload, "content", out data))) msg.Data = data;
+                                    if (string.IsNullOrEmpty(msg.Encoding) && TryGetString(payload, "encoding", out string encoding)) msg.Encoding = encoding;
+                                    if (string.IsNullOrEmpty(msg.MimeType) && TryGetString(payload, "mimeType", out string mime)) msg.MimeType = mime;
+                                }
+                                if (string.IsNullOrEmpty(msg.FileName) && TryGetString(root, "defaultName", out string rootDefaultName))
+                                {
+                                    msg.FileName = rootDefaultName;
+                                }
                             }
                             return msg;
                         }

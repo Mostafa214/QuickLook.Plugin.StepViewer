@@ -250,9 +250,10 @@ export function createRendererCore(options = {}) {
 
   /** @type {any[]} */
   let modelBodies = [];
+  /** @type {any[]} */
+  let modelEdgeFeatures = [];
   let activeCadFormat = 'STEP';
   let activeFileName = '';
-  let activeLoadId = 0;
   /** @type {string | null} */
   let activeRequestId = null;
 
@@ -542,7 +543,6 @@ export function createRendererCore(options = {}) {
     }
 
     if (cmd === 'RESET_SCENE' || cmd === 'CANCEL' || cmd === 'DISPOSE') {
-      activeLoadId++;
       activeRequestId = null;
       clearModel();
       store.resetForNewModel();
@@ -609,7 +609,6 @@ export function createRendererCore(options = {}) {
    */
   function ingestTessellatedModel(data, ingestOpts = {}) {
     if (!data) return null;
-    if (data.loadId && activeLoadId > 0 && data.loadId !== activeLoadId) return null;
 
     if (ingestOpts.requestId !== undefined) {
       activeRequestId = ingestOpts.requestId;
@@ -832,9 +831,15 @@ export function createRendererCore(options = {}) {
         materialPreset: null,
         materialDensity: null
       });
+
+      if (Array.isArray(m.edgeFeatures)) {
+        for (const ef of m.edgeFeatures) {
+          if (ef) modelEdgeFeatures.push({ ...ef, mesh, bodyId: i });
+        }
+      }
     }
 
-    store.set('modelBodies', modelBodies, { silent: true });
+    store.patch({ modelBodies, measureGroup, modelEdgeFeatures }, { silent: true });
 
     const box = new THREE.Box3().setFromObject(modelGroup);
     const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
@@ -906,7 +911,8 @@ export function createRendererCore(options = {}) {
       if (b.edgesMat) b.edgesMat.dispose();
     }
     modelBodies = [];
-    store.set('modelBodies', modelBodies, { silent: true });
+    modelEdgeFeatures = [];
+    store.patch({ modelBodies, modelEdgeFeatures }, { silent: true });
 
     while (modelGroup.children.length > 0) {
       const obj = modelGroup.children[0];
@@ -1046,7 +1052,8 @@ export function createRendererCore(options = {}) {
     rimLight.position.set(-1.0, 1.5, -2.0).normalize();
     scene.add(rimLight);
 
-    store.patch({ scene, camera, renderer, controls, modelGroup }, { silent: true });
+    store.patch({ scene, camera, renderer, controls, modelGroup, measureGroup, modelEdgeFeatures }, { silent: true });
+    unsubscribers.push(store.on('renderRequested', (p) => requestRender(p?.frames || 3)));
 
     // Watch monitor DPR changes via matchMedia
     stopDprWatcher = watchDevicePixelRatio((dpr) => {
@@ -1144,6 +1151,8 @@ export function createRendererCore(options = {}) {
     getControls: () => controls,
     getModelGroup: () => modelGroup,
     getModelBodies: () => modelBodies,
+    getMeasureGroup: () => measureGroup,
+    getModelEdgeFeatures: () => modelEdgeFeatures,
     // Sub-engine APIs
     cameraFraming,
     ssaoPipeline,
