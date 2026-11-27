@@ -82,7 +82,10 @@ export function createExplodedView(ctx = {}) {
 
     // 1. Capture each body's actual initial mesh.position as homePosition (never overwrite to (0,0,0)!)
     const asmBox = new THREE.Box3();
-    for (const b of bodies) {
+    /** @type {Array<{ b: any, idx: number, bBox: THREE.Box3, bCenter: THREE.Vector3, bSize: THREE.Vector3, vol: number, footprint: number, offset: THREE.Vector3, homeDistToAnchor: number }>} */
+    const entries = [];
+    for (let idx = 0; idx < bodies.length; idx++) {
+      const b = bodies[idx];
       if (!b || !b.mesh) continue;
       if (!b.homePosition) {
         b.homePosition = b.mesh.position.clone();
@@ -91,7 +94,34 @@ export function createExplodedView(ctx = {}) {
       }
       b.mesh.updateMatrixWorld(true);
       const bBox = new THREE.Box3().setFromObject(b.mesh);
-      if (!bBox.isEmpty()) asmBox.union(bBox);
+      if (bBox.isEmpty()) continue;
+      asmBox.union(bBox);
+
+      const bCenter = bBox.getCenter(new THREE.Vector3());
+      const bSize = bBox.getSize(new THREE.Vector3());
+      let vol = (b.data && typeof b.data.volumeMm3 === 'number') ? b.data.volumeMm3 : 0;
+      if (vol <= 0) {
+        vol = bSize.x * bSize.y * bSize.z;
+      }
+      b.homeCenter = bCenter.clone();
+      b.homeMinY = bBox.min.y;
+
+      entries.push({
+        b,
+        idx,
+        bBox,
+        bCenter,
+        bSize,
+        vol,
+        footprint: bSize.x * bSize.z,
+        offset: new THREE.Vector3(0, 0, 0),
+        homeDistToAnchor: 0
+      });
+    }
+
+    if (entries.length <= 1) {
+      frameState = null;
+      return false;
     }
 
     const asmCenter = asmBox.getCenter(new THREE.Vector3());
@@ -99,75 +129,217 @@ export function createExplodedView(ctx = {}) {
     const maxAsmDim = Math.max(asmSize.x, asmSize.y, asmSize.z, 10);
     floorMinY = asmBox.isEmpty() ? 0 : asmBox.min.y;
 
-    // 2. Identify Anchor Body (largest volume stays grounded at its homePosition)
-    let maxVol = -1;
-    let foundAnchor = bodies[0].id;
-    for (const b of bodies) {
-      let vol = (b.data && typeof b.data.volumeMm3 === 'number') ? b.data.volumeMm3 : 0;
-      if (vol <= 0 && b.mesh) {
-        const s = new THREE.Box3().setFromObject(b.mesh).getSize(new THREE.Vector3());
-        vol = s.x * s.y * s.z;
-      }
-      if (vol > maxVol) {
-        maxVol = vol;
-        foundAnchor = b.id;
+    // 2. Grounded Lowest-Part Anchor Selection
+    const floorTol = Math.max(1e-3, maxAsmDim * 0.01);
+    const grounded = entries.filter((e) => e.bBox.min.y <= floorMinY + floorTol);
+    const candidates = grounded.length > 0 ? grounded : entries;
+    let anchorEntry = candidates[0];
+    for (let i = 1; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (
+        c.footprint > anchorEntry.footprint + 1e-6 ||
+        (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && c.vol > anchorEntry.vol + 1e-6) ||
+        (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && Math.abs(c.vol - anchorEntry.vol) <= 1e-6 && c.bBox.min.y < anchorEntry.bBox.min.y)
+      ) {
+        anchorEntry = c;
       }
     }
-    anchorBodyId = foundAnchor;
+    anchorBodyId = anchorEntry.b.id;
 
-    // 3. Compute outward trajectories and dashed engineering trails
+    // 3. Outward Vectors Relative to Grounded Anchor
+    const anchorCenter = anchorEntry.bCenter;
+    const anchorOrigin = new THREE.Vector3(anchorCenter.x, anchorEntry.bBox.min.y, anchorCenter.z);
+
+    for (const e of entries) {
+      e.homeDistToAnchor = e.bCenter.distanceTo(anchorOrigin);
+      if (e.b.id === anchorBodyId) {
+        e.offset.set(0, 0, 0);
+        continue;
+      }
+
+      if (currentMode === 'axial_x' || currentMode === 'axial_y' || currentMode === 'axial_z') {
+        const axis = /** @type {'x' | 'y' | 'z'} */ (currentMode.slice(-1));
+        const delta = e.bCenter[axis] - anchorCenter[axis];
+        const sign = axis === 'y'
+          ? 1
+          : (Math.abs(delta) > 1e-3 ? Math.sign(delta) : (e.idx % 2 === 0 ? 1 : -1));
+        const mag = maxAsmDim * (0.22 + 0.30 * Math.min(1.5, Math.abs(delta) / Math.max(maxAsmDim * 0.5, 1)));
+        e.offset.set(0, 0, 0);
+        e.offset[axis] = sign * mag;
+        if (axis === 'y') {
+          e.offset.y = Math.max(e.offset.y, floorMinY - e.bBox.min.y);
+        }
+      } else {
+        const rel = e.bCenter.clone().sub(anchorOrigin);
+        const relLen = rel.length();
+        if (relLen < 1e-3) {
+          const angle = (e.idx / entries.length) * Math.PI * 2;
+          rel.set(Math.cos(angle), 0.6, Math.sin(angle));
+        }
+        rel.y = Math.max(0, rel.y);
+        if (rel.lengthSq() < 1e-6) rel.set(0, 1, 0);
+        const dir = rel.normalize();
+        const distRatio = Math.min(1.6, relLen / Math.max(maxAsmDim * 0.5, 1));
+        const baseDist = maxAsmDim * (0.20 + 0.35 * distRatio);
+        e.offset.copy(dir).multiplyScalar(baseDist);
+        e.offset.y = Math.max(e.offset.y, floorMinY - e.bBox.min.y);
+      }
+    }
+
+    // 4. Deterministic Iterative AABB Collision-Free Separation Solver
+    const minGap = Math.max(2, maxAsmDim * 0.045);
+    const maxIters = entries.length > 120 ? 15 : 60;
+    const minI = new THREE.Vector3();
+    const maxI = new THREE.Vector3();
+    const minJ = new THREE.Vector3();
+    const maxJ = new THREE.Vector3();
+    const curCenterInner = new THREE.Vector3();
+    const curCenterOuter = new THREE.Vector3();
+
+    for (let iter = 0; iter < maxIters; iter++) {
+      let moved = false;
+      for (let i = 0; i < entries.length; i++) {
+        const ei = entries[i];
+        for (let j = i + 1; j < entries.length; j++) {
+          const ej = entries[j];
+          minI.copy(ei.bBox.min).add(ei.offset);
+          maxI.copy(ei.bBox.max).add(ei.offset);
+          minJ.copy(ej.bBox.min).add(ej.offset);
+          maxJ.copy(ej.bBox.max).add(ej.offset);
+
+          const ox = Math.min(maxI.x, maxJ.x) - Math.max(minI.x, minJ.x) + minGap;
+          const oy = Math.min(maxI.y, maxJ.y) - Math.max(minI.y, minJ.y) + minGap;
+          const oz = Math.min(maxI.z, maxJ.z) - Math.max(minI.z, minJ.z) + minGap;
+
+          if (ox <= 0 || oy <= 0 || oz <= 0) continue;
+
+          let inner = ei;
+          let outer = ej;
+          let wInner = 0.15;
+          let wOuter = 0.85;
+
+          if (ei.b.id === anchorBodyId) {
+            inner = ei;
+            outer = ej;
+            wInner = 0;
+            wOuter = 1;
+          } else if (ej.b.id === anchorBodyId) {
+            inner = ej;
+            outer = ei;
+            wInner = 0;
+            wOuter = 1;
+          } else {
+            const dDiff = ei.homeDistToAnchor - ej.homeDistToAnchor;
+            const yDiff = ei.b.homeMinY - ej.b.homeMinY;
+            const iIsInner = Math.abs(dDiff) > 1e-4
+              ? dDiff < 0
+              : (Math.abs(yDiff) > 1e-4 ? yDiff < 0 : ei.vol >= ej.vol);
+            if (!iIsInner) {
+              inner = ej;
+              outer = ei;
+            }
+          }
+
+          curCenterInner.copy(inner.bCenter).add(inner.offset);
+          curCenterOuter.copy(outer.bCenter).add(outer.offset);
+
+          /** @type {'x' | 'y' | 'z'} */
+          let axis = 'y';
+          let push = 0;
+          let sign = 1;
+
+          if (currentMode === 'axial_x' || currentMode === 'axial_y' || currentMode === 'axial_z') {
+            axis = /** @type {'x' | 'y' | 'z'} */ (currentMode.slice(-1));
+            const oMap = { x: ox, y: oy, z: oz };
+            push = oMap[axis] + 1e-3;
+            if (axis === 'y') {
+              sign = 1;
+            } else {
+              const diff = curCenterOuter[axis] - curCenterInner[axis];
+              if (Math.abs(diff) > 1e-2) {
+                sign = Math.sign(diff);
+              } else {
+                const aDiff = outer.bCenter[axis] - anchorOrigin[axis];
+                sign = Math.abs(aDiff) > 1e-2 ? Math.sign(aDiff) : (outer.idx % 2 === 0 ? 1 : -1);
+              }
+            }
+          } else {
+            if (ox <= oy && ox <= oz) {
+              axis = 'x';
+              push = ox + 1e-3;
+            } else if (oy <= ox && oy <= oz) {
+              axis = 'y';
+              push = oy + 1e-3;
+            } else {
+              axis = 'z';
+              push = oz + 1e-3;
+            }
+
+            if (axis === 'y') {
+              sign = 1;
+            } else {
+              const diff = curCenterOuter[axis] - curCenterInner[axis];
+              if (Math.abs(diff) > 1e-2) {
+                sign = Math.sign(diff);
+              } else {
+                const aDiff = outer.bCenter[axis] - anchorOrigin[axis];
+                sign = Math.abs(aDiff) > 1e-2 ? Math.sign(aDiff) : 1;
+              }
+            }
+          }
+
+          let upTarget = outer;
+          let downTarget = inner;
+          if (axis === 'y') {
+            const outerCurMinY = outer.bBox.min.y + outer.offset.y;
+            const innerCurMinY = inner.bBox.min.y + inner.offset.y;
+            if (outerCurMinY < innerCurMinY && inner.b.id !== anchorBodyId) {
+              upTarget = inner;
+              downTarget = outer;
+            }
+          }
+
+          upTarget.offset[axis] += sign * push * wOuter;
+          if (wInner > 0) {
+            if (axis === 'y') {
+              const minAllowedY = floorMinY - downTarget.bBox.min.y;
+              const desiredY = downTarget.offset.y - sign * push * wInner;
+              const clampedY = Math.max(minAllowedY, desiredY);
+              const blocked = clampedY - desiredY;
+              downTarget.offset.y = clampedY;
+              if (blocked > 0) {
+                upTarget.offset.y += blocked;
+              }
+            } else {
+              downTarget.offset[axis] -= sign * push * wInner;
+            }
+          }
+
+          if (inner.b.id !== anchorBodyId) {
+            inner.offset.y = Math.max(inner.offset.y, floorMinY - inner.bBox.min.y);
+          }
+          if (outer.b.id !== anchorBodyId) {
+            outer.offset.y = Math.max(outer.offset.y, floorMinY - outer.bBox.min.y);
+          }
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+
+    // 5. Assign final explodeOffset & create Engineering Orange dashed trails
     const dashSize = Math.max(1.5, maxAsmDim * 0.02);
     const gapSize = Math.max(1.0, maxAsmDim * 0.015);
 
-    bodies.forEach((b, idx) => {
-      if (!b || !b.mesh) return;
-      const bBox = new THREE.Box3().setFromObject(b.mesh);
-      const bCenter = bBox.getCenter(new THREE.Vector3());
-      b.homeCenter = bCenter.clone();
-
+    for (const e of entries) {
+      const b = e.b;
       if (b.id === anchorBodyId) {
         b.explodeOffset = new THREE.Vector3(0, 0, 0);
         b.trailLine = null;
-        return;
+        continue;
       }
 
-      let dir = new THREE.Vector3();
-      if (currentMode === 'axial_x') {
-        const sign = Math.sign(bCenter.x - asmCenter.x) || (idx % 2 === 0 ? 1 : -1);
-        dir.set(sign, 0, 0);
-      } else if (currentMode === 'axial_y') {
-        const sign = Math.sign(bCenter.y - asmCenter.y) || (idx % 2 === 0 ? 1 : -1);
-        dir.set(0, sign, 0);
-      } else if (currentMode === 'axial_z') {
-        const sign = Math.sign(bCenter.z - asmCenter.z) || (idx % 2 === 0 ? 1 : -1);
-        dir.set(0, 0, sign);
-      } else {
-        dir = bCenter.clone().sub(asmCenter);
-      }
-
-      const distFromCenter = dir.length();
-      if (distFromCenter < 1e-3) {
-        const angle = (idx / bodies.length) * Math.PI * 2;
-        const s = bBox.getSize(new THREE.Vector3());
-        if (s.z > s.x * 1.5 && s.z > s.y * 1.5) dir.set(0, 0, idx % 2 === 0 ? 1 : -1);
-        else if (s.y > s.x * 1.5 && s.y > s.z * 1.5) dir.set(0, idx % 2 === 0 ? 1 : -1, 0);
-        else dir.set(Math.cos(angle), idx % 2 === 0 ? 0.4 : -0.4, Math.sin(angle));
-      }
-      dir.normalize();
-
-      const spreadFactor = 0.55 + 0.45 * Math.min(1.8, distFromCenter / (maxAsmDim * 0.4));
-      const maxDist = maxAsmDim * 0.45 * spreadFactor;
-      if (currentMode === 'radial' && dir.y < 0) {
-        const projectedMinY = bBox.min.y + dir.y * maxDist;
-        if (projectedMinY < floorMinY || (bBox.min.y - floorMinY) < maxAsmDim * 0.1) {
-          dir.y = Math.abs(dir.y);
-          if (dir.lengthSq() < 1e-6) dir.set(0, 1, 0);
-          else dir.normalize();
-        }
-      }
-      b.homeMinY = bBox.min.y;
-      b.explodeOffset = dir.multiplyScalar(maxDist);
-      b.explodeOffset.y = Math.max(b.explodeOffset.y, floorMinY - bBox.min.y);
+      b.explodeOffset = e.offset.clone();
 
       const trailMat = new THREE.LineDashedMaterial({
         color: 0xf97316,
@@ -188,7 +360,7 @@ export function createExplodedView(ctx = {}) {
       line.visible = false;
       trailsGroup.add(line);
       b.trailLine = line;
-    });
+    }
 
     // 4. Precompute full exploded bounding box (preserving homePosition!)
     const fullExplodedBox = new THREE.Box3();

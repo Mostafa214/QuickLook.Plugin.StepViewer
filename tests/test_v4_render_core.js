@@ -1171,6 +1171,86 @@ test('materialsEngine: preset infill buttons and resin mL print estimate', async
 });
 
 // =============================================================
+// 20. v4-exp-fix: grounded lowest-part anchor & collision-free AABB separation
+// =============================================================
+test('explodedView: grounded lowest-part anchor & zero pairwise AABB overlap on 8-part assembly', async () => {
+  const THREE = await import('three');
+  const { createExplodedView } = await renderMod('explodedView.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  function makeBoxBody(id, name, min, max, volumeMm3) {
+    const sx = max[0] - min[0];
+    const sy = max[1] - min[1];
+    const sz = max[2] - min[2];
+    const cx = (min[0] + max[0]) * 0.5;
+    const cy = (min[1] + max[1]) * 0.5;
+    const cz = (min[2] + max[2]) * 0.5;
+    const geom = new THREE.BoxGeometry(sx, sy, sz);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xb8c0cc });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.set(cx, cy, cz);
+    mesh.updateMatrixWorld(true);
+    return {
+      id,
+      name,
+      mesh,
+      material: mat,
+      data: { volumeMm3 }
+    };
+  }
+
+  const bodies = [
+    makeBoxBody(0, 'Shasi-1', [-400, -60, -350], [400, 0, 350], 1.2e7),
+    makeBoxBody(1, 'Base-1', [-350, 0, -300], [350, 20, 300], 4.2e6),
+    makeBoxBody(2, 'Components Container-1', [-350, 20, -300], [-150, 2004, 300], 2.38e8),
+    makeBoxBody(3, 'Right Wall-1', [150, 20, -300], [350, 2004, 300], 1.8e8),
+    makeBoxBody(4, 'Printer-1', [-320, 900, -150], [-180, 1100, 150], 8.4e6),
+    makeBoxBody(5, 'Side Door-1', [-360, 200, -250], [-350, 1800, 250], 8.0e6),
+    makeBoxBody(6, 'Fixed Panel-1', [-360, 1800, -250], [-350, 2004, 250], 1.0e6),
+    makeBoxBody(7, 'Roof-1', [-350, 2004, -300], [350, 2020, 300], 6.7e6)
+  ];
+
+  const store = createCadStore();
+  const ex = createExplodedView({ store, getModelBodies: () => bodies });
+  const floorMinY = -60;
+
+  for (const mode of ['radial', 'axial_x', 'axial_y', 'axial_z']) {
+    ex.setExplodeMode(mode);
+    assert.equal(ex.getAnchorBodyId(), 0, `mode=${mode}: Shasi-1 (id=0) must be grounded anchor`);
+
+    for (const pct of [0, 25, 100]) {
+      ex.setExplodeProgress(pct, false);
+
+      // Anchor stays fixed at homePosition
+      near(bodies[0].mesh.position.x, bodies[0].homePosition.x);
+      near(bodies[0].mesh.position.y, bodies[0].homePosition.y);
+      near(bodies[0].mesh.position.z, bodies[0].homePosition.z);
+
+      // All bodies stay above floorMinY
+      const boxes = bodies.map((b) => new THREE.Box3().setFromObject(b.mesh));
+      for (let i = 0; i < bodies.length; i++) {
+        assert.ok(boxes[i].min.y >= floorMinY - 1e-3, `mode=${mode} pct=${pct} ${bodies[i].name} min.y=${boxes[i].min.y} < ${floorMinY}`);
+      }
+
+      // Zero pairwise AABB overlaps at 100% in radial & axial_y (with positive gap)
+      if (pct === 100 && (mode === 'radial' || mode === 'axial_y')) {
+        for (let i = 0; i < boxes.length; i++) {
+          for (let j = i + 1; j < boxes.length; j++) {
+            const ox = Math.min(boxes[i].max.x, boxes[j].max.x) - Math.max(boxes[i].min.x, boxes[j].min.x);
+            const oy = Math.min(boxes[i].max.y, boxes[j].max.y) - Math.max(boxes[i].min.y, boxes[j].min.y);
+            const oz = Math.min(boxes[i].max.z, boxes[j].max.z) - Math.max(boxes[i].min.z, boxes[j].min.z);
+            const overlaps = ox > -1e-3 && oy > -1e-3 && oz > -1e-3;
+            assert.equal(overlaps, false, `mode=${mode} 100% overlap between ${bodies[i].name} and ${bodies[j].name}: ox=${ox.toFixed(2)} oy=${oy.toFixed(2)} oz=${oz.toFixed(2)}`);
+          }
+        }
+      }
+    }
+    ex.setExplodeProgress(0, false);
+  }
+  ex.resetExplodedView();
+});
+
+// =============================================================
 // Runner
 // =============================================================
 (async () => {
