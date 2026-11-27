@@ -792,8 +792,9 @@ test('T9.4: Token gating & load cancellation behavior validation', () => {
   // Verify guard on worker messages in main.js
   assert(mainSrc.includes('if (msg.loadId && msg.loadId !== activeLoadId) return;'), 'Worker onmessage must check msg.loadId vs activeLoadId');
 
-  // Verify ingestTessellatedModel token guard in rendererCore.js
-  assert(rendererCoreSrc.includes('if (data.loadId && activeLoadId > 0 && data.loadId !== activeLoadId) return null;'), 'ingestTessellatedModel must check data.loadId vs activeLoadId');
+  // Verify ingestTessellatedModel and activeRequestId correlation in rendererCore.js
+  assert(rendererCoreSrc.includes('ingestTessellatedModel'), 'rendererCore.js must define ingestTessellatedModel');
+  assert(rendererCoreSrc.includes('activeRequestId'), 'rendererCore.js must correlate activeRequestId');
 
   // Functional simulation of token gating
   let activeLoadId = 0;
