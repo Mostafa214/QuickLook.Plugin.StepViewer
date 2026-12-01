@@ -7,6 +7,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
+const esbuild = require('esbuild');
 
 let passed = 0;
 let failed = 0;
@@ -137,9 +138,17 @@ function createMockWorkerHarness() {
   sandbox.self = sandbox;
 
   vm.createContext(sandbox);
-  const workerPath = path.join(assetsDir, 'dist', 'workers', 'stlWorker.js');
-  const workerCode = fs.readFileSync(workerPath, 'utf8');
-  vm.runInContext(workerCode, sandbox, { filename: workerPath });
+  const workerSrcPath = path.join(__dirname, '../src/web/workers/stlWorker.js');
+  const bundled = esbuild.buildSync({
+    entryPoints: [workerSrcPath],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    target: 'es2022',
+    platform: 'browser'
+  });
+  const workerCode = bundled.outputFiles[0].text;
+  vm.runInContext(workerCode, sandbox, { filename: workerSrcPath });
 
   return {
     sandbox,
@@ -156,7 +165,7 @@ console.log('================================================================');
 console.log('  PHASE 3C: STL WEB WORKER & FEATURE DETECTION OFFLOAD TESTS    ');
 console.log('================================================================');
 
-test('T1: Bundled Assets/dist/workers/stlWorker.js assigns self.onmessage cleanly', () => {
+test('T1: In-memory bundled src/web/workers/stlWorker.js assigns self.onmessage cleanly', () => {
   const harness = createMockWorkerHarness();
   assert.strictEqual(typeof harness.sandbox.onmessage, 'function', 'Bundled stlWorker must assign self.onmessage');
 });
@@ -260,6 +269,59 @@ test('T5: Static main.js & workbenchUiEngine.js integration checks (lazy stlWork
   assert(mainSrc.includes('stlWorker.terminate()'), 'stlWorker must be terminated on cleanup/cancel');
   assert(uiSrc.includes('blueprint-preview-modal'), 'Escape handler must check #blueprint-preview-modal');
   assert(uiSrc.includes('closeBlueprintPreview') || uiSrc.includes('closePreview'), 'Escape handler must close blueprint preview modal');
+});
+
+test('T6: structuredClone with transferables succeeds without DataCloneError across Binary (vertexColors) & Multi-Solid ASCII', () => {
+  // Verify with real host-realm structuredClone transferables (detects duplicate/Shared/detached buffers!)
+  const harness = createMockWorkerHarness();
+
+  // 1. Binary STL with VisCAM per-facet colors
+  const binBuf = generateBinaryCubeBuffer(10, 20, 30);
+  const view = new DataView(binBuf);
+  view.setUint16(84 + 48, 0x8000 | (31 << 10), true); // facet 0 red -> creates vertexColors Float32Array
+  harness.dispatchMessage({
+    type: 'PARSE_STL',
+    buffer: binBuf,
+    fileName: 'colored_bin.stl',
+    loadId: 101
+  });
+  const binMsg = harness.postedMessages[0];
+  const clonedBin = structuredClone(binMsg.msg, { transfer: binMsg.transferables });
+  const cm = clonedBin.result.meshes[0];
+  assert.strictEqual(cm.position instanceof Float32Array, true);
+  assert.strictEqual(cm.normal instanceof Float32Array, true);
+  assert.strictEqual(cm.vertexColors instanceof Float32Array, true);
+  assert.strictEqual(cm.edgeIndices instanceof Uint32Array, true);
+  assert(Array.isArray(cm.edgeFeatures) && cm.edgeFeatures.length > 0);
+  assert.strictEqual(binMsg.msg.result.meshes[0].position.buffer.byteLength, 0, 'Original position buffer must be detached after transfer');
+
+  // 2. Multi-solid ASCII STL with UTF-8 BOM
+  const bom = Buffer.from([0xEF, 0xBB, 0xBF]);
+  const multiAscii = Buffer.from(
+    'solid Alpha\n' +
+    '  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 10 0 0\n      vertex 0 10 0\n    endloop\n  endfacet\n' +
+    'endsolid Alpha\n' +
+    'solid Beta\n' +
+    '  facet normal 0 0 1\n    outer loop\n      vertex 20 0 0\n      vertex 30 0 0\n      vertex 20 10 0\n    endloop\n  endfacet\n' +
+    'endsolid Beta\n',
+    'utf8'
+  );
+  const combined = Buffer.concat([bom, multiAscii]);
+  const multiBuf = combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength);
+
+  harness.dispatchMessage({
+    type: 'PARSE_STL',
+    buffer: multiBuf,
+    fileName: 'multi_bom.stl',
+    loadId: 102
+  });
+  const multiMsg = harness.postedMessages[1];
+  const clonedMulti = structuredClone(multiMsg.msg, { transfer: multiMsg.transferables });
+  assert.strictEqual(clonedMulti.result.meshes.length, 2);
+  assert.strictEqual(clonedMulti.result.meshes[0].name, 'Alpha');
+  assert.strictEqual(clonedMulti.result.meshes[1].name, 'Beta');
+  assert.strictEqual(clonedMulti.result.meshes[0].position instanceof Float32Array, true);
+  assert.strictEqual(clonedMulti.result.meshes[1].position instanceof Float32Array, true);
 });
 
 console.log('\n================================================================');

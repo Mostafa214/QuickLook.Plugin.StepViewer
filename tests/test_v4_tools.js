@@ -806,6 +806,427 @@ test('cadAnalysisEngine: bindCanvasListeners(<4px click) invokes handleFacePick,
   boxMat.dispose();
 });
 
+test('measureEngine: initMeasureEngine unbinds #canvas-container when rebinding <canvas> (no double-click) & hooks controls', async () => {
+  const THREE = await import('three');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createMeasureEngine } = await loadEsm('src/web/tools/measureEngine.js');
+
+  function makeEventTarget() {
+    const listeners = new Map();
+    return {
+      style: {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        listeners.set(type, list.filter((f) => f !== fn));
+      },
+      listenerCount(type) {
+        return (listeners.get(type) || []).length;
+      },
+      dispatch(ev) {
+        for (const fn of (listeners.get(ev.type) || []).slice()) fn(ev);
+      }
+    };
+  }
+
+  const containerEl = makeEventTarget();
+  const canvasEl = makeEventTarget();
+  const badges = [];
+  containerEl.appendChild = (el) => { el.parentNode = containerEl; badges.push(el); return el; };
+  containerEl.removeChild = (el) => {
+    const idx = badges.indexOf(el);
+    if (idx !== -1) badges.splice(idx, 1);
+    el.parentNode = null;
+    return el;
+  };
+
+  // Bubble pointer events from canvasEl -> containerEl just like real DOM!
+  const dispatchBubbled = (ev) => {
+    canvasEl.dispatch(ev);
+    containerEl.dispatch(ev);
+  };
+
+  const origDoc = globalThis.document;
+  const domMock = {
+    'canvas-container': containerEl,
+    'measure-tooltip': { style: {}, textContent: '', offsetWidth: 140, offsetHeight: 28 },
+    'measure-card': { style: {} },
+    'measure-card-title': { innerText: '' },
+    'measure-dist': { innerText: '' },
+    'measure-deltas': { innerHTML: '', innerText: '' },
+    'measure-extra': { style: {}, innerHTML: '' },
+    'measure-angle': { style: {} },
+    'measure-pins-list': { innerHTML: '', querySelectorAll: () => [] },
+    'btn-measure': { classList: { add() {}, remove() {}, toggle() {} } }
+  };
+  globalThis.document = {
+    documentElement: { getAttribute: () => 'dark' },
+    getElementById: (id) => domMock[id] || null,
+    createElement: (tag) => ({
+      tagName: tag, className: '', style: {}, attrs: {}, innerText: '', textContent: '',
+      setAttribute(k, v) { this.attrs[k] = v; },
+      getAttribute(k) { return this.attrs[k]; },
+      addEventListener() {},
+      parentNode: null
+    }),
+    querySelectorAll: (sel) => (sel === '.measure-pin-badge' ? badges.slice() : [])
+  };
+
+  try {
+    const store = createCadStore();
+    const scene = new THREE.Scene();
+    const cam = new THREE.PerspectiveCamera(45, 800 / 600, 0.1, 1000);
+    cam.position.set(0, 0, 100);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+
+    const modelGroup = new THREE.Group();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(20, 20, 20), new THREE.MeshStandardMaterial());
+    mesh.updateMatrixWorld(true);
+    modelGroup.add(mesh);
+    scene.add(modelGroup);
+
+    const edgeFeatures = [{
+      type: 'line',
+      start: [-10, -10, 10],
+      end: [10, -10, 10],
+      points: [-10, -10, 10, 10, -10, 10],
+      mesh
+    }];
+
+    // Phase 1 (main.js:244): renderer & controls do NOT exist yet!
+    let renderer = null;
+    let controls = null;
+    const ctrlListeners = [];
+
+    const me = createMeasureEngine({
+      store,
+      getScene: () => scene,
+      getCamera: () => cam,
+      getRenderer: () => renderer,
+      getControls: () => controls,
+      getModelGroup: () => modelGroup,
+      getModelEdgeFeatures: () => edgeFeatures
+    });
+
+    // Phase 2 (main.js:617-620): renderer & controls created, then initMeasureEngine() called!
+    renderer = { domElement: canvasEl };
+    controls = {
+      addEventListener(type, fn) { if (type === 'change') ctrlListeners.push(fn); },
+      removeEventListener(type, fn) {
+        const i = ctrlListeners.indexOf(fn);
+        if (i !== -1) ctrlListeners.splice(i, 1);
+      }
+    };
+    me.initMeasureEngine();
+
+    assert.equal(containerEl.listenerCount('pointerup'), 0, '#canvas-container pointer listeners MUST be unbound when binding <canvas>');
+    assert.equal(canvasEl.listenerCount('pointerup'), 1, '<canvas> must have exactly 1 pointerup listener');
+    assert.equal(ctrlListeners.length, 1, 'controls change listener must hook in initMeasureEngine after initViewport');
+
+    me.toggleMeasureMode(true);
+    const projMid = new THREE.Vector3(0, -10, 10).project(cam);
+    const cx = (projMid.x * 0.5 + 0.5) * 800;
+    const cy = (-projMid.y * 0.5 + 0.5) * 600;
+
+    // Dispatch SINGLE bubbled click -> must fire handleUnifiedClick ONCE (selectedCadEntities.length === 1, NOT 0!)
+    dispatchBubbled({ type: 'pointerdown', button: 0, clientX: cx, clientY: cy });
+    dispatchBubbled({ type: 'pointerup', button: 0, clientX: cx, clientY: cy });
+
+    assert.equal(store.get('selectedCadEntities').length, 1, 'Single click must stay at 1st selection (NOT double-fire into self-to-self!)');
+    assert.equal(domMock['measure-card-title'].innerText, 'Straight Edge');
+
+    // Pin it and test controls 'change' tracks camera orbit smoothly on clickable badge
+    const pin = me.pinMeasurement();
+    assert.ok(pin && pin.badgeEl);
+    assert.equal(pin.badgeEl.style.pointerEvents, 'auto', 'Pinned badge must be clickable');
+    const prevLeft = pin.badgeEl.style.left;
+    cam.position.set(30, 0, 100);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+    ctrlListeners.forEach((fn) => fn());
+    assert.notEqual(pin.badgeEl.style.left, prevLeft, 'Badge screen position must update on controls change');
+
+    me.dispose();
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
+test('measureEngine: color-coded snaps, clamped tooltip + live readout, triad legs, planar normal & 10mm/2000mm scales', async () => {
+  const THREE = await import('three');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createMeasureEngine, computeWorldPerPixel } = await loadEsm('src/web/tools/measureEngine.js');
+
+  const listeners = new Map();
+  const canvasEl = {
+    style: {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener: (type, fn) => {
+      const list = listeners.get(type) || [];
+      listeners.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent: (ev) => {
+      for (const fn of (listeners.get(ev.type) || [])) fn(ev);
+    }
+  };
+  const tooltipEl = { style: {}, textContent: '', offsetWidth: 200, offsetHeight: 30 };
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  globalThis.window = Object.assign({}, origWin, { innerWidth: 800, innerHeight: 600 });
+  globalThis.document = {
+    documentElement: { getAttribute: () => 'light' },
+    getElementById: (id) => (id === 'measure-tooltip' ? tooltipEl : null),
+    createElement: (tag) => ({ tagName: tag, style: {}, className: '', setAttribute() {}, addEventListener() {} }),
+    querySelectorAll: () => []
+  };
+
+  try {
+    for (const scaleSize of [10, 2000]) {
+      for (const useOrtho of [true, false]) {
+        const store = createCadStore();
+        store.set('theme', 'light');
+        const scene = new THREE.Scene();
+        const cam = useOrtho
+          ? new THREE.OrthographicCamera(-scaleSize, scaleSize, scaleSize, -scaleSize, 0.1, scaleSize * 10)
+          : new THREE.PerspectiveCamera(45, 800 / 600, 0.1, scaleSize * 20);
+        cam.position.set(0, 0, scaleSize * 3);
+        cam.lookAt(0, 0, 0);
+        cam.updateMatrixWorld(true);
+        cam.updateProjectionMatrix();
+
+        const box = new THREE.Mesh(
+          new THREE.BoxGeometry(scaleSize, scaleSize, scaleSize),
+          new THREE.MeshStandardMaterial()
+        );
+        box.updateMatrixWorld(true);
+        const modelGroup = new THREE.Group();
+        modelGroup.add(box);
+        scene.add(modelGroup);
+
+        const half = scaleSize * 0.5;
+        const edgeFeatures = [
+          { type: 'line', start: [-half, -half, half], end: [half, -half, half], points: [-half, -half, half, half, -half, half], mesh: box },
+          { type: 'circle', center: [0, 0, half], normal: [0, 0, 1], radius: scaleSize * 0.15, diameter: scaleSize * 0.3, isHole: true, mesh: box }
+        ];
+
+        const me = createMeasureEngine({
+          store,
+          getScene: () => scene,
+          getCamera: () => cam,
+          getRenderer: () => ({ domElement: canvasEl }),
+          getModelGroup: () => modelGroup,
+          getModelEdgeFeatures: () => edgeFeatures
+        });
+        me.indexModelVertices();
+        me.toggleMeasureMode(true);
+
+        const toScreen = (v) => {
+          const p = v.clone().project(cam);
+          return { x: (p.x * 0.5 + 0.5) * 800, y: (-p.y * 0.5 + 0.5) * 600 };
+        };
+
+        // 1. Corner hover -> Orange (#F97316) + tooltip 'Corner'
+        const sCorner = toScreen(new THREE.Vector3(-half, -half, half));
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sCorner.x, clientY: sCorner.y });
+        const snapInd = me._getSnapIndicator();
+        assert.equal(snapInd.visible, true);
+        assert.equal(snapInd.userData.coreMesh.material.color.getHex(), 0xF97316, `Corner must be orange at ${scaleSize}mm`);
+        assert.equal(tooltipEl.textContent, 'Corner');
+        assert.equal(tooltipEl.style.background, '#F8FAFC', 'Light theme tooltip must have high contrast');
+
+        // 2. Midpoint hover -> Emerald (#34D399) + tooltip 'Midpoint'
+        const sMid = toScreen(new THREE.Vector3(0, -half, half));
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sMid.x, clientY: sMid.y });
+        assert.equal(snapInd.userData.coreMesh.material.color.getHex(), 0x34d399, `Midpoint must be emerald at ${scaleSize}mm`);
+        assert.equal(tooltipEl.textContent, 'Midpoint');
+
+        // 3. Hole center hover -> Amber (#F59E0B) + crosshair + highlighted rim ring
+        const sHole = toScreen(new THREE.Vector3(0, 0, half));
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sHole.x, clientY: sHole.y });
+        assert.equal(snapInd.userData.coreMesh.material.color.getHex(), 0xf59e0b, `Hole must be amber at ${scaleSize}mm`);
+        assert.equal(snapInd.userData.crosshairMesh.visible, true);
+        assert.equal(me._getHoverEdgeMesh().visible, true);
+
+        // 4. Planar surface hover -> normal tick visible + tooltip clamped inside viewport near bottom-right
+        const sSurf = toScreen(new THREE.Vector3(half * 0.5, half * 0.5, half));
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sSurf.x, clientY: sSurf.y });
+        assert.equal(snapInd.userData.normalTickLine.visible, true, 'Planar face hover must show normal tick');
+        assert.equal(tooltipEl.textContent, 'Planar Face');
+
+        // Verify tooltip clamping near bottom-right edge (795, 595)
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sCorner.x, clientY: sCorner.y });
+        assert.ok(parseInt(tooltipEl.style.left, 10) >= 10 && parseInt(tooltipEl.style.left, 10) <= 800 - 200);
+
+        // 5. Click 1 -> move -> live rubberband & delta readout -> Click 2 -> ΔX/ΔY/ΔZ triad legs
+        me.clearActiveMeasurement(false);
+        me.handleUnifiedClick({ type: 'point', subType: 'corner', point: new THREE.Vector3(0, 0, 0) });
+        canvasEl.dispatchEvent({ type: 'pointermove', clientX: sCorner.x, clientY: sCorner.y });
+        assert.ok(tooltipEl.textContent.includes('L:') && tooltipEl.textContent.includes('ΔX'), 'Live rubberband tooltip must include L & deltas');
+
+        me.handleUnifiedClick({ type: 'point', subType: 'corner', point: new THREE.Vector3(scaleSize, scaleSize * 0.5, 0) });
+        const mg = snapInd.parent;
+        const triadLegs = mg.children.filter((c) => c.userData && c.userData.triadAxis);
+        // dx = scaleSize > 1e-2, dy = 0.5*scaleSize > 1e-2, dz = 0 <= 1e-2 -> exactly 2 triad legs (x, y)!
+        assert.equal(triadLegs.length, 2, `Expected 2 triad legs (X & Y, skip Z=0) at ${scaleSize}mm`);
+        assert.equal(triadLegs[0].material.color.getHex(), 0xe05656);
+        assert.equal(triadLegs[1].material.color.getHex(), 0x3eb86f);
+        assert.equal(triadLegs[0].material.opacity, 0.72);
+        assert.equal(triadLegs[0].material.depthTest, false);
+
+        // Verify screen-scale proportionality at both 10mm and 2000mm
+        const wpp = computeWorldPerPixel(cam, new THREE.Vector3(0, 0, half), 600);
+        assert.ok(snapInd.scale.x > 0 && Math.abs(snapInd.scale.x - wpp * 6) < wpp * 0.25);
+
+        // 6. Planar face single-click draws 3D normal indicator
+        me.clearActiveMeasurement(false);
+        me.handleUnifiedClick({
+          type: 'surface', subType: 'surface',
+          point: new THREE.Vector3(0, 0, half),
+          normal: new THREE.Vector3(0, 0, 1),
+          areaMm2: scaleSize * scaleSize
+        });
+        assert.ok(mg.children.some((c) => c.isLineSegments && c.renderOrder === 999), 'Planar click must draw 3D normal indicator');
+
+        me.dispose();
+        box.geometry.dispose();
+        box.material.dispose();
+      }
+    }
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+  }
+});
+
+test('cadAnalysisEngine: Pick Face Normal preserves CUSTOM vector, stops propagation in capture phase, works on non-indexed vertexColor meshes & section clipping', async () => {
+  const THREE = await import('three');
+  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createCadAnalysisEngine } = await loadEsm('src/web/tools/cadAnalysisEngine.js');
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const cam = new THREE.PerspectiveCamera(45, 800 / 600, 0.1, 500);
+  // Look straight down -X at the +X face of a non-indexed box with vertexColors!
+  cam.position.set(50, 0, 0);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+
+  const nonIdxGeom = new THREE.BoxGeometry(10, 10, 10).toNonIndexed();
+  const posCount = nonIdxGeom.attributes.position.count;
+  const vc = new Float32Array(posCount * 3).fill(0.5);
+  nonIdxGeom.setAttribute('color', new THREE.BufferAttribute(vc, 3));
+  const swMesh = new THREE.Mesh(nonIdxGeom, new THREE.MeshStandardMaterial({ vertexColors: true }));
+  swMesh.updateMatrixWorld(true);
+  const modelGroup = new THREE.Group();
+  modelGroup.add(swMesh);
+  scene.add(modelGroup);
+
+  const captureListeners = new Map();
+  const bubbleListeners = new Map();
+  let bubbleFired = 0;
+  let stopImmCalled = 0;
+  let prevDefCalled = 0;
+
+  const canvasEl = {
+    style: {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    addEventListener(type, fn, opts) {
+      const target = (opts && opts.capture) ? captureListeners : bubbleListeners;
+      if (!target.has(type)) target.set(type, []);
+      target.get(type).push(fn);
+    },
+    removeEventListener(type, fn, opts) {
+      const target = (opts && opts.capture) ? captureListeners : bubbleListeners;
+      const list = target.get(type) || [];
+      target.set(type, list.filter((f) => f !== fn));
+    },
+    dispatchEvent(ev) {
+      let stopped = false;
+      ev.stopImmediatePropagation = () => { stopped = true; stopImmCalled++; };
+      ev.preventDefault = () => { prevDefCalled++; };
+      for (const fn of (captureListeners.get(ev.type) || []).slice()) {
+        fn(ev);
+        if (stopped) return;
+      }
+      for (const fn of (bubbleListeners.get(ev.type) || []).slice()) {
+        fn(ev);
+        if (stopped) return;
+      }
+    }
+  };
+  canvasEl.addEventListener('pointerup', () => { bubbleFired++; });
+
+  const containerEl = { style: {} };
+  const readoutEl = { innerText: '' };
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => (id === 'canvas-container' ? containerEl : (id === 'draft-pull-dir-readout' ? readoutEl : null)),
+    createElement: (tag) => ({ tagName: tag, style: {}, className: '', setAttribute() {} })
+  };
+
+  try {
+    let activeClip = [];
+    const analysis = createCadAnalysisEngine({
+      store,
+      getScene: () => scene,
+      getCamera: () => cam,
+      getModelGroup: () => modelGroup,
+      getActiveSectionPlanes: () => activeClip
+    });
+
+    analysis.bindCanvasListeners(canvasEl);
+    analysis.startFacePicking();
+    assert.equal(canvasEl.style.cursor, 'crosshair', 'Cursor must be crosshair on canvasEl');
+    assert.equal(containerEl.style.cursor, 'crosshair', 'Cursor must be crosshair on #canvas-container');
+
+    // Click center -> hits +X face normal (1, 0, 0), NOT default Z (0, 0, 1)
+    canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 300 });
+    canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 300 });
+
+    assert.equal(stopImmCalled, 1, 'Capture-phase listener must call stopImmediatePropagation');
+    assert.equal(prevDefCalled, 1, 'Capture-phase listener must call preventDefault');
+    assert.equal(bubbleFired, 0, 'Bubble-phase listeners (measureEngine/OrbitControls) must NOT fire');
+    assert.equal(analysis.isDraftActive(), true);
+    assert.equal(analysis.getCurrentPullReference(), 'CUSTOM', 'Pull reference must stay CUSTOM (not reset to XY!)');
+    assert.ok(analysis.getCurrentPullVector().x > 0.99, `Expected +X normal (1,0,0), got ${analysis.getCurrentPullVector().toArray()}`);
+    assert.ok(readoutEl.innerText.startsWith('Face: (1.00, 0.00, 0.00)'), `Readout mismatch: ${readoutEl.innerText}`);
+    assert.ok(analysis.getActiveDraftMaterial().uniforms.uPullAxis.value.x > 0.99, 'Draft shader uPullAxis must match +X');
+    assert.equal(canvasEl.style.cursor, '', 'Canvas cursor restored after face pick');
+    assert.equal(containerEl.style.cursor, '', 'Container cursor restored after face pick');
+
+    // Toggle off & back on with no axis argument -> must preserve CUSTOM pull vector
+    analysis.toggleDraftAngleHeatmap(false);
+    analysis.toggleDraftAngleHeatmap(true);
+    assert.equal(analysis.getCurrentPullReference(), 'CUSTOM');
+    assert.ok(analysis.getCurrentPullVector().x > 0.99, 'Re-enabling draft without axis arg must preserve custom pull vector');
+
+    // Section clipping test: clip x > 0 so front +X face is clipped; pick passes through to -X back face!
+    activeClip = [new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0)]; // keeps x <= 0
+    analysis.startFacePicking();
+    canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 300 });
+    canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 300 });
+    assert.ok(analysis.getCurrentPullVector().x < -0.99, 'Section-clipped front face must be skipped, hitting back -X face');
+
+    analysis.dispose();
+    nonIdxGeom.dispose();
+    swMesh.material.dispose();
+  } finally {
+    globalThis.document = origDoc;
+  }
+});
+
 // =========================================================================
 // Runner
 // =========================================================================

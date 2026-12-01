@@ -833,6 +833,76 @@ test('T9.4: Token gating & load cancellation behavior validation', () => {
 });
 
 // =============================================================================
+// Suite 10: Track C3 Format Parity, UTF-8 BOM, CR-Only, Colors & Padding
+// =============================================================================
+console.log('\n--- Suite 10: Track C3 Format Parity & Edge Hardening ---');
+
+test('T10.1: ASCII STL with UTF-8 BOM preserves solid name across single & multi-solid files', () => {
+  const bom = Buffer.from([0xEF, 0xBB, 0xBF]);
+  const singleAscii =
+    'solid bom_housing\r\n' +
+    '  facet normal 0 0 1\r\n' +
+    '    outer loop\r\n' +
+    '      vertex 0 0 0\r\n      vertex 10 0 0\r\n      vertex 0 10 0\r\n' +
+    '    endloop\r\n' +
+    '  endfacet\r\n' +
+    'endsolid bom_housing\r\n';
+  const bufSingle = Buffer.concat([bom, Buffer.from(singleAscii, 'utf8')]);
+  const abSingle = bufSingle.buffer.slice(bufSingle.byteOffset, bufSingle.byteOffset + bufSingle.byteLength);
+  assert.strictEqual(StlLoader.detectType(abSingle), 'ascii');
+  const resSingle = StlLoader.parse(abSingle, 'fallback.stl');
+  assert.strictEqual(resSingle.meshes[0].name, 'bom_housing', 'UTF-8 BOM must not strip solid name');
+
+  const multiAscii =
+    'solid PartOne\n' +
+    '  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 5 0 0\n      vertex 0 5 0\n    endloop\n  endfacet\n' +
+    'endsolid PartOne\n' +
+    'solid PartTwo\n' +
+    '  facet normal 0 0 1\n    outer loop\n      vertex 10 0 0\n      vertex 15 0 0\n      vertex 10 5 0\n    endloop\n  endfacet\n' +
+    'endsolid PartTwo\n';
+  const bufMulti = Buffer.concat([bom, Buffer.from(multiAscii, 'utf8')]);
+  const abMulti = bufMulti.buffer.slice(bufMulti.byteOffset, bufMulti.byteOffset + bufMulti.byteLength);
+  const resMulti = StlLoader.parse(abMulti, 'multi.stl');
+  assert.strictEqual(resMulti.meshCount, 2);
+  assert.strictEqual(resMulti.meshes[0].name, 'PartOne');
+  assert.strictEqual(resMulti.meshes[1].name, 'PartTwo');
+});
+
+test('T10.2: CR-only (\\r) line endings & non-CAD "solid-state" parity with C# StepMetadataParser', () => {
+  const crOnly = 'solid bom_cr\r  facet normal 0 0 1\r    outer loop\r      vertex 0 0 0\r      vertex 2 0 0\r      vertex 0 2 0\r    endloop\r  endfacet\rendsolid bom_cr\r';
+  const abCr = Buffer.from(crOnly, 'utf8');
+  assert.strictEqual(StlLoader.detectType(abCr), 'ascii');
+  const resCr = StlLoader.parse(abCr, 'cr_only.stl');
+  assert.strictEqual(resCr.totalTriangles, 1);
+  assert.strictEqual(resCr.meshes[0].name, 'bom_cr');
+
+  // Non-CAD text starting with "solid-state" or <15 bytes must return 'invalid' (matching C# StepMetadataParser)
+  assert.strictEqual(StlLoader.detectType(Buffer.from('solid-state drive\nfacet normal 0 0 1\nendsolid', 'utf8')), 'invalid');
+  assert.strictEqual(StlLoader.detectType(Buffer.from('solid\nendsolid', 'utf8')), 'invalid');
+});
+
+test('T10.3: Materialise COLOR= header + 15-bit per-facet colors & <=512B trailing padding', () => {
+  const ab = generateBinaryCubeBuffer(10, 10, 10, { headerText: 'PartColor' });
+  const u8 = new Uint8Array(ab);
+  const tag = Buffer.from('COLOR=');
+  u8.set(tag, 10);
+  u8[16] = 0; u8[17] = 255; u8[18] = 0; u8[19] = 255;
+  const view = new DataView(ab);
+  // Set facet 0 attribute with bit 15 = 1 and Materialise BGR555 (R=31 in bits 0..4)
+  view.setUint16(84 + 48, 0x8000 | 31, true);
+
+  const padded = new Uint8Array(ab.byteLength + 512);
+  padded.set(u8, 0);
+  assert.strictEqual(StlLoader.detectType(padded.buffer), 'binary');
+  const res = StlLoader.parse(padded.buffer, 'mat_color.stl');
+  assert.strictEqual(res.meshes[0].name, 'PartColor');
+  assert.strictEqual(res.meshes[0].hasVertexColors, true);
+  assert.ok(Math.abs(res.meshes[0].vertexColors[0] - 1.0) < 1e-4, 'Facet 0 Materialise R must be 1.0');
+  assert.ok(Math.abs(res.meshes[0].vertexColors[9] - 0.0) < 1e-4 && Math.abs(res.meshes[0].vertexColors[10] - 1.0) < 1e-4,
+    'Facet 1 without bit 15 must fall back to header green');
+});
+
+// =============================================================================
 // Summary and Exit Code
 // =============================================================================
 console.log('\n================================================================');

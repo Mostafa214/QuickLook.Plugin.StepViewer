@@ -28,8 +28,13 @@ self.onmessage = function (e) {
     const transferSet = new Set();
     /** @param {any} typedArray */
     const addTransferable = (typedArray) => {
-      if (typedArray && typedArray.buffer && typeof typedArray.buffer.byteLength === 'number') {
-        transferSet.add(typedArray.buffer);
+      const buf = typedArray && typedArray.buffer;
+      if (
+        buf &&
+        typeof buf.byteLength === 'number' &&
+        Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+      ) {
+        transferSet.add(buf);
       }
     };
 

@@ -51,13 +51,13 @@ export function detectType(buffer) {
   }
 
   if (byteLength < 84) {
-    if (byteLength >= 6) {
+    if (byteLength >= 15) {
       const smallU8 = new Uint8Array(arrayBuffer, byteOffset, byteLength);
       for (let i = 0; i < smallU8.length; i++) {
         if (smallU8[i] === 0) return 'invalid';
       }
       const s = decodeUtf8Bytes(smallU8);
-      if (/^\s*solid\b/i.test(s) && (/facet\s+normal/i.test(s) || /endsolid/i.test(s))) {
+      if (/^[\s\uFEFF]*solid(?:\s|$)/i.test(s) && (/facet\s+normal/i.test(s) || /\bendsolid(?:\s|$)/i.test(s))) {
         return 'ascii';
       }
     }
@@ -86,7 +86,7 @@ export function detectType(buffer) {
   }
 
   const preamble = decodeUtf8Bytes(u8);
-  if (/^\s*solid\b/i.test(preamble) && (/facet\s+normal/i.test(preamble) || /endsolid/i.test(preamble))) {
+  if (/^[\s\uFEFF]*solid(?:\s|$)/i.test(preamble) && (/facet\s+normal/i.test(preamble) || /\bendsolid(?:\s|$)/i.test(preamble))) {
     return 'ascii';
   }
 
@@ -173,7 +173,12 @@ function parseBinaryHeader(arrayBuffer, byteOffset) {
 
   let headerName = '';
   if (trimmed && !trimmed.startsWith('COLOR=') && !trimmed.startsWith('MATERIAL=')) {
-    headerName = trimmed;
+    const colorPos = trimmed.indexOf('COLOR=');
+    const matPos = trimmed.indexOf('MATERIAL=');
+    let cutPos = -1;
+    if (colorPos > 0) cutPos = colorPos;
+    if (matPos > 0 && (cutPos === -1 || matPos < cutPos)) cutPos = matPos;
+    headerName = (cutPos > 0 ? trimmed.slice(0, cutPos) : trimmed).trim();
   }
 
   return { headerName, hasMaterialiseColor, headerColor };
@@ -379,7 +384,10 @@ function parseThreeFloats(line, startIdx, outArr) {
  * @param {string|undefined} fileName @param {any} options
  */
 function parseAscii(arrayBuffer, byteOffset, byteLength, fileName, options) {
-  const text = decodeUtf8Bytes(new Uint8Array(arrayBuffer, byteOffset, byteLength));
+  let text = decodeUtf8Bytes(new Uint8Array(arrayBuffer, byteOffset, byteLength));
+  if (text.length > 0 && text.charCodeAt(0) === 0xFEFF) {
+    text = text.slice(1);
+  }
   const textLen = text.length;
   const skipTopology = Boolean(options && options.skipTopology);
 
@@ -436,9 +444,20 @@ function parseAscii(arrayBuffer, byteOffset, byteLength, fileName, options) {
 
   let lineStart = 0;
   while (lineStart < textLen) {
-    const nlIdx = text.indexOf('\n', lineStart);
-    const lineEnd = nlIdx === -1 ? textLen : nlIdx;
-    const nextStart = nlIdx === -1 ? textLen : nlIdx + 1;
+    const lfIdx = text.indexOf('\n', lineStart);
+    const crIdx = text.indexOf('\r', lineStart);
+    let lineEnd;
+    let nextStart;
+    if (crIdx !== -1 && (lfIdx === -1 || crIdx < lfIdx)) {
+      lineEnd = crIdx;
+      nextStart = (crIdx + 1 < textLen && text.charCodeAt(crIdx + 1) === 10) ? crIdx + 2 : crIdx + 1;
+    } else if (lfIdx !== -1) {
+      lineEnd = lfIdx;
+      nextStart = lfIdx + 1;
+    } else {
+      lineEnd = textLen;
+      nextStart = textLen;
+    }
 
     let s = lineStart;
     let e = lineEnd;

@@ -516,6 +516,11 @@ export function createCadAnalysisEngine(deps = {}) {
     const addMesh = (/** @type {any} */ m) => {
       if (!m || !m.isMesh || !m.visible || seen.has(m)) return;
       if (m.name === 'solidworks_edges' || (m.userData && m.userData._isAnalysisOverlay)) return;
+      let cur = m.parent;
+      while (cur) {
+        if (cur.visible === false) return;
+        cur = cur.parent;
+      }
       const pos = m.geometry && m.geometry.attributes && m.geometry.attributes.position;
       if (!pos || pos.count < 3) return;
       seen.add(m);
@@ -1216,8 +1221,11 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function setCustomPullVector(vec, refLabel = 'CUSTOM') {
     if (!vec) return;
+    const v = vec.isVector3 ? vec.clone() : new THREE.Vector3(Number(vec.x) || 0, Number(vec.y) || 0, Number(vec.z) || 0);
+    if (v.lengthSq() < 1e-12) return;
+    v.normalize();
     currentPullReference = refLabel;
-    currentPullVector.copy(vec).normalize();
+    currentPullVector.copy(v);
     isPullFlipped = false;
     onPullDirectionChanged();
   }
@@ -1264,9 +1272,10 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function startFacePicking() {
     isPickingDraftFace = true;
+    if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = 'crosshair';
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const container = document.getElementById('canvas-container');
-      if (container) container.style.cursor = 'crosshair';
+      if (container && container.style) container.style.cursor = 'crosshair';
       const btn = document.getElementById('btn-draft-pick-face') || document.getElementById('btn-pick-draft-face');
       if (btn) btn.classList.add('active');
       const txt = document.getElementById('btn-draft-pick-face-text') || document.getElementById('btn-pick-draft-face-text');
@@ -1277,9 +1286,10 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function stopFacePicking() {
     isPickingDraftFace = false;
+    if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = '';
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const container = document.getElementById('canvas-container');
-      if (container) container.style.cursor = '';
+      if (container && container.style) container.style.cursor = '';
       const btn = document.getElementById('btn-draft-pick-face') || document.getElementById('btn-pick-draft-face');
       if (btn) btn.classList.remove('active');
       const txt = document.getElementById('btn-draft-pick-face-text') || document.getElementById('btn-pick-draft-face-text');
@@ -1288,7 +1298,7 @@ export function createCadAnalysisEngine(deps = {}) {
   }
 
   function handleFacePick(e) {
-    if (!isPickingDraftFace) return false;
+    if (!isPickingDraftFace || !e) return false;
     const cam = _getCamera();
     if (!cam) return false;
 
@@ -1298,6 +1308,7 @@ export function createCadAnalysisEngine(deps = {}) {
     const rect = container && typeof container.getBoundingClientRect === 'function'
       ? container.getBoundingClientRect()
       : { left: 0, top: 0, width: 800, height: 600 };
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return false;
 
     const mouse = new THREE.Vector2(
       ((e.clientX - rect.left) / rect.width) * 2 - 1,
@@ -1308,6 +1319,9 @@ export function createCadAnalysisEngine(deps = {}) {
     raycaster.setFromCamera(mouse, cam);
 
     const meshes = collectTargetMeshes();
+    for (let i = 0; i < meshes.length; i++) {
+      if (typeof meshes[i].updateMatrixWorld === 'function') meshes[i].updateMatrixWorld(true);
+    }
     const intersects = raycaster.intersectObjects(meshes, false);
     if (!intersects || intersects.length === 0) return false;
 
@@ -1322,9 +1336,9 @@ export function createCadAnalysisEngine(deps = {}) {
     if (!hit) return false;
 
     const worldNormal = extractWorldNormalFromIntersection(hit);
-    if (worldNormal) {
+    if (worldNormal && worldNormal.lengthSq() > 1e-12) {
       setCustomPullVector(worldNormal, 'CUSTOM');
-      if (!isDraftAngleActive) toggleDraftAngleHeatmap(true);
+      if (!isDraftAngleActive) toggleDraftAngleHeatmap(true, worldNormal);
       updateDraftPullArrow(hit.point);
       stopFacePicking();
       _requestRender();
@@ -1341,7 +1355,7 @@ export function createCadAnalysisEngine(deps = {}) {
   const draftPointerState = { active: false, x: 0, y: 0, button: -1 };
 
   /**
-   * Bind idempotent pointerdown/pointerup (<4px drag threshold) listeners for Draft face picking.
+   * Bind idempotent capture-phase pointerdown/pointerup (<4px drag threshold) listeners for Draft face picking.
    * @param {HTMLElement | null} canvasEl
    * @returns {boolean}
    */
@@ -1373,14 +1387,16 @@ export function createCadAnalysisEngine(deps = {}) {
       draftPointerState.active = false;
 
       if (!isPickingDraftFace || distPx >= 4) return;
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      if (typeof e.preventDefault === 'function') e.preventDefault();
       handleFacePick(e);
     };
 
-    canvasEl.addEventListener('pointerdown', onPointerDown);
-    canvasEl.addEventListener('pointerup', onPointerUp);
+    canvasEl.addEventListener('pointerdown', onPointerDown, { capture: true });
+    canvasEl.addEventListener('pointerup', onPointerUp, { capture: true });
     canvasUnsubscribe = () => {
-      canvasEl.removeEventListener?.('pointerdown', onPointerDown);
-      canvasEl.removeEventListener?.('pointerup', onPointerUp);
+      canvasEl.removeEventListener?.('pointerdown', onPointerDown, { capture: true });
+      canvasEl.removeEventListener?.('pointerup', onPointerUp, { capture: true });
       if (boundCanvasEl === canvasEl) boundCanvasEl = null;
     };
     return true;
@@ -1470,7 +1486,7 @@ export function createCadAnalysisEngine(deps = {}) {
     }
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return null;
     let legend = document.getElementById('draft-angle-legend');
-    if (!legend) {
+    if (!legend && typeof document.createElement === 'function') {
       legend = document.createElement('div');
       legend.id = 'draft-angle-legend';
       legend.className = 'draft-angle-legend';
@@ -1509,7 +1525,7 @@ export function createCadAnalysisEngine(deps = {}) {
     if (valWarn) valWarn.innerText = deg.toFixed(1);
 
     const scaleContainer = document.getElementById('legend-scale') || document.getElementById('draft-legend-scale');
-    if (!scaleContainer) return;
+    if (!scaleContainer || typeof document.createElement !== 'function') return;
 
     const tickData = calculateDraftTicks(deg);
     scaleContainer.innerHTML = '';
@@ -1529,10 +1545,10 @@ export function createCadAnalysisEngine(deps = {}) {
     }
   }
 
-  function toggleDraftAngleHeatmap(forceState, axis = 'Z') {
+  function toggleDraftAngleHeatmap(forceState, axis = null) {
     isDraftAngleActive = (forceState !== undefined) ? Boolean(forceState) : !isDraftAngleActive;
 
-    if (axis) {
+    if (axis !== null && axis !== undefined) {
       if (axis === 'XY' || axis === 'YZ' || axis === 'ZX') {
         currentPullReference = axis;
         currentPullVector.copy(REFERENCE_PLANES[axis]);
@@ -1541,9 +1557,16 @@ export function createCadAnalysisEngine(deps = {}) {
         currentPullReference = axis === 'Z' ? 'XY' : (axis === 'X' ? 'YZ' : 'ZX');
         currentPullVector.set(axis === 'X' ? 1 : 0, axis === 'Y' ? 1 : 0, axis === 'Z' ? 1 : 0);
         if (isPullFlipped) currentPullVector.negate();
-      } else if (typeof axis === 'object' && /** @type {any} */ (axis).isVector3) {
+      } else if (typeof axis === 'object' && (/** @type {any} */ (axis).isVector3 || typeof (/** @type {any} */ (axis)).x === 'number')) {
         currentPullReference = 'CUSTOM';
-        currentPullVector.copy(/** @type {any} */ (axis)).normalize();
+        currentPullVector.set(
+          Number(/** @type {any} */ (axis).x) || 0,
+          Number(/** @type {any} */ (axis).y) || 0,
+          Number(/** @type {any} */ (axis).z) || 0
+        );
+        if (currentPullVector.lengthSq() > 1e-12) currentPullVector.normalize();
+        else currentPullVector.set(0, 0, 1);
+        isPullFlipped = false;
       }
     }
 

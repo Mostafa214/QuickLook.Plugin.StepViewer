@@ -190,9 +190,17 @@ export function createMeasureEngine(deps = {}) {
   let currentMeasuredValue = '';
 
   let controlsChangeHooked = false;
+  /** @type {any} */
+  let hookedControls = null;
+  /** @type {(() => void) | null} */
+  let controlsListenersCleanup = null;
+  /** @type {(() => void) | null} */
+  let resizeListenerCleanup = null;
   let isInitialized = false;
   /** @type {HTMLElement | null} */
   let boundCanvasEl = null;
+  /** @type {(() => void) | null} */
+  let canvasListenersCleanup = null;
   const pointerDownState = { active: false, x: 0, y: 0, button: -1 };
   /** @type {Array<() => void>} */
   const unsubscribers = [];
@@ -205,6 +213,15 @@ export function createMeasureEngine(deps = {}) {
   let reusableRubberbandGeom = null;
   /** @type {THREE.LineDashedMaterial|null} */
   let reusableRubberbandMat = null;
+  /** @type {THREE.Sprite|null} */
+  let livePreviewSprite = null;
+  /** @type {HTMLCanvasElement|null} */
+  let livePreviewCanvas = null;
+  /** @type {CanvasRenderingContext2D|null} */
+  let livePreviewCtx = null;
+  /** @type {THREE.CanvasTexture|null} */
+  let livePreviewTex = null;
+  let livePreviewLastText = '';
   /** @type {THREE.Group|null} */
   let fallbackMeasureGroup = null;
   /** @type {THREE.Object3D|null} */
@@ -320,31 +337,71 @@ export function createMeasureEngine(deps = {}) {
       group.renderOrder = 1000;
       group.visible = false;
 
-      const coreGeom = new THREE.SphereGeometry(0.5, 16, 12);
+      const coreGeom = new THREE.SphereGeometry(0.55, 16, 12);
       const coreMat = new THREE.MeshBasicMaterial({
         color: MEASURE_COLORS.primaryHex,
         depthTest: false,
         transparent: true,
-        opacity: 0.95
+        opacity: 0.98
       });
       const coreMesh = new THREE.Mesh(coreGeom, coreMat);
       coreMesh.renderOrder = 1000;
       coreMesh.name = 'measure_snap_core';
       group.add(coreMesh);
 
-      const haloGeom = new THREE.RingGeometry(0.75, 1.05, 32);
+      const haloGeom = new THREE.RingGeometry(0.82, 1.18, 32);
       const haloMat = new THREE.MeshBasicMaterial({
         color: 0xffffff,
         side: THREE.DoubleSide,
         depthTest: false,
         transparent: true,
-        opacity: 0.9
+        opacity: 0.95
       });
       const haloMesh = new THREE.Mesh(haloGeom, haloMat);
       haloMesh.renderOrder = 1000;
       haloMesh.name = 'measure_snap_halo';
       group.add(haloMesh);
-      group.userData.haloMesh = haloMesh;
+
+      const crossGeom = new THREE.BufferGeometry();
+      crossGeom.setAttribute('position', new THREE.Float32BufferAttribute([
+        -1.8, 0, 0, 1.8, 0, 0,
+        0, -1.8, 0, 0, 1.8, 0
+      ], 3));
+      const crossMat = new THREE.LineBasicMaterial({
+        color: MEASURE_COLORS.accentHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.98
+      });
+      const crosshairMesh = new THREE.LineSegments(crossGeom, crossMat);
+      crosshairMesh.renderOrder = 1000;
+      crosshairMesh.visible = false;
+      crosshairMesh.name = 'measure_snap_crosshair';
+      group.add(crosshairMesh);
+
+      const tickGeom = new THREE.BufferGeometry();
+      tickGeom.setAttribute('position', new THREE.Float32BufferAttribute([
+        0, 0, 0, 0, 0, 2.8
+      ], 3));
+      const tickMat = new THREE.LineBasicMaterial({
+        color: MEASURE_COLORS.primaryHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95
+      });
+      const normalTickLine = new THREE.Line(tickGeom, tickMat);
+      normalTickLine.renderOrder = 1000;
+      normalTickLine.visible = false;
+      normalTickLine.name = 'measure_snap_normal_tick';
+      group.add(normalTickLine);
+
+      group.userData = {
+        coreMesh,
+        haloMesh,
+        crosshairMesh,
+        normalTickLine,
+        isScreenScaledSnap: true
+      };
 
       internalSnapIndicator = group;
     }
@@ -365,6 +422,14 @@ export function createMeasureEngine(deps = {}) {
     if (typeof deps.getModelDistance === 'function') {
       const d = deps.getModelDistance();
       if (typeof d === 'number' && d > 0) return d;
+    }
+    const mg = _getModelGroup();
+    if (mg && mg.children && mg.children.length > 0) {
+      const box = new THREE.Box3().setFromObject(mg);
+      if (!box.isEmpty()) {
+        const diag = box.min.distanceTo(box.max);
+        if (isFinite(diag) && diag > 1e-4) return diag * 1.5;
+      }
     }
     return 50;
   }
@@ -600,6 +665,7 @@ export function createMeasureEngine(deps = {}) {
   }
 
   function _getFeatureMatrixWorld(item) {
+    if (item && item.isWorldSpace) return null;
     const mesh = _getFeatureMesh(item);
     if (!mesh || !mesh.matrixWorld) return null;
     if (typeof mesh.updateMatrixWorld === 'function') {
@@ -634,42 +700,64 @@ export function createMeasureEngine(deps = {}) {
   // =========================================================================
   // 3D Geometry Primitives & Screen-Scaled Text Sprites
   // =========================================================================
+  function _drawPillOnCanvas(ctx, cw, ch, text, borderColor = MEASURE_COLORS.primaryStrokeRgba) {
+    const str = String(text ?? '');
+    if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, cw, ch);
+    ctx.fillStyle = 'rgba(21, 24, 30, 0.96)';
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = Math.max(4, Math.round(ch * 0.032));
+    const pad = Math.round(ch * 0.06);
+    const w = cw - pad * 2;
+    const h = ch - pad * 2;
+    const r = Math.round(h * 0.24);
+    const x = pad;
+    const y = pad;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#F8FAFC';
+    let fontSize = Math.round(ch * 0.34);
+    const fontFamily = '"JetBrains Mono", "Inter", "Segoe UI", -apple-system, sans-serif';
+    ctx.font = `700 ${fontSize}px ${fontFamily}`;
+    if (typeof ctx.measureText === 'function') {
+      const maxTextW = w - pad * 3;
+      const measured = ctx.measureText(str).width;
+      if (measured > maxTextW && measured > 0) {
+        fontSize = Math.max(Math.round(ch * 0.16), Math.floor(fontSize * (maxTextW / measured)));
+        ctx.font = `700 ${fontSize}px ${fontFamily}`;
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(str, cw * 0.5, ch * 0.5);
+  }
+
   function createTextSprite(text, anchorPt = null) {
     const canvas = document.createElement('canvas');
-    canvas.width = 512;
-    canvas.height = 128;
+    canvas.width = 1024;
+    canvas.height = 256;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.96)';
-      ctx.strokeStyle = MEASURE_COLORS.primaryStrokeRgba;
-      ctx.lineWidth = 4;
-      const r = 24, w = 496, h = 112, x = 8, y = 8;
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.lineTo(x + w - r, y);
-      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-      ctx.lineTo(x + w, y + h - r);
-      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-      ctx.lineTo(x + r, y + h);
-      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-      ctx.lineTo(x, y + r);
-      ctx.quadraticCurveTo(x, y, x + r, y);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = 'bold 40px "Segoe UI", -apple-system, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(text ?? ''), 256, 64);
+      _drawPillOnCanvas(ctx, 1024, 256, text, MEASURE_COLORS.primaryStrokeRgba);
     }
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.minFilter = THREE.LinearFilter;
-    const spriteMat = new THREE.SpriteMaterial({ map: texture, depthTest: false });
+    const spriteMat = new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true });
     const sprite = new THREE.Sprite(spriteMat);
     sprite.userData = { isScreenScaledSprite: true, pixelHeight: 34, aspect: 4.0 };
+    sprite.renderOrder = 1000;
 
     const cam = _getCamera();
     const worldPerPx = computeWorldPerPixel(cam, anchorPt, _getViewportHeight(), _getModelDistance());
@@ -1107,7 +1195,7 @@ export function createMeasureEngine(deps = {}) {
 
       // Cast parallel ray from point back toward the orthographic camera plane along -camDir
       const toCamDir = camDir.clone().negate();
-      const pullback = Math.max(modelRadius * 0.005, 0.05);
+      const pullback = Math.max(modelRadius * 0.001, 0.02);
       const origin = point.clone().addScaledVector(toCamDir, pullback);
       const maxDist = Math.max(
         Math.abs((cam.far ?? 2000) - (cam.near ?? 0.1)),
@@ -1122,7 +1210,7 @@ export function createMeasureEngine(deps = {}) {
       if (targetDist < 0.05) return false;
       dir.normalize();
 
-      const pullback = Math.min(targetDist * 0.4, Math.max(modelRadius * 0.005, 0.05));
+      const pullback = Math.min(targetDist * 0.4, Math.max(modelRadius * 0.001, 0.02));
       const camNear = typeof cam.near === 'number' ? cam.near : 0.1;
       const rayFar = Math.max(camNear + 1e-4, targetDist - pullback);
       if (rayFar <= camNear + 1e-4) return false;
@@ -1376,20 +1464,24 @@ export function createMeasureEngine(deps = {}) {
       const s = _transformPointByItem(feat.start, feat);
       const e = _transformPointByItem(feat.end, feat);
       if (s && e) pts.push(s, e);
-    } else if (feat.type === 'circle' && feat.center && feat.radius > 0) {
-      const cW = _transformPointByItem(feat.center, feat);
-      const nW = _transformDirectionByItem(feat.normal || [0, 0, 1], feat);
-      const rW = feat.radius * _getUniformScaleFromMatrix(mat);
+    } else if ((feat.type === 'circle' || feat.type === 'cylinder') && feat.center && feat.radius > 0) {
+      const cW = feat.isWorldSpace ? _toVector3(feat.center) : _transformPointByItem(feat.center, feat);
+      const nW = feat.isWorldSpace ? _toVector3(feat.normal || feat.axis || [0, 0, 1]).normalize() : _transformDirectionByItem(feat.normal || feat.axis || [0, 0, 1], feat);
+      const rW = feat.radius * (feat.isWorldSpace ? 1.0 : _getUniformScaleFromMatrix(mat));
       const uVec = (Math.abs(nW.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(nW).normalize();
       const vVec = new THREE.Vector3().crossVectors(nW, uVec).normalize();
-      for (let k = 0; k <= 32; k++) {
-        const ang = (k / 32) * Math.PI * 2;
+      for (let k = 0; k <= 36; k++) {
+        const ang = (k / 36) * Math.PI * 2;
         pts.push(cW.clone().addScaledVector(uVec, Math.cos(ang) * rW).addScaledVector(vVec, Math.sin(ang) * rW));
       }
     }
     if (pts.length < 2) {
       hoverMesh.visible = false;
       return;
+    }
+    if (hoverMesh.material && hoverMesh.material.color) {
+      const isCircleFeat = feat.type === 'circle' || feat.type === 'cylinder';
+      hoverMesh.material.color.setHex(isCircleFeat ? MEASURE_COLORS.accentHex : MEASURE_COLORS.primaryHex);
     }
     if (hoverMesh.geometry) hoverMesh.geometry.dispose();
     hoverMesh.geometry = new THREE.BufferGeometry().setFromPoints(pts);
@@ -1399,7 +1491,17 @@ export function createMeasureEngine(deps = {}) {
   /** @param {any} feat @param {number} [colorHex] */
   function drawCircleRing(feat, colorHex = MEASURE_COLORS.primaryHex) {
     const mg = _getMeasureGroup();
-    if (!mg || !feat || !feat.points || feat.points.length === 0) return null;
+    if (!mg || !feat) return null;
+    if (!feat.points || feat.points.length < 6) {
+      if (feat.center && feat.radius > 0) {
+        const mat = _getFeatureMatrixWorld(feat);
+        const cW = _transformPointByItem(feat.center, feat);
+        const nW = _transformDirectionByItem(feat.normal || [0, 0, 1], feat);
+        const rW = feat.radius * _getUniformScaleFromMatrix(mat);
+        return draw3DCircleRing(cW, nW, rW, colorHex);
+      }
+      return null;
+    }
     const matWorld = _getFeatureMatrixWorld(feat);
     const pts = [];
     const pCount = feat.points.length / 3;
@@ -1449,17 +1551,20 @@ export function createMeasureEngine(deps = {}) {
   /** @param {any} center @param {any} axis @param {number} halfLen @param {number} [colorHex] */
   function drawCylinderAxisLine(center, axis, halfLen, colorHex = MEASURE_COLORS.primaryHex) {
     const mg = _getMeasureGroup();
+    const cam = _getCamera();
     if (!mg) return null;
     const c = _toVector3(center);
     const a = _toVector3(axis).normalize();
-    const p1 = c.clone().addScaledVector(a, -halfLen);
-    const p2 = c.clone().addScaledVector(a, halfLen);
+    const worldPerPx = computeWorldPerPixel(cam, c, _getViewportHeight(), _getModelDistance());
+    const effectiveHalf = Math.max(halfLen, worldPerPx * 28);
+    const p1 = c.clone().addScaledVector(a, -effectiveHalf);
+    const p2 = c.clone().addScaledVector(a, effectiveHalf);
 
     const geom = new THREE.BufferGeometry().setFromPoints([p1, p2]);
     const mat = new THREE.LineDashedMaterial({
       color: colorHex,
-      dashSize: 1.5,
-      gapSize: 0.8,
+      dashSize: Math.max(worldPerPx * 6, 1e-4),
+      gapSize: Math.max(worldPerPx * 4, 1e-4),
       linewidth: 2,
       depthTest: false
     });
@@ -1486,12 +1591,111 @@ export function createMeasureEngine(deps = {}) {
     pin.userData = { isScreenScaled: true, screenPixelRadius: 7.5 };
 
     const worldPerPx = computeWorldPerPixel(cam, p, _getViewportHeight(), _getModelDistance());
-    const r = Math.max(worldPerPx * 7.5, 0.0001);
+    const r = Math.max(worldPerPx * 7.5, 1e-4);
     pin.scale.set(r, r, r);
 
     mg.add(pin);
     _requestRender();
     return pin;
+  }
+
+  /**
+   * Draw orthogonal ΔX (#e05656), ΔY (#3eb86f), ΔZ (#4a9eed) dashed component triad legs
+   * connecting Point 1 -> Point 2 along axes when delta > 1e-2.
+   * @param {any} p1 @param {any} p2
+   */
+  function drawAxisComponentTriad(p1, p2) {
+    const mg = _getMeasureGroup();
+    const cam = _getCamera();
+    if (!mg) return [];
+    const v1 = _toVector3(p1);
+    const v2 = _toVector3(p2);
+    if (!v1 || !v2) return [];
+
+    const dx = Math.abs(v2.x - v1.x);
+    const dy = Math.abs(v2.y - v1.y);
+    const dz = Math.abs(v2.z - v1.z);
+    const mid = v1.clone().add(v2).multiplyScalar(0.5);
+    const worldPerPx = computeWorldPerPixel(cam, mid, _getViewportHeight(), _getModelDistance());
+    const dashSize = Math.max(worldPerPx * 6, 1e-4);
+    const gapSize = Math.max(worldPerPx * 4, 1e-4);
+
+    const pX = new THREE.Vector3(v2.x, v1.y, v1.z);
+    const pXY = new THREE.Vector3(v2.x, v2.y, v1.z);
+    const legs = [
+      { delta: dx, a: v1, b: pX, color: 0xe05656, axis: 'x' },
+      { delta: dy, a: pX, b: pXY, color: 0x3eb86f, axis: 'y' },
+      { delta: dz, a: pXY, b: v2, color: 0x4a9eed, axis: 'z' }
+    ];
+
+    const created = [];
+    for (let i = 0; i < legs.length; i++) {
+      const leg = legs[i];
+      if (leg.delta <= 1e-2) continue;
+      const geom = new THREE.BufferGeometry().setFromPoints([leg.a, leg.b]);
+      const mat = new THREE.LineDashedMaterial({
+        color: leg.color,
+        dashSize,
+        gapSize,
+        linewidth: 1,
+        transparent: true,
+        opacity: 0.72,
+        depthTest: false
+      });
+      const line = new THREE.Line(geom, mat);
+      if (typeof line.computeLineDistances === 'function') line.computeLineDistances();
+      line.renderOrder = 997;
+      line.name = 'measure_element';
+      line.userData = { triadAxis: leg.axis };
+      mg.add(line);
+      created.push(line);
+    }
+    return created;
+  }
+
+  /**
+   * Draw a crisp 3D surface normal indicator shaft + arrowhead at a planar face contact point.
+   * @param {any} pt @param {any} normal @param {number} [colorHex]
+   */
+  function drawNormalIndicator(pt, normal, colorHex = MEASURE_COLORS.primaryHex) {
+    const mg = _getMeasureGroup();
+    const cam = _getCamera();
+    if (!mg) return null;
+    const p = _toVector3(pt);
+    const n = _toVector3(normal);
+    if (!p || !n || n.lengthSq() < 1e-12) return null;
+    n.normalize();
+
+    const worldPerPx = computeWorldPerPixel(cam, p, _getViewportHeight(), _getModelDistance());
+    const len = Math.max(worldPerPx * 32, 1e-3);
+    const tip = p.clone().addScaledVector(n, len);
+    const headLen = len * 0.28;
+    const headW = len * 0.14;
+
+    const u = (Math.abs(n.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(n).normalize();
+    const v = new THREE.Vector3().crossVectors(n, u).normalize();
+    const back = tip.clone().addScaledVector(n, -headLen);
+
+    const pts = [
+      p, tip,
+      tip, back.clone().addScaledVector(u, headW),
+      tip, back.clone().addScaledVector(u, -headW),
+      tip, back.clone().addScaledVector(v, headW),
+      tip, back.clone().addScaledVector(v, -headW)
+    ];
+    const geom = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color: colorHex,
+      linewidth: 2,
+      transparent: true,
+      opacity: 0.96,
+      depthTest: false
+    });
+    const indicator = new THREE.LineSegments(geom, mat);
+    indicator.renderOrder = 999;
+    indicator.name = 'measure_element';
+    mg.add(indicator);
+    return indicator;
   }
 
   function drawCADDimensionLine(startPt, endPt, len, label) {
@@ -1587,29 +1791,47 @@ export function createMeasureEngine(deps = {}) {
     return { dimLines, edgeLine, worldPerPx, offsetDist };
   }
 
-  function drawCADCircleAnnotation(centerPt, radius, diameter) {
+  function drawCADCircleAnnotation(centerPt, radius, diameter, axis = null) {
     const mg = _getMeasureGroup();
     const cam = _getCamera();
     if (!mg) return null;
     const c = _toVector3(centerPt);
-    const crossSize = Math.max(radius * 1.2, 0.5);
+    const worldPerPx = computeWorldPerPixel(cam, c, _getViewportHeight(), _getModelDistance());
+    const crossSize = Math.max(radius * 1.2, worldPerPx * 10);
+
+    let cxVec = new THREE.Vector3(1, 0, 0);
+    let cyVec = new THREE.Vector3(0, 1, 0);
+    if (axis) {
+      const a = _toVector3(axis);
+      if (a && a.lengthSq() > 1e-10) {
+        a.normalize();
+        cxVec = (Math.abs(a.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(a).normalize();
+        cyVec = new THREE.Vector3().crossVectors(a, cxVec).normalize();
+      }
+    }
 
     const points = [
-      c.clone().add(new THREE.Vector3(-crossSize, 0, 0)), c.clone().add(new THREE.Vector3(crossSize, 0, 0)),
-      c.clone().add(new THREE.Vector3(0, -crossSize, 0)), c.clone().add(new THREE.Vector3(0, crossSize, 0))
+      c.clone().addScaledVector(cxVec, -crossSize), c.clone().addScaledVector(cxVec, crossSize),
+      c.clone().addScaledVector(cyVec, -crossSize), c.clone().addScaledVector(cyVec, crossSize)
     ];
 
-    const worldPerPx = computeWorldPerPixel(cam, c, _getViewportHeight(), _getModelDistance());
-    const camUp = cam ? cam.up : new THREE.Vector3(0, 1, 0);
-    const leaderOffset = camUp.clone().add(new THREE.Vector3(1, 0, 0)).normalize()
+    const camUp = cam ? cam.up.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    const camRight = (cam && cam.quaternion)
+      ? new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).normalize()
+      : new THREE.Vector3(1, 0, 0);
+    const camUpScreen = (cam && cam.quaternion)
+      ? new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion).normalize()
+      : camUp;
+
+    const leaderOffset = camUpScreen.clone().add(camRight).normalize()
       .multiplyScalar(Math.max(radius * 1.4, worldPerPx * 22));
     const leaderEnd = c.clone().add(leaderOffset);
-    const leaderKnee = leaderEnd.clone().add(new THREE.Vector3(worldPerPx * 26, 0, 0));
+    const leaderKnee = leaderEnd.clone().addScaledVector(camRight, worldPerPx * 26);
 
     points.push(c, leaderEnd, leaderEnd, leaderKnee);
 
     const geom = new THREE.BufferGeometry().setFromPoints(points);
-    const mat = new THREE.LineBasicMaterial({ color: MEASURE_COLORS.primaryHex, linewidth: 2, depthTest: false });
+    const mat = new THREE.LineBasicMaterial({ color: MEASURE_COLORS.accentHex, linewidth: 2, depthTest: false });
     const leaderLine = new THREE.LineSegments(geom, mat);
     leaderLine.renderOrder = 998;
     leaderLine.name = 'measure_element';
@@ -1618,7 +1840,7 @@ export function createMeasureEngine(deps = {}) {
 
     const sprite = _createSafeTextSprite(_formatCircleDim(diameter, radius), leaderKnee);
     if (sprite) {
-      sprite.position.copy(leaderKnee).add(new THREE.Vector3(0, worldPerPx * 12, 0));
+      sprite.position.copy(leaderKnee).addScaledVector(camUpScreen, worldPerPx * 12);
       sprite.renderOrder = 1000;
       sprite.name = 'measure_element';
       mg.add(sprite);
@@ -1629,20 +1851,20 @@ export function createMeasureEngine(deps = {}) {
   }
 
   // =========================================================================
-  // Zero-GC Reusable Rubberband Line
+  // Zero-GC Reusable Rubberband Line & Live Midpoint Preview Sprite
   // =========================================================================
   function _ensureRubberband() {
     if (!reusableRubberbandLine) {
       reusableRubberbandGeom = new THREE.BufferGeometry();
       reusableRubberbandGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
       reusableRubberbandMat = new THREE.LineDashedMaterial({
-        color: MEASURE_COLORS.rubberbandHex,
-        dashSize: Math.max(_getModelDistance() * 0.02, 1),
-        gapSize: Math.max(_getModelDistance() * 0.015, 0.7),
+        color: MEASURE_COLORS.primaryHex,
+        dashSize: Math.max(_getModelDistance() * 0.02, 0.5),
+        gapSize: Math.max(_getModelDistance() * 0.015, 0.35),
         depthTest: false
       });
       reusableRubberbandLine = new THREE.Line(reusableRubberbandGeom, reusableRubberbandMat);
-      reusableRubberbandLine.renderOrder = 996;
+      reusableRubberbandLine.renderOrder = 998;
       reusableRubberbandLine.name = 'rubberband';
       reusableRubberbandLine.visible = false;
     }
@@ -1653,7 +1875,54 @@ export function createMeasureEngine(deps = {}) {
     return reusableRubberbandLine;
   }
 
-  function updateRubberband(p1, currentPt) {
+  function _ensureLivePreviewSprite(text, anchorPt) {
+    const cam = _getCamera();
+    const mg = _getMeasureGroup();
+    if (!cam || !mg || typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+
+    if (!livePreviewSprite) {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = 768;
+        canvas.height = 192;
+        const ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+        if (!ctx || typeof ctx.quadraticCurveTo !== 'function') return null;
+        livePreviewCanvas = canvas;
+        livePreviewCtx = ctx;
+        _drawPillOnCanvas(ctx, 768, 192, text, MEASURE_COLORS.primaryStrokeRgba);
+        livePreviewTex = new THREE.CanvasTexture(canvas);
+        livePreviewTex.minFilter = THREE.LinearFilter;
+        const mat = new THREE.SpriteMaterial({ map: livePreviewTex, depthTest: false, transparent: true });
+        livePreviewSprite = new THREE.Sprite(mat);
+        livePreviewSprite.name = 'rubberband_label';
+        livePreviewSprite.renderOrder = 1001;
+        livePreviewSprite.userData = { isScreenScaledSprite: true, pixelHeight: 28, aspect: 4.0 };
+        livePreviewLastText = String(text ?? '');
+      } catch (_) {
+        return null;
+      }
+    }
+
+    if (livePreviewSprite.parent !== mg) {
+      mg.add(livePreviewSprite);
+    }
+
+    const str = String(text ?? '');
+    if (str !== livePreviewLastText && livePreviewCtx && livePreviewCanvas && livePreviewTex) {
+      _drawPillOnCanvas(livePreviewCtx, livePreviewCanvas.width, livePreviewCanvas.height, str, MEASURE_COLORS.primaryStrokeRgba);
+      livePreviewTex.needsUpdate = true;
+      livePreviewLastText = str;
+    }
+
+    const worldPerPx = computeWorldPerPixel(cam, anchorPt, _getViewportHeight(), _getModelDistance());
+    const sh = worldPerPx * 28;
+    livePreviewSprite.scale.set(sh * 4.0, sh, 1);
+    livePreviewSprite.position.copy(anchorPt);
+    livePreviewSprite.visible = true;
+    return livePreviewSprite;
+  }
+
+  function updateRubberband(p1, currentPt, liveText = null) {
     const a = _toVector3(p1);
     const b = _toVector3(currentPt);
     if (!a || !b) return;
@@ -1666,16 +1935,27 @@ export function createMeasureEngine(deps = {}) {
     posAttr.needsUpdate = true;
     reusableRubberbandGeom.computeBoundingSphere();
 
-    const dist = _getModelDistance();
-    reusableRubberbandMat.dashSize = Math.max(dist * 0.02, 1);
-    reusableRubberbandMat.gapSize = Math.max(dist * 0.015, 0.7);
+    const mid = a.clone().add(b).multiplyScalar(0.5);
+    const cam = _getCamera();
+    const worldPerPx = computeWorldPerPixel(cam, mid, _getViewportHeight(), Math.max(a.distanceTo(b), _getModelDistance()));
+    reusableRubberbandMat.dashSize = Math.max(worldPerPx * 8, 1e-4);
+    reusableRubberbandMat.gapSize = Math.max(worldPerPx * 5, 1e-4);
     if (typeof line.computeLineDistances === 'function') line.computeLineDistances();
     line.visible = true;
+
+    if (liveText) {
+      _ensureLivePreviewSprite(liveText, mid);
+    } else if (livePreviewSprite) {
+      livePreviewSprite.visible = false;
+    }
   }
 
   function removeRubberband() {
     if (reusableRubberbandLine) {
       reusableRubberbandLine.visible = false;
+    }
+    if (livePreviewSprite) {
+      livePreviewSprite.visible = false;
     }
   }
 
@@ -1805,7 +2085,11 @@ export function createMeasureEngine(deps = {}) {
       if (!pin.canonical) continue;
       const updatedText = _formatCanonicalPinText(pin.canonical, pin.valueText);
       pin.valueText = updatedText;
-      if (pin.badgeEl) pin.badgeEl.innerText = updatedText;
+      if (pin.badgeValueEl) {
+        pin.badgeValueEl.textContent = updatedText;
+      } else if (pin.badgeEl) {
+        pin.badgeEl.innerText = updatedText;
+      }
       if (pin.group) {
         const oldSprite = pin.group.children.find((/** @type {any} */ c) => c && c.isSprite);
         if (oldSprite) {
@@ -1837,12 +2121,69 @@ export function createMeasureEngine(deps = {}) {
     return pinnedMeasureGroup;
   }
 
+  function _rescaleScreenScaledObjects() {
+    const cam = _getCamera();
+    if (!cam) return;
+    const winH = _getViewportHeight();
+    const fallbackDist = _getModelDistance();
+
+    const snapInd = _getSnapIndicator();
+    if (snapInd && snapInd.visible) {
+      const wpp = computeWorldPerPixel(cam, snapInd.position, winH, fallbackDist);
+      const s = Math.max(wpp * 6, 1e-4);
+      snapInd.scale.set(s, s, s);
+      if (snapInd.userData?.haloMesh && cam.quaternion) {
+        snapInd.userData.haloMesh.quaternion.copy(cam.quaternion);
+      }
+      if (snapInd.userData?.crosshairMesh && cam.quaternion) {
+        snapInd.userData.crosshairMesh.quaternion.copy(cam.quaternion);
+      }
+    }
+
+    const mg = _getMeasureGroup();
+    if (mg && typeof mg.traverse === 'function') {
+      mg.traverse((/** @type {any} */ obj) => {
+        if (!obj || !obj.visible || !obj.userData) return;
+        if (obj.userData.isScreenScaled) {
+          const wpp = computeWorldPerPixel(cam, obj.position, winH, fallbackDist);
+          const r = Math.max(wpp * (obj.userData.screenPixelRadius || 7.5), 1e-4);
+          obj.scale.set(r, r, r);
+        } else if (obj.userData.isScreenScaledSprite) {
+          const wpp = computeWorldPerPixel(cam, obj.position, winH, fallbackDist);
+          const sh = wpp * (obj.userData.pixelHeight || 34);
+          const asp = obj.userData.aspect || 4.0;
+          obj.scale.set(sh * asp, sh, 1);
+        }
+      });
+    }
+  }
+
+  function _onControlsChange() {
+    updatePinnedBadgePositions();
+    _rescaleScreenScaledObjects();
+  }
+
   function _ensureControlsHook() {
-    if (controlsChangeHooked) return;
     const ctrl = _getControls();
-    if (ctrl && typeof ctrl.addEventListener === 'function') {
-      ctrl.addEventListener('change', updatePinnedBadgePositions);
+    if (ctrl && typeof ctrl.addEventListener === 'function' && hookedControls !== ctrl) {
+      if (controlsListenersCleanup) {
+        controlsListenersCleanup();
+        controlsListenersCleanup = null;
+      }
+      ctrl.addEventListener('change', _onControlsChange);
+      hookedControls = ctrl;
       controlsChangeHooked = true;
+      controlsListenersCleanup = () => {
+        ctrl.removeEventListener?.('change', _onControlsChange);
+        if (hookedControls === ctrl) hookedControls = null;
+        controlsChangeHooked = false;
+      };
+    }
+    if (!resizeListenerCleanup && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', _onControlsChange);
+      resizeListenerCleanup = () => {
+        window.removeEventListener?.('resize', _onControlsChange);
+      };
     }
   }
 
@@ -1859,6 +2200,20 @@ export function createMeasureEngine(deps = {}) {
       const r = rend.domElement.getBoundingClientRect();
       if (r && r.width > 0 && r.height > 0) rect = r;
     }
+    let containerLeft = rect.left;
+    let containerTop = rect.top;
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const cont = document.getElementById('canvas-container');
+      if (cont && typeof cont.getBoundingClientRect === 'function') {
+        const cr = cont.getBoundingClientRect();
+        if (cr && cr.width > 0 && cr.height > 0) {
+          containerLeft = cr.left;
+          containerTop = cr.top;
+        }
+      }
+    }
+    const offsetLeft = rect.left - containerLeft;
+    const offsetTop = rect.top - containerTop;
 
     for (let i = 0; i < pinnedMeasurements.length; i++) {
       const pin = pinnedMeasurements[i];
@@ -1866,9 +2221,9 @@ export function createMeasureEngine(deps = {}) {
       let x = 0, y = 0, visible = false;
       if (cam) {
         const proj = pin.anchorPoint.clone().project(cam);
-        visible = proj.z >= -1 && proj.z <= 1;
-        x = (proj.x * 0.5 + 0.5) * rect.width;
-        y = (-proj.y * 0.5 + 0.5) * rect.height;
+        x = (proj.x * 0.5 + 0.5) * rect.width + offsetLeft;
+        y = (-proj.y * 0.5 + 0.5) * rect.height + offsetTop;
+        visible = proj.z >= -1 && proj.z <= 1 && x >= -40 && x <= rect.width + 40 && y >= -40 && y <= rect.height + 40;
       }
       pin.screenPos = { x, y, visible };
       if (pin.badgeEl && pin.badgeEl.style) {
@@ -1910,6 +2265,20 @@ export function createMeasureEngine(deps = {}) {
     }
   }
 
+  function _isLightThemeActive() {
+    if (store.get('theme') === 'light') return true;
+    if (typeof document === 'undefined') return false;
+    const docEl = document.documentElement;
+    if (docEl && typeof docEl.getAttribute === 'function' && docEl.getAttribute('data-theme') === 'light') {
+      return true;
+    }
+    if (document.body && document.body.classList && typeof document.body.classList.contains === 'function' &&
+        document.body.classList.contains('theme-light')) {
+      return true;
+    }
+    return false;
+  }
+
   function _createPinBadgeElement(pin) {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function' || typeof document.createElement !== 'function') return null;
     const container = document.getElementById('canvas-container');
@@ -1917,11 +2286,78 @@ export function createMeasureEngine(deps = {}) {
     const badge = document.createElement('div');
     badge.className = 'measure-pin-badge';
     badge.setAttribute('data-pin-id', pin.id);
+
+    const isLight = _isLightThemeActive();
     badge.style.position = 'absolute';
-    badge.style.pointerEvents = 'none';
+    badge.style.pointerEvents = 'auto';
+    badge.style.cursor = 'pointer';
     badge.style.transform = 'translate(-50%, -120%)';
     badge.style.zIndex = '25';
-    badge.innerText = pin.valueText || pin.title || '';
+    badge.style.alignItems = 'center';
+    badge.style.gap = '6px';
+    badge.style.padding = '3px 8px';
+    badge.style.borderRadius = '4px';
+    badge.style.fontFamily = '"JetBrains Mono", "Cascadia Code", Consolas, monospace';
+    badge.style.fontVariantNumeric = 'tabular-nums';
+    badge.style.fontSize = '11px';
+    badge.style.fontWeight = '600';
+    badge.style.whiteSpace = 'nowrap';
+    badge.style.border = `1px solid ${isLight ? '#EA580C' : '#F97316'}`;
+    badge.style.background = isLight ? 'rgba(248, 250, 252, 0.94)' : 'rgba(21, 24, 30, 0.94)';
+    badge.style.color = isLight ? '#0F172A' : '#F8FAFC';
+    badge.style.boxShadow = isLight ? '0 3px 10px rgba(15, 23, 42, 0.16)' : '0 4px 12px rgba(0, 0, 0, 0.50)';
+
+    const labelText = pin.valueText || pin.title || '';
+    if (typeof badge.appendChild === 'function') {
+      const valueSpan = document.createElement('span');
+      valueSpan.className = 'measure-pin-badge-val';
+      valueSpan.textContent = labelText;
+      badge.appendChild(valueSpan);
+      pin.badgeValueEl = valueSpan;
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'measure-pin-badge-close';
+      closeBtn.title = 'Remove pinned dimension';
+      closeBtn.textContent = '\u00d7';
+      if (closeBtn.style) {
+        closeBtn.style.background = 'transparent';
+        closeBtn.style.border = 'none';
+        closeBtn.style.color = isLight ? '#475569' : '#94A3B8';
+        closeBtn.style.cursor = 'pointer';
+        closeBtn.style.padding = '0 2px';
+        closeBtn.style.fontSize = '13px';
+        closeBtn.style.lineHeight = '1';
+      }
+      if (typeof closeBtn.addEventListener === 'function') {
+        closeBtn.addEventListener('pointerdown', (ev) => ev?.stopPropagation?.());
+        closeBtn.addEventListener('pointerup', (ev) => ev?.stopPropagation?.());
+        closeBtn.addEventListener('click', (ev) => {
+          ev?.stopPropagation?.();
+          removePinnedMeasurement(pin.id);
+        });
+      }
+      badge.appendChild(closeBtn);
+    } else {
+      badge.innerText = labelText;
+    }
+
+    if (typeof badge.addEventListener === 'function') {
+      badge.addEventListener('pointerdown', (ev) => ev?.stopPropagation?.());
+      badge.addEventListener('pointerup', (ev) => ev?.stopPropagation?.());
+      badge.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        const txt = pin.valueText || '';
+        if (txt) {
+          _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: txt });
+          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(txt).catch(() => {});
+          }
+          _showToast(`Copied pinned dimension: ${txt}`);
+        }
+      });
+    }
+
     container.appendChild(badge);
     return badge;
   }
@@ -1956,7 +2392,7 @@ export function createMeasureEngine(deps = {}) {
 
     const cam = _getCamera();
     const worldPerPx = computeWorldPerPixel(cam, anchor, _getViewportHeight(), _getModelDistance());
-    const pinRadius = Math.max(worldPerPx * 6.5, 0.05);
+    const pinRadius = Math.max(worldPerPx * 6.5, 1e-4);
 
     const sharedGeom = _getSharedPinSphereGeom();
     for (let i = 0; i < points.length; i++) {
@@ -2098,7 +2534,7 @@ export function createMeasureEngine(deps = {}) {
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const btnWall = document.getElementById('btn-measure-wall');
       const btnClear = document.getElementById('btn-measure-clearance');
-      const btnAngle = document.getElementById('btn-measure-angle3pt');
+      const btnAngle = document.getElementById('btn-measure-angle') || document.getElementById('btn-measure-angle3pt');
       const btnArc = document.getElementById('btn-measure-arc');
       if (btnWall) btnWall.classList.toggle('active', isWallThicknessMode);
       if (btnClear) btnClear.classList.toggle('active', isClearanceMode);
@@ -2438,11 +2874,13 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(bestPointA, MEASURE_COLORS.secondaryHex);
         drawPointPin(bestPointB, MEASURE_COLORS.secondaryHex);
       }
+      const mid = bestPointA.clone().add(bestPointB).multiplyScalar(0.5);
+      const worldPerPx = computeWorldPerPixel(cam, mid, _getViewportHeight(), Math.max(bestDist, _getModelDistance()));
       const geom = new THREE.BufferGeometry().setFromPoints([bestPointA, bestPointB]);
       const mat = new THREE.LineDashedMaterial({
         color: MEASURE_COLORS.secondaryHex,
-        dashSize: Math.max(_getModelDistance() * 0.02, 0.8),
-        gapSize: Math.max(_getModelDistance() * 0.012, 0.4),
+        dashSize: Math.max(worldPerPx * 8, 1e-4),
+        gapSize: Math.max(worldPerPx * 5, 1e-4),
         linewidth: 2,
         depthTest: false
       });
@@ -2452,7 +2890,6 @@ export function createMeasureEngine(deps = {}) {
       clearanceLine.name = 'measure_element';
       mg.add(clearanceLine);
 
-      const mid = bestPointA.clone().add(bestPointB).multiplyScalar(0.5);
       const sprite = _createSafeTextSprite(`Clearance: ${_formatDim(bestDist)}`, mid);
       if (sprite) {
         sprite.position.copy(mid);
@@ -2550,7 +2987,13 @@ export function createMeasureEngine(deps = {}) {
       const arcRadius = Math.min(len1, len2) * 0.35;
       const planeNormal = new THREE.Vector3().crossVectors(u1, u2);
       const arcPts = [];
-      let midArcPt = B.clone().addScaledVector(u1.clone().add(u2).normalize(), arcRadius);
+      const bisector = u1.clone().add(u2);
+      if (bisector.lengthSq() < 1e-8) {
+        bisector.set(-u1.y, u1.x, u1.z);
+        if (bisector.lengthSq() < 1e-8) bisector.set(0, 1, 0);
+      }
+      bisector.normalize();
+      let midArcPt = B.clone().addScaledVector(bisector, arcRadius);
       if (planeNormal.lengthSq() > 1e-10) {
         planeNormal.normalize();
         const ortho = new THREE.Vector3().crossVectors(planeNormal, u1).normalize();
@@ -2569,6 +3012,32 @@ export function createMeasureEngine(deps = {}) {
         arcLine.renderOrder = 999;
         arcLine.name = 'measure_element';
         mg.add(arcLine);
+
+        // Translucent 3D arc sector fill
+        const sectorPositions = [];
+        for (let i = 0; i < arcPts.length - 1; i++) {
+          sectorPositions.push(
+            B.x, B.y, B.z,
+            arcPts[i].x, arcPts[i].y, arcPts[i].z,
+            arcPts[i + 1].x, arcPts[i + 1].y, arcPts[i + 1].z
+          );
+        }
+        if (sectorPositions.length >= 9) {
+          const sectorGeom = new THREE.BufferGeometry();
+          sectorGeom.setAttribute('position', new THREE.Float32BufferAttribute(sectorPositions, 3));
+          const sectorMat = new THREE.MeshBasicMaterial({
+            color: MEASURE_COLORS.accentHex,
+            transparent: true,
+            opacity: 0.18,
+            side: THREE.DoubleSide,
+            depthTest: false,
+            depthWrite: false
+          });
+          const sectorMesh = new THREE.Mesh(sectorGeom, sectorMat);
+          sectorMesh.renderOrder = 997;
+          sectorMesh.name = 'measure_element';
+          mg.add(sectorMesh);
+        }
       }
 
       const sprite = _createSafeTextSprite(`∠ ${angleDeg.toFixed(2)}°`, midArcPt);
@@ -2692,8 +3161,14 @@ export function createMeasureEngine(deps = {}) {
       arcLine.name = 'measure_element';
       mg.add(arcLine);
 
+      const worldPerPx = computeWorldPerPixel(_getCamera(), B, _getViewportHeight(), Math.max(radiusMm, _getModelDistance()));
       const radGeom = new THREE.BufferGeometry().setFromPoints([center, B]);
-      const radMat = new THREE.LineDashedMaterial({ color: MEASURE_COLORS.primaryHex, dashSize: 1.0, gapSize: 0.6, depthTest: false });
+      const radMat = new THREE.LineDashedMaterial({
+        color: MEASURE_COLORS.primaryHex,
+        dashSize: Math.max(worldPerPx * 6, 1e-4),
+        gapSize: Math.max(worldPerPx * 4, 1e-4),
+        depthTest: false
+      });
       const radLine = new THREE.Line(radGeom, radMat);
       if (typeof radLine.computeLineDistances === 'function') radLine.computeLineDistances();
       radLine.renderOrder = 998;
@@ -2873,9 +3348,12 @@ export function createMeasureEngine(deps = {}) {
       const targetMesh = snap.mesh || _getFeatureMesh(snap);
       if (!targetMesh) return;
       if (clearanceSelectedMeshes.length === 0) {
+        clearMeasurement(false);
         clearanceSelectedMeshes.push(targetMesh);
+        if (snap.point) drawPointPin(snap.point, MEASURE_COLORS.secondaryHex);
         const distEl = typeof document !== 'undefined' && document.getElementById('measure-dist');
         if (distEl) distEl.innerText = 'Click 2nd body/mesh';
+        _requestRender();
         return;
       }
       if (targetMesh !== clearanceSelectedMeshes[0]) {
@@ -2889,8 +3367,18 @@ export function createMeasureEngine(deps = {}) {
     if (isThreePointAngleMode) {
       const pt = getEntityOriginPoint(snap) || snap.point;
       if (!pt) return;
+      if (threePointBuffer.length === 0) clearMeasurement(false);
       threePointBuffer.push(pt.clone());
       drawPointPin(pt, threePointBuffer.length === 2 ? MEASURE_COLORS.accentHex : MEASURE_COLORS.primaryHex);
+      const angleMg = _getMeasureGroup();
+      if (threePointBuffer.length === 2 && angleMg) {
+        const legGeom = new THREE.BufferGeometry().setFromPoints([threePointBuffer[0], threePointBuffer[1]]);
+        const legMat = new THREE.LineBasicMaterial({ color: MEASURE_COLORS.primaryHex, linewidth: 2, depthTest: false });
+        const legLine = new THREE.Line(legGeom, legMat);
+        legLine.renderOrder = 998;
+        legLine.name = 'measure_element';
+        angleMg.add(legLine);
+      }
       const distEl = typeof document !== 'undefined' && document.getElementById('measure-dist');
       if (threePointBuffer.length === 1) {
         if (distEl) distEl.innerText = 'Click Point 2 (Vertex)';
@@ -2901,12 +3389,14 @@ export function createMeasureEngine(deps = {}) {
         threePointBuffer = [];
         measureThreePointAngle(a, v, c);
       }
+      _requestRender();
       return;
     }
 
     if (isArcRadiusMode) {
       const pt = getEntityOriginPoint(snap) || snap.point;
       if (!pt) return;
+      if (arcPointBuffer.length === 0) clearMeasurement(false);
       arcPointBuffer.push(pt.clone());
       drawPointPin(pt, MEASURE_COLORS.primaryHex);
       const distEl = typeof document !== 'undefined' && document.getElementById('measure-dist');
@@ -2919,6 +3409,7 @@ export function createMeasureEngine(deps = {}) {
         arcPointBuffer = [];
         measureThreePointArc(a, b, c);
       }
+      _requestRender();
       return;
     }
 
@@ -2973,14 +3464,15 @@ export function createMeasureEngine(deps = {}) {
         };
       } else if (isHoleEntity(snap)) {
         const hInfo = getHoleInfo(snap);
-        drawPointPin(hInfo.center, MEASURE_COLORS.primaryHex);
-        drawCADCircleAnnotation(hInfo.center, hInfo.radius, hInfo.diameter);
+        drawPointPin(hInfo.center, MEASURE_COLORS.accentHex);
+        drawCADCircleAnnotation(hInfo.center, hInfo.radius, hInfo.diameter, hInfo.axis);
         if (snap.type === 'circle' && snap.feature) {
-          drawCircleRing(snap.feature, MEASURE_COLORS.primaryHex);
-        } else {
-          draw3DCircleRing(hInfo.center, hInfo.axis, hInfo.radius, MEASURE_COLORS.primaryHex);
-          drawCylinderAxisLine(hInfo.center, hInfo.axis, Math.max(hInfo.depth * 0.6, hInfo.radius * 1.5), MEASURE_COLORS.primaryHex);
+          const ring = drawCircleRing(snap.feature, MEASURE_COLORS.accentHex);
+          if (!ring && hInfo.radius > 0) draw3DCircleRing(hInfo.center, hInfo.axis, hInfo.radius, MEASURE_COLORS.accentHex);
+        } else if (hInfo.radius > 0) {
+          draw3DCircleRing(hInfo.center, hInfo.axis, hInfo.radius, MEASURE_COLORS.accentHex);
         }
+        drawCylinderAxisLine(hInfo.center, hInfo.axis, Math.max(hInfo.depth * 0.6, hInfo.radius * 1.5), MEASURE_COLORS.accentHex);
 
         const kind = hInfo.isHole ? 'Cylindrical Hole' : 'Cylindrical Shaft';
         const depthStr = hInfo.depth > 0 ? ` &nbsp;|&nbsp; Depth: <strong>${_formatDim(hInfo.depth)}</strong>` : '';
@@ -3015,6 +3507,7 @@ export function createMeasureEngine(deps = {}) {
           }
 
           const n = snap.normal ? snap.normal.clone().normalize() : new THREE.Vector3(0, 1, 0);
+          drawNormalIndicator(snap.point, n, MEASURE_COLORS.primaryHex);
           let orient = '';
           if (Math.abs(n.z) > 0.85) orient = n.z > 0 ? 'Top (+Z)' : 'Bottom (-Z)';
           else if (Math.abs(n.y) > 0.85) orient = n.y > 0 ? 'Front (+Y)' : 'Back (-Y)';
@@ -3128,6 +3621,7 @@ export function createMeasureEngine(deps = {}) {
 
         if (axisDot > 0.95 && radialOffset < 0.15 && Math.abs(h1.radius - h2.radius) < 0.15 && axialOffset > 0.1) {
           drawCADDimensionLine(c1, c2, axialOffset, `Depth: ${_formatDim(axialOffset)}`);
+          drawAxisComponentTriad(c1, c2);
           if (titleEl) titleEl.innerText = 'Through-Hole Depth & Diameter';
           if (distEl) distEl.innerText = `Depth: ${_formatDim(axialOffset)}`;
           if (deltasEl) deltasEl.innerHTML = `Diameter: <strong>Ø ${_formatDim(h1.diameter)}</strong> &nbsp;|&nbsp; Radius: <strong>${_formatDim(h1.radius)}</strong>`;
@@ -3143,6 +3637,7 @@ export function createMeasureEngine(deps = {}) {
           const minDist = Math.max(0, cDist - h1.radius - h2.radius);
           const maxDist = cDist + h1.radius + h2.radius;
           drawCADDimensionLine(c1, c2, cDist, `Pitch: ${_formatDim(cDist)}`);
+          drawAxisComponentTriad(c1, c2);
           let parallelNote = '';
           if (axisDot > 0.96 && axialOffset > 0.05) {
             parallelNote = ` &nbsp;|&nbsp; Planar Pitch: <strong>${_formatDim(radialOffset)}</strong> &nbsp;|&nbsp; Axial Offset: <strong>${_formatDim(axialOffset)}</strong>`;
@@ -3172,12 +3667,13 @@ export function createMeasureEngine(deps = {}) {
         const perpDist = Math.abs(diff.dot(n));
         const proj = c.clone().addScaledVector(n, -diff.dot(n));
 
-        drawPointPin(sPt, MEASURE_COLORS.primaryHex);
+        drawPointPin(proj, MEASURE_COLORS.primaryHex);
         drawPointPin(c, MEASURE_COLORS.secondaryHex);
         if (hEnt.type === 'circle' && hEnt.feature) drawCircleRing(hEnt.feature, MEASURE_COLORS.secondaryHex);
         else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
 
         drawCADDimensionLine(proj, c, perpDist, `Normal: ${_formatDim(perpDist)}`);
+        drawAxisComponentTriad(proj, c);
         if (titleEl) titleEl.innerText = 'Hole Center to Face';
         if (distEl) distEl.innerText = `Distance: ${_formatDim(perpDist)}`;
         if (deltasEl) deltasEl.innerHTML = `Perpendicular distance from Hole (Ø ${_formatDim(hInfo.diameter)}) to Face`;
@@ -3205,6 +3701,7 @@ export function createMeasureEngine(deps = {}) {
         const proj = s.clone().addScaledVector(segVec, tClamped);
         const distToLine = c.distanceTo(proj);
 
+        drawPointPin(proj, MEASURE_COLORS.primaryHex);
         drawPointPin(c, MEASURE_COLORS.secondaryHex);
         if (hEnt.type === 'circle' && hEnt.feature) drawCircleRing(hEnt.feature, MEASURE_COLORS.secondaryHex);
         else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
@@ -3219,6 +3716,7 @@ export function createMeasureEngine(deps = {}) {
         }
 
         drawCADDimensionLine(proj, c, distToLine, `Dist: ${_formatDim(distToLine)}`);
+        drawAxisComponentTriad(proj, c);
         if (titleEl) titleEl.innerText = 'Hole Center to Edge';
         if (distEl) distEl.innerText = _formatDim(distToLine);
         if (deltasEl) deltasEl.innerText = `Closest distance from Hole (Ø ${_formatDim(hInfo.diameter)}) to Edge segment`;
@@ -3246,6 +3744,7 @@ export function createMeasureEngine(deps = {}) {
         else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
 
         drawCADDimensionLine(pt, c, cDist, `Dist: ${_formatDim(cDist)}`);
+        drawAxisComponentTriad(pt, c);
         if (titleEl) titleEl.innerText = 'Point to Hole Distance';
         if (distEl) distEl.innerText = `${_formatDim(cDist)} (Center)`;
         if (deltasEl) deltasEl.innerHTML = `Min: <strong>${_formatDim(minDist)}</strong> &nbsp;|&nbsp; Max: <strong>${_formatDim(maxDist)}</strong>`;
@@ -3265,15 +3764,15 @@ export function createMeasureEngine(deps = {}) {
         const n2 = e2.normal.clone().normalize();
         const dot = Math.abs(n1.dot(n2));
 
-        drawPointPin(e1.point, MEASURE_COLORS.primaryHex);
-        drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
-
         if (dot > 0.96) {
           const diff = e2.point.clone().sub(e1.point);
           const signedGap = diff.dot(n1);
           const gap = Math.abs(signedGap);
           const proj2 = e2.point.clone().addScaledVector(n1, -signedGap);
+          drawPointPin(proj2, MEASURE_COLORS.primaryHex);
+          drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
           drawCADDimensionLine(proj2, e2.point, gap, `Gap: ${_formatDim(gap)}`);
+          drawAxisComponentTriad(proj2, e2.point);
 
           if (titleEl) titleEl.innerText = 'Parallel Faces Distance';
           if (distEl) distEl.innerText = `Thickness / Gap: ${_formatDim(gap)}`;
@@ -3285,6 +3784,8 @@ export function createMeasureEngine(deps = {}) {
           pinDistanceMm = gap;
           pinCanonical = { kind: 'length', distanceMm: gap, prefix: 'Gap' };
         } else {
+          drawPointPin(e1.point, MEASURE_COLORS.primaryHex);
+          drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
           const clamped = Math.max(-1, Math.min(1, n1.dot(n2)));
           const deg = THREE.MathUtils.radToDeg(Math.acos(clamped));
           drawCADDimensionLine(e1.point, e2.point, 0, `∠ ${deg.toFixed(1)}°`);
@@ -3316,6 +3817,7 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(pt, MEASURE_COLORS.secondaryHex);
         drawPointPin(projPt, MEASURE_COLORS.accentHex);
         drawCADDimensionLine(projPt, pt, perpDist, `Normal: ${_formatDim(perpDist)}`);
+        drawAxisComponentTriad(projPt, pt);
 
         if (titleEl) titleEl.innerText = 'Point to Face Measurement';
         if (distEl) distEl.innerText = `Perpendicular: ${_formatDim(perpDist)}`;
@@ -3344,9 +3846,10 @@ export function createMeasureEngine(deps = {}) {
         const perpDist = Math.abs(diff.dot(n));
         const projEdgeMid = midEdge.clone().addScaledVector(n, -diff.dot(n));
 
-        drawPointPin(sPt, MEASURE_COLORS.primaryHex);
+        drawPointPin(projEdgeMid, MEASURE_COLORS.primaryHex);
         drawPointPin(midEdge, MEASURE_COLORS.secondaryHex);
         drawCADDimensionLine(projEdgeMid, midEdge, perpDist, `Normal: ${_formatDim(perpDist)}`);
+        drawAxisComponentTriad(projEdgeMid, midEdge);
 
         if (titleEl) titleEl.innerText = 'Edge to Face Distance';
         if (distEl) distEl.innerText = `Distance: ${_formatDim(perpDist)}`;
@@ -3370,6 +3873,7 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(p1, MEASURE_COLORS.primaryHex);
         drawPointPin(p2, MEASURE_COLORS.secondaryHex);
         drawCADDimensionLine(p1, p2, dist);
+        drawAxisComponentTriad(p1, p2);
 
         if (titleEl) titleEl.innerText = 'Point-to-Point Distance';
         if (distEl) distEl.innerText = _formatDim(dist);
@@ -3394,6 +3898,7 @@ export function createMeasureEngine(deps = {}) {
         const proj = s.clone().addScaledVector(segVec, tClamped);
         const distToLine = pt.distanceTo(proj);
 
+        drawPointPin(proj, MEASURE_COLORS.secondaryHex);
         drawPointPin(pt, MEASURE_COLORS.primaryHex);
         if (mg) {
           const geom = new THREE.BufferGeometry().setFromPoints([s, end]);
@@ -3405,6 +3910,7 @@ export function createMeasureEngine(deps = {}) {
         }
 
         drawCADDimensionLine(proj, pt, distToLine, `Dist: ${_formatDim(distToLine)}`);
+        drawAxisComponentTriad(proj, pt);
         if (titleEl) titleEl.innerText = 'Point to Edge Distance';
         if (distEl) distEl.innerText = _formatDim(distToLine);
         if (deltasEl) deltasEl.innerText = 'Closest distance from Point to Edge segment';
@@ -3446,7 +3952,10 @@ export function createMeasureEngine(deps = {}) {
           const perpStart = a0.clone().addScaledVector(d1, v.dot(d1) * 0.5);
           const perpEnd = perpStart.clone().add(perp);
 
+          drawPointPin(perpStart, MEASURE_COLORS.primaryHex);
+          drawPointPin(perpEnd, MEASURE_COLORS.secondaryHex);
           drawCADDimensionLine(perpStart, perpEnd, normalDist, `Dist: ${_formatDim(normalDist)}`);
+          drawAxisComponentTriad(perpStart, perpEnd);
           if (titleEl) titleEl.innerText = 'Parallel Edges Distance';
           if (distEl) distEl.innerText = _formatDim(normalDist);
           if (deltasEl) deltasEl.innerText = 'Perpendicular (Normal) distance between parallel edges';
@@ -3467,6 +3976,9 @@ export function createMeasureEngine(deps = {}) {
             ? `∠ ${angleDeg.toFixed(1)}° | Min: ${_formatDim(skew.distance)}`
             : `∠ ${angleDeg.toFixed(1)}°`;
           drawCADDimensionLine(skew.pointA, skew.pointB, skew.distance, labelTxt);
+          if (skew.distance > 1e-2) {
+            drawAxisComponentTriad(skew.pointA, skew.pointB);
+          }
 
           if (titleEl) titleEl.innerText = 'Skew / Intersecting Edges';
           if (distEl) distEl.innerText = labelTxt;
@@ -3541,8 +4053,9 @@ export function createMeasureEngine(deps = {}) {
         const isHover = (hoverMesh && child === hoverMesh);
         const isPinned = (pinnedMeasureGroup && child === pinnedMeasureGroup);
         const isRubberband = (reusableRubberbandLine && child === reusableRubberbandLine);
+        const isLivePreview = (livePreviewSprite && child === livePreviewSprite);
         const isEnvelope = (boundingEnvelopeGroup && child === boundingEnvelopeGroup);
-        if (!isSnap && !isHover && !isPinned && !isRubberband && !isEnvelope) {
+        if (!isSnap && !isHover && !isPinned && !isRubberband && !isLivePreview && !isEnvelope) {
           toRemove.push(child);
         }
       }
@@ -3570,7 +4083,8 @@ export function createMeasureEngine(deps = {}) {
         const btn = document.getElementById('btn-measure');
         if (btn) btn.classList.add('active');
         const container = document.getElementById('canvas-container');
-        if (container) container.style.cursor = 'crosshair';
+        if (container && container.style) container.style.cursor = 'crosshair';
+        if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = 'crosshair';
         const hintClear = document.getElementById('hint-measure-clear');
         if (hintClear) hintClear.style.display = 'inline';
       }
@@ -3643,17 +4157,21 @@ export function createMeasureEngine(deps = {}) {
     const hintClear = hasDom ? document.getElementById('hint-measure-clear') : null;
 
     if (nextActive) {
+      _ensureControlsHook();
+      _bindCanvasPointerListeners();
       if (btn) btn.classList.add('active');
       if (card) card.style.display = 'flex';
-      if (container) container.style.cursor = 'crosshair';
+      if (container && container.style) container.style.cursor = 'crosshair';
+      if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = 'crosshair';
       if (hintClear) hintClear.style.display = 'inline';
       _clearActiveMeasurementInternal(false, true);
     } else {
       _resetSubModes(null);
       if (btn) btn.classList.remove('active');
       if (card) card.style.display = 'none';
-      if (tooltip) tooltip.style.display = 'none';
-      if (container) container.style.cursor = 'default';
+      if (tooltip && tooltip.style) tooltip.style.display = 'none';
+      if (container && container.style) container.style.cursor = 'default';
+      if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = '';
       if (hintClear) hintClear.style.display = 'none';
       _clearActiveMeasurementInternal(false, false);
     }
@@ -3672,7 +4190,17 @@ export function createMeasureEngine(deps = {}) {
     if (snap.type === 'cylinder') {
       const rW = Number(snap.radius) || 0;
       const dW = Number(snap.diameter) || rW * 2;
-      return `${snap.isHole ? 'Hole' : 'Cylinder'} \u00d8 ${_formatDim(dW)}`;
+      return `${snap.isHole === false ? 'Cylinder' : 'Hole'} \u00d8 ${_formatDim(dW)}`;
+    }
+    if (snap.subType === 'center') {
+      if (snap.feature && (snap.feature.radius > 0 || snap.feature.cylinder)) {
+        const mat = _getFeatureMatrixWorld(snap);
+        const rRaw = snap.feature.radius || (snap.feature.cylinder ? snap.feature.cylinder.radius : 0);
+        const dW = rRaw * 2 * _getUniformScaleFromMatrix(mat);
+        const prefix = snap.feature.isHole === false ? 'Shaft' : 'Hole';
+        return dW > 0 ? `${prefix} \u00d8 ${_formatDim(dW)}` : `${prefix} Center`;
+      }
+      return 'Hole Center';
     }
     if (snap.type === 'line' && snap.feature) {
       const s = _transformPointByItem(snap.feature.start, snap.feature);
@@ -3684,12 +4212,45 @@ export function createMeasureEngine(deps = {}) {
       const rW = Number(snap.feature.radius) || 0;
       return `Arc R ${_formatDim(rW)}`;
     }
-    if (snap.label) return String(snap.label);
     if (snap.subType === 'corner') return 'Corner';
     if (snap.subType === 'midpoint') return 'Midpoint';
-    if (snap.subType === 'center') return 'Center';
-    if (snap.subType === 'surface') return 'Planar Face';
+    if (snap.subType === 'surface' || snap.type === 'surface') return 'Planar Face';
+    if (snap.label) return String(snap.label);
     return 'Snap Point';
+  }
+
+  function _positionTooltip(tooltip, clientX, clientY) {
+    if (!tooltip || !tooltip.style) return;
+    const isLight = _isLightThemeActive();
+    tooltip.style.background = isLight ? '#F8FAFC' : '#15181E';
+    tooltip.style.color = isLight ? '#0F172A' : '#F8FAFC';
+    tooltip.style.border = `1px solid ${isLight ? '#EA580C' : '#F97316'}`;
+    tooltip.style.boxShadow = isLight ? '0 4px 12px rgba(15, 23, 42, 0.16)' : '0 4px 14px rgba(0, 0, 0, 0.55)';
+    tooltip.style.display = 'block';
+
+    const cx = Number(clientX) || 0;
+    const cy = Number(clientY) || 0;
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 800;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 600;
+    const rect = typeof tooltip.getBoundingClientRect === 'function' ? tooltip.getBoundingClientRect() : null;
+    const tipW = Math.max(Number(tooltip.offsetWidth) || (rect && rect.width) || 170, 60);
+    const tipH = Math.max(Number(tooltip.offsetHeight) || (rect && rect.height) || 28, 22);
+    const pad = 10;
+
+    let left = cx + 14;
+    if (left + tipW > vw - pad) {
+      left = cx - tipW - 14;
+    }
+    left = Math.max(pad, Math.min(left, Math.max(pad, vw - tipW - pad)));
+
+    let top = cy + 14;
+    if (top + tipH > vh - pad) {
+      top = cy - tipH - 14;
+    }
+    top = Math.max(pad, Math.min(top, Math.max(pad, vh - tipH - pad)));
+
+    tooltip.style.left = `${Math.round(left)}px`;
+    tooltip.style.top = `${Math.round(top)}px`;
   }
 
   function _hideHoverVisuals() {
@@ -3700,9 +4261,83 @@ export function createMeasureEngine(deps = {}) {
     removeRubberband();
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const tooltip = document.getElementById('measure-tooltip');
-      if (tooltip) tooltip.style.display = 'none';
+      if (tooltip && tooltip.style) tooltip.style.display = 'none';
     }
     store.set('currentHoverTarget', null, { silent: true });
+  }
+
+  function _updateSnapIndicatorVisuals(snap) {
+    const snapInd = _ensureSnapIndicator();
+    if (!snapInd || !snap.point) return;
+
+    const p = _toVector3(snap.point);
+    snapInd.position.copy(p);
+    const cam = _getCamera();
+    const worldPerPx = computeWorldPerPixel(cam, p, _getViewportHeight(), _getModelDistance());
+    const s = Math.max(worldPerPx * 6, 1e-4);
+    snapInd.scale.set(s, s, s);
+
+    const isHoleLike = snap.type === 'circle' || snap.type === 'cylinder' || snap.subType === 'center';
+    const isMidpoint = snap.subType === 'midpoint';
+    const isSurface = snap.subType === 'surface' || snap.type === 'surface';
+
+    const coreMesh = snapInd.userData?.coreMesh;
+    const haloMesh = snapInd.userData?.haloMesh;
+    const crosshairMesh = snapInd.userData?.crosshairMesh;
+    const normalTickLine = snapInd.userData?.normalTickLine;
+
+    if (coreMesh && coreMesh.material && coreMesh.material.color) {
+      if (isHoleLike) coreMesh.material.color.setHex(MEASURE_COLORS.accentHex);
+      else if (isMidpoint) coreMesh.material.color.setHex(MEASURE_COLORS.secondaryHex);
+      else coreMesh.material.color.setHex(MEASURE_COLORS.primaryHex);
+    }
+    if (haloMesh) {
+      haloMesh.visible = true;
+      if (cam?.quaternion && haloMesh.quaternion) haloMesh.quaternion.copy(cam.quaternion);
+    }
+    if (crosshairMesh) {
+      crosshairMesh.visible = isHoleLike;
+      if (isHoleLike && cam?.quaternion && crosshairMesh.quaternion) {
+        crosshairMesh.quaternion.copy(cam.quaternion);
+      }
+    }
+    if (normalTickLine) {
+      if (isSurface && snap.normal && snap.normal.lengthSq() > 1e-12) {
+        const n = snap.normal.clone().normalize();
+        const zAxis = new THREE.Vector3(0, 0, 1);
+        if (n.z < -0.9999) {
+          normalTickLine.quaternion.setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
+        } else {
+          normalTickLine.quaternion.setFromUnitVectors(zAxis, n);
+        }
+        normalTickLine.visible = true;
+      } else {
+        normalTickLine.visible = false;
+      }
+    }
+    snapInd.visible = true;
+
+    if (snap.type === 'line' || snap.type === 'arc') {
+      if (snap.feature) updateHoverEdgeGeometry(snap.feature);
+    } else if (isHoleLike) {
+      if (snap.feature && (snap.feature.type === 'circle' || snap.feature.points)) {
+        updateHoverEdgeGeometry(snap.feature);
+      } else if (snap.type === 'cylinder' && snap.center && snap.radius > 0) {
+        updateHoverEdgeGeometry({
+          type: 'circle',
+          center: snap.center,
+          normal: snap.axis || [0, 0, 1],
+          radius: snap.radius,
+          isWorldSpace: true
+        });
+      } else {
+        const hoverMesh = _getHoverEdgeMesh();
+        if (hoverMesh) hoverMesh.visible = false;
+      }
+    } else {
+      const hoverMesh = _getHoverEdgeMesh();
+      if (hoverMesh) hoverMesh.visible = false;
+    }
   }
 
   function _bindCanvasPointerListeners() {
@@ -3712,7 +4347,12 @@ export function createMeasureEngine(deps = {}) {
       (typeof document !== 'undefined' && typeof document.getElementById === 'function'
         ? document.getElementById('canvas-container')
         : null);
-    if (!el || typeof el.addEventListener !== 'function' || boundCanvasEl === el) return;
+    if (!el || typeof el.addEventListener !== 'function') return;
+    if (boundCanvasEl === el && canvasListenersCleanup) return;
+    if (canvasListenersCleanup) {
+      canvasListenersCleanup();
+      canvasListenersCleanup = null;
+    }
     boundCanvasEl = el;
 
     const onPointerDown = (/** @type {PointerEvent} */ e) => {
@@ -3741,30 +4381,27 @@ export function createMeasureEngine(deps = {}) {
       store.set('currentHoverTarget', snap || null, { silent: true });
 
       if (snap) {
-        const snapInd = _ensureSnapIndicator();
-        if (snapInd && snap.point) {
-          const p = _toVector3(snap.point);
-          snapInd.position.copy(p);
-          const cam = _getCamera();
-          const worldPerPx = computeWorldPerPixel(cam, p, _getViewportHeight(), _getModelDistance());
-          const s = Math.max(worldPerPx * 6, 0.0001);
-          snapInd.scale.set(s, s, s);
-          if (snapInd.userData?.haloMesh && cam?.quaternion) {
-            snapInd.userData.haloMesh.quaternion.copy(cam.quaternion);
-          }
-          snapInd.visible = true;
+        _updateSnapIndicatorVisuals(snap);
+
+        let liveAnchor = null;
+        if (selectedCadEntities.length === 1 && !isWallThicknessMode && !isClearanceMode && !isThreePointAngleMode && !isArcRadiusMode) {
+          liveAnchor = getEntityOriginPoint(selectedCadEntities[0]);
+        } else if (isThreePointAngleMode && threePointBuffer.length > 0) {
+          liveAnchor = threePointBuffer[threePointBuffer.length - 1];
+        } else if (isArcRadiusMode && arcPointBuffer.length > 0) {
+          liveAnchor = arcPointBuffer[arcPointBuffer.length - 1];
         }
 
-        if (snap.feature && (snap.type === 'line' || snap.type === 'circle' || snap.type === 'arc')) {
-          updateHoverEdgeGeometry(snap.feature);
-        } else {
-          const hoverMesh = _getHoverEdgeMesh();
-          if (hoverMesh) hoverMesh.visible = false;
-        }
-
-        if (selectedCadEntities.length === 1 && snap.point) {
-          const lastPoint = getEntityOriginPoint(selectedCadEntities[0]);
-          if (lastPoint) updateRubberband(lastPoint, snap.point);
+        let tooltipText = _formatHoverTooltipText(snap);
+        if (liveAnchor && snap.point) {
+          const curPt = _toVector3(snap.point);
+          const dist = liveAnchor.distanceTo(curPt);
+          const dx = Math.abs(curPt.x - liveAnchor.x);
+          const dy = Math.abs(curPt.y - liveAnchor.y);
+          const dz = Math.abs(curPt.z - liveAnchor.z);
+          const liveReadout = `L: ${_formatDim(dist)}`;
+          updateRubberband(liveAnchor, curPt, liveReadout);
+          tooltipText = `${tooltipText} | L: ${_formatDim(dist)} | \u0394X ${_formatCoord(dx)} \u0394Y ${_formatCoord(dy)} \u0394Z ${_formatCoord(dz)}`;
         } else {
           removeRubberband();
         }
@@ -3772,10 +4409,8 @@ export function createMeasureEngine(deps = {}) {
         if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
           const tooltip = document.getElementById('measure-tooltip');
           if (tooltip) {
-            tooltip.textContent = _formatHoverTooltipText(snap);
-            tooltip.style.left = `${Math.round((Number(e.clientX) || 0) + 14)}px`;
-            tooltip.style.top = `${Math.round((Number(e.clientY) || 0) + 14)}px`;
-            tooltip.style.display = 'block';
+            tooltip.textContent = tooltipText;
+            _positionTooltip(tooltip, e.clientX, e.clientY);
           }
         }
         _requestRender();
@@ -3800,15 +4435,27 @@ export function createMeasureEngine(deps = {}) {
       if (snap) handleUnifiedClick(snap);
     };
 
+    const onPointerLeave = () => {
+      pointerDownState.active = false;
+      if (_getIsMeasureActive()) {
+        _hideHoverVisuals();
+        _requestRender();
+      }
+    };
+
     el.addEventListener('pointerdown', onPointerDown);
     el.addEventListener('pointermove', onPointerMove);
     el.addEventListener('pointerup', onPointerUp);
-    unsubscribers.push(() => {
+    el.addEventListener('pointerleave', onPointerLeave);
+    el.addEventListener('pointercancel', onPointerLeave);
+    canvasListenersCleanup = () => {
       el.removeEventListener?.('pointerdown', onPointerDown);
       el.removeEventListener?.('pointermove', onPointerMove);
       el.removeEventListener?.('pointerup', onPointerUp);
+      el.removeEventListener?.('pointerleave', onPointerLeave);
+      el.removeEventListener?.('pointercancel', onPointerLeave);
       if (boundCanvasEl === el) boundCanvasEl = null;
-    });
+    };
   }
 
   function initMeasureEngine() {
@@ -3832,14 +4479,27 @@ export function createMeasureEngine(deps = {}) {
 
   function dispose() {
     resetAll();
+    if (canvasListenersCleanup) {
+      canvasListenersCleanup();
+      canvasListenersCleanup = null;
+    }
+    if (controlsListenersCleanup) {
+      controlsListenersCleanup();
+      controlsListenersCleanup = null;
+    }
+    if (resizeListenerCleanup) {
+      resizeListenerCleanup();
+      resizeListenerCleanup = null;
+    }
     while (unsubscribers.length > 0) {
       const fn = unsubscribers.pop();
       if (fn) fn();
     }
     const ctrl = _getControls();
     if (controlsChangeHooked && ctrl && typeof ctrl.removeEventListener === 'function') {
-      ctrl.removeEventListener('change', updatePinnedBadgePositions);
+      ctrl.removeEventListener('change', _onControlsChange);
       controlsChangeHooked = false;
+      hookedControls = null;
     }
     if (reusableRubberbandLine && reusableRubberbandLine.parent) {
       reusableRubberbandLine.parent.remove(reusableRubberbandLine);
@@ -3847,6 +4507,15 @@ export function createMeasureEngine(deps = {}) {
     if (reusableRubberbandGeom) { reusableRubberbandGeom.dispose(); reusableRubberbandGeom = null; }
     if (reusableRubberbandMat) { reusableRubberbandMat.dispose(); reusableRubberbandMat = null; }
     reusableRubberbandLine = null;
+    if (livePreviewSprite) {
+      if (livePreviewSprite.parent) livePreviewSprite.parent.remove(livePreviewSprite);
+      if (livePreviewSprite.material) livePreviewSprite.material.dispose();
+      livePreviewSprite = null;
+    }
+    if (livePreviewTex) { livePreviewTex.dispose(); livePreviewTex = null; }
+    livePreviewCanvas = null;
+    livePreviewCtx = null;
+    livePreviewLastText = '';
     if (internalSnapIndicator) {
       if (internalSnapIndicator.parent) internalSnapIndicator.parent.remove(internalSnapIndicator);
       _disposeObject3D(internalSnapIndicator);
@@ -3883,6 +4552,8 @@ export function createMeasureEngine(deps = {}) {
     draw3DCircleRing,
     drawCylinderAxisLine,
     drawPointPin,
+    drawAxisComponentTriad,
+    drawNormalIndicator,
     drawCADDimensionLine,
     drawCADCircleAnnotation,
     getEntityOriginPoint,
