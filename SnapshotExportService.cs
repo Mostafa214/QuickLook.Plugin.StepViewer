@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
 
@@ -843,6 +844,218 @@ namespace QuickLook.Plugin.StepViewer
             return true;
         }
 
+        private const uint CfDib = 8;
+        private const uint CfUnicodeText = 13;
+        private const uint GmemMoveableZeroInit = 0x0042;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool EmptyClipboard();
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool CloseClipboard();
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern uint RegisterClipboardFormat(string lpszFormat);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalLock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GlobalUnlock(IntPtr hMem);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GlobalFree(IntPtr hMem);
+
+        private static IntPtr AllocClipboardGlobal(byte[] data)
+        {
+            if (data == null || data.Length == 0)
+                return IntPtr.Zero;
+
+            IntPtr hMem = GlobalAlloc(GmemMoveableZeroInit, (UIntPtr)data.Length);
+            if (hMem == IntPtr.Zero)
+                return IntPtr.Zero;
+
+            IntPtr ptr = GlobalLock(hMem);
+            if (ptr == IntPtr.Zero)
+            {
+                GlobalFree(hMem);
+                return IntPtr.Zero;
+            }
+
+            try
+            {
+                Marshal.Copy(data, 0, ptr, data.Length);
+            }
+            finally
+            {
+                GlobalUnlock(hMem);
+            }
+
+            return hMem;
+        }
+
+        private static bool TryWriteWin32Clipboard(params (uint Format, byte[] Data)[] entries)
+        {
+            if (entries == null || entries.Length == 0)
+                return false;
+
+            if (!OpenClipboard(IntPtr.Zero))
+                return false;
+
+            try
+            {
+                if (!EmptyClipboard())
+                    return false;
+
+                bool primaryWritten = false;
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    uint format = entries[i].Format;
+                    byte[] data = entries[i].Data;
+                    if (format == 0 || data == null || data.Length == 0)
+                        continue;
+
+                    IntPtr hMem = AllocClipboardGlobal(data);
+                    if (hMem == IntPtr.Zero)
+                        continue;
+
+                    IntPtr handle = SetClipboardData(format, hMem);
+                    if (handle == IntPtr.Zero)
+                    {
+                        GlobalFree(hMem);
+                    }
+                    else if (i == 0)
+                    {
+                        primaryWritten = true;
+                    }
+                }
+
+                return primaryWritten;
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+
+        private static bool TrySetClipboardTextWin32(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return false;
+
+            byte[] raw = Encoding.Unicode.GetBytes(text);
+            byte[] terminated = new byte[raw.Length + 2];
+            Buffer.BlockCopy(raw, 0, terminated, 0, raw.Length);
+            return TryWriteWin32Clipboard((CfUnicodeText, terminated));
+        }
+
+        internal static bool TrySetClipboardImageWin32(BitmapSource bitmap, byte[] rawBytes, string detectedFormat)
+        {
+            if (bitmap == null || bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+                return false;
+
+            BitmapSource bgra = bitmap.Format == PixelFormats.Bgra32
+                ? bitmap
+                : new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+
+            int width = bgra.PixelWidth;
+            int height = bgra.PixelHeight;
+            long stride64 = (long)width * 4L;
+            long pixelBytes64 = stride64 * height;
+            if (stride64 <= 0 || pixelBytes64 <= 0 || pixelBytes64 > MaxBase64PayloadBytes)
+                return false;
+
+            int stride = (int)stride64;
+            int pixelBytes = (int)pixelBytes64;
+            byte[] pixels = new byte[pixelBytes];
+            bgra.CopyPixels(pixels, stride, 0);
+
+            byte[] dib = new byte[40 + pixelBytes];
+            BitConverter.GetBytes(40).CopyTo(dib, 0);
+            BitConverter.GetBytes(width).CopyTo(dib, 4);
+            BitConverter.GetBytes(height).CopyTo(dib, 8);
+            BitConverter.GetBytes((short)1).CopyTo(dib, 12);
+            BitConverter.GetBytes((short)32).CopyTo(dib, 14);
+            BitConverter.GetBytes(0).CopyTo(dib, 16);
+            BitConverter.GetBytes(pixelBytes).CopyTo(dib, 20);
+
+            for (int y = 0; y < height; y++)
+            {
+                Buffer.BlockCopy(pixels, (height - 1 - y) * stride, dib, 40 + (y * stride), stride);
+            }
+
+            if (string.Equals(detectedFormat, "png", StringComparison.OrdinalIgnoreCase) && rawBytes != null && rawBytes.Length > 0)
+            {
+                uint cfPng = RegisterClipboardFormat("PNG");
+                if (cfPng != 0)
+                    return TryWriteWin32Clipboard((CfDib, dib), (cfPng, rawBytes));
+            }
+
+            return TryWriteWin32Clipboard((CfDib, dib));
+        }
+
+        private static async Task<bool> CopyToClipboardWithFallbackAsync(
+            Action wpfAction,
+            Func<bool> win32Fallback,
+            string successToast,
+            string successLog,
+            string failureLogPrefix,
+            CoreWebView2 webView,
+            string requestId)
+        {
+            const int maxAttempts = 5;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try
+                {
+                    ExecuteOnStaThread(wpfAction);
+                    if (!string.IsNullOrEmpty(successLog))
+                        StepViewerControl.Log(successLog);
+                    IpcMessenger.TryPost(webView, HostToastMessage.Create(successToast, "success", requestId));
+                    return true;
+                }
+                catch (COMException ex)
+                {
+                    bool fallbackOk = false;
+                    try
+                    {
+                        ExecuteOnStaThread(() => fallbackOk = win32Fallback());
+                    }
+                    catch (Exception fbEx)
+                    {
+                        StepViewerControl.Log($"{failureLogPrefix} Win32 fallback error: {fbEx.Message}");
+                    }
+
+                    if (fallbackOk)
+                    {
+                        if (!string.IsNullOrEmpty(successLog))
+                            StepViewerControl.Log($"{successLog} (Win32 fallback)");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create(successToast, "success", requestId));
+                        return true;
+                    }
+
+                    if (attempt == maxAttempts - 1)
+                    {
+                        StepViewerControl.Log($"{failureLogPrefix} failed after {maxAttempts} attempts: {ex.Message}");
+                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Clipboard busy. Please try copying again.", "error", requestId));
+                        return false;
+                    }
+                    await Task.Delay(60);
+                }
+            }
+
+            return false;
+        }
+
         private static void ExecuteOnStaThread(Action action)
         {
             if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
@@ -893,34 +1106,23 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
             }
 
-            const int maxAttempts = 5;
-            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            try
             {
-                try
-                {
-                    ExecuteOnStaThread(() => Clipboard.SetText(msg.Text, TextDataFormat.UnicodeText));
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create("Copied to clipboard.", "success", msg.RequestId));
-                    return true;
-                }
-                catch (COMException ex)
-                {
-                    if (attempt == maxAttempts - 1)
-                    {
-                        StepViewerControl.Log($"Clipboard text copy failed after {maxAttempts} attempts: {ex.Message}");
-                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Clipboard busy. Please try copying again.", "error", msg.RequestId));
-                        return false;
-                    }
-                    await Task.Delay(60);
-                }
-                catch (Exception ex)
-                {
-                    StepViewerControl.Log($"Clipboard text copy error: {ex.Message}");
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Clipboard copy failed: {ex.Message}", "error", msg.RequestId));
-                    return false;
-                }
+                return await CopyToClipboardWithFallbackAsync(
+                    () => Clipboard.SetText(msg.Text, TextDataFormat.UnicodeText),
+                    () => TrySetClipboardTextWin32(msg.Text),
+                    "Copied to clipboard.",
+                    null,
+                    "Clipboard text copy",
+                    webView,
+                    msg.RequestId);
             }
-
-            return false;
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"Clipboard text copy error: {ex.Message}");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Clipboard copy failed: {ex.Message}", "error", msg.RequestId));
+                return false;
+            }
         }
 
         /// <summary>
@@ -985,27 +1187,14 @@ namespace QuickLook.Plugin.StepViewer
                     return false;
                 }
 
-                const int maxAttempts = 5;
-                for (int attempt = 0; attempt < maxAttempts; attempt++)
-                {
-                    try
-                    {
-                        ExecuteOnStaThread(() => Clipboard.SetImage(bitmap));
-                        StepViewerControl.Log("Copied high-res CAD export image directly to Windows Clipboard.");
-                        IpcMessenger.TryPost(webView, HostToastMessage.Create("Snapshot copied to clipboard.", "success", copySnap.RequestId));
-                        return true;
-                    }
-                    catch (COMException ex)
-                    {
-                        if (attempt == maxAttempts - 1)
-                        {
-                            StepViewerControl.Log($"Clipboard copy failed after {maxAttempts} attempts: {ex.Message}");
-                            IpcMessenger.TryPost(webView, HostToastMessage.Create("Clipboard busy. Please try copying again.", "error", copySnap.RequestId));
-                            return false;
-                        }
-                        await Task.Delay(60);
-                    }
-                }
+                return await CopyToClipboardWithFallbackAsync(
+                    () => Clipboard.SetImage(bitmap),
+                    () => TrySetClipboardImageWin32(bitmap, imageBytes, detectedFormat),
+                    "Snapshot copied to clipboard.",
+                    "Copied high-res CAD export image directly to Windows Clipboard.",
+                    "Clipboard copy",
+                    webView,
+                    copySnap.RequestId);
             }
             catch (Exception ex)
             {
