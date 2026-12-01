@@ -1077,6 +1077,88 @@ await runTest('v4 P2 Wiring: SAVE_FILE.fileName, SAVE_SNAPSHOT/COPY_SNAPSHOT_CLI
   }
 });
 
+// -------------------------------------------------------------------------
+// Test 15: Wave 1 Track A — Browser IPC False Propagation & Infill Presets
+// -------------------------------------------------------------------------
+await runTest('v4 Track A: postHost returning false falls back cleanly and materialsEngine wires .btn-preset-infill', async () => {
+  const { createMaterialsEngine } = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'render', 'materialsEngine.js')).href);
+  const dom = installMockDom([
+    'section-infill',
+    'infill-slider',
+    'infill-val',
+    'print-est-mass',
+    'print-est-length',
+    'print-est-spool',
+    'props-body-select'
+  ]);
+  const prevNav = globalThis.navigator;
+  const prevBlob = globalThis.Blob;
+  const prevUrl = globalThis.URL;
+  try {
+    const store = createCadStore();
+    store.set('modelPhysicalProps', { volumeMm3: 10000, areaMm2: 1000, bbox: { x: 10, y: 10, z: 10 } });
+
+    const btn50 = createMockElement('', 'BUTTON');
+    btn50.classList.add('btn-preset-infill');
+    btn50.dataset.infill = '50';
+    btn50.setAttribute('data-infill', '50');
+    dom.byId.get('section-infill').appendChild(btn50);
+    dom.mockDoc.querySelectorAll = (sel) => (sel.includes('btn-preset-infill') ? [btn50] : []);
+
+    const matEng = createMaterialsEngine({ store });
+    matEng.selectMaterial('pla');
+    const cleanup = matEng.initMassPanel();
+    btn50.click();
+    assert.equal(matEng.getInfill(), 50);
+    assert.equal(dom.byId.get('infill-val').textContent, '50%');
+    assert.equal(btn50.classList.contains('active'), true);
+    assert.equal(dom.byId.get('print-est-mass').textContent, '6.20 g');
+    cleanup();
+
+    // Browser fallback when postHostMessage returns false
+    let downloadClicked = false;
+    dom.mockDoc.createElement = (tag) => {
+      const el = createMockElement('', tag);
+      if (String(tag).toLowerCase() === 'a') el.click = () => { downloadClicked = true; };
+      return el;
+    };
+    globalThis.Blob = /** @type {any} */ (class MockBlob {
+      constructor(parts, opts) { this.parts = parts; this.opts = opts; }
+    });
+    globalThis.URL = /** @type {any} */ ({
+      createObjectURL: () => 'blob:test',
+      revokeObjectURL: () => {}
+    });
+    const copied = [];
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { clipboard: { writeText: async (t) => copied.push(t) } },
+      configurable: true,
+      writable: true
+    });
+
+    const interactions = createCadInteractions({
+      store,
+      postHostMessage: () => false
+    });
+    const bom = interactions.exportBomCsv({
+      modelName: 'Part.step',
+      rows: [{ index: 1, name: 'Body', count: 1, length: 10, width: 10, height: 10, unit: 'mm', material: 'Steel', unitMassG: 5, totalMassG: 5, visible: true }]
+    });
+    assert.equal(bom.method, 'download');
+    assert.equal(downloadClicked, true);
+    const copiedRes = await interactions.copyBomTable({
+      rows: [{ index: 1, name: 'Body', count: 1, length: 10, width: 10, height: 10, unit: 'mm', material: 'Steel', unitMassG: 5, totalMassG: 5, visible: true }]
+    });
+    assert.equal(copiedRes.method, 'clipboard');
+    assert.equal(copied.length, 1);
+  } finally {
+    globalThis.Blob = prevBlob;
+    globalThis.URL = prevUrl;
+    Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true, writable: true });
+    dom.restore();
+  }
+});
+
 console.log(`\nWave 3 UI & Styling Results: ${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);
 })().catch((err) => {

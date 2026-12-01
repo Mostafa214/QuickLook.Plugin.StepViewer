@@ -791,8 +791,11 @@ async function runAll() {
     assert.strictEqual(expRes.method, 'webview');
     assert.strictEqual(env.postedMessages.length, 1);
     assert.strictEqual(env.postedMessages[0].type, 'SAVE_FILE');
+    assert.strictEqual(env.postedMessages[0].encoding, 'utf8');
+    assert.strictEqual(env.postedMessages[0].fileName, 'Turbo_Pump_BOM.csv');
     assert.strictEqual(env.postedMessages[0].defaultName, 'Turbo_Pump_BOM.csv');
     assert.ok(env.postedMessages[0].data.includes('Impeller'));
+    assert.ok(env.toasts.some((t) => t.includes('Opening Save dialog')), 'WebView2 SAVE_FILE must show Opening Save dialog... toast');
 
     const copyRes = await env.CadInteractions.copyBomTable();
     assert.ok(copyRes.method === 'clipboard' || copyRes.method === 'webview', `Expected clipboard or webview method, got ${copyRes.method}`);
@@ -812,6 +815,96 @@ async function runAll() {
     assert.strictEqual(envFallback.postedMessages[0].type, 'COPY_TEXT');
     assert.ok(envFallback.postedMessages[0].text.includes('Impeller'));
     assert.ok(envFallback.toasts.some((t) => t.includes('clipboard')));
+  });
+
+  await test('postHostMessage returning false falls back to <a download> BOM CSV and navigator.clipboard.writeText, and 0 bodies shows warning toast', async () => {
+    const browserToasts = [];
+    const browserCopied = [];
+    const createdLinks = [];
+    let clickedDownload = false;
+
+    const prevDoc = global.document;
+    const prevBlob = global.Blob;
+    const prevUrl = global.URL;
+    const prevNav = global.navigator;
+
+    const env = createTestEnv({ modelName: 'Browser_Bracket.step', withWebView: false, withClipboard: false });
+    const btnCsv = env.doc.createElement('button');
+    btnCsv.id = 'btn-export-bom-csv';
+    const btnCopy = env.doc.createElement('button');
+    btnCopy.id = 'btn-copy-bom';
+    env.doc.body.appendChild(btnCsv);
+    env.doc.body.appendChild(btnCopy);
+
+    const origCreateElement = env.doc.createElement.bind(env.doc);
+    env.doc.createElement = (tag) => {
+      const el = origCreateElement(tag);
+      if (String(tag).toLowerCase() === 'a') {
+        el.click = () => { clickedDownload = true; };
+        createdLinks.push(el);
+      }
+      return el;
+    };
+
+    global.Blob = class MockBlob {
+      constructor(parts, opts) {
+        this.parts = parts;
+        this.type = opts?.type || '';
+      }
+    };
+    global.URL = {
+      createObjectURL: () => 'blob:mock-bom-csv',
+      revokeObjectURL: () => {}
+    };
+    Object.defineProperty(global, 'navigator', {
+      value: {
+        clipboard: {
+          writeText: async (txt) => { browserCopied.push(txt); }
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+
+    try {
+      const interactions = createCadInteractions({
+        store: env.CadStore,
+        getModelBodies: () => env.CadStore.get('modelBodies') || [],
+        getModelName: () => 'Browser_Bracket.step',
+        postHostMessage: () => false,
+        showToast: (m) => browserToasts.push(m)
+      });
+      interactions.init();
+
+      // 0 bodies -> warning toast instead of silent failure
+      env.CadStore.set('modelBodies', []);
+      btnCsv.click();
+      btnCopy.click();
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(browserToasts.some((t) => /No model bodies/i.test(t)), '0 bodies must trigger helpful warning toast');
+      assert.strictEqual(clickedDownload, false, '0 bodies must not trigger CSV download');
+
+      // With body + postHostMessage returning false -> browser <a download> + navigator.clipboard.writeText
+      const b1 = makeBoxBody(0, 'Mount', [0, 0, 0], [10, 20, 30], { volumeMm3: 6000, materialDensity: 2.7 });
+      env.CadStore.set('modelBodies', [b1]);
+
+      const expRes = interactions.exportBomCsv();
+      assert.strictEqual(expRes.method, 'download', 'explicit false from postHostMessage must trigger browser <a download>');
+      assert.strictEqual(clickedDownload, true);
+      assert.strictEqual(createdLinks[0].download, 'Browser_Bracket_BOM.csv');
+
+      const copyRes = await interactions.copyBomTable();
+      assert.strictEqual(copyRes.method, 'clipboard', 'explicit false from postHostMessage must trigger navigator.clipboard.writeText');
+      assert.strictEqual(browserCopied.length, 1);
+      assert.ok(browserCopied[0].includes('Mount'));
+
+      interactions.dispose();
+    } finally {
+      global.document = prevDoc;
+      global.Blob = prevBlob;
+      global.URL = prevUrl;
+      Object.defineProperty(global, 'navigator', { value: prevNav, configurable: true, writable: true });
+    }
   });
 
   // --- 4. Lifecycle (init / dispose) ---

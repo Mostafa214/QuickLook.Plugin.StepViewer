@@ -584,53 +584,38 @@ namespace QuickLook.Plugin.StepViewer
                         break;
 
                     case SaveFileMessage saveFileMsg:
-                        _ = Dispatcher.BeginInvoke(new Action(async () =>
-                        {
-                            if (!_isDisposed)
-                            {
-                                await SnapshotExportService.HandleSaveFileAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, saveFileMsg);
-                            }
-                        }));
+                        DispatchHostExportTask(
+                            (owner, core) => SnapshotExportService.HandleSaveFileAsync(owner, core, saveFileMsg),
+                            "Save file",
+                            saveFileMsg.RequestId);
                         break;
 
                     case CopyTextMessage copyTextMsg:
-                        _ = Dispatcher.BeginInvoke(new Action(async () =>
-                        {
-                            if (!_isDisposed)
-                            {
-                                await SnapshotExportService.HandleCopyTextAsync(copyTextMsg, WebViewControl?.CoreWebView2);
-                            }
-                        }));
+                        DispatchHostExportTask(
+                            (_, core) => SnapshotExportService.HandleCopyTextAsync(copyTextMsg, core),
+                            "Copy text",
+                            copyTextMsg.RequestId);
                         break;
 
                     case SaveSnapshotMessage snap:
-                        _ = Dispatcher.BeginInvoke(new Action(async () =>
-                        {
-                            if (!_isDisposed)
-                            {
-                                await SnapshotExportService.HandleSaveSnapshotAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, snap);
-                            }
-                        }));
+                        DispatchHostExportTask(
+                            (owner, core) => SnapshotExportService.HandleSaveSnapshotAsync(owner, core, snap),
+                            "Save snapshot",
+                            snap.RequestId);
                         break;
 
                     case CopySnapshotMessage copySnap:
-                        _ = Dispatcher.BeginInvoke(new Action(async () =>
-                        {
-                            if (!_isDisposed)
-                            {
-                                await SnapshotExportService.HandleCopySnapshotAsync(copySnap, WebViewControl?.CoreWebView2);
-                            }
-                        }));
+                        DispatchHostExportTask(
+                            (_, core) => SnapshotExportService.HandleCopySnapshotAsync(copySnap, core),
+                            "Copy snapshot",
+                            copySnap.RequestId);
                         break;
 
                     case ExportModelMessage exportMsg:
-                        _ = Dispatcher.BeginInvoke(new Action(async () =>
-                        {
-                            if (!_isDisposed)
-                            {
-                                await SnapshotExportService.HandleExportModelAsync(Window.GetWindow(this), WebViewControl?.CoreWebView2, exportMsg);
-                            }
-                        }));
+                        DispatchHostExportTask(
+                            (owner, core) => SnapshotExportService.HandleExportModelAsync(owner, core, exportMsg),
+                            "Export 3D model",
+                            exportMsg.RequestId);
                         break;
 
                     case StartUpdateDownloadMessage updateMsg:
@@ -658,6 +643,30 @@ namespace QuickLook.Plugin.StepViewer
                 Log($"Error handling web message: {ex}");
                 OnModelError?.Invoke(this, $"Error handling web message: {ex.Message}");
             }
+        }
+
+        private void DispatchHostExportTask(
+            Func<Window, CoreWebView2, Task<bool>> handler,
+            string operationLabel,
+            string requestId = null)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(async () =>
+            {
+                if (_isDisposed)
+                    return;
+
+                var core = _attachedCoreWebView2 ?? WebViewControl?.CoreWebView2;
+                try
+                {
+                    Window owner = Window.GetWindow(this);
+                    await handler(owner, core);
+                }
+                catch (Exception ex)
+                {
+                    Log($"{operationLabel} failed: {ex}");
+                    IpcMessenger.TryPost(core, HostToastMessage.Create($"{operationLabel} failed: {ex.Message}", "error", requestId));
+                }
+            }));
         }
 
         /// <summary>

@@ -114,6 +114,9 @@ namespace QuickLook.Plugin.StepViewer
     {
         [JsonPropertyName("data")]
         public string Data { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
     }
 
     /// <summary>
@@ -685,13 +688,21 @@ namespace QuickLook.Plugin.StepViewer
                         case "SAVE_PNG":
                         {
                             var msg = JsonSerializer.Deserialize<SaveSnapshotMessage>(json, IpcJsonOptions.Default);
-                            if (msg != null && hasObjectPayload)
+                            if (msg != null)
                             {
-                                if (string.IsNullOrEmpty(msg.Data) && TryGetString(payload, "data", out string data)) msg.Data = data;
-                                if (string.IsNullOrEmpty(msg.DefaultName) && TryGetString(payload, "defaultName", out string name)) msg.DefaultName = name;
-                                if (string.IsNullOrEmpty(msg.TargetPath) && TryGetString(payload, "targetPath", out string target)) msg.TargetPath = target;
-                                if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
+                                if (hasObjectPayload)
+                                {
+                                    if (string.IsNullOrEmpty(msg.Data) && TryGetString(payload, "data", out string data)) msg.Data = data;
+                                    if (string.IsNullOrEmpty(msg.DefaultName) && (TryGetString(payload, "defaultName", out string name) || TryGetString(payload, "fileName", out name))) msg.DefaultName = name;
+                                    if (string.IsNullOrEmpty(msg.TargetPath) && TryGetString(payload, "targetPath", out string target)) msg.TargetPath = target;
+                                    if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
+                                }
+                                if (string.IsNullOrEmpty(msg.DefaultName) && TryGetString(root, "fileName", out string rootFileName))
+                                {
+                                    msg.DefaultName = rootFileName;
+                                }
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
 
@@ -699,10 +710,12 @@ namespace QuickLook.Plugin.StepViewer
                         case "COPY_PNG":
                         {
                             var msg = JsonSerializer.Deserialize<CopySnapshotMessage>(json, IpcJsonOptions.Default);
-                            if (msg != null && hasObjectPayload && string.IsNullOrEmpty(msg.Data))
+                            if (msg != null && hasObjectPayload)
                             {
-                                if (TryGetString(payload, "data", out string data)) msg.Data = data;
+                                if (string.IsNullOrEmpty(msg.Data) && TryGetString(payload, "data", out string data)) msg.Data = data;
+                                if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
 
@@ -716,6 +729,7 @@ namespace QuickLook.Plugin.StepViewer
                                 if (string.IsNullOrEmpty(msg.DefaultName) && TryGetString(payload, "defaultName", out string name)) msg.DefaultName = name;
                                 if (string.IsNullOrEmpty(msg.TargetPath) && TryGetString(payload, "targetPath", out string target)) msg.TargetPath = target;
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
 
@@ -751,6 +765,7 @@ namespace QuickLook.Plugin.StepViewer
                                     msg.FileName = rootDefaultName;
                                 }
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
 
@@ -761,6 +776,7 @@ namespace QuickLook.Plugin.StepViewer
                             {
                                 if (TryGetString(payload, "text", out string text) || TryGetString(payload, "data", out text)) msg.Text = text;
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
 

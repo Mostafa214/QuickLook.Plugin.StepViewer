@@ -323,16 +323,16 @@ export function createCaptureStudio(deps = {}) {
   let snapQrNoteText = '';
   let listenersBound = false;
 
-  /** @param {string} msg */
-  function toast(msg) {
-    if (typeof deps.showToast === 'function') deps.showToast(msg);
+  /** @param {string} msg @param {string} [level] */
+  function toast(msg, level) {
+    if (typeof deps.showToast === 'function') deps.showToast(msg, level);
   }
 
   /** @param {Record<string, any>} payload */
   function postHost(payload) {
     if (typeof deps.postHostMessage === 'function') {
-      deps.postHostMessage(payload);
-      return true;
+      const res = deps.postHostMessage(payload);
+      return res !== false;
     }
     const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
     if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
@@ -340,12 +340,6 @@ export function createCaptureStudio(deps = {}) {
       return true;
     }
     return false;
-  }
-
-  function hasHostIpc() {
-    if (typeof deps.postHostMessage === 'function') return true;
-    const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
-    return Boolean(win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function');
   }
 
   /** @param {CanvasRenderingContext2D} ctx @param {number} targetW @param {number} targetH */
@@ -718,6 +712,7 @@ export function createCaptureStudio(deps = {}) {
     const exportAspect = opts.aspectRatio || snapAspectRatio;
     const exportFormatKey = String(opts.format || snapExportFormat || 'png').toLowerCase();
     const formatMeta = (/** @type {Record<string, any>} */ (FORMAT_MIME_MAP))[exportFormatKey] || FORMAT_MIME_MAP.png;
+    const effectiveFormatMeta = destination === 'clipboard' ? FORMAT_MIME_MAP.png : formatMeta;
     const includeShadow = opts.includeShadow !== undefined ? Boolean(opts.includeShadow) : Boolean(snapExportIncludeShadow);
     const includeDims = opts.includeDims !== undefined ? Boolean(opts.includeDims) : Boolean(snapExportIncludeDims);
     const use4View =
@@ -736,7 +731,9 @@ export function createCaptureStudio(deps = {}) {
 
     if (!sceneObj || !cameraObj || !rendererObj) {
       if (copyLabel) copyLabel.textContent = origCopyText;
-      throw new Error('Viewport renderer or scene is not initialized');
+      const err = new Error('Viewport renderer or scene is not initialized');
+      toast(`Capture export failed: ${err.message}`, 'error');
+      throw err;
     }
 
     const gridObj = opts.gridHelper !== undefined ? opts.gridHelper : deps.getGridHelper?.() || store.get('gridHelper') || null;
@@ -815,7 +812,7 @@ export function createCaptureStudio(deps = {}) {
       }
 
       const effectiveBackdrop =
-        (exportFormatKey === 'jpeg' || exportFormatKey === 'jpg') && exportMode === 'transparent'
+        effectiveFormatMeta.ext === 'jpg' && exportMode === 'transparent'
           ? 'dark'
           : exportMode;
 
@@ -898,9 +895,9 @@ export function createCaptureStudio(deps = {}) {
       }
 
       dataUrl =
-        formatMeta.quality !== undefined
-          ? compCanvas.toDataURL(formatMeta.mime, formatMeta.quality)
-          : compCanvas.toDataURL(formatMeta.mime);
+        effectiveFormatMeta.quality !== undefined
+          ? compCanvas.toDataURL(effectiveFormatMeta.mime, effectiveFormatMeta.quality)
+          : compCanvas.toDataURL(effectiveFormatMeta.mime);
 
       // 7. Dispatch cleanly to WebView2 IPC (no navigator.clipboard.write race!) or browser fallback
       const rawFileName = store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
@@ -912,16 +909,23 @@ export function createCaptureStudio(deps = {}) {
           : exportTbMode === 'review'
             ? 'review'
             : 'iso7200';
-      const defaultName = `${baseName}_${modeTag}_${targetW}x${targetH}_${dateStr}.${formatMeta.ext}`;
+      const defaultName = `${baseName}_${modeTag}_${targetW}x${targetH}_${dateStr}.${effectiveFormatMeta.ext}`;
 
       if (destination === 'clipboard') {
-        if (hasHostIpc()) {
-          postHost({
-            type: 'COPY_SNAPSHOT_CLIPBOARD',
-            action: 'COPY_SNAPSHOT_CLIPBOARD',
-            format: formatMeta.ext,
-            data: dataUrl
-          });
+        const sent = postHost({
+          type: 'COPY_SNAPSHOT_CLIPBOARD',
+          action: 'COPY_SNAPSHOT_CLIPBOARD',
+          format: effectiveFormatMeta.ext,
+          data: dataUrl
+        });
+        if (sent === true) {
+          toast(`Copying ${targetW}×${targetH} ${modeTag.toUpperCase()} render to Clipboard...`);
+          if (copyLabel) {
+            copyLabel.textContent = 'Copied!';
+            setTimeout(() => {
+              if (copyLabel) copyLabel.textContent = origCopyText;
+            }, 1800);
+          }
         } else if (
           typeof compCanvas.toBlob === 'function' &&
           typeof navigator !== 'undefined' &&
@@ -929,30 +933,51 @@ export function createCaptureStudio(deps = {}) {
           typeof navigator.clipboard.write === 'function' &&
           typeof ClipboardItem !== 'undefined'
         ) {
-          compCanvas.toBlob((/** @type {Blob | null} */ blob) => {
-            if (blob) {
-              navigator.clipboard.write([new ClipboardItem({ [formatMeta.mime]: blob })]).catch(() => {});
+          const copiedBrowser = await new Promise((resolve) => {
+            try {
+              compCanvas.toBlob((/** @type {Blob | null} */ blob) => {
+                if (!blob) {
+                  resolve(false);
+                  return;
+                }
+                navigator.clipboard
+                  .write([new ClipboardItem({ [effectiveFormatMeta.mime]: blob })])
+                  .then(() => resolve(true))
+                  .catch(() => resolve(false));
+              }, effectiveFormatMeta.mime);
+            } catch (_) {
+              resolve(false);
             }
-          }, formatMeta.mime);
-        }
-
-        toast(`Copied ${targetW}×${targetH} ${modeTag.toUpperCase()} render to Clipboard`);
-        if (copyLabel) {
-          copyLabel.textContent = 'Copied!';
-          setTimeout(() => {
-            if (copyLabel) copyLabel.textContent = origCopyText;
-          }, 1800);
+          });
+          if (copiedBrowser) {
+            toast(`Copied ${targetW}×${targetH} ${modeTag.toUpperCase()} render to Clipboard`);
+            if (copyLabel) {
+              copyLabel.textContent = 'Copied!';
+              setTimeout(() => {
+                if (copyLabel) copyLabel.textContent = origCopyText;
+              }, 1800);
+            }
+          } else {
+            toast('Clipboard image copy failed in this browser.', 'error');
+          }
+        } else {
+          toast('Clipboard image copy is unavailable in this browser.', 'warning');
         }
       } else if (destination !== 'test' && destination !== 'memory') {
-        if (hasHostIpc()) {
-          postHost({
-            type: 'SAVE_SNAPSHOT',
-            action: 'SAVE_SNAPSHOT',
-            format: formatMeta.ext,
-            data: dataUrl,
-            defaultName,
-            targetPath: targetPath || ''
-          });
+        /** @type {Record<string, any>} */
+        const savePayload = {
+          type: 'SAVE_SNAPSHOT',
+          action: 'SAVE_SNAPSHOT',
+          format: effectiveFormatMeta.ext,
+          data: dataUrl,
+          defaultName
+        };
+        if (targetPath) {
+          savePayload.targetPath = targetPath;
+        }
+        const sent = postHost(savePayload);
+        if (sent === true) {
+          toast('Opening Save dialog...');
         } else if (typeof document !== 'undefined') {
           const a = document.createElement('a');
           a.href = dataUrl;
@@ -965,6 +990,9 @@ export function createCaptureStudio(deps = {}) {
       }
 
       return dataUrl;
+    } catch (err) {
+      toast(`Capture export failed: ${err && err.message ? err.message : err}`, 'error');
+      throw err;
     } finally {
       // 8. Guaranteed 100% state restoration even if rendering throws
       sceneObj.background = prevBg;
@@ -1030,11 +1058,18 @@ export function createCaptureStudio(deps = {}) {
   }
 
   async function quickCopyStudioRender() {
-    return executeEngineeringExport('clipboard', '', {
-      titleBlockMode: 'none',
-      scale: 2,
-      fourView: false
-    });
+    try {
+      return await executeEngineeringExport('clipboard', '', {
+        titleBlockMode: 'none',
+        scale: 2,
+        fourView: false
+      });
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[CaptureStudio] Quick copy failed:', err);
+      }
+      return '';
+    }
   }
 
   function autoFrameModel(paddingFraction = 0.15) {
@@ -1286,12 +1321,22 @@ export function createCaptureStudio(deps = {}) {
       snapQrNoteText = /** @type {HTMLInputElement} */ (e.target).value;
       saveLocal('stepviewer_snap_note', snapQrNoteText);
     });
-    document.getElementById('snap-btn-copy')?.addEventListener('click', () => executeEngineeringExport('clipboard'));
-    document.getElementById('btn-snap-copy')?.addEventListener('click', () => executeEngineeringExport('clipboard'));
-    document.getElementById('snap-btn-save')?.addEventListener('click', () => executeEngineeringExport('file'));
-    document.getElementById('btn-snap-save')?.addEventListener('click', () => executeEngineeringExport('file'));
+    const runSafeExport = async (/** @type {'clipboard'|'file'|'test'|'memory'} */ dest, tp = '', ov = null) => {
+      try {
+        return await executeEngineeringExport(dest, tp, ov);
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[CaptureStudio] Export failed:', err);
+        }
+        return '';
+      }
+    };
+    document.getElementById('snap-btn-copy')?.addEventListener('click', () => runSafeExport('clipboard'));
+    document.getElementById('btn-snap-copy')?.addEventListener('click', () => runSafeExport('clipboard'));
+    document.getElementById('snap-btn-save')?.addEventListener('click', () => runSafeExport('file'));
+    document.getElementById('btn-snap-save')?.addEventListener('click', () => runSafeExport('file'));
     document.getElementById('btn-snap-contact-sheet')?.addEventListener('click', () =>
-      executeEngineeringExport('file', '', { titleBlockMode: 'full', fourView: true })
+      runSafeExport('file', '', { titleBlockMode: 'full', fourView: true })
     );
     document.getElementById('btn-snap-svg')?.addEventListener('click', () => {
       document.getElementById('btn-blueprint-svg')?.click();

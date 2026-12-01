@@ -345,8 +345,9 @@ export function createCadInteractions(deps = {}) {
 
   const rightDown = { active: false, hasDown: false, moved: false, x: 0, y: 0 };
 
-  function toast(/** @type {string} */ msg) {
-    if (typeof deps.showToast === 'function') deps.showToast(msg);
+  /** @param {string} msg @param {string} [level] */
+  function toast(msg, level) {
+    if (typeof deps.showToast === 'function') deps.showToast(msg, level);
   }
 
   function reqRender(frames = 2) {
@@ -357,8 +358,8 @@ export function createCadInteractions(deps = {}) {
   /** @param {Record<string, any>} payload */
   function postHost(payload) {
     if (typeof deps.postHostMessage === 'function') {
-      deps.postHostMessage(payload);
-      return true;
+      const res = deps.postHostMessage(payload);
+      return res !== false;
     }
     const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
     if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
@@ -366,12 +367,6 @@ export function createCadInteractions(deps = {}) {
       return true;
     }
     return false;
-  }
-
-  function hasHostIpc() {
-    if (typeof deps.postHostMessage === 'function') return true;
-    const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
-    return Boolean(win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function');
   }
 
   function getBodies() {
@@ -708,36 +703,48 @@ export function createCadInteractions(deps = {}) {
   /** @param {{ rows?: any[], bodies?: any[], unit?: string, modelName?: string }} [options] */
   function exportBomCsv(options = {}) {
     const rows = Array.isArray(options.rows) ? options.rows : buildBomRows(options);
+    const hasPartRows = rows.some((r) => r && !r.isTotal);
+    if (!hasPartRows) {
+      toast('No model bodies loaded to export BOM.', 'warning');
+      return { filename: '', csv: '', rows, method: 'empty' };
+    }
+
     const csv = buildBomCsv(rows);
     const rawName = options.modelName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
     const filename = sanitizeFilename(String(rawName).replace(/\.[^/.]+$/, ''), 'CAD_Model') + '_BOM.csv';
 
-    if (hasHostIpc()) {
-      postHost({
-        type: 'SAVE_FILE',
-        action: 'SAVE_FILE',
-        format: 'csv',
-        mimeType: 'text/csv;charset=utf-8',
-        data: csv,
-        fileName: filename,
-        defaultName: filename
-      });
-      toast(`BOM exported (${filename})`);
+    const sent = postHost({
+      type: 'SAVE_FILE',
+      action: 'SAVE_FILE',
+      format: 'csv',
+      mimeType: 'text/csv;charset=utf-8',
+      encoding: 'utf8',
+      data: csv,
+      fileName: filename,
+      defaultName: filename
+    });
+    if (sent === true) {
+      toast('Opening Save dialog...');
       return { filename, csv, rows, method: 'webview' };
     }
 
     if (typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body?.appendChild(a);
-      a.click();
-      document.body?.removeChild(a);
-      URL.revokeObjectURL?.(url);
-      toast(`BOM exported (${filename})`);
-      return { filename, csv, rows, method: 'download' };
+      try {
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body?.appendChild(a);
+        a.click();
+        document.body?.removeChild(a);
+        URL.revokeObjectURL?.(url);
+        toast(`BOM exported (${filename})`);
+        return { filename, csv, rows, method: 'download' };
+      } catch (err) {
+        toast(`BOM export failed: ${err && err.message ? err.message : err}`, 'error');
+        return { filename, csv, rows, method: 'error' };
+      }
     }
     return { filename, csv, rows, method: 'memory' };
   }
@@ -745,15 +752,21 @@ export function createCadInteractions(deps = {}) {
   /** @param {{ rows?: any[], bodies?: any[], unit?: string }} [options] */
   async function copyBomTable(options = {}) {
     const rows = Array.isArray(options.rows) ? options.rows : buildBomRows(options);
+    const hasPartRows = rows.some((r) => r && !r.isTotal);
+    if (!hasPartRows) {
+      toast('No model bodies loaded to copy BOM.', 'warning');
+      return { tsv: '', rows, method: 'empty' };
+    }
+
     const tsv = buildBomTsv(rows);
 
-    if (hasHostIpc()) {
-      postHost({
-        type: 'COPY_TEXT',
-        action: 'COPY_TEXT',
-        text: tsv
-      });
-      toast('BOM table copied to clipboard');
+    const sent = postHost({
+      type: 'COPY_TEXT',
+      action: 'COPY_TEXT',
+      text: tsv
+    });
+    if (sent === true) {
+      toast('Copying BOM table to clipboard...');
       return { tsv, rows, method: 'webview' };
     }
 
@@ -762,10 +775,12 @@ export function createCadInteractions(deps = {}) {
         await navigator.clipboard.writeText(tsv);
         toast('BOM table copied to clipboard');
         return { tsv, rows, method: 'clipboard' };
-      } catch (_) {
-        // fallback below
+      } catch (err) {
+        toast(`Failed to copy BOM table to clipboard: ${err && err.message ? err.message : err}`, 'error');
+        return { tsv, rows, method: 'none' };
       }
     }
+    toast('Clipboard copy is unavailable in this environment.', 'warning');
     return { tsv, rows, method: 'none' };
   }
 
@@ -901,6 +916,29 @@ export function createCadInteractions(deps = {}) {
         closeContextMenu();
       };
       addTrackedListener(document, 'pointerdown', handleOutsidePointer);
+
+      if (typeof document.getElementById === 'function') {
+        const btnCsv = /** @type {any} */ (document.getElementById('btn-export-bom-csv'));
+        if (btnCsv && !btnCsv._v4Bound) {
+          btnCsv._v4Bound = true;
+          addTrackedListener(btnCsv, 'click', () => exportBomCsv());
+          unsubscribers.push(() => {
+            btnCsv._v4Bound = false;
+          });
+        }
+        const btnCopy = /** @type {any} */ (document.getElementById('btn-copy-bom'));
+        if (btnCopy && !btnCopy._v4Bound) {
+          btnCopy._v4Bound = true;
+          addTrackedListener(btnCopy, 'click', () => {
+            copyBomTable().catch((err) => {
+              toast(`Failed to copy BOM table: ${err && err.message ? err.message : err}`, 'error');
+            });
+          });
+          unsubscribers.push(() => {
+            btnCopy._v4Bound = false;
+          });
+        }
+      }
     }
 
     isInitialized = true;

@@ -4,7 +4,10 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using QuickLook.Common.Plugin;
 using Xunit;
@@ -358,6 +361,178 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.True(SnapshotExportService.IsValidSnapshotTargetPath(@"C:\exports\studio_shot.webp"));
             Assert.True(SnapshotExportService.IsValidSnapshotTargetPath(@"C:\exports\blueprint.pdf"));
             Assert.False(SnapshotExportService.IsValidSnapshotTargetPath(@"C:\exports\payload.exe.webp"));
+        }
+
+        [Fact]
+        public void TryPrepareTextFilePayload_AcceptsBomCsvFilenamesWithSpacesUnicodeAndHyphens()
+        {
+            var msg = new SaveFileMessage
+            {
+                FileName = "Gearbox Assembly - Rev 2 αβγ_BOM.csv",
+                Data = "Index,Name,Count\r\n1,Housing,1",
+                Encoding = "utf8",
+                MimeType = "text/csv;charset=utf-8"
+            };
+
+            bool ok = SnapshotExportService.TryPrepareTextFilePayload(
+                msg,
+                out string safeDefaultName,
+                out string ext,
+                out byte[] payloadBytes,
+                out string error);
+
+            Assert.True(ok, $"Expected CSV BOM payload with spaces/unicode/hyphens to succeed, got error: {error}");
+            Assert.Equal(".csv", ext);
+            Assert.Equal("Gearbox Assembly - Rev 2 αβγ_BOM.csv", safeDefaultName);
+            Assert.Equal("Index,Name,Count\r\n1,Housing,1", Encoding.UTF8.GetString(payloadBytes));
+        }
+
+        [Fact]
+        public void ShowSaveDialogSafe_ChecksOwnerLoadedVisible_ClearsRestoresTopmost_AndMarshalsToDispatcher()
+        {
+            Exception threadEx = null;
+            var staThread = new Thread(() =>
+            {
+                Window loadedWin = null;
+                try
+                {
+                    var sfd = new Microsoft.Win32.SaveFileDialog { FileName = "test.csv" };
+
+                    // 1. Unloaded / invisible owner -> falls back to null owner (no InvalidOperationException)
+                    var unloadedWin = new Window { Topmost = true };
+                    Assert.False(SnapshotExportService.CanUseDialogOwnerWindow(unloadedWin));
+                    bool topmostInsideUnloaded = true;
+                    Window receivedOwnerUnloaded = unloadedWin;
+                    bool? res1 = SnapshotExportService.ShowSaveDialogSafeCore(sfd, unloadedWin, owner =>
+                    {
+                        receivedOwnerUnloaded = owner;
+                        topmostInsideUnloaded = unloadedWin.Topmost;
+                        return false;
+                    });
+                    Assert.False(res1);
+                    Assert.Null(receivedOwnerUnloaded);
+                    Assert.False(topmostInsideUnloaded);
+                    Assert.True(unloadedWin.Topmost, "Topmost must be restored after dialog returns");
+
+                    // 2. Loaded & visible owner -> passes owner, clears Topmost, restores Topmost even on exception
+                    loadedWin = new Window
+                    {
+                        WindowStartupLocation = WindowStartupLocation.Manual,
+                        Left = -32000,
+                        Top = -32000,
+                        Width = 1,
+                        Height = 1,
+                        ShowInTaskbar = false,
+                        ShowActivated = false,
+                        WindowStyle = WindowStyle.None,
+                        Topmost = true
+                    };
+                    loadedWin.Show();
+                    Assert.True(SnapshotExportService.CanUseDialogOwnerWindow(loadedWin));
+
+                    bool topmostInsideVisible = true;
+                    Window receivedOwnerVisible = null;
+                    Assert.Throws<InvalidOperationException>(() =>
+                        SnapshotExportService.ShowSaveDialogSafeCore(sfd, loadedWin, owner =>
+                        {
+                            receivedOwnerVisible = owner;
+                            topmostInsideVisible = loadedWin.Topmost;
+                            throw new InvalidOperationException("Simulated dialog error");
+                        }));
+                    Assert.Same(loadedWin, receivedOwnerVisible);
+                    Assert.False(topmostInsideVisible, "Topmost must be cleared while SaveFileDialog is open");
+                    Assert.True(loadedWin.Topmost, "Topmost must be restored in finally even if dialog throws");
+
+                    // 3. Background MTA thread call marshals cleanly onto ownerWindow.Dispatcher
+                    var frame = new DispatcherFrame();
+                    bool invokedOnDispatcherThread = false;
+                    bool? bgResult = null;
+                    Exception bgEx = null;
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            bgResult = SnapshotExportService.ShowSaveDialogSafeCore(sfd, loadedWin, owner =>
+                            {
+                                invokedOnDispatcherThread = loadedWin.Dispatcher.CheckAccess();
+                                return true;
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            bgEx = ex;
+                        }
+                        finally
+                        {
+                            loadedWin.Dispatcher.BeginInvoke(new Action(() => frame.Continue = false));
+                        }
+                    });
+                    Dispatcher.PushFrame(frame);
+
+                    Assert.Null(bgEx);
+                    Assert.True(bgResult);
+                    Assert.True(invokedOnDispatcherThread, "ShowSaveDialogSafe must execute on the WPF Dispatcher UI thread");
+                }
+                catch (Exception ex)
+                {
+                    threadEx = ex;
+                }
+                finally
+                {
+                    if (loadedWin != null)
+                    {
+                        try { loadedWin.Close(); } catch { }
+                    }
+                    Dispatcher.CurrentDispatcher.InvokeShutdown();
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+
+            Assert.Null(threadEx);
+        }
+
+        [Fact]
+        public void HandleCopySnapshotAsync_TransparentPngCopiesWithoutComException_AndWebpRejectedGracefully()
+        {
+            // Valid 1x1 transparent RGBA PNG
+            const string transparentPngDataUrl =
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+            const string webpDataUrl =
+                "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+            Exception threadEx = null;
+            bool pngOk = false;
+            bool webpOk = true;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    pngOk = SnapshotExportService.HandleCopySnapshotAsync(
+                        new CopySnapshotMessage { Data = transparentPngDataUrl, RequestId = "clip-png" },
+                        null).GetAwaiter().GetResult();
+                    webpOk = SnapshotExportService.HandleCopySnapshotAsync(
+                        new CopySnapshotMessage { Data = webpDataUrl, RequestId = "clip-webp" },
+                        null).GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    threadEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+
+            Assert.Null(threadEx);
+            Assert.True(pngOk, "Transparent PNG must copy cleanly to Windows Clipboard without COMException");
+            Assert.False(webpOk, "Raw WebP bytes must be gracefully rejected without COMException");
+
+            string snapshotServiceCode = File.ReadAllText(LocateRepositoryFile("SnapshotExportService.cs"));
+            Assert.Contains("ShowSaveDialogSafe(", snapshotServiceCode);
+            string controlCode = File.ReadAllText(LocateRepositoryFile("StepViewerControl.xaml.cs"));
+            Assert.Contains("DispatchHostExportTask(", controlCode);
         }
 
         #endregion

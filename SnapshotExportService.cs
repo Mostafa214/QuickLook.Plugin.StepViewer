@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
@@ -483,6 +485,70 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
+        internal static bool CanUseDialogOwnerWindow(Window ownerWindow)
+        {
+            return ownerWindow != null && ownerWindow.IsLoaded && ownerWindow.IsVisible;
+        }
+
+        /// <summary>
+        /// Displays a WPF SaveFileDialog safely on the UI Dispatcher thread, guarding against
+        /// unloaded/invisible owner windows and temporarily clearing Topmost so QuickLook's
+        /// always-on-top preview window never obscures or blocks the Win32 Save dialog.
+        /// </summary>
+        public static bool? ShowSaveDialogSafe(Microsoft.Win32.SaveFileDialog sfd, Window ownerWindow)
+        {
+            if (sfd == null)
+                return null;
+
+            return ShowSaveDialogSafeCore(sfd, ownerWindow, owner => owner != null ? sfd.ShowDialog(owner) : sfd.ShowDialog());
+        }
+
+        internal static bool? ShowSaveDialogSafeCore(
+            Microsoft.Win32.SaveFileDialog sfd,
+            Window ownerWindow,
+            Func<Window, bool?> showDialogInvoker)
+        {
+            if (sfd == null || showDialogInvoker == null)
+                return null;
+
+            var dispatcher = ownerWindow?.Dispatcher ?? Application.Current?.Dispatcher;
+            if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished && !dispatcher.CheckAccess())
+            {
+                return dispatcher.Invoke(() => InvokeSaveDialogWithTopmostGuard(ownerWindow, showDialogInvoker));
+            }
+
+            return InvokeSaveDialogWithTopmostGuard(ownerWindow, showDialogInvoker);
+        }
+
+        private static bool? InvokeSaveDialogWithTopmostGuard(Window ownerWindow, Func<Window, bool?> showDialogInvoker)
+        {
+            bool canUseOwner = CanUseDialogOwnerWindow(ownerWindow);
+            bool hadTopmost = ownerWindow != null && ownerWindow.Topmost;
+            if (hadTopmost)
+            {
+                ownerWindow.Topmost = false;
+            }
+
+            try
+            {
+                return showDialogInvoker(canUseOwner ? ownerWindow : null);
+            }
+            finally
+            {
+                if (hadTopmost && ownerWindow != null)
+                {
+                    try
+                    {
+                        ownerWindow.Topmost = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        StepViewerControl.Log($"Failed to restore owner window Topmost state: {ex.Message}");
+                    }
+                }
+            }
+        }
+
         public static bool HandleSaveSnapshot(SaveSnapshotMessage snap)
         {
             return HandleSaveSnapshot(null, null, snap);
@@ -500,7 +566,12 @@ namespace QuickLook.Plugin.StepViewer
 
         private static async Task<bool> HandleSaveSnapshotCoreAsync(Window ownerWindow, CoreWebView2 webView, SaveSnapshotMessage snap, bool asyncIo)
         {
-            if (snap == null || string.IsNullOrEmpty(snap.Data)) return false;
+            if (snap == null || string.IsNullOrEmpty(snap.Data))
+            {
+                StepViewerControl.Log("[Security] Snapshot save rejected: empty payload.");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Empty snapshot payload.", "error", snap?.RequestId));
+                return false;
+            }
 
             string defaultName = snap.DefaultName;
             string directTargetPath = snap.TargetPath;
@@ -587,7 +658,7 @@ namespace QuickLook.Plugin.StepViewer
                     OverwritePrompt = true
                 };
 
-                bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
+                bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
                 {
                     string savePath = sfd.FileName;
@@ -631,6 +702,7 @@ namespace QuickLook.Plugin.StepViewer
         {
             if (msg == null || string.IsNullOrEmpty(msg.Data))
             {
+                StepViewerControl.Log("[Security] SAVE_FILE rejected: empty file payload.");
                 IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Empty file payload.", "error", msg?.RequestId));
                 return false;
             }
@@ -656,7 +728,7 @@ namespace QuickLook.Plugin.StepViewer
                     OverwritePrompt = true
                 };
 
-                bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
+                bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
                 {
                     string savePath = sfd.FileName;
@@ -771,6 +843,37 @@ namespace QuickLook.Plugin.StepViewer
             return true;
         }
 
+        private static void ExecuteOnStaThread(Action action)
+        {
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            {
+                action();
+                return;
+            }
+
+            Exception captured = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    captured = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.IsBackground = true;
+            staThread.Start();
+            staThread.Join();
+
+            if (captured != null)
+            {
+                ExceptionDispatchInfo.Capture(captured).Throw();
+            }
+        }
+
         /// <summary>
         /// Copies plain text to the Windows Clipboard using non-blocking async retries
         /// and reports status via HostToastMessage.
@@ -790,12 +893,12 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
             }
 
-            const int maxAttempts = 4;
+            const int maxAttempts = 5;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 try
                 {
-                    Clipboard.SetText(msg.Text, TextDataFormat.UnicodeText);
+                    ExecuteOnStaThread(() => Clipboard.SetText(msg.Text, TextDataFormat.UnicodeText));
                     IpcMessenger.TryPost(webView, HostToastMessage.Create("Copied to clipboard.", "success", msg.RequestId));
                     return true;
                 }
@@ -828,7 +931,11 @@ namespace QuickLook.Plugin.StepViewer
         public static async Task<bool> HandleCopySnapshotAsync(CopySnapshotMessage copySnap, CoreWebView2 webView = null)
         {
             if (copySnap == null || string.IsNullOrEmpty(copySnap.Data))
+            {
+                StepViewerControl.Log("[Security] Clipboard snapshot rejected: empty payload.");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Empty clipboard image payload.", "error", copySnap?.RequestId));
                 return false;
+            }
 
             try
             {
@@ -878,12 +985,12 @@ namespace QuickLook.Plugin.StepViewer
                     return false;
                 }
 
-                const int maxAttempts = 4;
+                const int maxAttempts = 5;
                 for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
                     try
                     {
-                        Clipboard.SetImage(bitmap);
+                        ExecuteOnStaThread(() => Clipboard.SetImage(bitmap));
                         StepViewerControl.Log("Copied high-res CAD export image directly to Windows Clipboard.");
                         IpcMessenger.TryPost(webView, HostToastMessage.Create("Snapshot copied to clipboard.", "success", copySnap.RequestId));
                         return true;
@@ -970,12 +1077,20 @@ namespace QuickLook.Plugin.StepViewer
         private static async Task<bool> HandleExportModelCoreAsync(Window ownerWindow, CoreWebView2 webView, ExportModelMessage msg, bool asyncIo)
         {
             if (msg == null || string.IsNullOrEmpty(msg.Data))
+            {
+                StepViewerControl.Log("[Security] Model export rejected: empty payload.");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create("Error: Empty 3D model export payload.", "error", msg?.RequestId));
                 return false;
+            }
 
             string format = (msg.Format ?? "stl").Trim().TrimStart('.').ToLowerInvariant();
             string ext = "." + format;
             if (!AllowedModelExportExtensions.Contains(ext))
+            {
+                StepViewerControl.Log($"[Security] Model export rejected: unsupported format '{format}'.");
+                IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: Unsupported export format '{format}'.", "error", msg.RequestId));
                 return false;
+            }
 
             try
             {
@@ -1053,7 +1168,7 @@ namespace QuickLook.Plugin.StepViewer
                     OverwritePrompt = true
                 };
 
-                bool? dialogResult = ownerWindow != null ? sfd.ShowDialog(ownerWindow) : sfd.ShowDialog();
+                bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
                 {
                     string savePath = sfd.FileName;

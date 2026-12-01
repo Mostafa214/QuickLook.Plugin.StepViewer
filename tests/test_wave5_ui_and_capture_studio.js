@@ -465,6 +465,149 @@ async function run() {
     assert.strictEqual(contactShadowMaterial.opacity, 0.33, 'contactShadowMaterial.opacity must be restored');
   });
 
+  await test('Capture Studio forces image/png for clipboard even when WebP format is selected, omits targetPath on save, and supports browser fallback when postHostMessage returns false', async () => {
+    const ipc = [];
+    const toasts = [];
+    const store = cadStoreMod.createCadStore();
+    const scene = new REAL_THREE.Scene();
+    const camera = new REAL_THREE.PerspectiveCamera(45, 16 / 9, 0.1, 5000);
+    const renderer = {
+      domElement: {},
+      getPixelRatio: () => 1,
+      setPixelRatio: () => {},
+      setSize: () => {},
+      getClearColor: (t) => t.setHex(0x111317),
+      getClearAlpha: () => 1,
+      setClearColor: () => {},
+      render: () => {}
+    };
+
+    const capWebView = captureMod.createCaptureStudio({
+      store,
+      postHostMessage: (m) => { ipc.push(m); },
+      showToast: (m) => toasts.push(m)
+    });
+
+    // Even when format is 'webp', clipboard destination MUST force image/png
+    const spyWebpClip = createCanvasSpy(1920, 1080);
+    await capWebView.executeEngineeringExport('clipboard', '', {
+      mode: 'transparent',
+      titleBlockMode: 'none',
+      format: 'webp',
+      scale: 1,
+      scene,
+      camera,
+      renderer,
+      createCanvas: () => spyWebpClip.canvas
+    });
+
+    assert.strictEqual(spyWebpClip.ops.toDataUrlCalls[0].mime, 'image/png', 'Clipboard copy MUST encode image/png even when UI format is WebP');
+    const clipMsg = ipc.find((m) => m.type === 'COPY_SNAPSHOT_CLIPBOARD');
+    assert.ok(clipMsg, 'COPY_SNAPSHOT_CLIPBOARD must be sent');
+    assert.strictEqual(clipMsg.format, 'png');
+    assert.ok(clipMsg.data.startsWith('data:image/png;base64,'));
+
+    // File save in WebView2 must omit targetPath and preserve WebP format + show neutral Opening Save dialog... toast
+    ipc.length = 0;
+    toasts.length = 0;
+    const spyWebpSave = createCanvasSpy(1920, 1080);
+    await capWebView.executeEngineeringExport('file', '', {
+      mode: 'dark',
+      titleBlockMode: 'none',
+      format: 'webp',
+      scale: 1,
+      scene,
+      camera,
+      renderer,
+      createCanvas: () => spyWebpSave.canvas
+    });
+
+    assert.strictEqual(spyWebpSave.ops.toDataUrlCalls[0].mime, 'image/webp');
+    const saveMsg = ipc.find((m) => m.type === 'SAVE_SNAPSHOT');
+    assert.ok(saveMsg, 'SAVE_SNAPSHOT must be sent');
+    assert.strictEqual(saveMsg.format, 'webp');
+    assert.strictEqual(saveMsg.targetPath, undefined, 'targetPath must be omitted when empty so Release builds never reject');
+    assert.ok(toasts.some((t) => t.includes('Opening Save dialog')), 'WebView2 SAVE_SNAPSHOT must show Opening Save dialog... toast');
+
+    // Browser fallback when postHostMessage explicitly returns false
+    const prevDoc = global.document;
+    const prevNav = global.navigator;
+    const prevClipboardItem = global.ClipboardItem;
+    const browserToasts = [];
+    const writtenItems = [];
+    const downloadLinks = [];
+    let clickedSaveLink = false;
+
+    global.document = {
+      body: {
+        appendChild: () => {},
+        removeChild: () => {}
+      },
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => {
+        const el = {
+          tagName: tag,
+          href: '',
+          download: '',
+          click: () => { clickedSaveLink = true; }
+        };
+        if (String(tag).toLowerCase() === 'a') downloadLinks.push(el);
+        return el;
+      }
+    };
+    Object.defineProperty(global, 'navigator', {
+      value: {
+        clipboard: {
+          write: async (items) => { writtenItems.push(...items); }
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+    global.ClipboardItem = class MockClipboardItem {
+      constructor(map) { this.map = map; }
+    };
+
+    try {
+      const capBrowser = captureMod.createCaptureStudio({
+        store,
+        postHostMessage: () => false,
+        showToast: (m) => browserToasts.push(m)
+      });
+
+      await capBrowser.executeEngineeringExport('clipboard', '', {
+        mode: 'transparent',
+        titleBlockMode: 'none',
+        format: 'webp',
+        scale: 1,
+        scene,
+        camera,
+        renderer,
+        createCanvas: () => createCanvasSpy(1280, 720).canvas
+      });
+      assert.strictEqual(writtenItems.length, 1, 'Browser fallback must call navigator.clipboard.write');
+      assert.ok(writtenItems[0].map['image/png'], 'Browser clipboard fallback must write image/png ClipboardItem');
+
+      await capBrowser.executeEngineeringExport('file', '', {
+        mode: 'dark',
+        titleBlockMode: 'none',
+        format: 'png',
+        scale: 1,
+        scene,
+        camera,
+        renderer,
+        createCanvas: () => createCanvasSpy(1280, 720).canvas
+      });
+      assert.strictEqual(clickedSaveLink, true, 'Browser file save fallback must trigger <a download> click');
+      assert.ok(downloadLinks[0].download.endsWith('.png'));
+    } finally {
+      global.document = prevDoc;
+      Object.defineProperty(global, 'navigator', { value: prevNav, configurable: true, writable: true });
+      global.ClipboardItem = prevClipboardItem;
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // 6. AutoUpdater Hardening & WorkbenchUI Host IPC + Command Palette
   // ---------------------------------------------------------------------------

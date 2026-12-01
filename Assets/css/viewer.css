@@ -1691,16 +1691,39 @@ body.drawer-open .viewcube-container {
 .infill-presets-row .btn-preset-infill {
   flex: 1;
   font-size: 10px;
-  padding: 3px 0;
+  padding: 4px 0;
   justify-content: center;
   font-variant-numeric: tabular-nums;
+  background: var(--token-bg-input);
+  border: 1px solid var(--token-border-medium);
+  color: var(--token-text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
 
-.infill-presets-row .btn-preset-infill.active {
-  background: var(--token-bg-item-active);
+.infill-presets-row .btn-preset-infill:hover {
+  background: var(--token-bg-item-hover);
   border-color: var(--token-border-active);
-  color: var(--token-text-accent);
-  font-weight: 600;
+  color: var(--token-text-primary);
+}
+
+.infill-presets-row .btn-preset-infill.active,
+.infill-presets-row .btn-preset-infill.active:hover {
+  background: var(--token-bg-item-active);
+  border-color: var(--token-accent-hover);
+  color: var(--token-text-accent-strong);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px rgba(249, 115, 22, 0.22);
+}
+
+.infill-presets-row .btn-preset-infill:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+.infill-presets-row .btn-preset-infill.active:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring), inset 0 0 0 1px rgba(249, 115, 22, 0.22);
 }
 
 .infill-metrics-grid {
@@ -4243,6 +4266,49 @@ body.theme-light .tree-batch-btn:hover {
   background: #F1F5F9;
   color: #0F172A;
   border-color: #94A3B8;
+}
+
+[data-theme="light"] .infill-presets-row .btn-preset-infill,
+body.theme-light .infill-presets-row .btn-preset-infill,
+html.theme-light .infill-presets-row .btn-preset-infill {
+  background: #F8FAFC;
+  border-color: #CBD5E1;
+  color: #334155;
+}
+
+[data-theme="light"] .infill-presets-row .btn-preset-infill:hover,
+body.theme-light .infill-presets-row .btn-preset-infill:hover,
+html.theme-light .infill-presets-row .btn-preset-infill:hover {
+  background: #F1F5F9;
+  border-color: #EA580C;
+  color: #0F172A;
+}
+
+[data-theme="light"] .infill-presets-row .btn-preset-infill.active,
+body.theme-light .infill-presets-row .btn-preset-infill.active,
+html.theme-light .infill-presets-row .btn-preset-infill.active,
+[data-theme="light"] .infill-presets-row .btn-preset-infill.active:hover,
+body.theme-light .infill-presets-row .btn-preset-infill.active:hover,
+html.theme-light .infill-presets-row .btn-preset-infill.active:hover {
+  background: rgba(234, 88, 12, 0.14);
+  border-color: #EA580C;
+  color: #9A3412;
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px rgba(234, 88, 12, 0.20);
+}
+
+[data-theme="light"] .infill-presets-row .btn-preset-infill:focus-visible,
+body.theme-light .infill-presets-row .btn-preset-infill:focus-visible,
+html.theme-light .infill-presets-row .btn-preset-infill:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+[data-theme="light"] .infill-presets-row .btn-preset-infill.active:focus-visible,
+body.theme-light .infill-presets-row .btn-preset-infill.active:focus-visible,
+html.theme-light .infill-presets-row .btn-preset-infill.active:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring), inset 0 0 0 1px rgba(234, 88, 12, 0.20);
 }
 
 [data-theme="light"] .analysis-card,

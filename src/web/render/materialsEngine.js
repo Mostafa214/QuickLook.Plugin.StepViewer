@@ -663,11 +663,16 @@ export function createMaterialsEngine(deps = {}) {
       const target = bodies.find((b) => b && b.id === targetIdx);
       if (target) applyMaterialVisualsToBody(target, matched, modelRadius);
     } else {
+      store.set('activeMaterialDensity', matched.density, { silent: true });
+      store.set('activeMaterialName', matched.name, { silent: true });
       for (const b of bodies) {
         applyMaterialVisualsToBody(b, matched, modelRadius);
       }
     }
     requestRender(3);
+    if (isMassPanelInitialized) {
+      updatePhysicalPropertiesCard();
+    }
     return matched;
   }
 
@@ -744,10 +749,74 @@ export function createMaterialsEngine(deps = {}) {
     savePersistedCustomMaterials(customMaterials);
   }
 
+  function syncInfillDomControls() {
+    if (typeof document === 'undefined') return;
+    const infillSlider = typeof document.getElementById === 'function'
+      ? /** @type {HTMLInputElement | null} */ (document.getElementById('infill-slider'))
+      : null;
+    if (infillSlider) {
+      infillSlider.value = String(currentInfillPercent);
+    }
+    const valEl = typeof document.getElementById === 'function'
+      ? document.getElementById('infill-val')
+      : null;
+    if (valEl) {
+      valEl.textContent = `${currentInfillPercent}%`;
+    }
+
+    /** @type {Set<any>} */
+    const btnSet = new Set();
+    if (typeof document.querySelectorAll === 'function') {
+      for (const b of Array.from(document.querySelectorAll('.btn-preset-infill'))) {
+        if (b) btnSet.add(b);
+      }
+    }
+    const sectionEl = typeof document.getElementById === 'function'
+      ? document.getElementById('section-infill')
+      : null;
+    if (sectionEl && typeof sectionEl.querySelectorAll === 'function') {
+      for (const b of Array.from(sectionEl.querySelectorAll('.btn-preset-infill'))) {
+        if (b) btnSet.add(b);
+      }
+    }
+    for (const b of btnSet) {
+      const bVal = Number(b?.dataset?.infill ?? b?.getAttribute?.('data-infill'));
+      const isActive = Number.isFinite(bVal) && bVal === currentInfillPercent;
+      if (b?.classList && typeof b.classList.toggle === 'function') {
+        b.classList.toggle('active', isActive);
+      }
+      if (typeof b?.setAttribute === 'function') {
+        b.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      }
+    }
+  }
+
+  /** @param {any} target @param {any} boundaryEl */
+  function findInfillPresetButton(target, boundaryEl) {
+    if (!target) return null;
+    if (typeof target.closest === 'function') {
+      const matched = target.closest('.btn-preset-infill');
+      if (matched) return matched;
+    }
+    let cur = target;
+    while (cur && cur !== boundaryEl) {
+      const hasClass = cur.classList && typeof cur.classList.contains === 'function' && cur.classList.contains('btn-preset-infill');
+      const hasAttr = typeof cur.getAttribute === 'function' && cur.getAttribute('data-infill') !== null;
+      const hasDataset = Boolean(cur.dataset && cur.dataset.infill !== undefined);
+      if (hasClass || hasAttr || hasDataset) return cur;
+      cur = cur.parentNode || null;
+    }
+    return null;
+  }
+
   /** @param {number} pct */
   function setInfill(pct) {
     currentInfillPercent = clampInfill(pct);
     savePersistedInfill(currentInfillPercent);
+    syncInfillDomControls();
+    if (isMassPanelInitialized) {
+      updatePhysicalPropertiesCard();
+    }
     return currentInfillPercent;
   }
 
@@ -766,11 +835,25 @@ export function createMaterialsEngine(deps = {}) {
           ? body.data.areaMm2
           : (typeof body.mesh?.userData?.areaMm2 === 'number' ? body.mesh.userData.areaMm2 : 0);
         let bboxMm = props ? props.bbox : { x: 0, y: 0, z: 0 };
+        let resolvedFromBox = false;
         if (body.mesh) {
-          const box = new THREE.Box3().setFromObject(body.mesh);
-          if (!box.isEmpty()) {
-            const s = box.getSize(new THREE.Vector3());
-            bboxMm = { x: s.x, y: s.y, z: s.z };
+          try {
+            const box = new THREE.Box3().setFromObject(body.mesh);
+            if (!box.isEmpty()) {
+              const s = box.getSize(new THREE.Vector3());
+              bboxMm = { x: s.x, y: s.y, z: s.z };
+              resolvedFromBox = true;
+            }
+          } catch (_) {
+            // fallback to body.data.bbox below
+          }
+        }
+        if (!resolvedFromBox && body.data?.bbox) {
+          const b = body.data.bbox;
+          if (Array.isArray(b) && b.length >= 3) {
+            bboxMm = { x: Number(b[0]) || 0, y: Number(b[1]) || 0, z: Number(b[2]) || 0 };
+          } else if (typeof b === 'object' && b.x !== undefined) {
+            bboxMm = { x: Number(b.x) || 0, y: Number(b.y) || 0, z: Number(b.z) || 0 };
           }
         }
         return { volMm3, areaMm2, bboxMm };
@@ -903,6 +986,7 @@ export function createMaterialsEngine(deps = {}) {
       );
       setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}% of 1kg spool`);
 
+      syncInfillDomControls();
       renderMaterialsUI(volMm3 / 1000.0);
     }
 
@@ -943,43 +1027,48 @@ export function createMaterialsEngine(deps = {}) {
       });
 
       const infillSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('infill-slider'));
-      if (infillSlider) {
-        infillSlider.value = String(currentInfillPercent);
+      const onSliderChanged = () => {
+        if (!infillSlider) return;
+        setInfill(Number(infillSlider.value));
+      };
+      addListener(infillSlider, 'input', onSliderChanged);
+      addListener(infillSlider, 'change', onSliderChanged);
+
+      /** @param {any} btn @param {any} [evt] */
+      const handlePresetActivate = (btn, evt) => {
+        if (!btn) return;
+        if (evt && typeof evt === 'object') {
+          if (evt._v4InfillHandled) return;
+          evt._v4InfillHandled = true;
+        }
+        const val = Number(btn?.dataset?.infill ?? btn?.getAttribute?.('data-infill'));
+        if (!Number.isFinite(val)) return;
+        setInfill(val);
+      };
+
+      const infillSection = document.getElementById('section-infill');
+      if (infillSection) {
+        addListener(infillSection, 'click', (/** @type {any} */ e) => {
+          const btn = findInfillPresetButton(e?.target, infillSection);
+          if (btn) handlePresetActivate(btn, e);
+        });
       }
+
       const presetBtns = typeof document.querySelectorAll === 'function'
         ? Array.from(document.querySelectorAll('.btn-preset-infill[data-infill]'))
         : [];
-      const syncPresetButtons = (activeVal) => {
-        for (const btn of presetBtns) {
-          const b = /** @type {any} */ (btn);
-          const bVal = Number(b?.dataset?.infill ?? b?.getAttribute?.('data-infill'));
-          if (b?.classList) b.classList.toggle('active', bVal === activeVal);
-        }
-      };
-      syncPresetButtons(currentInfillPercent);
-
-      addListener(infillSlider, 'input', () => {
-        if (!infillSlider) return;
-        setInfill(Number(infillSlider.value));
-        const valEl = document.getElementById('infill-val');
-        if (valEl) valEl.textContent = `${currentInfillPercent}%`;
-        syncPresetButtons(currentInfillPercent);
-        updatePhysicalPropertiesCard();
-      });
-
       for (const btn of presetBtns) {
-        addListener(btn, 'click', () => {
-          const b = /** @type {any} */ (btn);
-          const val = Number(b?.dataset?.infill ?? b?.getAttribute?.('data-infill'));
-          if (!Number.isFinite(val)) return;
-          setInfill(val);
-          if (infillSlider) infillSlider.value = String(currentInfillPercent);
-          const valEl = document.getElementById('infill-val');
-          if (valEl) valEl.textContent = `${currentInfillPercent}%`;
-          syncPresetButtons(currentInfillPercent);
-          updatePhysicalPropertiesCard();
-        });
+        const b = /** @type {any} */ (btn);
+        if (!b._v4InfillBound) {
+          b._v4InfillBound = true;
+          addListener(b, 'click', (/** @type {any} */ e) => handlePresetActivate(b, e));
+          panelCleanups.push(() => {
+            b._v4InfillBound = false;
+          });
+        }
       }
+
+      syncInfillDomControls();
 
       const customForm = document.getElementById('custom-mat-form');
       const customName = /** @type {HTMLInputElement | null} */ (document.getElementById('custom-mat-name'));
@@ -1031,6 +1120,13 @@ export function createMaterialsEngine(deps = {}) {
 
     panelCleanups.push(store.on('unitChanged', () => updatePhysicalPropertiesCard()));
     panelCleanups.push(store.on('modelLoaded', () => updatePhysicalPropertiesCard()));
+    panelCleanups.push(
+      store.on('change', (/** @type {any} */ evt) => {
+        if (evt && (evt.key === 'selectedBodyForProps' || evt.key === 'modelPhysicalProps' || evt.key === 'modelBodies')) {
+          updatePhysicalPropertiesCard();
+        }
+      })
+    );
 
     updatePhysicalPropertiesCard();
 

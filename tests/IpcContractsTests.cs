@@ -209,5 +209,27 @@ namespace QuickLook.Plugin.StepViewer.Tests
             Assert.NotNull(saveFileEmptyName);
             Assert.Equal("fallback.txt", saveFileEmptyName.FileName);
         }
+
+        [Fact]
+        public void Parse_CopySnapshotClipboard_AndSaveSnapshotFileNameEnvelope_ParseCleanly()
+        {
+            string flatCopy = "{\"type\":\"COPY_SNAPSHOT_CLIPBOARD\",\"requestId\":\"clip-1\",\"format\":\"png\",\"data\":\"data:image/png;base64,AAA\"}";
+            var flatCopyMsg = Assert.IsType<CopySnapshotMessage>(IpcMessageParser.Parse(flatCopy));
+            Assert.Equal("clip-1", flatCopyMsg.RequestId);
+            Assert.Equal("png", flatCopyMsg.Format);
+            Assert.Equal("data:image/png;base64,AAA", flatCopyMsg.Data);
+
+            string envCopy = "{\"type\":\"COPY_SNAPSHOT_CLIPBOARD\",\"payload\":{\"requestId\":\"clip-2\",\"format\":\"png\",\"data\":\"data:image/png;base64,BBB\"}}";
+            var envCopyMsg = Assert.IsType<CopySnapshotMessage>(IpcMessageParser.Parse(envCopy));
+            Assert.Equal("clip-2", envCopyMsg.RequestId);
+            Assert.Equal("png", envCopyMsg.Format);
+            Assert.Equal("data:image/png;base64,BBB", envCopyMsg.Data);
+
+            string envSave = "{\"type\":\"SAVE_SNAPSHOT\",\"payload\":{\"requestId\":\"snap-9\",\"fileName\":\"part_iso7200.pdf\",\"format\":\"pdf\",\"data\":\"data:application/pdf;base64,JVBERi0=\"}}";
+            var envSaveMsg = Assert.IsType<SaveSnapshotMessage>(IpcMessageParser.Parse(envSave));
+            Assert.Equal("snap-9", envSaveMsg.RequestId);
+            Assert.Equal("part_iso7200.pdf", envSaveMsg.DefaultName);
+            Assert.Equal("pdf", envSaveMsg.Format);
+        }
     }
 }
