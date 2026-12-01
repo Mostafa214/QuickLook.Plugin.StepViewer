@@ -201,6 +201,7 @@ export function buildIntactCachePayload(data, activeFormat, fileName) {
  *
  * @param {{
  *   store?: typeof cadStore,
+ *   renderer?: any,
  *   webview?: { postMessage: (msg: any) => void, addEventListener: (ev: string, fn: Function) => void, removeEventListener?: (ev: string, fn: Function) => void } | null,
  *   onLoadUrl?: (payload: { url: string, fileName: string, requestId: string | null, raw: any }) => void,
  *   onMultiBodyDrawerOpen?: (meshCount: number) => number | void,
@@ -215,7 +216,7 @@ export function createRendererCore(options = {}) {
   /** @type {THREE.Scene | null} */
   let scene = null;
   /** @type {THREE.WebGLRenderer | null} */
-  let renderer = null;
+  let renderer = options.renderer || null;
   /** @type {THREE.PerspectiveCamera | THREE.OrthographicCamera | null} */
   let camera = null;
   /** @type {THREE.PerspectiveCamera | null} */
@@ -278,6 +279,7 @@ export function createRendererCore(options = {}) {
   let stopDprWatcher = null;
   /** @type {Array<() => void>} */
   const unsubscribers = [];
+  let storeListenersBound = false;
 
   /** @param {number} [frames=2] */
   function requestRender(frames = 2) {
@@ -285,6 +287,44 @@ export function createRendererCore(options = {}) {
     if (count > renderDirtyFrames) {
       renderDirtyFrames = count;
     }
+  }
+
+  function invalidateShadowMapAndRender(frames = 3) {
+    if (renderer && renderer.shadowMap) {
+      renderer.shadowMap.needsUpdate = true;
+    }
+    requestRender(frames);
+  }
+
+  function ensureStoreListeners() {
+    if (storeListenersBound) return;
+    storeListenersBound = true;
+    unsubscribers.push(store.on('renderRequested', (p) => {
+      if (p && p.updateShadows && renderer && renderer.shadowMap) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      requestRender((p && p.frames) || 3);
+    }));
+    unsubscribers.push(store.on('visibilityChanged', () => invalidateShadowMapAndRender(3)));
+    unsubscribers.push(store.on('ghostChanged', () => invalidateShadowMapAndRender(3)));
+    unsubscribers.push(store.on('explodeChanged', () => {
+      invalidateShadowMapAndRender(3);
+      if (contactShadowMesh && !realViewEngine.isActive() && modelGroup.children.length > 0) {
+        const baseSize = contactShadowMesh.userData && contactShadowMesh.userData.baseSize ? contactShadowMesh.userData.baseSize : 0;
+        if (baseSize > 0) {
+          const box = new THREE.Box3().setFromObject(modelGroup);
+          if (!box.isEmpty()) {
+            const size = box.getSize(new THREE.Vector3());
+            const center = box.getCenter(new THREE.Vector3());
+            const neededW = Math.max(size.x * 2.0, size.z * 2.0, baseSize);
+            const scaleXZ = Math.max(1.0, neededW / baseSize);
+            contactShadowMesh.position.x = center.x;
+            contactShadowMesh.position.z = center.z;
+            contactShadowMesh.scale.set(scaleXZ, 1, scaleXZ);
+          }
+        }
+      }
+    }));
   }
 
   /**
@@ -438,6 +478,7 @@ export function createRendererCore(options = {}) {
     contactShadowMesh.position.set(center.x, box.min.y - 0.01, center.z);
     contactShadowMesh.receiveShadow = true;
     contactShadowMesh.name = 'ground_contact_shadow';
+    contactShadowMesh.userData = { baseSize: shadowW };
     contactShadowMesh.visible = !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
     scene.add(contactShadowMesh);
   }
@@ -981,12 +1022,14 @@ export function createRendererCore(options = {}) {
   /**
    * Initialize the Three.js WebGL2 viewport, lighting rig, OrbitControls, DPR watcher, and IPC router.
    * @param {HTMLElement | null} [container]
+   * @param {{ renderer?: any, controls?: any, scene?: THREE.Scene, camera?: any }} [initOpts]
    */
-  function initViewport(container) {
+  function initViewport(container, initOpts = {}) {
     configureThreeGlobals();
+    ensureStoreListeners();
 
-    scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x191c22);
+    scene = initOpts.scene || new THREE.Scene();
+    if (!initOpts.scene) scene.background = new THREE.Color(0x191c22);
     scene.add(modelGroup);
     scene.add(measureGroup);
     scene.add(explodeTrailsGroup);
@@ -995,41 +1038,49 @@ export function createRendererCore(options = {}) {
     const w = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
     const h = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
 
-    perspCamera = new THREE.PerspectiveCamera(45, w / h, 0.1, 50000);
-    perspCamera.position.set(100, 100, 100);
+    perspCamera = initOpts.camera || new THREE.PerspectiveCamera(45, w / h, 0.1, 50000);
+    if (!initOpts.camera) perspCamera.position.set(100, 100, 100);
     camera = perspCamera;
 
-    renderer = new THREE.WebGLRenderer({
+    renderer = initOpts.renderer || new THREE.WebGLRenderer({
       antialias: true,
       alpha: true,
       stencil: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true
     });
-    renderer.setPixelRatio(Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2.0));
-    renderer.setSize(w, h);
-    renderer.toneMapping = THREE.AgXToneMapping;
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMappingExposure = 1.08;
-    renderer.localClippingEnabled = true;
-    renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = true;
+    if (!initOpts.renderer) {
+      renderer.setPixelRatio(Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2.0));
+      renderer.setSize(w, h);
+      renderer.toneMapping = THREE.AgXToneMapping;
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMappingExposure = 1.08;
+      renderer.localClippingEnabled = true;
+    }
+    if (renderer.shadowMap) {
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.autoUpdate = false;
+      renderer.shadowMap.needsUpdate = true;
+    }
 
-    if (container && typeof container.appendChild === 'function') {
+    if (container && typeof container.appendChild === 'function' && renderer.domElement) {
       container.appendChild(renderer.domElement);
     }
 
     studioEnvTexture = generatePmremFromProceduralDome(renderer, false);
     if (studioEnvTexture) scene.environment = studioEnvTexture;
 
-    controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.screenSpacePanning = true;
+    controls = initOpts.controls || new OrbitControls(camera, renderer.domElement);
+    if (!initOpts.controls && controls) {
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.screenSpacePanning = true;
+    }
     unsubscribers.push(applyCadMouseNavigation(controls, renderer.domElement));
-    controls.addEventListener('change', () => requestRender(3));
+    if (controls && typeof controls.addEventListener === 'function') {
+      controls.addEventListener('change', () => requestRender(3));
+    }
 
     ambientLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.35);
     scene.add(ambientLight);
@@ -1053,7 +1104,6 @@ export function createRendererCore(options = {}) {
     scene.add(rimLight);
 
     store.patch({ scene, camera, renderer, controls, modelGroup, measureGroup, modelEdgeFeatures }, { silent: true });
-    unsubscribers.push(store.on('renderRequested', (p) => requestRender(p?.frames || 3)));
 
     // Watch monitor DPR changes via matchMedia
     stopDprWatcher = watchDevicePixelRatio((dpr) => {
@@ -1105,6 +1155,7 @@ export function createRendererCore(options = {}) {
       const u = unsubscribers.pop();
       if (u) u();
     }
+    storeListenersBound = false;
     clearModel();
     ssaoPipeline.dispose();
     realViewEngine.dispose();
@@ -1128,10 +1179,13 @@ export function createRendererCore(options = {}) {
     camera = null;
   }
 
+  ensureStoreListeners();
+
   return {
     initViewport,
     dispose,
     requestRender,
+    getRenderDirtyFrames: () => renderDirtyFrames,
     renderFrame,
     clearModel,
     ingestTessellatedModel,

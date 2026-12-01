@@ -13,6 +13,7 @@
 import * as THREE from 'three';
 import { cadStore } from '../core/cadStore.js';
 import { escapeHtml } from '../core/sanitize.js';
+import { resolveThreeColor } from '../render/displayModes.js';
 
 export const AUTO_COLOR_PALETTE = Object.freeze([
   '#3b82f6', '#f97316', '#10b981', '#a855f7',
@@ -80,9 +81,10 @@ export function createAppearancePopover(deps = {}) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
   }
 
-  function reqRender(frames = 2) {
-    if (typeof deps.requestRender === 'function') deps.requestRender(frames);
-    else store.emit('renderRequested', { reason: 'appearancePopover', frames });
+  function reqRender(frames = 3) {
+    const count = typeof frames === 'number' && frames > 0 ? Math.ceil(frames) : 3;
+    if (typeof deps.requestRender === 'function') deps.requestRender(count);
+    store.emit('renderRequested', { reason: 'appearancePopover', frames: count, updateShadows: true });
   }
 
   function getBodies() {
@@ -238,16 +240,25 @@ export function createAppearancePopover(deps = {}) {
     const b = findBody(bodyId);
     if (!b?.mesh?.material) return;
 
-    b.mesh.material.vertexColors = false;
-    b.mesh.material.color.set(hexColor);
-    if (typeof b.mesh.material.color.convertSRGBToLinear === 'function') {
-      b.mesh.material.color.convertSRGBToLinear();
+    const resolved = resolveThreeColor(hexColor);
+    const applyToMat = (/** @type {any} */ mat) => {
+      if (!mat) return;
+      mat.vertexColors = false;
+      if (mat.color) {
+        if (typeof mat.color.copy === 'function') mat.color.copy(resolved);
+        else if (typeof mat.color.set === 'function') mat.color.set(hexColor);
+      }
+      if (metalness !== undefined) mat.metalness = metalness;
+      if (roughness !== undefined) mat.roughness = roughness;
+      if (clearcoat !== undefined) mat.clearcoat = clearcoat;
+      if (clearcoatRoughness !== undefined) mat.clearcoatRoughness = clearcoatRoughness;
+      mat.needsUpdate = true;
+    };
+
+    applyToMat(b.mesh.material);
+    if (b.material && b.material !== b.mesh.material) {
+      applyToMat(b.material);
     }
-    if (metalness !== undefined) b.mesh.material.metalness = metalness;
-    if (roughness !== undefined) b.mesh.material.roughness = roughness;
-    if (clearcoat !== undefined) b.mesh.material.clearcoat = clearcoat;
-    if (clearcoatRoughness !== undefined) b.mesh.material.clearcoatRoughness = clearcoatRoughness;
-    b.mesh.material.needsUpdate = true;
     if (b.mesh.userData) b.mesh.userData.hasCustomMaterial = true;
     b.customColor = hexColor;
 
@@ -259,7 +270,10 @@ export function createAppearancePopover(deps = {}) {
       const hexValEl = document.getElementById('popover-color-hex-val');
       if (hexValEl) hexValEl.textContent = String(hexColor).toUpperCase();
     }
-    reqRender(2);
+    if (store.get('isSectionActive')) {
+      deps.sectionEngine?.rebuildSectionStencilMeshes?.();
+    }
+    reqRender(3);
   }
 
   /**
@@ -271,7 +285,7 @@ export function createAppearancePopover(deps = {}) {
     if (!b?.mesh?.material) return;
     const mat = b.mesh.material;
 
-    const origColor = b.originalColor || b.mesh.userData?.originalColor || new THREE.Color(0xb8c0cc).convertSRGBToLinear();
+    const origColor = b.originalColor || b.mesh.userData?.originalColor || new THREE.Color(0xb8c0cc);
     const hasFaceColors = Boolean(b.mesh.userData?.hasOriginalFaceColors && b.mesh.geometry?.attributes?.color);
     const isRv = Boolean(deps.realView?.isActive?.());
     const defaults = isRv ? REALVIEW_PBR_DEFAULTS : STUDIO_PBR_DEFAULTS;
@@ -296,7 +310,19 @@ export function createAppearancePopover(deps = {}) {
     mat.transparent = false;
     mat.depthWrite = true;
     mat.needsUpdate = true;
-    if (b.mesh.userData) b.mesh.userData.hasCustomMaterial = false;
+    if (b.material && b.material !== mat) {
+      b.material.vertexColors = hasFaceColors;
+      b.material.color?.copy?.(hasFaceColors ? new THREE.Color(0xffffff) : origColor);
+      b.material.opacity = 1.0;
+      b.material.transparent = false;
+      b.material.depthWrite = true;
+      b.material.needsUpdate = true;
+    }
+    if (b.mesh.userData) {
+      b.mesh.userData.hasCustomMaterial = false;
+      b.mesh.userData.isGhosted = false;
+    }
+    if (b.mesh) b.mesh.renderOrder = 0;
 
     b.customColor = null;
     b.materialPreset = null;
@@ -321,8 +347,9 @@ export function createAppearancePopover(deps = {}) {
     if (store.get('isSectionActive')) {
       deps.sectionEngine?.rebuildSectionStencilMeshes?.();
     }
+    store.emit('ghostChanged', { bodyId, opacity: 1.0, isGhosted: false });
     toast(`Restored original CAD color for ${b.name}`);
-    reqRender(2);
+    reqRender(3);
   }
 
   /**
@@ -338,8 +365,15 @@ export function createAppearancePopover(deps = {}) {
     b.mesh.material.transparent = alpha < 0.999;
     b.mesh.material.depthWrite = alpha > 0.85;
     b.mesh.material.needsUpdate = true;
+    if (b.material && b.material !== b.mesh.material) {
+      b.material.opacity = alpha;
+      b.material.transparent = alpha < 0.999;
+      b.material.depthWrite = alpha > 0.85;
+      b.material.needsUpdate = true;
+    }
 
     if (alpha < 0.999) b.isGhosted = false;
+    if (b.mesh.userData) b.mesh.userData.isGhosted = Boolean(b.isGhosted);
 
     if (typeof document !== 'undefined') {
       const opVal = document.getElementById('popover-opacity-val');
@@ -351,7 +385,7 @@ export function createAppearancePopover(deps = {}) {
       deps.sectionEngine?.rebuildSectionStencilMeshes?.();
     }
     store.emit('ghostChanged', { bodyId, opacity: alpha, isGhosted: b.isGhosted });
-    reqRender(2);
+    reqRender(3);
   }
 
   /** @param {any} bodyId @param {string} matName @param {number} [density] @param {string} [hexColor] @param {number} [roughness] */
@@ -372,6 +406,8 @@ export function createAppearancePopover(deps = {}) {
     setBodyColor(bodyId, finalHex, finalMetal, finalRough, finalClearcoat, finalClearcoatRough);
     if (pbr && typeof pbr.opacity === 'number' && (pbr.transparent || pbr.opacity < 0.999)) {
       setBodyOpacity(bodyId, Math.round(pbr.opacity * 100));
+    } else if (b.mesh.material.transparent || b.mesh.material.opacity < 0.999) {
+      setBodyOpacity(bodyId, 100);
     }
     updatePopoverMaterialMeter(b);
     toast(`Applied ${matName} preset (${b.materialDensity} g/cm³) to ${b.name}`);
@@ -383,16 +419,28 @@ export function createAppearancePopover(deps = {}) {
     bodies.forEach((b, idx) => {
       if (!b?.mesh?.material) return;
       const color = AUTO_COLOR_PALETTE[idx % AUTO_COLOR_PALETTE.length];
+      const resolved = resolveThreeColor(color);
       b.mesh.material.vertexColors = false;
-      b.mesh.material.color.set(color);
-      b.mesh.material.color.convertSRGBToLinear?.();
+      if (typeof b.mesh.material.color?.copy === 'function') {
+        b.mesh.material.color.copy(resolved);
+      } else {
+        b.mesh.material.color?.set?.(color);
+      }
+      if (b.material && b.material !== b.mesh.material && b.material.color) {
+        b.material.vertexColors = false;
+        b.material.color.copy?.(resolved);
+        b.material.needsUpdate = true;
+      }
       if (b.mesh.userData) b.mesh.userData.hasCustomMaterial = true;
       b.mesh.material.needsUpdate = true;
       b.customColor = color;
       getAssemblyTree()?.updateTreeItemState?.(b.id);
     });
+    if (store.get('isSectionActive')) {
+      deps.sectionEngine?.rebuildSectionStencilMeshes?.();
+    }
     toast(`Auto-colorized assembly (${bodies.length} bodies)`);
-    reqRender(2);
+    reqRender(3);
   }
 
   function updatePropsBodySelect() {
@@ -510,6 +558,7 @@ export function createAppearancePopover(deps = {}) {
     setBodyColor,
     resetBodyColor,
     setBody3DPrintMaterial,
+    applyBodyMaterialPreset: setBody3DPrintMaterial,
     setBodyOpacity,
     autoColorizeAssembly,
     updatePropsBodySelect,

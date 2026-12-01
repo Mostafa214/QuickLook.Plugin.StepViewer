@@ -585,6 +585,7 @@ export function createExplodedView(ctx = {}) {
     getExplodePercent: () => currentPercent,
     setTrailsActive: (active) => {
       isTrailsActive = Boolean(active);
+      store.set('isExplodeTrailsActive', isTrailsActive, { silent: true });
       if (isInitialized) setExplodeProgress(currentPercent, false);
     },
     isTrailsActive: () => isTrailsActive,

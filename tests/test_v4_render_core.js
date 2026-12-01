@@ -7,6 +7,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const renderMod = (name) => import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'render', name)).href);
+const uiMod = (name) => import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'ui', name)).href);
 const coreMod = (name) => import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'core', name)).href);
 
 let passed = 0;
@@ -1232,8 +1233,8 @@ test('explodedView: grounded lowest-part anchor & zero pairwise AABB overlap on 
         assert.ok(boxes[i].min.y >= floorMinY - 1e-3, `mode=${mode} pct=${pct} ${bodies[i].name} min.y=${boxes[i].min.y} < ${floorMinY}`);
       }
 
-      // Zero pairwise AABB overlaps at 100% in radial & axial_y (with positive gap)
-      if (pct === 100 && (mode === 'radial' || mode === 'axial_y')) {
+      // Zero pairwise AABB overlaps at 100% across all 4 modes (radial, axial_x, axial_y, axial_z)
+      if (pct === 100) {
         for (let i = 0; i < boxes.length; i++) {
           for (let j = i + 1; j < boxes.length; j++) {
             const ox = Math.min(boxes[i].max.x, boxes[j].max.x) - Math.max(boxes[i].min.x, boxes[j].min.x);
@@ -1248,6 +1249,420 @@ test('explodedView: grounded lowest-part anchor & zero pairwise AABB overlap on 
     ex.setExplodeProgress(0, false);
   }
   ex.resetExplodedView();
+});
+
+// =============================================================
+// 21. Track B1: rendererCore shadowMap invalidation, animateLoop dirty render,
+//     appearancePopover no double-gamma, & assemblyTree immediate render sync
+// =============================================================
+test('B1: shadowMap invalidation, stationary animateLoop rAF, zero double-gamma & assemblyTree render sync', async () => {
+  const THREE = await import('three');
+  const { createRendererCore } = await renderMod('rendererCore.js');
+  const { createAppearancePopover, linearToSrgbHexString } = await uiMod('appearancePopover.js');
+  const { createAssemblyTree } = await uiMod('assemblyTree.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  const mockRenderer = createMockRenderer(true, 4);
+  mockRenderer.domElement = {
+    style: {},
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const cam = new THREE.PerspectiveCamera(45, 1.6, 0.1, 10000);
+  cam.position.set(100, 100, 100);
+  cam.lookAt(0, 0, 0);
+  const mockControls = {
+    target: new THREE.Vector3(),
+    mouseButtons: null,
+    addEventListener() {},
+    update() { return false; },
+    dispose() {}
+  };
+
+  const rafQueue = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+
+  try {
+    const core = createRendererCore({ store });
+    core.initViewport(null, { renderer: mockRenderer, controls: mockControls, camera: cam });
+
+    // Drain initial startup frames so renderDirtyFrames hits 0 and camera is stationary
+    while (core.getRenderDirtyFrames() > 0 && rafQueue.length > 0) {
+      const fn = rafQueue.shift();
+      fn();
+    }
+    const basePasses = mockRenderer._passes.length;
+    assert.equal(core.getRenderDirtyFrames(), 0);
+    mockRenderer.shadowMap.needsUpdate = false;
+
+    // 1. visibilityChanged invalidates shadowMap & schedules renderDirtyFrames > 0; next rAF renders even when camera is stationary!
+    store.emit('visibilityChanged', { bodyId: 0, visible: false });
+    assert.equal(mockRenderer.shadowMap.needsUpdate, true, 'visibilityChanged must set renderer.shadowMap.needsUpdate = true');
+    assert.ok(core.getRenderDirtyFrames() > 0, 'visibilityChanged must set renderDirtyFrames > 0');
+    const nextFrameFn = rafQueue.shift();
+    assert.ok(nextFrameFn, 'rAF callback must remain queued');
+    nextFrameFn();
+    assert.ok(mockRenderer._passes.length > basePasses, 'stationary camera must still render on next rAF when renderDirtyFrames > 0');
+
+    // 2. ghostChanged invalidates shadowMap & sets renderDirtyFrames > 0
+    mockRenderer.shadowMap.needsUpdate = false;
+    while (core.getRenderDirtyFrames() > 0 && rafQueue.length > 0) rafQueue.shift()();
+    store.emit('ghostChanged', { bodyId: 0, isGhosted: true });
+    assert.equal(mockRenderer.shadowMap.needsUpdate, true, 'ghostChanged must set renderer.shadowMap.needsUpdate = true');
+    assert.ok(core.getRenderDirtyFrames() >= 3, 'ghostChanged must schedule >= 3 dirty frames');
+
+    // 3. renderRequested with updateShadows: true invalidates shadowMap
+    mockRenderer.shadowMap.needsUpdate = false;
+    store.emit('renderRequested', { reason: 'test', frames: 3, updateShadows: true });
+    assert.equal(mockRenderer.shadowMap.needsUpdate, true, 'renderRequested({ updateShadows: true }) must invalidate shadowMap');
+
+    // 4. appearancePopover: zero double-gamma darkening on setBodyColor / autoColorizeAssembly / resetBodyColor
+    const cube = createCubeMesh(THREE, 20);
+    const body = {
+      id: 0,
+      name: 'OrangePart',
+      ...cube,
+      originalColor: new THREE.Color('#3b82f6'),
+      data: { volumeMm3: 8000, brepFaces: [{ id: 1, first: 0, last: 1, areaMm2: 400 }] }
+    };
+    const renderCalls = [];
+    const renderEvents = [];
+    store.on('renderRequested', (p) => renderEvents.push(p));
+
+    let sectionRebuilds = 0;
+    store.set('isSectionActive', true, { silent: true });
+    const ap = createAppearancePopover({
+      store,
+      getModelBodies: () => [body],
+      sectionEngine: { rebuildSectionStencilMeshes: () => { sectionRebuilds++; } },
+      requestRender: (n) => renderCalls.push(n)
+    });
+
+    ap.setBodyColor(0, '#f97316');
+    const singleLinearExpected = new THREE.Color('#f97316');
+    near(body.material.color.r, singleLinearExpected.r, 1e-5);
+    near(body.material.color.g, singleLinearExpected.g, 1e-5);
+    near(body.material.color.b, singleLinearExpected.b, 1e-5);
+    assert.equal('#' + linearToSrgbHexString(body.material.color).toLowerCase(), '#f97316', 'linearToSrgbHexString must round-trip #f97316 cleanly without double-gamma darkening');
+    assert.equal(renderCalls[renderCalls.length - 1], 3);
+
+    ap.setBodyOpacity(0, 60);
+    assert.equal(renderCalls[renderCalls.length - 1], 3);
+    assert.ok(sectionRebuilds >= 2);
+
+    ap.applyBodyMaterialPreset(0, 'ABS');
+    assert.equal(body.materialPreset, 'ABS');
+    assert.equal(body.material.transparent, false);
+    assert.equal(renderCalls[renderCalls.length - 1], 3);
+
+    ap.autoColorizeAssembly();
+    assert.equal('#' + linearToSrgbHexString(body.material.color).toLowerCase(), '#3b82f6');
+    assert.equal(renderCalls[renderCalls.length - 1], 3);
+
+    ap.resetBodyColor(0);
+    assert.equal('#' + linearToSrgbHexString(body.material.color).toLowerCase(), '#3b82f6');
+    assert.equal(renderCalls[renderCalls.length - 1], 3);
+
+    // 5. assemblyTree: every action calls BOTH deps.requestRender(3) AND renderRequested({ updateShadows: true }) without moving camera
+    const camPosBefore = cam.position.clone();
+    const treeReqCalls = [];
+    const scene = new THREE.Scene();
+    const tree = createAssemblyTree({
+      store,
+      getScene: () => scene,
+      getCamera: () => cam,
+      getControls: () => mockControls,
+      getModelBodies: () => [body],
+      requestRender: (n) => treeReqCalls.push(n)
+    });
+
+    const prevEvtCount = renderEvents.length;
+    tree.setBodyVisibility(0, false);
+    tree.showAllBodies();
+    tree.hideOtherBodies(0);
+    tree.setBodyGhostMode(0, true);
+    tree.solidAllBodies();
+    tree.previewBodyInScene(0);
+    tree.clearBodyPreview();
+    tree.previewFaceInScene(0, body.data.brepFaces[0]);
+    tree.clearFacePreview();
+    tree.selectAndFocusFace(0, body.data.brepFaces[0]);
+    tree.resetBodyIsolation();
+
+    assert.ok(cam.position.distanceTo(camPosBefore) < 1e-6, 'visibility/ghost/hover/face actions must NOT move camera');
+    assert.ok(treeReqCalls.length >= 11 && treeReqCalls.every((n) => n === 3), 'all assemblyTree actions must call deps.requestRender(3)');
+    const treeEvents = renderEvents.slice(prevEvtCount);
+    assert.ok(treeEvents.length >= 11 && treeEvents.every((e) => e && e.updateShadows === true && e.frames === 3), 'all assemblyTree actions must emit renderRequested with updateShadows: true');
+
+    core.dispose();
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCancelRaf;
+  }
+});
+
+// =============================================================
+// 22. Track B2: sectionEngine capture-phase drag (Primary & Secondary),
+//     zero jump grab-offset, controls.enabled toggle & Dark-Mode separate visuals
+// =============================================================
+test('B2: sectionEngine capture-phase whole-plane drag (Primary & Secondary), zero jump, & distinct Dark visuals', async () => {
+  const THREE = await import('three');
+  const { createSectionEngine } = await renderMod('sectionEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const els = {
+    'sec-slider': { value: '50' },
+    'sec-offset-input': { value: '0.00', step: '0.5' },
+    'sec-offset-unit': { textContent: 'mm' },
+    'sec-offset-val': { textContent: '' },
+    'sec-dual-slider': { value: '50' },
+    'sec-dual-offset-val': { textContent: '50%' }
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = /** @type {any} */ ({ activeElement: null, getElementById: (id) => els[id] || null });
+
+  try {
+    const store = createCadStore();
+    store.set('theme', 'dark', { silent: true });
+
+    // Camera looking diagonally at origin from (+200, +120, +200)
+    const cam = new THREE.PerspectiveCamera(45, 1000 / 800, 0.1, 2000);
+    cam.position.set(200, 120, 200);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+    cam.updateProjectionMatrix();
+
+    const controls = { enabled: true };
+    let orbitPointerDownCalls = 0;
+
+    // Mock canvas that supports capture-phase BEFORE bubble-phase (matching real DOM)
+    const captureListeners = {};
+    const bubbleListeners = {};
+    const mockCanvas = {
+      style: { cursor: '' },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+      setPointerCapture() {},
+      releasePointerCapture() {},
+      addEventListener(type, fn, opts) {
+        const isCap = opts === true || Boolean(opts && opts.capture);
+        const map = isCap ? captureListeners : bubbleListeners;
+        (map[type] = map[type] || []).push(fn);
+      },
+      removeEventListener(type, fn, opts) {
+        const isCap = opts === true || Boolean(opts && opts.capture);
+        const map = isCap ? captureListeners : bubbleListeners;
+        if (map[type]) map[type] = map[type].filter((f) => f !== fn);
+      },
+      dispatchPointer(type, clientX, clientY, extra = {}) {
+        let stoppedImmediate = false;
+        let stoppedProp = false;
+        let prevented = false;
+        const ev = {
+          type,
+          button: 0,
+          pointerId: 1,
+          clientX,
+          clientY,
+          ...extra,
+          stopImmediatePropagation() { stoppedImmediate = true; },
+          stopPropagation() { stoppedProp = true; },
+          preventDefault() { prevented = true; }
+        };
+        for (const fn of (captureListeners[type] || []).slice()) {
+          fn(ev);
+          if (stoppedImmediate) break;
+        }
+        if (!stoppedImmediate && !stoppedProp) {
+          for (const fn of (bubbleListeners[type] || []).slice()) {
+            fn(ev);
+            if (stoppedImmediate) break;
+          }
+        }
+        return { stoppedImmediate, prevented };
+      }
+    };
+
+    // Simulate OrbitControls binding pointerdown FIRST in bubble phase (main.js:617)
+    mockCanvas.addEventListener('pointerdown', () => { orbitPointerDownCalls++; });
+
+    const sec = createSectionEngine({
+      store,
+      getCamera: () => cam,
+      getControls: () => controls
+    });
+    sec.setSectionBox(new THREE.Box3(new THREE.Vector3(-50, -50, -50), new THREE.Vector3(50, 50, 50)));
+    sec.toggleDualSectionPlane(true, 'y');
+
+    // Verify Dark Mode distinct non-clobbered Primary & Secondary visual bundles + 3-bar grip chevron
+    const { primaryVisuals, secondaryVisuals } = sec.getVisualBundles();
+    assert.ok(primaryVisuals && secondaryVisuals, 'separate primaryVisuals and secondaryVisuals bundles must exist');
+    assert.notEqual(primaryVisuals.handleNormal, secondaryVisuals.handleNormal, 'secondary handle must NOT clobber primary handle material');
+    assert.equal(primaryVisuals.handleNormal.uniforms.uColor.value.getHex(), 0xf97316, 'dark primary handle is Engineering Orange 0xF97316');
+    assert.equal(secondaryVisuals.handleNormal.uniforms.uColor.value.getHex(), 0x0ea5e9, 'dark secondary handle is Sky Blue 0x0EA5E9');
+    near(primaryVisuals.glassIdle.uniforms.uOpacity.value, 0.14);
+    near(secondaryVisuals.glassIdle.uniforms.uOpacity.value, 0.14);
+
+    const priBars = sec.getGizmoMesh().children.filter((c) => c.userData?.role === 'handle_chevron');
+    const secBars = sec.getSecondaryGizmoMesh().children.filter((c) => c.userData?.role === 'handle_chevron');
+    assert.equal(priBars.length, 3, 'primary handle must have 3-bar grip chevron');
+    assert.equal(secBars.length, 3, 'secondary handle must have 3-bar grip chevron');
+    assert.equal(priBars[0].material.depthTest, false, 'grip chevron must disable depthTest');
+    assert.equal(priBars[0].renderOrder, 12);
+
+    // Bind sectionEngine SECOND (main.js:625) — capture phase MUST beat OrbitControls!
+    const unbind = sec.bindDomAndGizmo(mockCanvas);
+    assert.ok(captureListeners.pointerdown?.length === 1, 'pointerdown must be attached with { capture: true }');
+
+    // Helper: project a 3D world point to mockCanvas clientX/clientY
+    const projectToClient = (worldPt) => {
+      const p = worldPt.clone().project(cam);
+      return {
+        x: (p.x + 1) * 0.5 * 1000,
+        y: (1 - p.y) * 0.5 * 800
+      };
+    };
+
+    // --- Test A: Grab OFF-CENTER on Primary glass plane (0, 32, -25) -> ZERO jump & smooth drag ---
+    // Note: secondary plane is at Y = 0, so Y = +32 hits ONLY the Primary X=0 glass plane off-center!
+    const priGrabWorld = new THREE.Vector3(0, 32, -25);
+    const priStartClient = projectToClient(priGrabWorld);
+    const priRatioBefore = sec.getState().sectionRatio;
+
+    const downRes = mockCanvas.dispatchPointer('pointerdown', priStartClient.x, priStartClient.y);
+    assert.equal(downRes.stoppedImmediate, true, 'capture-phase primary glass hit must call stopImmediatePropagation()');
+    assert.equal(downRes.prevented, true, 'capture-phase primary glass hit must call preventDefault()');
+    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls bubble-phase pointerdown must NOT fire when hitting section plane');
+    assert.equal(controls.enabled, false, 'controls.enabled must become false on grab');
+    assert.equal(mockCanvas.style.cursor, 'grabbing');
+
+    // Zero-move pointermove at exact same pixel must keep exact ratio (zero jump!)
+    mockCanvas.dispatchPointer('pointermove', priStartClient.x, priStartClient.y);
+    near(sec.getState().sectionRatio, priRatioBefore, 1e-4);
+
+    // Drag along +X to (20, 32, -25) -> ratio moves smoothly from 0.50 to ~0.70
+    const priEndClient = projectToClient(new THREE.Vector3(20, 32, -25));
+    mockCanvas.dispatchPointer('pointermove', priEndClient.x, priEndClient.y);
+    near(sec.getState().sectionRatio, 0.70, 0.02);
+    assert.ok(parseFloat(els['sec-slider'].value) > 65, 'DOM primary slider must update live during drag');
+
+    mockCanvas.dispatchPointer('pointerup', priEndClient.x, priEndClient.y);
+    assert.equal(controls.enabled, true, 'controls.enabled must restore to true on pointerup');
+
+    // --- Test B: Grab OFF-CENTER on Secondary glass plane (35, 0, 25) -> ZERO jump & smooth drag ---
+    // Note: primary plane is now at X = +20, so X = -35 hits ONLY the Secondary Y=0 glass plane!
+    const secGrabWorld = new THREE.Vector3(-35, 0, 25);
+    const secStartClient = projectToClient(secGrabWorld);
+    const secRatioBefore = sec.getState().secondarySectionRatio;
+
+    const downRes2 = mockCanvas.dispatchPointer('pointerdown', secStartClient.x, secStartClient.y);
+    assert.equal(downRes2.stoppedImmediate, true, 'capture-phase secondary glass hit must call stopImmediatePropagation()');
+    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls must NOT fire on secondary glass hit');
+    assert.equal(controls.enabled, false);
+    assert.equal(mockCanvas.style.cursor, 'grabbing');
+
+    // Zero-move pointermove -> zero teleport jump!
+    mockCanvas.dispatchPointer('pointermove', secStartClient.x, secStartClient.y);
+    near(sec.getState().secondarySectionRatio, secRatioBefore, 1e-4);
+
+    // Drag upward along +Y to (-35, 25, 25) -> secondarySectionRatio moves from 0.50 to ~0.75
+    const secEndClient = projectToClient(new THREE.Vector3(-35, 25, 25));
+    mockCanvas.dispatchPointer('pointermove', secEndClient.x, secEndClient.y);
+    near(sec.getState().secondarySectionRatio, 0.75, 0.02);
+    assert.ok(parseFloat(els['sec-dual-slider'].value) >= 73, '#sec-dual-slider must sync live on secondary drag');
+    assert.ok(els['sec-dual-offset-val'].textContent.endsWith('%'));
+
+    mockCanvas.dispatchPointer('pointerup', secEndClient.x, secEndClient.y);
+    assert.equal(controls.enabled, true);
+
+    // Hover secondary specifically highlights secondary without turning primary hover on
+    sec.highlightSectionGizmo(true, 'secondary');
+    assert.equal(sec.getHelperMeshes().secondaryHelperMesh.material, secondaryVisuals.glassHover);
+    assert.equal(sec.getHelperMeshes().primaryHelperMesh.material, primaryVisuals.glassIdle);
+    assert.equal(mockCanvas.style.cursor, 'grab');
+
+    sec.highlightSectionGizmo(false);
+    assert.equal(mockCanvas.style.cursor, '');
+
+    unbind();
+    sec.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+// =============================================================
+// 23. Track B3: Exploded mode switch while > 0% & RealView motionless floorMinY
+// =============================================================
+test('B3: explodedView mode switching while exploded keeps floorMinY & RealView floor Y motionless', async () => {
+  const THREE = await import('three');
+  const { createExplodedView } = await renderMod('explodedView.js');
+  const { createRealViewEngine } = await renderMod('realViewEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  function makeBoxBody(id, name, min, max, volumeMm3) {
+    const sx = max[0] - min[0], sy = max[1] - min[1], sz = max[2] - min[2];
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), new THREE.MeshStandardMaterial());
+    mesh.position.set((min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5);
+    mesh.updateMatrixWorld(true);
+    return { id, name, mesh, data: { volumeMm3 } };
+  }
+
+  const bodies = [
+    makeBoxBody(0, 'Shasi-1', [-400, -60, -350], [400, 0, 350], 1.2e7),
+    makeBoxBody(1, 'Base-1', [-350, 0, -300], [350, 20, 300], 4.2e6),
+    makeBoxBody(2, 'Container-1', [-350, 20, -300], [-150, 2004, 300], 2.38e8),
+    makeBoxBody(3, 'Roof-1', [-350, 2004, -300], [350, 2020, 300], 6.7e6)
+  ];
+
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const modelGroup = new THREE.Group();
+  for (const b of bodies) modelGroup.add(b.mesh);
+  scene.add(modelGroup);
+
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.0);
+  scene.add(keyLight);
+  scene.add(keyLight.target);
+
+  const mockRenderer = createMockRenderer(true, 4);
+  const rv = createRealViewEngine({
+    store,
+    getScene: () => scene,
+    getRenderer: () => /** @type {any} */ (mockRenderer),
+    getModelGroup: () => modelGroup,
+    getLights: () => ({ ambientLight: null, keyLight, fillLight: null, rimLight: null })
+  });
+  rv.toggleRealViewMode(true);
+  const { realViewReflector, realViewFloorDisc, groundShadowPlane } = rv.getFloorObjects();
+  const floorRefY = realViewReflector.position.y;
+  const floorDiscY = realViewFloorDisc.position.y;
+  const floorShadowY = groundShadowPlane.position.y;
+  const shadowRightBefore = keyLight.shadow.camera.right;
+
+  const ex = createExplodedView({ store, getModelBodies: () => bodies });
+  ex.setExplodeProgress(100, false);
+
+  // Switch modes live while currentPercent === 100
+  for (const mode of ['axial_y', 'axial_x', 'axial_z', 'radial']) {
+    ex.setExplodeMode(mode);
+    assert.equal(ex.getExplodePercent(), 100);
+    assert.equal(ex.getAnchorBodyId(), 0);
+    const boxes = bodies.map((b) => new THREE.Box3().setFromObject(b.mesh));
+    for (const bx of boxes) {
+      assert.ok(bx.min.y >= -60 - 1e-3, `mode=${mode}: body min.y must stay >= floorMinY (-60)`);
+    }
+    near(realViewReflector.position.y, floorRefY, 1e-5);
+    near(realViewFloorDisc.position.y, floorDiscY, 1e-5);
+    near(groundShadowPlane.position.y, floorShadowY, 1e-5);
+  }
+  assert.ok(keyLight.shadow.camera.right > shadowRightBefore, 'shadow frustum must expand during explosion');
+
+  ex.resetExplodedView();
+  rv.dispose();
 });
 
 // =============================================================

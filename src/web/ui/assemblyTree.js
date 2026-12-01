@@ -213,6 +213,12 @@ export function createAssemblyTree(deps = {}) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
   }
 
+  /** @param {string} reason @param {boolean} [updateShadows=true] */
+  function requestTreeRender(reason, updateShadows = true) {
+    if (typeof deps.requestRender === 'function') deps.requestRender(3);
+    store.emit('renderRequested', { reason, frames: 3, updateShadows });
+  }
+
   function getBodies() {
     const list = deps.getModelBodies?.() || store.get('modelBodies');
     return Array.isArray(list) ? list : [];
@@ -563,7 +569,7 @@ export function createAssemblyTree(deps = {}) {
       }
       syncAllSubAssemblyEyeIcons();
       store.emit('visibilityChanged', { groupName: treeNode.name || 'Sub-Assembly', visible: nextVisible, bodyIds: descendantIds.slice() });
-      store.emit('renderRequested', { reason: 'subassemblyVisibility' });
+      requestTreeRender('subassemblyVisibility', true);
     });
 
     groupEl.appendChild(headerEl);
@@ -735,7 +741,7 @@ export function createAssemblyTree(deps = {}) {
     }
 
     store.emit('visibilityChanged', { bodyId, visible: targetVisible, isolatedBodyId: store.get('isolatedBodyId') });
-    store.emit('renderRequested', { reason: 'bodyVisibility' });
+    requestTreeRender('bodyVisibility', true);
   }
 
   function showAllBodies() {
@@ -750,7 +756,7 @@ export function createAssemblyTree(deps = {}) {
     }
     updateAllTreeNodes();
     store.emit('visibilityChanged', { action: 'showAll', isolatedBodyId: null });
-    store.emit('renderRequested', { reason: 'showAllBodies' });
+    requestTreeRender('showAllBodies', true);
   }
 
   /** @param {any} bodyId */
@@ -768,7 +774,7 @@ export function createAssemblyTree(deps = {}) {
     }
     updateAllTreeNodes();
     store.emit('visibilityChanged', { action: 'hideOthers', bodyId, isolatedBodyId: null });
-    store.emit('renderRequested', { reason: 'hideOtherBodies' });
+    requestTreeRender('hideOtherBodies', true);
   }
 
   /** @param {any} bodyId @param {boolean} [enableGhost] */
@@ -800,13 +806,14 @@ export function createAssemblyTree(deps = {}) {
     syncBodyMeshUserData(b);
     updateTreeItemState(bodyId);
     store.emit('ghostChanged', { bodyId, isGhosted: b.isGhosted });
-    store.emit('renderRequested', { reason: 'bodyGhost' });
+    requestTreeRender('bodyGhost', true);
   }
 
   function solidAllBodies() {
     for (const b of getBodies()) {
       if (b && b.isGhosted) setBodyGhostMode(b.id, false);
     }
+    requestTreeRender('solidAllBodies', true);
   }
 
   /** @param {any} bodyId */
@@ -826,7 +833,7 @@ export function createAssemblyTree(deps = {}) {
     showIsolateBanner(bodyId);
     updateAllTreeNodes();
     store.emit('visibilityChanged', { action: 'isolate', bodyId, isolatedBodyId: bodyId });
-    store.emit('renderRequested', { reason: 'isolateBody' });
+    requestTreeRender('isolateBody', true);
   }
 
   function resetBodyIsolation() {
@@ -840,7 +847,7 @@ export function createAssemblyTree(deps = {}) {
     hideIsolateBanner();
     updateAllTreeNodes();
     store.emit('visibilityChanged', { action: 'resetIsolation', isolatedBodyId: null });
-    store.emit('renderRequested', { reason: 'resetIsolation' });
+    requestTreeRender('resetIsolation', true);
   }
 
   /** @param {any} bodyId */
@@ -894,7 +901,7 @@ export function createAssemblyTree(deps = {}) {
       b.edgesMat.color.setHex(0xf97316);
       b.edgesMat.opacity = 1.0;
     }
-    store.emit('renderRequested', { reason: 'previewBody' });
+    requestTreeRender('previewBody', true);
   }
 
   function clearBodyPreview() {
@@ -910,7 +917,7 @@ export function createAssemblyTree(deps = {}) {
         }
       }
       store.set('previewBodyId', null);
-      store.emit('renderRequested', { reason: 'clearBodyPreview' });
+      requestTreeRender('clearBodyPreview', true);
     }
   }
 
@@ -947,7 +954,7 @@ export function createAssemblyTree(deps = {}) {
     toast(`Selected Body: ${b.name} | ${volCm3} cm³ (${facesCount} Faces)`);
     zoomToBody(bodyId);
     store.emit('selectionChanged', { type: 'body', bodyId, faceId: null });
-    store.emit('renderRequested', { reason: 'selectBody' });
+    requestTreeRender('selectBody', true);
   }
 
   function deselectBody() {
@@ -963,7 +970,7 @@ export function createAssemblyTree(deps = {}) {
       }
       store.set('selectedBodyId', null);
       store.emit('selectionChanged', { type: 'none', bodyId: null, faceId: null });
-      store.emit('renderRequested', { reason: 'deselectBody' });
+      requestTreeRender('deselectBody', true);
     }
     clearBodyPreview();
     if (typeof document !== 'undefined') {
@@ -1010,9 +1017,9 @@ export function createAssemblyTree(deps = {}) {
     const grp = createFaceHighlightGroup(bodyId, face, false);
     store.set('previewFaceGroup', grp);
     const scene = deps.getScene?.() || store.get('scene');
-    if (grp && scene) {
-      scene.add(grp);
-      store.emit('renderRequested', { reason: 'previewFace' });
+    if (grp) {
+      if (scene) scene.add(grp);
+      requestTreeRender('previewFace', true);
     }
   }
 
@@ -1021,7 +1028,7 @@ export function createAssemblyTree(deps = {}) {
     if (previewFaceGroup) {
       disposeHighlightGroup(previewFaceGroup);
       store.set('previewFaceGroup', null);
-      store.emit('renderRequested', { reason: 'clearFacePreview' });
+      requestTreeRender('clearFacePreview', true);
     }
   }
 
@@ -1043,7 +1050,7 @@ export function createAssemblyTree(deps = {}) {
     }
     if (hadSel) {
       store.emit('selectionChanged', { type: 'none', bodyId: null, faceId: null });
-      store.emit('renderRequested', { reason: 'deselectFace' });
+      requestTreeRender('deselectFace', true);
     }
   }
 
@@ -1071,7 +1078,7 @@ export function createAssemblyTree(deps = {}) {
 
     toast(`Selected Face #${face.id} | ${formatArea(face.areaMm2, store.get('currentUnit') || 'mm')} (${face.triangleCount || 0} Tri)`);
     store.emit('selectionChanged', { type: 'face', bodyId, faceId: face.id });
-    store.emit('renderRequested', { reason: 'selectFace' });
+    requestTreeRender('selectFace', true);
   }
 
   /** @param {any} bodyId */

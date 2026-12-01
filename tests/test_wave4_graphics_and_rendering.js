@@ -218,32 +218,33 @@ describe('Wave 4.3: Color Space Accuracy & 3D PBR Materials Engine', () => {
       id: 0,
       name: 'Bracket',
       mesh,
-      originalColor: new THREE.Color(0x94a3b8).convertSRGBToLinear(),
+      originalColor: new THREE.Color(0x94a3b8),
       data: { volumeMm3: 1000 }
     };
     env.context.modelBodies = [body];
 
-    // 1. setBodyColor converts sRGB -> Linear
+    // 1. setBodyColor converts sRGB -> Linear once (Three 0.187 ColorManagement.enabled = true)
     env.window.setBodyColor(0, '#ff8040');
-    const linearHex = mesh.material.color.getHexString();
-    const expectedLinearHex = new THREE.Color('#ff8040').convertSRGBToLinear().getHexString();
+    const linearHex = mesh.material.color.getHexString(THREE.LinearSRGBColorSpace);
+    const expectedLinearHex = new THREE.Color('#ff8040').getHexString(THREE.LinearSRGBColorSpace);
     assertEqual(linearHex, expectedLinearHex, 'setBodyColor stores linear-space color on Three.js material');
+    assertEqual(mesh.material.color.getHexString(), 'ff8040', 'Three.Color.getHexString() round-trips sRGB hex without double-gamma darkening');
     assertFalse(linearHex === 'ff8040', 'Linear hex differs from raw sRGB hex for mid-tones');
 
     // 2. openColorPickerPopover converts Linear back to sRGB for <input type="color">
     env.window.openColorPickerPopover(0);
     const input = env.document.getElementById('popover-color-input');
-    const expectedRoundTrip = '#' + new THREE.Color('#ff8040').convertSRGBToLinear().convertLinearToSRGB().getHexString(THREE.LinearSRGBColorSpace);
-    assertEqual(input.value.toLowerCase(), expectedRoundTrip, 'openColorPickerPopover converts linear color back to sRGB for color input');
+    assertEqual(input.value.toLowerCase(), '#ff8040', 'openColorPickerPopover converts linear color back to sRGB for color input');
 
-    // 3. autoColorizeAssembly clears vertexColors, sets hasCustomMaterial = true, and converts sRGB -> Linear
+    // 3. autoColorizeAssembly clears vertexColors, sets hasCustomMaterial = true, and converts sRGB -> Linear once
     mesh.material.vertexColors = true;
     mesh.userData.hasCustomMaterial = false;
     env.window.autoColorizeAssembly();
     assertEqual(mesh.material.vertexColors, false, 'autoColorizeAssembly clears material.vertexColors = false');
     assertEqual(mesh.userData.hasCustomMaterial, true, 'autoColorizeAssembly sets mesh.userData.hasCustomMaterial = true');
-    const expectedFirstPaletteLinear = new THREE.Color('#3b82f6').convertSRGBToLinear().getHexString();
-    assertEqual(mesh.material.color.getHexString(), expectedFirstPaletteLinear, 'autoColorizeAssembly converts palette color sRGB -> Linear');
+    const expectedFirstPaletteLinear = new THREE.Color('#3b82f6').getHexString(THREE.LinearSRGBColorSpace);
+    assertEqual(mesh.material.color.getHexString(THREE.LinearSRGBColorSpace), expectedFirstPaletteLinear, 'autoColorizeAssembly converts palette color sRGB -> Linear without double gamma');
+    assertEqual(mesh.material.color.getHexString(), '3b82f6', 'autoColorizeAssembly sRGB hex matches #3b82f6');
   });
 
   test('materialsEngine defines all 13+ PBR presets and applies 3D PBR visuals on selectMaterial', () => {
@@ -648,15 +649,15 @@ describe('v3.1 RealView v2: Triplanar Micro-Textures, Active Framing & Auto-Thre
     assertTrue(!!handle && handle.userData.role === 'handle_body', 'CNC slider handle is edge-mounted');
     assertTrue(gizmo.userData.handleOffsetY > 15, 'Top-edge handle sits outside model interior (never stabs through center)');
 
-    // Verify subtle glass plane idle opacity & Engineering Orange hover highlight
+    // Verify tinted glass plane idle opacity & Engineering Orange hover highlight
     const helper = env.context.sectionPlaneHelperMesh;
     assertTrue(!!helper, 'Precision glass helper plane created');
     const getGlassOpacity = (m) => (m && m.uniforms && m.uniforms.uOpacity ? m.uniforms.uOpacity.value : m.opacity);
-    assertCloseTo(getGlassOpacity(helper.material), 0.035, 1e-4, 'Glass plane idle opacity is 0.035');
+    assertCloseTo(getGlassOpacity(helper.material), 0.14, 1e-4, 'Glass plane idle opacity is 0.14');
     env.window.highlightSectionGizmo(true);
-    assertCloseTo(getGlassOpacity(helper.material), 0.085, 1e-4, 'Glass plane tints on hover');
+    assertCloseTo(getGlassOpacity(helper.material), 0.26, 1e-4, 'Glass plane tints on hover');
     env.window.highlightSectionGizmo(false);
-    assertCloseTo(getGlassOpacity(helper.material), 0.035, 1e-4, 'Glass plane restores idle opacity');
+    assertCloseTo(getGlassOpacity(helper.material), 0.14, 1e-4, 'Glass plane restores idle opacity');
 
     // Dual-Plane Quarter Cut
     const dualRes = env.window.SectionEngine.toggleDualSectionPlane(true, 'y');
