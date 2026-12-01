@@ -146,7 +146,7 @@ export function closestPointsBetweenSegments(p1, q1, p2, q2) {
  * @property {() => number} [getModelDistance]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
  * @property {any} [sectionEngine]
- * @property {(payload: Record<string, any>) => void} [postHostMessage]
+ * @property {(payload: Record<string, any>) => boolean | void} [postHostMessage]
  * @property {() => void} [requestRender]
  * @property {(msg: string) => void} [showToast]
  */
@@ -478,8 +478,7 @@ export function createMeasureEngine(deps = {}) {
   /** @param {Record<string, any>} payload */
   function _postHost(payload) {
     if (typeof deps.postHostMessage === 'function') {
-      deps.postHostMessage(payload);
-      return true;
+      return deps.postHostMessage(payload) !== false;
     }
     const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
     if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
@@ -2286,26 +2285,11 @@ export function createMeasureEngine(deps = {}) {
     const badge = document.createElement('div');
     badge.className = 'measure-pin-badge';
     badge.setAttribute('data-pin-id', pin.id);
-
-    const isLight = _isLightThemeActive();
-    badge.style.position = 'absolute';
-    badge.style.pointerEvents = 'auto';
-    badge.style.cursor = 'pointer';
-    badge.style.transform = 'translate(-50%, -120%)';
-    badge.style.zIndex = '25';
-    badge.style.alignItems = 'center';
-    badge.style.gap = '6px';
-    badge.style.padding = '3px 8px';
-    badge.style.borderRadius = '4px';
-    badge.style.fontFamily = '"JetBrains Mono", "Cascadia Code", Consolas, monospace';
-    badge.style.fontVariantNumeric = 'tabular-nums';
-    badge.style.fontSize = '11px';
-    badge.style.fontWeight = '600';
-    badge.style.whiteSpace = 'nowrap';
-    badge.style.border = `1px solid ${isLight ? '#EA580C' : '#F97316'}`;
-    badge.style.background = isLight ? 'rgba(248, 250, 252, 0.94)' : 'rgba(21, 24, 30, 0.94)';
-    badge.style.color = isLight ? '#0F172A' : '#F8FAFC';
-    badge.style.boxShadow = isLight ? '0 3px 10px rgba(15, 23, 42, 0.16)' : '0 4px 12px rgba(0, 0, 0, 0.50)';
+    if (badge.style) {
+      badge.style.position = 'absolute';
+      badge.style.pointerEvents = 'auto';
+      badge.style.transform = 'translate(-50%, -120%)';
+    }
 
     const labelText = pin.valueText || pin.title || '';
     if (typeof badge.appendChild === 'function') {
@@ -2320,15 +2304,6 @@ export function createMeasureEngine(deps = {}) {
       closeBtn.className = 'measure-pin-badge-close';
       closeBtn.title = 'Remove pinned dimension';
       closeBtn.textContent = '\u00d7';
-      if (closeBtn.style) {
-        closeBtn.style.background = 'transparent';
-        closeBtn.style.border = 'none';
-        closeBtn.style.color = isLight ? '#475569' : '#94A3B8';
-        closeBtn.style.cursor = 'pointer';
-        closeBtn.style.padding = '0 2px';
-        closeBtn.style.fontSize = '13px';
-        closeBtn.style.lineHeight = '1';
-      }
       if (typeof closeBtn.addEventListener === 'function') {
         closeBtn.addEventListener('pointerdown', (ev) => ev?.stopPropagation?.());
         closeBtn.addEventListener('pointerup', (ev) => ev?.stopPropagation?.());

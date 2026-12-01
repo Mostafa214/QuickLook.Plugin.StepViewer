@@ -828,8 +828,8 @@ describe('F9 Boundaries: UI Adaptations Transitions & Idempotency', () => {
     const btnApply = env.document.getElementById('btn-apply-custom-color');
     btnApply.click();
 
-    const appliedSrgbHex = mesh.material.color.clone().convertLinearToSRGB().getHexString();
-    assertEqual(appliedSrgbHex, '38bdf8', 'Mesh material linear color converts back to sRGB #38bdf8 via popover');
+    const appliedSrgbHex = mesh.material.color.getHexString();
+    assertEqual(appliedSrgbHex, '38bdf8', 'Mesh material linear color converts back to sRGB #38bdf8 via popover (no double-gamma)');
     assertEqual(body.customColor, '#38bdf8', 'Body customColor recorded in body state');
 
     // Also verify reset original color restores 0x888888

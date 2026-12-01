@@ -1560,6 +1560,54 @@ body.drawer-open .viewcube-container {
   white-space: nowrap;
 }
 
+.measure-pin-badge {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: var(--token-radius-sm);
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-accent-primary);
+  color: var(--token-text-primary);
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--token-shadow-tooltip);
+  pointer-events: auto;
+  cursor: pointer;
+  transform: translate(-50%, -120%);
+  z-index: var(--token-z-triad);
+  transition: border-color var(--token-transition-fast), background var(--token-transition-fast);
+}
+
+.measure-pin-badge:hover {
+  border-color: var(--token-accent-hover);
+  background: var(--token-bg-panel-elevated);
+}
+
+.measure-pin-badge-val {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.measure-pin-badge-close {
+  background: transparent;
+  border: none;
+  color: var(--token-text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+  transition: color var(--token-transition-fast);
+}
+
+.measure-pin-badge-close:hover {
+  color: var(--token-text-primary);
+}
+
 /* Physical Properties & Mass Estimator */
 .props-stats-block {
   background: var(--token-bg-panel-elevated);
@@ -2075,6 +2123,10 @@ body.drawer-open .viewcube-container {
   color: var(--token-text-muted);
   letter-spacing: 0.05em;
   text-transform: uppercase;
+}
+
+.draft-pick-row {
+  margin-top: 8px;
 }
 
 .btn-pick-face-full {

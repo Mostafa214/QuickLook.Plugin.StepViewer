@@ -1377,6 +1377,9 @@ export function createCadAnalysisEngine(deps = {}) {
       draftPointerState.x = Number(e.clientX) || 0;
       draftPointerState.y = Number(e.clientY) || 0;
       draftPointerState.button = e.button;
+      // Prevent OrbitControls from entering STATE.PAN on pointerdown when pointerup will be intercepted
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      if (typeof e.preventDefault === 'function') e.preventDefault();
     };
 
     const onPointerUp = (/** @type {PointerEvent} */ e) => {

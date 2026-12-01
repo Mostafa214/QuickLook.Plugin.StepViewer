@@ -1195,8 +1195,8 @@ test('cadAnalysisEngine: Pick Face Normal preserves CUSTOM vector, stops propaga
     canvasEl.dispatchEvent({ type: 'pointerdown', button: 0, clientX: 400, clientY: 300 });
     canvasEl.dispatchEvent({ type: 'pointerup', button: 0, clientX: 400, clientY: 300 });
 
-    assert.equal(stopImmCalled, 1, 'Capture-phase listener must call stopImmediatePropagation');
-    assert.equal(prevDefCalled, 1, 'Capture-phase listener must call preventDefault');
+    assert.equal(stopImmCalled, 2, 'Capture-phase listeners (pointerdown & pointerup) must call stopImmediatePropagation');
+    assert.equal(prevDefCalled, 2, 'Capture-phase listeners (pointerdown & pointerup) must call preventDefault');
     assert.equal(bubbleFired, 0, 'Bubble-phase listeners (measureEngine/OrbitControls) must NOT fire');
     assert.equal(analysis.isDraftActive(), true);
     assert.equal(analysis.getCurrentPullReference(), 'CUSTOM', 'Pull reference must stay CUSTOM (not reset to XY!)');

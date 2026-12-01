@@ -139,7 +139,7 @@ export function jpegToPdfBytes(jpegDataUrl, widthPt, heightPt) {
  * @property {any} [sectionEngine]
  * @property {any} [materialsEngine]
  * @property {string} [workerUrl]
- * @property {(payload: any) => void} [postHostMessage]
+ * @property {(payload: any) => boolean | void} [postHostMessage]
  * @property {(msg: string) => void} [showToast]
  */
 
@@ -565,8 +565,9 @@ export function createBlueprintSvgEngine(deps = {}) {
       };
 
       if (typeof deps.postHostMessage === 'function') {
-        deps.postHostMessage(hostMsg);
-        return true;
+        if (deps.postHostMessage(hostMsg) !== false) {
+          return true;
+        }
       }
 
       const win = typeof window !== 'undefined' ? /** @type {any} */ (window) : null;

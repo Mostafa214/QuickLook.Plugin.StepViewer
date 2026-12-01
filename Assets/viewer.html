@@ -787,6 +787,17 @@
             </div>
             <div class="analysis-subtext">Injection molding pull angle (&gt;3° Safe, 0-3° Warning, &lt;0° Undercut)</div>
 
+            <div class="tool-group draft-pick-row">
+              <button class="btn-sm btn-pick-face-full" id="btn-draft-pick-face" title="Click any part surface to extract face normal as pull vector">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <circle cx="12" cy="12" r="10"/>
+                  <line x1="12" y1="8" x2="12" y2="16"/>
+                  <line x1="8" y1="12" x2="16" y2="12"/>
+                </svg>
+                <span id="btn-draft-pick-face-text">Pick Face Normal</span>
+              </button>
+            </div>
+
             <div id="draft-controls-panel" class="draft-controls-panel" style="display: none;">
               <div class="draft-section-label">PULL DIRECTION / REFERENCE PLANE</div>
               <div class="tool-group">
@@ -798,17 +809,6 @@
                     <path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/>
                   </svg>
                   <span>Flip</span>
-                </button>
-              </div>
-
-              <div class="tool-group">
-                <button class="btn-sm btn-pick-face-full" id="btn-draft-pick-face" title="Click any part surface to extract face normal as pull vector">
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                    <circle cx="12" cy="12" r="10"/>
-                    <line x1="12" y1="8" x2="12" y2="16"/>
-                    <line x1="8" y1="12" x2="16" y2="12"/>
-                  </svg>
-                  <span id="btn-draft-pick-face-text">Pick Face Normal</span>
                 </button>
               </div>
 

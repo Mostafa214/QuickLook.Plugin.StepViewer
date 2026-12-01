@@ -109,8 +109,7 @@ export function createWorkbenchUI(deps = {}) {
   /** @param {Record<string, any>} payload */
   function postHost(payload) {
     if (typeof deps.postHostMessage === 'function') {
-      deps.postHostMessage(payload);
-      return true;
+      return deps.postHostMessage(payload) !== false;
     }
     const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
     if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
