@@ -8,6 +8,7 @@ obj/
 
 # QuickLook Plugin Release Archive (distributed via GitHub Releases)
 *.qlplugin
+*.qlplugin.sha256
 dist/
 
 # Packaging & Local Staging

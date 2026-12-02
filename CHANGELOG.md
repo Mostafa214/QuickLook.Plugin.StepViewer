@@ -2,7 +2,7 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
-## [4.0.0] - 2026-11-26
+## [4.0.0] - 2026-12-02
 
 ### Added & Overhauled
 - **ES Module + `esbuild` + Three.js 0.187.0 Architecture:**
@@ -13,10 +13,27 @@ All notable changes to **QuickLook.Plugin.StepViewer** are documented in this fi
   - Added single-owner `RequestId` IPC correlation, bounded `cad-stream.local` streaming, hardened TLS 1.2/1.3 per-handler `PluginUpdateService` with 150 MB download cap, Zip-Bomb/Zip-Slip validation, SHA-256 sidecar verification, and atomic hidden PowerShell staging swap with rollback.
 - **Dual-Plane Stencil Bitmasks, Hierarchical Escape & Pro Workbench Tools:**
   - Isolated primary (`0x01`) and secondary (`0x02`) section-cap stencil passes via **Dual-Plane Stencil Bitmasks** for clean Quarter Cut hatching.
-  - Implemented **Hierarchical Escape Handshake** (`Context Menu → Popovers → Modals → Command Palette → Drawer → Tools → REQUEST_CLOSE_PREVIEW`), restored all 8 toolbar buttons & hotkeys (`1–4`, `E`, `W`, `R`, `F`, `O`, `U`, `B`, `?`), and surfaced pro tools (3-Point Angle, Arc/Fillet Radius, Axial X/Y/Z Explode, Secondary Section Plane offset/flip, categorized `?` Shortcuts Overlay, and WYSIWYG Capture Studio framing).
-  - Upgraded IndexedDB cache to split-store **`ModelCache_v8`** preserving intact `{ normal, vertexColors }` and metadata across all 11 supported CAD/mesh formats.
+  - Implemented **Hierarchical Escape Handshake** (`Context Menu -> Popovers -> Modals -> Command Palette -> Drawer -> Tools -> REQUEST_CLOSE_PREVIEW`), restored toolbar buttons & hotkeys (`1-4`, `E`, `W`, `R`, `F`, `O`, `U`, `B`, `Ctrl+K`, `?`), and surfaced pro tools (3-Point Angle, Arc/Fillet Radius, Axial X/Y/Z Explode, Secondary Section Plane offset/flip, categorized `?` Shortcuts Overlay, and 3-Mode Capture Studio).
+  - Upgraded IndexedDB cache to split-store **`ModelCache_v8`** preserving intact `{ normal, vertexColors }` and metadata across all 11 supported CAD/mesh format families (14 extensions).
 - **CI/CD & Full Automated Verification:**
   - Added `.github/workflows/ci.yml` (`windows-latest`) running `npm run check`, `npm run build`, `npm test`, `dotnet test`, Release `net48` build, and `pack-plugin.ps1` `.qlplugin` + `.sha256` artifact verification.
+
+### Fixed & Hardened
+- **BOM CSV Export, Capture Studio & Windows Clipboard Reliability:**
+  - Fixed `postHost()` boolean return propagation in `cadInteractionsEngine.js`, `captureStudioEngine.js`, `measureEngine.js`, `workbenchUiEngine.js`, and `blueprintSvgEngine.js` so standalone browser fallbacks activate when WebView2 is absent and `SAVE_FILE` avoids premature success toasts.
+  - Added `SnapshotExportService.ShowSaveDialogSafe()` with WPF UI Dispatcher marshaling and `Topmost` window guarding so QuickLook's preview window never obscures native `SaveFileDialog` prompts for BOM CSV, snapshots, or 3D exports.
+  - Forced `image/png` encoding for `COPY_SNAPSHOT_CLIPBOARD` even when the Capture Studio UI format pill is set to WebP, and added a Win32 `OpenClipboard` + `CF_DIB` + `PNG` / `CF_UNICODETEXT` fallback in `SnapshotExportService.cs` so clipboard copy succeeds even when `OleSetClipboard` returns `0x800401D0`.
+  - Synchronized Mass panel `.btn-preset-infill` (`15%`, `20%`, `50%`, `100%`) presets, active Dark/Light styling, body/unit selection updates, and UV Resin `mL` vs 1.75 mm filament `m` readouts.
+- **Instant Side-Panel Viewport Sync, Exploded View & Dual-Plane Section Drag:**
+  - Invalidated `renderer.shadowMap.needsUpdate` on `visibilityChanged`, `ghostChanged`, `explodeChanged`, and `renderRequested` so hiding/ghosting/recoloring parts updates center viewport shadows immediately without moving the camera.
+  - Removed duplicate `.convertSRGBToLinear()` calls in `appearancePopover.js` under Three.js 0.187 `ColorManagement.enabled = true`, eliminating double-gamma darkening on custom swatches.
+  - Anchored Exploded View on the lowest grounded body (`minY` invariant across Radial and Axial X/Y/Z modes) with iterative AABB collision separation.
+  - Overhauled `sectionEngine.js` with `{ capture: true }` pointer handling, `stopImmediatePropagation()`, relative grab-offset dragging across the full Primary (Engineering Orange) and Secondary (Sky Blue) glass planes, and dedicated per-plane materials/handles visible in both Dark and Light themes.
+- **Smart Measure v2 3D Visuals, Draft Pick Face Normal & STL Pipeline:**
+  - Fixed duplicate `#canvas-container` / `<canvas>` pointer listener attachment in `measureEngine.js` (eliminating double-click resets), hooked camera control updates for `.measure-pin-badge` tracking, and added `depthTest: false` color-coded snap markers, live dashed rubberbands with midpoint delta tooltips, and `ΔX`/`ΔY`/`ΔZ` orthogonal triad legs across `10 mm` to `2000 mm` scales.
+  - Fixed `cadAnalysisEngine.js` `toggleDraftAngleHeatmap(true, worldNormal)` so `Pick Face Normal` works with Draft OFF, captures clicks without locking `OrbitControls` in pan mode, and preserves the clicked surface normal.
+  - Hardened `stlLoader.js` and `stlWorker.js` across standard binary, <= 512 B padded binary, `"solid "`-header binary, VisCAM/Materialise color STL, and UTF-8 BOM / `\r` ASCII STL variants.
+- **Verification:** Verified with **477 C# xUnit tests**, **29 Node.js test suites**, and live Edge WebGL2 end-to-end rendering across all **11 format families (14 extensions)** including `.step/.stp/.p21`, `.iges/.igs`, valid OCCT `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, and `.gltf`.
 
 ## [3.0.2] - 2026-11-19
 
