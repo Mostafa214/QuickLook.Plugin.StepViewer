@@ -33,6 +33,9 @@ All notable changes to **QuickLook.Plugin.StepViewer** are documented in this fi
   - Fixed duplicate `#canvas-container` / `<canvas>` pointer listener attachment in `measureEngine.js` (eliminating double-click resets), hooked camera control updates for `.measure-pin-badge` tracking, and added `depthTest: false` color-coded snap markers, live dashed rubberbands with midpoint delta tooltips, and `ΔX`/`ΔY`/`ΔZ` orthogonal triad legs across `10 mm` to `2000 mm` scales.
   - Fixed `cadAnalysisEngine.js` `toggleDraftAngleHeatmap(true, worldNormal)` so `Pick Face Normal` works with Draft OFF, captures clicks without locking `OrbitControls` in pan mode, and preserves the clicked surface normal.
   - Hardened `stlLoader.js` and `stlWorker.js` across standard binary, <= 512 B padded binary, `"solid "`-header binary, VisCAM/Materialise color STL, and UTF-8 BOM / `\r` ASCII STL variants.
+- **SolidWorks VisualStates Optical & Visibility Fidelity:**
+  - Fixed `extractOpticalProperties()` in `solidworksLoader.js` to skip the secondary `COLORREF` (`#C0C0C0`) and MFC UTF-16LE `CString` blocks before reading the `float64[6]` optical tuple in `moVisualProperties_c`, eliminating false transparency (`0.247` / `0.5`) on opaque SolidWorks parts and per-face appearances while preserving genuine optical transparency.
+  - Applied initial `mesh.visible = false` for assembly components flagged `isHidden` (`swHidden="YES"`) during `rendererCore.js` ingestion so hidden parts stay hidden on open while remaining toggleable in the Model Tree.
 - **Verification:** Verified with **477 C# xUnit tests**, **29 Node.js test suites**, and live Edge WebGL2 end-to-end rendering across all **11 format families (14 extensions)** including `.step/.stp/.p21`, `.iges/.igs`, valid OCCT `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, and `.gltf`.
 
 ## [3.0.2] - 2026-11-19

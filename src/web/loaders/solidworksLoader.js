@@ -798,62 +798,100 @@ export function meshFromTables(data, tables) {
 }
 
 /**
+ * Advance past one MFC UTF-16LE `CString` (`FF FE FF <len> ...`) inside `[offset .. end)`.
+ * Returns the byte offset immediately after the string, or -1 if not a valid MFC CString.
+ * @param {Uint8Array} bytes @param {number} offset @param {number} end
+ */
+function skipMfcCStringAt(bytes, offset, end) {
+  if (offset + 4 > end) return -1;
+  if (bytes[offset] !== 0xFF || bytes[offset + 1] !== 0xFE || bytes[offset + 2] !== 0xFF) return -1;
+  let charLen = bytes[offset + 3];
+  let strStart = offset + 4;
+  if (charLen === 0xFF) {
+    if (offset + 6 > end) return -1;
+    charLen = readU16LE(bytes, offset + 4);
+    strStart = offset + 6;
+    if (charLen === 0xFFFF) {
+      if (offset + 10 > end) return -1;
+      charLen = readU32LE(bytes, offset + 6);
+      strStart = offset + 10;
+    }
+  }
+  const nextOff = strStart + charLen * 2;
+  return nextOff <= end ? nextOff : -1;
+}
+
+/**
+ * Attempt to read 6 normalized optical floats `[ambient, diffuse, specular, shininess, transparency, emission]`.
+ * Rejects denormalized integer headers/strings posing as sub-1e-6 floats.
+ * @param {DataView} dv @param {number} off @param {4|8} elemSize @param {number} end
+ */
+function tryReadOpticalTuple(dv, off, elemSize, end) {
+  const need = elemSize * 6;
+  if (off < 0 || off + need > end) return null;
+  const vals = [];
+  let nonZero = false;
+  for (let k = 0; k < 6; k++) {
+    const v = elemSize === 8
+      ? dv.getFloat64(off + k * 8, true)
+      : dv.getFloat32(off + k * 4, true);
+    if (!Number.isFinite(v) || v < -1e-6 || v > 1.0001) return null;
+    if (v !== 0 && Math.abs(v) < 1e-6) return null;
+    if (v >= 1e-6) nonZero = true;
+    vals.push(Math.max(0, Math.min(1, v)));
+  }
+  if (!nonZero) return null;
+  const shininess = vals[3];
+  const transparency = vals[4];
+  return {
+    transparency,
+    opacity: Math.max(0.05, Math.min(1, 1 - transparency)),
+    shininess
+  };
+}
+
+/**
  * Extract optical transparency & shininess from a `moVisualProperties_c` payload slice `[start .. end)`.
- * Supports IEEE-754 float64 optical arrays, float32 optical arrays, and compact optical bytes.
+ * Handles SolidWorks MFC layout (`u32 flags + u32 secondaryColor + cstr1 + cstr2 + float64[6]`),
+ * flat IEEE-754 float64/float32 optical tuples, and exact 6-byte compact records.
  * @param {Uint8Array} bytes @param {number} start @param {number} end
  */
 function extractOpticalProperties(bytes, start, end) {
   const payloadLen = end - start;
-  let transparency = 0;
-  let shininess = 0.5;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-  if (payloadLen >= 48) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // Try float64[6] = [ambient, diffuse, specular, shininess, transparency, emission] at start or start+4
-    for (const off of [start, start + 4]) {
-      if (off + 48 <= end) {
-        const vals = [];
-        let ok = true;
-        let nonZero = false;
-        for (let k = 0; k < 6; k++) {
-          const v = dv.getFloat64(off + k * 8, true);
-          if (!Number.isFinite(v) || v < -1e-6 || v > 1.0001) { ok = false; break; }
-          if (v > 1e-6) nonZero = true;
-          vals.push(Math.max(0, Math.min(1, v)));
+  // 1. Standard SolidWorks layout: +0..+3 flags, +4..+7 secondary COLORREF, +8.. 2+ MFC CStrings, then float64[6]
+  if (payloadLen >= 16) {
+    let cursor = skipMfcCStringAt(bytes, start + 8, end);
+    if (cursor > start + 8) {
+      for (let s = 1; s <= 4 && cursor > 0; s++) {
+        if (s >= 2) {
+          for (const elemSize of /** @type {const} */ ([8, 4])) {
+            for (const off of [cursor, cursor + 4]) {
+              const hit = tryReadOpticalTuple(dv, off, elemSize, end);
+              if (hit) return hit;
+            }
+          }
         }
-        if (ok && nonZero) {
-          shininess = vals[3];
-          transparency = vals[4];
-          return { transparency, opacity: Math.max(0.05, Math.min(1, 1 - transparency)), shininess };
-        }
+        const nextStr = skipMfcCStringAt(bytes, cursor, end);
+        if (nextStr < 0) break;
+        cursor = nextStr;
       }
+      // Payload has MFC CString header + secondary COLORREF: never misread COLORREF bytes as compact optical data
+      return { transparency: 0, opacity: 1, shininess: 0.5 };
     }
   }
 
-  if (payloadLen >= 24) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // 2. Direct float64[6] or float32[6] tuple without preceding CStrings (e.g. minimal fixtures)
+  for (const elemSize of /** @type {const} */ ([8, 4])) {
     for (const off of [start, start + 4]) {
-      if (off + 24 <= end) {
-        const vals = [];
-        let ok = true;
-        let nonZero = false;
-        for (let k = 0; k < 6; k++) {
-          const v = dv.getFloat32(off + k * 4, true);
-          if (!Number.isFinite(v) || v < -1e-6 || v > 1.0001) { ok = false; break; }
-          if (v > 1e-6) nonZero = true;
-          vals.push(Math.max(0, Math.min(1, v)));
-        }
-        if (ok && nonZero) {
-          shininess = vals[3];
-          transparency = vals[4];
-          return { transparency, opacity: Math.max(0.05, Math.min(1, 1 - transparency)), shininess };
-        }
-      }
+      const hit = tryReadOpticalTuple(dv, off, elemSize, end);
+      if (hit) return hit;
     }
   }
 
-  // Compact optical bytes layout: [ambient, diffuse, specular, shininess, transparency, emission]
-  if (payloadLen >= 6) {
+  // 3. Exact 6-byte compact optical record: [ambient, diffuse, specular, shininess, transparency, emission]
+  if (payloadLen === 6) {
     const bAmb = bytes[start];
     const bDif = bytes[start + 1];
     const bSpec = bytes[start + 2];
@@ -862,15 +900,19 @@ function extractOpticalProperties(bytes, start, end) {
     const allZero = (bAmb | bDif | bSpec | bShin | bTrans) === 0;
     const allFF = (bAmb === 0xFF && bDif === 0xFF && bSpec === 0xFF && bShin === 0xFF);
     if (!allZero && !allFF) {
-      shininess = bShin / 255.0;
-      transparency = bTrans / 255.0;
+      const transparency = bTrans / 255.0;
+      return {
+        transparency,
+        opacity: Math.max(0.05, Math.min(1, 1 - transparency)),
+        shininess: bShin / 255.0
+      };
     }
   }
 
   return {
-    transparency,
-    opacity: Math.max(0.05, Math.min(1, 1 - transparency)),
-    shininess
+    transparency: 0,
+    opacity: 1,
+    shininess: 0.5
   };
 }
 

@@ -167,7 +167,7 @@ class MfcArchiveWriter {
     return id;
   }
 
-  writeVisualPropertiesAttr(rgb255OrNull) {
+  writeVisualPropertiesAttr(rgb255OrNull, opts) {
     const attrId = this.writeNewObject('visStateVisualPropertiesAttribute_c');
     this.writeU32(1);
     if (!rgb255OrNull) {
@@ -175,7 +175,19 @@ class MfcArchiveWriter {
     } else {
       this.writeNewObject('moVisualProperties_c');
       this.writeBytes([rgb255OrNull[0], rgb255OrNull[1], rgb255OrNull[2], 0x00]);
-      this.writeZero(8);
+      if (opts && opts.mfcLayout) {
+        this.writeZero(4);
+        const sec = opts.secondaryRgb || [192, 192, 192];
+        this.writeBytes([sec[0], sec[1], sec[2], 0x00]);
+        this.writeMfcString(opts.cstr1 || '');
+        this.writeMfcString(opts.cstr2 || '');
+        const f = Buffer.alloc(48);
+        const tuple = opts.optical || [1.0, 1.0, 0.5, 0.3125, 0.0, 0.0];
+        for (let k = 0; k < 6; k++) f.writeDoubleLE(tuple[k], k * 8);
+        this.chunks.push(f);
+      } else {
+        this.writeZero(8);
+      }
       this.writeBytes([0xFF, 0xFF, 0xFF, 0xFF]);
       this.writeZero(12);
     }
@@ -573,6 +585,69 @@ async function run() {
     assertRgbClose(overrideMesh.color, [255, 128, 0], 'PartOverride-1 orange override');
   });
 
+  await test('Real SW moVisualProperties_c optical layout: #C0C0C0 + Steel/empty CStrings stay opaque, genuine transparency preserved', async () => {
+    const dv = 17500;
+    const w = new MfcArchiveWriter(dv);
+    w.writeNewObject('visStateKeyData_c');
+    w.writeZero(32);
+    w.writeMfcString('<Default>_Display State 1');
+    w.writeZero(12);
+    w.writeU32(0); // section1Count
+    w.writeU32(3); // moCompHolder_c (opaque + "Steel") + moCompFace_c (opaque + empty CStrings) + moCompBody_c (genuine glass transparency=0.65)
+
+    // Holder with #C0C0C0 specular + "Steel" + transparency=0.0 (previously misread as 0.247 opacity!)
+    w.writeNewObject('moCompHolder_c');
+    w.writeNewObject('moUnitComponent_c');
+    w.writeZero(24);
+    w.writeU32(dv);
+    w.writeU32(1); w.writeU32(1); w.writeU32(1);
+    w.writeVisualPropertiesAttr([127, 29, 29], { mfcLayout: true, secondaryRgb: [192, 192, 192], cstr1: '', cstr2: 'Steel', optical: [1.0, 1.0, 0.5, 0.3125, 0.0, 0.0] });
+
+    // Face with #C0C0C0 specular + two empty CStrings + transparency=0.0 (previously misread as 0.5 opacity!)
+    w.writeNewObject('moCompFace_c');
+    w.writeNewObject('moUnitComponent_c');
+    w.writeZero(16);
+    w.writeU32(dv);
+    w.writeZero(1);
+    w.writeNewObject('moFaceRef_c');
+    w.writeZero(16);
+    w.writeU32(4242);
+    w.writeZero(18);
+    w.writeSurfIdRep({ cls: 'moFromSktEntSurfIdRep_c', featId: 51, a: 4 });
+    w.writeU16(0x0000);
+    w.writeZero(8);
+    w.writeU32(dv);
+    w.writeZero(10);
+    w.writeU32(1); w.writeU32(1); w.writeU32(1);
+    w.writeVisualPropertiesAttr([15, 23, 42], { mfcLayout: true, secondaryRgb: [192, 192, 192], cstr1: '', cstr2: '', optical: [1.0, 1.0, 0.5, 0.3125, 0.0, 0.0] });
+
+    // Body with genuine glass transparency = 0.65 after "Glass" CString -> opacity = 0.35
+    w.writeNewObject('moCompBody_c');
+    w.writeNewObject('moUnitComponent_c');
+    w.writeZero(16);
+    w.writeU32(dv);
+    w.writeU32(99); w.writeU32(1);
+    w.writeU32(1); w.writeU32(1); w.writeU32(1);
+    w.writeVisualPropertiesAttr([186, 230, 253], { mfcLayout: true, secondaryRgb: [255, 255, 255], cstr1: 'clear', cstr2: 'Glass', optical: [0.8, 0.8, 0.9, 0.75, 0.65, 0.0] });
+
+    const vs = SolidWorksLoader.parseVisualStates(w.toBuffer());
+    assert.ok(vs && vs.parsed);
+    assertRgbClose(vs.baseVisualProps.color, [127, 29, 29], 'Holder color');
+    assert.strictEqual(vs.baseVisualProps.opacity, 1, 'Steel #C0C0C0 holder must stay opaque (opacity=1)');
+    assert.strictEqual(vs.baseVisualProps.transparency, 0);
+
+    const faceVp = vs.faceVisualPropsById.get(4242);
+    assert.ok(faceVp);
+    assertRgbClose(faceVp.color, [15, 23, 42], 'Face color');
+    assert.strictEqual(faceVp.opacity, 1, 'Empty-CString #C0C0C0 face must stay opaque (opacity=1)');
+    assert.strictEqual(faceVp.transparency, 0);
+
+    const glassVp = vs.bodyColorsById.get(99);
+    assert.ok(glassVp);
+    assert.ok(Math.abs(glassVp.transparency - 0.65) < 1e-6, 'Genuine transparency=0.65 after CStrings must be preserved');
+    assert.ok(Math.abs(glassVp.opacity - 0.35) < 1e-6, 'Genuine opacity=0.35 after CStrings must be preserved');
+  });
+
   // -------------------------------------------------------------------------
   // Real SolidWorks Fixture Tests (gracefully skipped only if file missing)
   // -------------------------------------------------------------------------
@@ -681,6 +756,15 @@ async function run() {
       assertRgbClose(bs.brepFaces[1].color, [202, 209, 238], 'BackStand-1 T1 steel');
       assertRgbClose(bs.brepFaces[3].color, [127, 29, 29], 'BackStand-1 T3 maroon');
       assertRgbClose(bs.brepFaces[7].color, [15, 23, 42], 'BackStand-1 T7 shell navy');
+
+      // Every PhotoBooth body and face in ChilickAssem must be solid opaque (no false 0.247 / 0.5 transparency)
+      for (const m of res.meshes) {
+        assert.strictEqual(m.opacity, undefined, `${m.name}: must stay opaque (opacity undefined)`);
+        assert.strictEqual(m.transparent, undefined, `${m.name}: must stay non-transparent`);
+        for (const f of (m.brepFaces || [])) {
+          assert.strictEqual(f.opacity, undefined, `${m.name} face ${f.id}: must stay opaque`);
+        }
+      }
     });
   }
 

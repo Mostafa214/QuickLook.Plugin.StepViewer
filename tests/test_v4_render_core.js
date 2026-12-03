@@ -735,6 +735,28 @@ test('rendererCore: per-face brepFaces paints 3 distinct colors without bleeding
   core.dispose();
 });
 
+test('rendererCore: initially hidden components (m.isHidden=true) start invisible in scene', async () => {
+  const { createRendererCore } = await renderMod('rendererCore.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  const core = createRendererCore({ store, webview: null });
+  const positions = new Float32Array([0, 0, 0, 10, 0, 0, 0, 10, 0]);
+  const res = core.ingestTessellatedModel({
+    format: 'SLDASM',
+    fileName: 'hidden_test.sldasm',
+    meshes: [
+      { name: 'VisiblePart', position: positions },
+      { name: 'HiddenPart', position: positions, isHidden: true }
+    ]
+  });
+  assert.equal(res.bodies.length, 2);
+  assert.equal(res.bodies[0].mesh.visible, true);
+  assert.equal(res.bodies[1].isHidden, true);
+  assert.equal(res.bodies[1].mesh.visible, false);
+  core.dispose();
+});
+
 // =============================================================
 // 11. explodedView: cycleExplodeStage (0 -> 25 -> 100 -> 0) & Engineering Orange trails
 // =============================================================

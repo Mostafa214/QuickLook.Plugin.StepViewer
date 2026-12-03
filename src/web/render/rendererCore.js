@@ -817,6 +817,7 @@ export function createRendererCore(options = {}) {
 
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = m.name || `Body_${i + 1}`;
+      if (m.isHidden) mesh.visible = false;
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       mesh.userData = {
