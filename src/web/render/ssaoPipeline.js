@@ -1,16 +1,17 @@
 /**
- * QuickLook CAD Studio v4 - WebGL2 MSAA + AgX + Normal-Aware SSAO Pipeline (Three.js 0.187.0)
+ * QuickLook CAD Studio v4.5 - WebGL2 MSAA + AgX + Normal-Buffer Horizon-Aware GTAO Pipeline (Three.js 0.187.0)
  *
  * Architecture:
  * 1. Color pass: WebGL2 4x MSAA HalfFloatType RenderTarget (samples: Math.min(4, maxSamples),
  *    stencilBuffer: true, NO depthTexture on the MSAA FBO so ANGLE D3D11 never fails FBO completeness).
- * 2. Depth prepass: 1x non-MSAA RenderTarget with DepthTexture for SSAO depth sampling.
- * 3. SSAO pass: Reconstructs view-space normals via dFdx/dFdy (zero flat-face self-occlusion banding)
- *    with scale-relative sample radius.
- * 4. Bilateral blur + AgX composite pass: Edge-preserving depth-aware bilateral blur finished with
+ * 2. Depth prepass: 1x non-MSAA RenderTarget with DepthTexture for GTAO depth sampling.
+ * 3. View-Space Normal prepass: 1x non-MSAA HalfFloat RenderTarget using MeshNormalMaterial override
+ *    (side: THREE.DoubleSide, clippingPlanes-aware) eliminating dFdx/dFdy crease artifacts on fillets.
+ * 4. Multi-Radius Horizon-Aware GTAO pass: 16 golden-angle rotated taps across 2 radii (tight crevice +
+ *    medium contact AO) using true view-space normals (with dFdx/dFdy fallback when normal map absent).
+ * 5. Bilateral depth+normal-aware blur + AgX composite pass finished with
  *    #include <tonemapping_fragment> and #include <colorspace_fragment>.
- * 5. Automatically bypasses SSAO during wireframe / hlr display modes and exposes renderOffscreen()
- *    for Capture Studio to render with full SSAO + AgX.
+ * 6. Bypasses cleanly during wireframe / hlr and restores viewport targets after high-res renderOffscreen().
  */
 
 import * as THREE from 'three';
@@ -28,6 +29,8 @@ export const SSAO_FULLSCREEN_VERTEX_SHADER = /* glsl */ `
 
 export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D tDepth;
+  uniform sampler2D tNormal;
+  uniform float uHasNormalTex;
   uniform vec2 uResolution;
   uniform float uCameraNear;
   uniform float uCameraFar;
@@ -61,34 +64,50 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
     }
 
     vec3 centerPos = reconstructViewPos(vUv, centerRaw);
-    // Reconstruct geometric view-space normal via screen-space derivatives (zero flat-face self-occlusion)
-    vec3 dpdx = dFdx(centerPos);
-    vec3 dpdy = dFdy(centerPos);
-    vec3 viewNormal = normalize(cross(dpdx, dpdy));
+    vec3 derivNormal = normalize(cross(dFdx(centerPos), dFdy(centerPos)));
+    vec3 viewNormal = derivNormal;
+
+    if (uHasNormalTex > 0.5) {
+      vec4 encNorm = texture2D(tNormal, vUv);
+      if (encNorm.a > 0.1) {
+        vec3 decoded = encNorm.xyz * 2.0 - 1.0;
+        float nLen = length(decoded);
+        if (nLen > 0.05) {
+          viewNormal = decoded / nLen;
+        }
+      }
+    }
 
     float scaleRef = max(uModelRadius, 1.0);
-    float worldRadius = clamp(scaleRef * 0.06, 0.15, scaleRef * 0.18);
-    float bias = worldRadius * 0.035;
+    float worldRadiusTight = clamp(scaleRef * 0.024, 0.06, scaleRef * 0.08);
+    float worldRadiusMed = clamp(scaleRef * 0.075, 0.20, scaleRef * 0.22);
 
-    vec2 texel = uAoRadiusPx / max(uResolution, vec2(1.0));
+    float radiusTightPx = max(uAoRadiusPx * 0.45, 2.5);
+    float radiusMedPx = max(uAoRadiusPx * 1.35, 6.0);
+    vec2 invRes = 1.0 / max(uResolution, vec2(1.0));
+
+    // Per-pixel interleaved gradient noise rotation to eliminate tap banding
+    float noiseAngle = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    float ca = cos(noiseAngle);
+    float sa = sin(noiseAngle);
+    mat2 rotMat = mat2(ca, -sa, sa, ca);
+
     float occ = 0.0;
 
-    vec2 taps[12];
-    taps[0]  = vec2( 1.000,  0.000);
-    taps[1]  = vec2(-1.000,  0.000);
-    taps[2]  = vec2( 0.000,  1.000);
-    taps[3]  = vec2( 0.000, -1.000);
-    taps[4]  = vec2( 0.707,  0.707);
-    taps[5]  = vec2(-0.707,  0.707);
-    taps[6]  = vec2( 0.707, -0.707);
-    taps[7]  = vec2(-0.707, -0.707);
-    taps[8]  = vec2( 0.450,  0.220);
-    taps[9]  = vec2(-0.450,  0.220);
-    taps[10] = vec2( 0.220, -0.450);
-    taps[11] = vec2(-0.220, -0.450);
+    // 16 golden-angle rotated GTAO taps split across 2 radii: 8 tight crevice + 8 medium contact
+    for (int i = 0; i < 16; i++) {
+      float fi = float(i);
+      float isOuter = step(7.5, fi);
+      float localIdx = fi - isOuter * 8.0;
+      float theta = fi * 2.39996323;
+      float rFrac = sqrt((localIdx + 0.5) / 8.0);
 
-    for (int i = 0; i < 12; i++) {
-      vec2 sampleUv = clamp(vUv + taps[i] * texel, vec2(0.001), vec2(0.999));
+      vec2 dir2d = rotMat * (vec2(cos(theta), sin(theta)) * rFrac);
+      float pxRadius = mix(radiusTightPx, radiusMedPx, isOuter);
+      float worldRadius = mix(worldRadiusTight, worldRadiusMed, isOuter);
+      float bias = worldRadius * 0.03;
+
+      vec2 sampleUv = clamp(vUv + dir2d * pxRadius * invRes, vec2(0.001), vec2(0.999));
       float sRaw = texture2D(tDepth, sampleUv).r;
       if (sRaw >= 0.99995) continue;
 
@@ -98,12 +117,14 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
       if (dist <= 1e-5 || dist > worldRadius) continue;
 
       vec3 dir = diffVec / dist;
-      float ndotl = max(0.0, dot(viewNormal, dir) - 0.08);
-      float rangeFalloff = 1.0 - smoothstep(bias, worldRadius, dist);
-      occ += ndotl * rangeFalloff;
+      float cosHorizon = clamp(dot(viewNormal, dir) - 0.06, 0.0, 1.0);
+      float normDist = dist / worldRadius;
+      float distAtten = (1.0 - normDist * normDist) * smoothstep(bias * 0.4, bias * 1.8, dist);
+      float radiusWeight = mix(1.15, 0.85, isOuter);
+      occ += cosHorizon * distAtten * radiusWeight;
     }
 
-    float ao = 1.0 - clamp((occ / 12.0) * uAoIntensity * 2.2, 0.0, 0.62);
+    float ao = 1.0 - clamp((occ / 16.0) * uAoIntensity * 2.6, 0.0, 0.72);
     gl_FragColor = vec4(ao, ao, ao, 1.0);
   }
 `;
@@ -112,6 +133,8 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D tColor;
   uniform sampler2D tAo;
   uniform sampler2D tDepth;
+  uniform sampler2D tNormal;
+  uniform float uHasNormalTex;
   uniform vec2 uResolution;
   uniform float uCameraNear;
   uniform float uCameraFar;
@@ -142,6 +165,10 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     float depthSigma = max(uModelRadius * 0.025, 0.1);
     vec2 texel = 1.0 / max(uResolution, vec2(1.0));
 
+    vec4 centerNormEnc = texture2D(tNormal, vUv);
+    bool hasCenterNorm = (uHasNormalTex > 0.5 && centerNormEnc.a > 0.1);
+    vec3 centerNorm = hasCenterNorm ? normalize(centerNormEnc.xyz * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
+
     float aoSum = 0.0;
     float weightSum = 0.0;
 
@@ -154,7 +181,19 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         float spatialW = exp(-float(x * x + y * y) * 0.25);
         float depthDiff = abs(sDepth - centerDepth) / depthSigma;
         float depthW = exp(-depthDiff * depthDiff);
-        float w = spatialW * depthW;
+
+        float normalW = 1.0;
+        if (hasCenterNorm) {
+          vec4 sNormEnc = texture2D(tNormal, sUv);
+          if (sNormEnc.a > 0.1) {
+            vec3 sNorm = normalize(sNormEnc.xyz * 2.0 - 1.0);
+            normalW = pow(max(0.0, dot(centerNorm, sNorm)), 8.0);
+          } else {
+            normalW = 0.05;
+          }
+        }
+
+        float w = spatialW * depthW * normalW;
         aoSum += texture2D(tAo, sUv).r * w;
         weightSum += w;
       }
@@ -197,6 +236,8 @@ export function createSsaoPipeline(deps = {}) {
   /** @type {THREE.WebGLRenderTarget | null} */
   let depthPrepassTarget = null;
   /** @type {THREE.WebGLRenderTarget | null} */
+  let normalPrepassTarget = null;
+  /** @type {THREE.WebGLRenderTarget | null} */
   let aoTarget = null;
   /** @type {THREE.ShaderMaterial | null} */
   let aoMaterial = null;
@@ -204,6 +245,8 @@ export function createSsaoPipeline(deps = {}) {
   let compositeMaterial = null;
   /** @type {THREE.MeshDepthMaterial | null} */
   let depthOverrideMaterial = null;
+  /** @type {THREE.MeshNormalMaterial | null} */
+  let normalOverrideMaterial = null;
   /** @type {THREE.PlaneGeometry | null} */
   let quadGeom = null;
   /** @type {THREE.Scene | null} */
@@ -214,6 +257,7 @@ export function createSsaoPipeline(deps = {}) {
   let quadCamera = null;
 
   const invProjMatrix = new THREE.Matrix4();
+  const savedClearColor = new THREE.Color();
 
   function getState() {
     return {
@@ -323,7 +367,7 @@ export function createSsaoPipeline(deps = {}) {
     }
 
     if (!depthPrepassTarget) {
-      // Paired 1x non-MSAA depth prepass target with DepthTexture for SSAO sampling
+      // Paired 1x non-MSAA depth prepass target with DepthTexture for GTAO sampling
       const depthTex = new THREE.DepthTexture(w, h, THREE.UnsignedInt248Type);
       depthTex.format = THREE.DepthStencilFormat;
       depthTex.minFilter = THREE.NearestFilter;
@@ -340,6 +384,21 @@ export function createSsaoPipeline(deps = {}) {
       });
     } else if (depthPrepassTarget.width !== w || depthPrepassTarget.height !== h) {
       depthPrepassTarget.setSize(w, h);
+    }
+
+    if (!normalPrepassTarget) {
+      // 1x non-MSAA True View-Space Normal RenderTarget (MeshNormalMaterial override)
+      normalPrepassTarget = new THREE.WebGLRenderTarget(w, h, {
+        minFilter: THREE.NearestFilter,
+        magFilter: THREE.NearestFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.HalfFloatType,
+        samples: 0,
+        stencilBuffer: false,
+        depthBuffer: true
+      });
+    } else if (normalPrepassTarget.width !== w || normalPrepassTarget.height !== h) {
+      normalPrepassTarget.setSize(w, h);
     }
 
     if (!aoTarget) {
@@ -361,6 +420,12 @@ export function createSsaoPipeline(deps = {}) {
       });
     }
 
+    if (!normalOverrideMaterial) {
+      normalOverrideMaterial = new THREE.MeshNormalMaterial({
+        side: THREE.DoubleSide
+      });
+    }
+
     if (!aoMaterial || !compositeMaterial) {
       quadGeom = new THREE.PlaneGeometry(2, 2);
       quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -368,12 +433,14 @@ export function createSsaoPipeline(deps = {}) {
       aoMaterial = new THREE.ShaderMaterial({
         uniforms: {
           tDepth: { value: depthPrepassTarget.depthTexture },
+          tNormal: { value: normalPrepassTarget.texture },
+          uHasNormalTex: { value: 1.0 },
           uResolution: { value: new THREE.Vector2(w, h) },
           uCameraNear: { value: 0.1 },
           uCameraFar: { value: 50000.0 },
           uIsOrtho: { value: 1.0 },
-          uAoIntensity: { value: 0.38 },
-          uAoRadiusPx: { value: 7.0 },
+          uAoIntensity: { value: 0.46 },
+          uAoRadiusPx: { value: 9.0 },
           uModelRadius: { value: modelRadius },
           uInvProjection: { value: new THREE.Matrix4() }
         },
@@ -391,6 +458,8 @@ export function createSsaoPipeline(deps = {}) {
           tColor: { value: msaaColorTarget.texture },
           tAo: { value: aoTarget.texture },
           tDepth: { value: depthPrepassTarget.depthTexture },
+          tNormal: { value: normalPrepassTarget.texture },
+          uHasNormalTex: { value: 1.0 },
           uResolution: { value: new THREE.Vector2(w, h) },
           uCameraNear: { value: 0.1 },
           uCameraFar: { value: 50000.0 },
@@ -409,10 +478,14 @@ export function createSsaoPipeline(deps = {}) {
     }
 
     aoMaterial.uniforms.tDepth.value = depthPrepassTarget.depthTexture;
+    aoMaterial.uniforms.tNormal.value = normalPrepassTarget.texture;
+    aoMaterial.uniforms.uHasNormalTex.value = 1.0;
     aoMaterial.uniforms.uResolution.value.set(w, h);
     compositeMaterial.uniforms.tColor.value = msaaColorTarget.texture;
     compositeMaterial.uniforms.tAo.value = aoTarget.texture;
     compositeMaterial.uniforms.tDepth.value = depthPrepassTarget.depthTexture;
+    compositeMaterial.uniforms.tNormal.value = normalPrepassTarget.texture;
+    compositeMaterial.uniforms.uHasNormalTex.value = 1.0;
     compositeMaterial.uniforms.uResolution.value.set(w, h);
 
     return true;
@@ -485,6 +558,17 @@ export function createSsaoPipeline(deps = {}) {
 
     const prevOverride = scene.overrideMaterial;
     const prevBackground = scene.background;
+    const customClips = Array.isArray(/** @type {any} */ (options).clippingPlanes)
+      ? /** @type {any} */ (options).clippingPlanes
+      : (activeClips.length > 0 ? activeClips : null);
+    if (depthOverrideMaterial) depthOverrideMaterial.clippingPlanes = customClips;
+    if (normalOverrideMaterial) normalOverrideMaterial.clippingPlanes = customClips;
+
+    const canManageClear = typeof renderer.getClearColor === 'function' &&
+      typeof renderer.getClearAlpha === 'function' &&
+      typeof renderer.setClearColor === 'function';
+    const prevClearAlpha = canManageClear ? renderer.getClearAlpha() : 1;
+    if (canManageClear) renderer.getClearColor(savedClearColor);
 
     try {
       // 1. 4x MSAA HalfFloatType color pass (linear HDR, no tone mapping yet)
@@ -496,18 +580,28 @@ export function createSsaoPipeline(deps = {}) {
       scene.overrideMaterial = depthOverrideMaterial;
       renderer.setRenderTarget(depthPrepassTarget);
       renderer.render(scene, camera);
+
+      // 3. 1x non-MSAA True View-Space Normal prepass (alpha=0 on background)
+      if (canManageClear) renderer.setClearColor(0x000000, 0);
+      scene.overrideMaterial = normalOverrideMaterial;
+      renderer.setRenderTarget(normalPrepassTarget);
+      if (typeof renderer.clear === 'function') renderer.clear();
+      renderer.render(scene, camera);
+      if (canManageClear) renderer.setClearColor(savedClearColor, prevClearAlpha);
+
       scene.overrideMaterial = prevOverride;
       scene.background = prevBackground;
 
-      // 3. Normal-aware SSAO pass
+      // 4. Multi-Radius Horizon-Aware GTAO pass
       renderer.setRenderTarget(aoTarget);
       renderer.render(aoScene, quadCamera);
 
-      // 4. Bilateral blur + AgX tone mapping + sRGB output color space composite
+      // 5. Bilateral depth+normal-aware blur + AgX tone mapping + sRGB output color space composite
       renderer.setRenderTarget(outTarget);
       renderer.render(compositeScene, quadCamera);
       return true;
     } catch (err) {
+      if (canManageClear) renderer.setClearColor(savedClearColor, prevClearAlpha);
       scene.overrideMaterial = prevOverride;
       scene.background = prevBackground;
       hardwareSupported = false;
@@ -521,19 +615,36 @@ export function createSsaoPipeline(deps = {}) {
   }
 
   /**
-   * Capture Studio offscreen render hook with full SSAO + AgX.
+   * Capture Studio offscreen render hook with full GTAO + AgX.
+   * Cleanly resizes temporary render targets to (options.width, options.height) when needed
+   * and restores the live viewport resolution on exit without leaking GPU render targets.
+   *
    * @param {THREE.WebGLRenderer} renderer
    * @param {THREE.Scene} scene
    * @param {THREE.Camera} camera
    * @param {THREE.WebGLRenderTarget | null} target
-   * @param {{ width?: number, height?: number, displayMode?: string, modelRadius?: number }} [options]
+   * @param {{ width?: number, height?: number, displayMode?: string, modelRadius?: number, forceSsao?: boolean }} [options]
    */
   function renderOffscreen(renderer, scene, camera, target, options = {}) {
-    return renderFrame(renderer, scene, camera, {
-      ...options,
-      target,
-      forceSsao: Boolean(enabled)
-    });
+    const dpr = renderer && typeof renderer.getPixelRatio === 'function' ? renderer.getPixelRatio() : 1;
+    const size = new THREE.Vector2(1280, 800);
+    if (renderer && typeof renderer.getSize === 'function') {
+      renderer.getSize(size);
+    }
+    const restoreW = msaaColorTarget ? msaaColorTarget.width : Math.max(1, Math.round(size.x * dpr));
+    const restoreH = msaaColorTarget ? msaaColorTarget.height : Math.max(1, Math.round(size.y * dpr));
+
+    try {
+      return renderFrame(renderer, scene, camera, {
+        ...options,
+        target,
+        forceSsao: options.forceSsao !== undefined ? Boolean(options.forceSsao) : Boolean(enabled)
+      });
+    } finally {
+      if (msaaColorTarget && (msaaColorTarget.width !== restoreW || msaaColorTarget.height !== restoreH)) {
+        resize(restoreW, restoreH);
+      }
+    }
   }
 
   /**
@@ -545,6 +656,7 @@ export function createSsaoPipeline(deps = {}) {
     const h = Math.max(1, Math.round(height));
     if (msaaColorTarget) msaaColorTarget.setSize(w, h);
     if (depthPrepassTarget) depthPrepassTarget.setSize(w, h);
+    if (normalPrepassTarget) normalPrepassTarget.setSize(w, h);
     if (aoTarget) aoTarget.setSize(w, h);
     if (aoMaterial && aoMaterial.uniforms.uResolution) {
       aoMaterial.uniforms.uResolution.value.set(w, h);
@@ -558,6 +670,7 @@ export function createSsaoPipeline(deps = {}) {
     return {
       msaaColorTarget,
       depthPrepassTarget,
+      normalPrepassTarget,
       aoTarget
     };
   }
@@ -571,6 +684,10 @@ export function createSsaoPipeline(deps = {}) {
       if (depthPrepassTarget.depthTexture) depthPrepassTarget.depthTexture.dispose();
       depthPrepassTarget.dispose();
       depthPrepassTarget = null;
+    }
+    if (normalPrepassTarget) {
+      normalPrepassTarget.dispose();
+      normalPrepassTarget = null;
     }
     if (aoTarget) {
       aoTarget.dispose();
@@ -587,6 +704,10 @@ export function createSsaoPipeline(deps = {}) {
     if (depthOverrideMaterial) {
       depthOverrideMaterial.dispose();
       depthOverrideMaterial = null;
+    }
+    if (normalOverrideMaterial) {
+      normalOverrideMaterial.dispose();
+      normalOverrideMaterial = null;
     }
     if (quadGeom) {
       quadGeom.dispose();

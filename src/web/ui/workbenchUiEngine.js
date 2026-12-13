@@ -2,16 +2,12 @@
  * QuickLook CAD Studio v4 - Unified Workbench UI, Toolbar, Command Palette,
  * Hierarchical Esc & Host IPC Engine (ES module, Three.js 0.187.0)
  *
- * Wave 3 upgrades:
- * - P0 #1: Restores all 8 toolbar buttons & hotkeys (1-4, E, W, R, F, Auto-Rotate) via initToolbarControls().
- * - P0 #1: Surfaces pro tools (3-Point Angle, Partial Arc Radius, 3D Bounding Envelope, Axial X/Y/Z Explode,
- *          Secondary Section Plane Offset/Flip, categorized '?' Shortcuts Overlay).
- * - P0 #2: Clean 3D model export through injected exportCadModel(modelGroup, format, fileName).
- * - P0 #5: No duplicate setDisplayMode() — delegates exclusively to displayModes.js.
- * - P0 #5: All HUD bbox & unit formatting routed through cadStore (convertFromMm, getUnitMeta, formatLength).
- * - Q3:    Hierarchical Esc (Context Menu -> Popovers -> Modals -> Command Palette -> Drawer -> Tools -> REQUEST_CLOSE_PREVIEW)
- *          plus immediate Space close when no text input is focused, and clean _isInputFocused clearing.
- * - Theme toggle preserves RealView gradient backdrop when RealView is active.
+ * - Toolbar controls & hotkeys (1-4, E, W, R, F, G, H, N, D, V, Tab/], Shift+1..5, Auto-Rotate).
+ * - Multi-tool coexistence across Section, Measure, Explode, Capture & Drawing.
+ * - Collapsible/resizable Inspector Drawer (320px..480px) with active tool status dots.
+ * - View & Scene Controls Popover + RealView Studio 5-preset & lighting/blur/reflectivity popover.
+ * - No duplicate setDisplayMode(): delegates exclusively to displayModes.js.
+ * - All HUD bbox & unit formatting routed through cadStore.
  */
 
 import * as THREE from 'three';
@@ -23,14 +19,21 @@ import {
   formatLength,
   getUnitMeta
 } from '../core/cadStore.js';
+import { renderCadIcon } from './cadIcons.js';
 
 const PREFS_KEY = 'quicklook_cad_prefs_v1';
 const LEGACY_THEME_KEY = 'quicklook_stp_theme';
 
+const DRAWER_MIN_WIDTH_PX = 320;
+const DRAWER_MAX_WIDTH_PX = 480;
+const DRAWER_DEFAULT_WIDTH_PX = 360;
+
 const REALVIEW_SCENE_LABELS = Object.freeze({
   sw_studio_light: '3-Point Light',
   industrial_dark: 'Dark Studio',
-  showroom: 'Showroom'
+  showroom: 'Showroom',
+  warm_workshop: 'Warm Workshop',
+  white_cyclorama: 'White Cove'
 });
 
 const DISPLAY_MODE_LABELS = Object.freeze({
@@ -39,8 +42,14 @@ const DISPLAY_MODE_LABELS = Object.freeze({
   wireframe: 'Wireframe Mesh',
   hlr: 'Hidden Line Removed (HLR)',
   matcap: 'Matcap Studio Clay',
-  zebra: 'Zebra Continuity Stripes'
+  zebra: 'Zebra Continuity Stripes',
+  xray_all: 'X-Ray All Bodies'
 });
+
+const MATCAP_PRESET_IDS = ['industrial_clay', 'red_wax', 'chrome_inspect', 'studio_ceramic'];
+const ORBIT_MODES = ['free', 'turntable'];
+const UP_AXIS_MODES = ['auto', 'Y', 'Z', 'X'];
+const EDGE_STYLE_MODES = ['auto', 'dark', 'light', 'subtle'];
 
 const MAP_TOOL_TO_TAB = Object.freeze({
   'btn-tree': 'tree',
@@ -60,6 +69,23 @@ const MAP_TAB_TO_TOOL = Object.freeze({
   export: 'btn-snapshot'
 });
 
+/** @param {string} [fileName] */
+function inferCadFormatLabel(fileName) {
+  if (!fileName || typeof fileName !== 'string') return 'STEP';
+  const ext = fileName.trim().toLowerCase().split('.').pop();
+  if (ext === 'sldprt') return 'SLDPRT';
+  if (ext === 'sldasm') return 'SLDASM';
+  if (ext === 'stl') return 'STL';
+  if (ext === 'iges' || ext === 'igs') return 'IGES';
+  if (ext === '3mf') return '3MF';
+  if (ext === 'obj') return 'OBJ';
+  if (ext === 'ply') return 'PLY';
+  if (ext === 'glb') return 'GLB';
+  if (ext === 'gltf') return 'GLTF';
+  if (ext === 'brep') return 'BREP';
+  return 'STEP';
+}
+
 /**
  * Create the v4 Workbench UI engine with dependency injection (no static ../tools/* imports).
  * @param {Record<string, any>} [deps]
@@ -71,16 +97,29 @@ export function createWorkbenchUI(deps = {}) {
   let activeTheme = 'dark';
   let isDrawerOpen = false;
   let activeTab = 'tree';
+  let drawerWidthPx = DRAWER_DEFAULT_WIDTH_PX;
   let isBoundingBoxActive = false;
+  let isCleanHudMode = false;
+  let isHintsExpanded = true;
+  let isBadgeCollapsed = false;
+  let activeMatcapPreset = 'industrial_clay';
+  let activeZebraFreq = 22;
+  /** @type {'horizontal'|'vertical'} */
+  let activeZebraDirection = 'horizontal';
+  let activeRealViewEnvRot = 0;
+  let activeRealViewFloorBlur = 0.35;
+  let activeRealViewFloorRefl = 0.40;
   /** @type {THREE.Group | null} */
   let bboxHelperGroup = null;
   let isApplyingSavedPrefs = false;
   let isCmdPaletteOpen = false;
   let isShortcutsModalOpen = false;
   let cmdPaletteSelectedIndex = 0;
-  /** @type {Array<{id:string,category:string,label:string,shortcut:string,action:Function}>} */
+  /** @type {Array<{id:string,category:string,label:string,shortcut:string,iconSvg?:string,action:Function}>} */
   let filteredCommands = [];
   let isSectionTiltSnap15 = false;
+  let userPausedMeasure = false;
+  let userPausedSection = false;
   let _isInputFocused = false;
   let cadStoreSubscriptionsBound = false;
   let hostListenersBound = false;
@@ -196,10 +235,69 @@ export function createWorkbenchUI(deps = {}) {
     return deps.materialsEngine || null;
   }
 
+  function getRendererCore() {
+    return (typeof deps.getRendererCore === 'function' ? deps.getRendererCore() : deps.rendererCore) || null;
+  }
+
+  function getViewCubeEngine() {
+    return (
+      (typeof deps.getViewCubeEngine === 'function' ? deps.getViewCubeEngine() : deps.viewCubeEngine) ||
+      getRendererCore()?.viewCubeEngine ||
+      null
+    );
+  }
+
+  function getCamera() {
+    return (
+      (typeof deps.getCamera === 'function' ? deps.getCamera() : deps.camera) ||
+      getRendererCore()?.getCamera?.() ||
+      store.get('camera') ||
+      null
+    );
+  }
+
+  function getControls() {
+    return (
+      (typeof deps.getControls === 'function' ? deps.getControls() : deps.controls) ||
+      getRendererCore()?.getControls?.() ||
+      store.get('controls') ||
+      null
+    );
+  }
+
   // =========================================================================
   // 1. Preferences & Early CSP-Safe Theme Bootstrap
   // =========================================================================
+  function clampDrawerWidth(/** @type {unknown} */ val) {
+    const n = Number(val);
+    if (!isFinite(n) || n <= 0) return DRAWER_DEFAULT_WIDTH_PX;
+    return Math.max(DRAWER_MIN_WIDTH_PX, Math.min(DRAWER_MAX_WIDTH_PX, Math.round(n)));
+  }
+
   function loadPreferences() {
+    const defaults = {
+      defaultUnit: 'mm',
+      showHlrEdges: true,
+      defaultCameraMode: 'ortho',
+      theme: 'dark',
+      gridVisible: true,
+      contactShadowVisible: true,
+      originAxesVisible: false,
+      viewCubeVisible: true,
+      triadVisible: true,
+      orbitMode: 'free',
+      upAxisMode: 'auto',
+      edgeStyle: 'auto',
+      drawerWidthPx: DRAWER_DEFAULT_WIDTH_PX,
+      hintsExpanded: true,
+      realViewScene: 'industrial_dark',
+      envRotation: 0,
+      realViewFloorBlur: 0.35,
+      realViewFloorReflectivity: 0.40,
+      matcapPreset: 'industrial_clay',
+      zebraFreq: 22,
+      zebraDirection: 'horizontal'
+    };
     try {
       const storage = typeof localStorage !== 'undefined' && localStorage ? localStorage : null;
       const raw = storage ? storage.getItem(PREFS_KEY) : null;
@@ -209,14 +307,38 @@ export function createWorkbenchUI(deps = {}) {
         const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
         if (legacyTheme === 'light' || legacyTheme === 'dark') fallbackTheme = legacyTheme;
       }
+      const rvScene = typeof parsed.realViewScene === 'string' && Object.prototype.hasOwnProperty.call(REALVIEW_SCENE_LABELS, parsed.realViewScene)
+        ? parsed.realViewScene
+        : defaults.realViewScene;
+      const envRot = Number(parsed.envRotation);
+      const floorBlur = Number(parsed.realViewFloorBlur);
+      const floorRefl = Number(parsed.realViewFloorReflectivity);
+      const zFreq = Number(parsed.zebraFreq);
       return {
-        defaultUnit: SUPPORTED_UNITS.includes(parsed.defaultUnit) ? parsed.defaultUnit : 'mm',
-        showHlrEdges: typeof parsed.showHlrEdges === 'boolean' ? parsed.showHlrEdges : true,
-        defaultCameraMode: parsed.defaultCameraMode === 'persp' ? 'persp' : 'ortho',
-        theme: parsed.theme === 'light' || parsed.theme === 'dark' ? parsed.theme : fallbackTheme
+        defaultUnit: SUPPORTED_UNITS.includes(parsed.defaultUnit) ? parsed.defaultUnit : defaults.defaultUnit,
+        showHlrEdges: typeof parsed.showHlrEdges === 'boolean' ? parsed.showHlrEdges : defaults.showHlrEdges,
+        defaultCameraMode: parsed.defaultCameraMode === 'persp' ? 'persp' : defaults.defaultCameraMode,
+        theme: parsed.theme === 'light' || parsed.theme === 'dark' ? parsed.theme : fallbackTheme,
+        gridVisible: typeof parsed.gridVisible === 'boolean' ? parsed.gridVisible : defaults.gridVisible,
+        contactShadowVisible: typeof parsed.contactShadowVisible === 'boolean' ? parsed.contactShadowVisible : defaults.contactShadowVisible,
+        originAxesVisible: typeof parsed.originAxesVisible === 'boolean' ? parsed.originAxesVisible : defaults.originAxesVisible,
+        viewCubeVisible: typeof parsed.viewCubeVisible === 'boolean' ? parsed.viewCubeVisible : defaults.viewCubeVisible,
+        triadVisible: typeof parsed.triadVisible === 'boolean' ? parsed.triadVisible : defaults.triadVisible,
+        orbitMode: ORBIT_MODES.includes(parsed.orbitMode) ? parsed.orbitMode : defaults.orbitMode,
+        upAxisMode: UP_AXIS_MODES.includes(parsed.upAxisMode) ? parsed.upAxisMode : defaults.upAxisMode,
+        edgeStyle: EDGE_STYLE_MODES.includes(parsed.edgeStyle) ? parsed.edgeStyle : defaults.edgeStyle,
+        drawerWidthPx: parsed.drawerWidthPx !== undefined ? clampDrawerWidth(parsed.drawerWidthPx) : defaults.drawerWidthPx,
+        hintsExpanded: typeof parsed.hintsExpanded === 'boolean' ? parsed.hintsExpanded : defaults.hintsExpanded,
+        realViewScene: rvScene,
+        envRotation: isFinite(envRot) ? Math.max(0, Math.min(360, envRot)) : defaults.envRotation,
+        realViewFloorBlur: isFinite(floorBlur) ? Math.max(0, Math.min(1, floorBlur)) : defaults.realViewFloorBlur,
+        realViewFloorReflectivity: isFinite(floorRefl) ? Math.max(0, Math.min(1, floorRefl)) : defaults.realViewFloorReflectivity,
+        matcapPreset: MATCAP_PRESET_IDS.includes(parsed.matcapPreset) ? parsed.matcapPreset : defaults.matcapPreset,
+        zebraFreq: isFinite(zFreq) ? Math.max(6, Math.min(48, zFreq)) : defaults.zebraFreq,
+        zebraDirection: parsed.zebraDirection === 'vertical' ? 'vertical' : defaults.zebraDirection
       };
     } catch (_) {
-      return { defaultUnit: 'mm', showHlrEdges: true, defaultCameraMode: 'ortho', theme: 'dark' };
+      return defaults;
     }
   }
 
@@ -252,7 +374,7 @@ export function createWorkbenchUI(deps = {}) {
   }
 
   // =========================================================================
-  // 2. Display Mode Delegation (Zero Duplicate setDisplayMode — delegates to displayModes.js)
+  // 2. Display Mode Delegation (Zero Duplicate setDisplayMode, delegates to displayModes.js)
   // =========================================================================
   /**
    * Delegate display mode changes exclusively to displayModes.js.
@@ -261,9 +383,11 @@ export function createWorkbenchUI(deps = {}) {
    */
   function delegateDisplayMode(mode, options) {
     const dm = getDisplayModes();
-    const nextMode = dm && typeof dm.setDisplayMode === 'function'
-      ? dm.setDisplayMode(mode)
-      : store.set('displayMode', mode);
+    const dmResult = dm && typeof dm.setDisplayMode === 'function' ? dm.setDisplayMode(mode) : null;
+    const nextMode = dmResult || store.set('displayMode', mode);
+    if (store.get('displayMode') !== nextMode) {
+      store.set('displayMode', nextMode);
+    }
     syncDisplayModeToolbarUi(nextMode);
     if (!(options && options.silent)) {
       const label = (/** @type {Record<string, string>} */ (DISPLAY_MODE_LABELS))[nextMode] || nextMode;
@@ -283,6 +407,27 @@ export function createWorkbenchUI(deps = {}) {
     if (btnWire?.classList) {
       btnWire.classList.toggle('active', mode === 'wireframe');
     }
+    const dmButtons = [
+      { id: 'btn-dm-shaded-edges', dm: 'shaded_edges' },
+      { id: 'btn-dm-shaded', dm: 'shaded' },
+      { id: 'btn-dm-wireframe', dm: 'wireframe' },
+      { id: 'btn-dm-hlr', dm: 'hlr' },
+      { id: 'btn-dm-matcap', dm: 'matcap' },
+      { id: 'btn-dm-zebra', dm: 'zebra' },
+      { id: 'btn-dm-xray-all', dm: 'xray_all' }
+    ];
+    for (const item of dmButtons) {
+      const btn = document.getElementById(item.id);
+      if (btn) {
+        const isActive = mode === item.dm;
+        btn.classList?.toggle('active', isActive);
+        btn.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
+      }
+    }
+    const matcapRow = document.getElementById('view-matcap-row');
+    if (matcapRow) matcapRow.style.display = mode === 'matcap' ? 'flex' : 'none';
+    const zebraRow = document.getElementById('view-zebra-row');
+    if (zebraRow) zebraRow.style.display = mode === 'zebra' ? 'flex' : 'none';
   }
 
   // =========================================================================
@@ -316,7 +461,7 @@ export function createWorkbenchUI(deps = {}) {
           span.textContent = meta.badge;
           if (span.style) span.style.color = meta.color;
         }
-        btn.title = `Units: ${meta.fullName} — Cycle (mm / cm / m / in / ft) [U]`;
+        btn.title = `Units: ${meta.fullName} - Cycle (mm / cm / m / in / ft) [U]`;
       }
 
       const secUnitEl = document.getElementById('sec-offset-unit');
@@ -362,6 +507,10 @@ export function createWorkbenchUI(deps = {}) {
     const btn = document.getElementById('btn-units');
     if (!popover) return false;
     const open = Boolean(isOpen);
+    if (open) {
+      setViewPopoverOpen(false);
+      setRealViewPopoverOpen(false);
+    }
     popover.classList?.toggle('open', open);
     popover.setAttribute?.('aria-hidden', open ? 'false' : 'true');
     btn?.setAttribute?.('aria-expanded', open ? 'true' : 'false');
@@ -375,6 +524,10 @@ export function createWorkbenchUI(deps = {}) {
     const btnMenu = document.getElementById('btn-realview-menu');
     if (!popover) return false;
     const next = Boolean(isOpen);
+    if (next) {
+      setViewPopoverOpen(false);
+      setUnitPopoverOpen(false);
+    }
     popover.classList?.toggle('open', next);
     popover.setAttribute?.('aria-hidden', next ? 'false' : 'true');
     btnMenu?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
@@ -382,8 +535,37 @@ export function createWorkbenchUI(deps = {}) {
     return next;
   }
 
+  /** @param {boolean} isOpen */
+  function setViewPopoverOpen(isOpen) {
+    if (typeof document === 'undefined') return false;
+    const popover = document.getElementById('view-controls-popover');
+    const btn = document.getElementById('btn-view-menu');
+    if (!popover) return false;
+    const next = Boolean(isOpen);
+    if (next) {
+      const unitPop = document.getElementById('unit-menu-popover');
+      if (unitPop?.classList?.contains('open')) {
+        unitPop.classList.remove('open');
+        unitPop.setAttribute?.('aria-hidden', 'true');
+        document.getElementById('btn-units')?.setAttribute?.('aria-expanded', 'false');
+      }
+      const rvPop = document.getElementById('realview-studio-popover');
+      if (rvPop?.classList?.contains('open')) {
+        rvPop.classList.remove('open');
+        rvPop.setAttribute?.('aria-hidden', 'true');
+        document.getElementById('btn-realview-menu')?.setAttribute?.('aria-expanded', 'false');
+        document.getElementById('btn-realview-menu')?.classList?.remove('active');
+      }
+    }
+    popover.classList?.toggle('open', next);
+    popover.setAttribute?.('aria-hidden', next ? 'false' : 'true');
+    btn?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
+    btn?.classList?.toggle('active', next);
+    return next;
+  }
+
   // =========================================================================
-  // 4. P0 #1 — Restore ALL 8 Dead Toolbar Buttons & Standard Views
+  // 4. Toolbar Buttons, Standard Views, Normal To & Camera Step Orbit
   // =========================================================================
   /** @param {string} activeView */
   function highlightViewButton(activeView) {
@@ -443,9 +625,554 @@ export function createWorkbenchUI(deps = {}) {
     return false;
   }
 
+  function triggerBlueprintToggle() {
+    if (typeof document !== 'undefined') {
+      const bpModal = document.getElementById('blueprint-preview-modal');
+      if (bpModal && bpModal.style?.display && bpModal.style.display !== 'none') {
+        getBlueprintEngine()?.closeBlueprintPreview?.();
+        return false;
+      }
+    }
+    const bp = getBlueprintEngine();
+    if (bp && typeof bp.openBlueprintPreview === 'function') {
+      bp.openBlueprintPreview();
+      return true;
+    }
+    toast('2D Drawing Studio is ready once a CAD model loads');
+    return false;
+  }
+
+  function triggerNormalToView() {
+    const framing = getCameraFraming();
+    if (!framing || typeof framing.alignNormalToFace !== 'function') return false;
+
+    const tree = getAssemblyTree();
+    const faceInfo = tree?.getSelectedFaceInfo?.() || store.get('selectedFaceInfo') || null;
+    if (faceInfo && faceInfo.mesh && Array.isArray(faceInfo.faceIndices) && faceInfo.faceIndices.length > 0) {
+      const geom = faceInfo.mesh.geometry;
+      const posAttr = geom?.attributes?.position;
+      const normAttr = geom?.attributes?.normal;
+      const indexAttr = geom?.index;
+      if (posAttr && normAttr) {
+        const normalSum = new THREE.Vector3();
+        const centroid = new THREE.Vector3();
+        let vertCount = 0;
+        const vPos = new THREE.Vector3();
+        const vNorm = new THREE.Vector3();
+        for (const triIdx of faceInfo.faceIndices) {
+          for (let corner = 0; corner < 3; corner++) {
+            const vIdx = indexAttr ? indexAttr.getX(triIdx * 3 + corner) : (triIdx * 3 + corner);
+            if (vIdx >= 0 && vIdx < posAttr.count) {
+              vPos.fromBufferAttribute(posAttr, vIdx);
+              centroid.add(vPos);
+              vNorm.fromBufferAttribute(normAttr, vIdx);
+              normalSum.add(vNorm);
+              vertCount++;
+            }
+          }
+        }
+        if (vertCount > 0 && normalSum.lengthSq() > 1e-8) {
+          faceInfo.mesh.updateMatrixWorld?.(true);
+          const normalMat = new THREE.Matrix3().getNormalMatrix(faceInfo.mesh.matrixWorld);
+          const worldNormal = normalSum.applyMatrix3(normalMat).normalize();
+          const worldPoint = centroid.divideScalar(vertCount).applyMatrix4(faceInfo.mesh.matrixWorld);
+          framing.alignNormalToFace(worldNormal, worldPoint, { duration: 350 });
+          toast('Aligned Normal To Selected Face');
+          return true;
+        }
+      }
+    }
+
+    const camera = getCamera();
+    const controls = getControls();
+    const target = controls?.target?.clone ? controls.target.clone() : new THREE.Vector3();
+    const dir = camera?.position
+      ? camera.position.clone().sub(target)
+      : new THREE.Vector3(0, 0, 1);
+    if (dir.lengthSq() < 1e-8) dir.set(0, 0, 1);
+    dir.normalize();
+    const ax = Math.abs(dir.x);
+    const ay = Math.abs(dir.y);
+    const az = Math.abs(dir.z);
+    const orthoNormal = new THREE.Vector3(
+      ax >= ay && ax >= az ? (dir.x >= 0 ? 1 : -1) : 0,
+      ay > ax && ay >= az ? (dir.y >= 0 ? 1 : -1) : 0,
+      az > ax && az > ay ? (dir.z >= 0 ? 1 : -1) : 0
+    );
+    framing.alignNormalToFace(orthoNormal, target, { duration: 350 });
+    toast('Aligned Normal To Nearest Orthogonal Plane');
+    return true;
+  }
+
+  /** @param {number} deltaYaw @param {number} deltaPitch */
+  function stepOrbitByArrow(deltaYaw, deltaPitch) {
+    const controls = getControls();
+    const camera = getCamera();
+    if (!camera || !camera.position) return false;
+    const target = controls?.target ? controls.target : new THREE.Vector3();
+    const offset = camera.position.clone().sub(target);
+    if (offset.lengthSq() < 1e-10) return false;
+
+    const upVec = (getRendererCore()?.upAxisController?.getEffectiveUpVector?.() || new THREE.Vector3(0, 1, 0)).clone().normalize();
+    if (deltaYaw !== 0) {
+      offset.applyAxisAngle(upVec, deltaYaw);
+    }
+    if (deltaPitch !== 0) {
+      const rightVec = new THREE.Vector3().crossVectors(upVec, offset);
+      if (rightVec.lengthSq() > 1e-8) {
+        rightVec.normalize();
+        const nextOffset = offset.clone().applyAxisAngle(rightVec, deltaPitch);
+        const dot = Math.abs(nextOffset.clone().normalize().dot(upVec));
+        if (dot < 0.996) {
+          offset.copy(nextOffset);
+        }
+      }
+    }
+    camera.position.copy(target).add(offset);
+    camera.lookAt(target);
+    controls?.update?.();
+    reqRender(2);
+    return true;
+  }
+
+  /** @param {number} slot */
+  function triggerBookmarkSave(slot) {
+    const framing = getCameraFraming();
+    if (framing && typeof framing.saveCameraBookmark === 'function') {
+      framing.saveCameraBookmark(slot);
+      toast(`Saved Camera Bookmark ${slot}`);
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {number} slot */
+  function triggerBookmarkRecall(slot) {
+    const framing = getCameraFraming();
+    if (framing && typeof framing.recallCameraBookmark === 'function') {
+      const ok = framing.recallCameraBookmark(slot, { duration: 350 });
+      toast(ok ? `Recalled Camera Bookmark ${slot}` : `Bookmark ${slot} is empty (Save with Shift+${slot})`);
+      return Boolean(ok);
+    }
+    return false;
+  }
+
+  /** @param {Record<string, any>} [meta] */
+  function syncInfoBadgeMetadata(meta = {}) {
+    if (typeof document === 'undefined') return;
+    const fileEl = document.getElementById('badge-filename');
+    const fileName = String(
+      meta.fileName ||
+      deps.getModelName?.() ||
+      store.get('modelName') ||
+      fileEl?.textContent ||
+      ''
+    ).trim();
+    if (fileEl && meta.fileName && fileEl.textContent !== meta.fileName) {
+      fileEl.textContent = meta.fileName;
+    }
+
+    const format = String(
+      meta.format ||
+      store.get('activeCadFormat') ||
+      inferCadFormatLabel(fileName)
+    ).toUpperCase();
+    const pill = document.getElementById('badge-format-pill');
+    if (pill) {
+      pill.textContent = format;
+      pill.setAttribute?.('data-format', format.toLowerCase());
+    }
+
+    const descRaw = meta.description !== undefined
+      ? meta.description
+      : store.get('modelDescription');
+    const descEl = document.getElementById('badge-sw-desc');
+    if (descEl) {
+      const descText = typeof descRaw === 'string' ? descRaw.trim() : '';
+      descEl.textContent = descText;
+      descEl.style.display = descText ? 'block' : 'none';
+    }
+  }
+
+  /** @param {boolean} collapsed @param {{ silent?: boolean }} [options] */
+  function setBadgeCollapsed(collapsed, options) {
+    isBadgeCollapsed = Boolean(collapsed);
+    if (typeof document !== 'undefined') {
+      const badge = document.getElementById('info-badge');
+      badge?.classList?.toggle('collapsed', isBadgeCollapsed);
+      const btn = document.getElementById('btn-collapse-badge');
+      if (btn) {
+        btn.setAttribute?.('aria-expanded', isBadgeCollapsed ? 'false' : 'true');
+        btn.title = isBadgeCollapsed ? 'Expand Info Badge' : 'Collapse Info Badge';
+      }
+    }
+    if (!(options && options.silent)) {
+      toast(isBadgeCollapsed ? 'Info Badge Collapsed' : 'Info Badge Expanded');
+    }
+    return isBadgeCollapsed;
+  }
+
+  /** @param {boolean} expanded @param {{ silent?: boolean }} [options] */
+  function setHintsExpanded(expanded, options) {
+    isHintsExpanded = Boolean(expanded);
+    if (typeof document !== 'undefined') {
+      const bar = document.getElementById('hints-bar');
+      bar?.classList?.toggle('hints-collapsed', !isHintsExpanded);
+      const btn = document.getElementById('btn-toggle-hints');
+      if (btn) {
+        btn.setAttribute?.('aria-expanded', isHintsExpanded ? 'true' : 'false');
+        btn.title = isHintsExpanded ? 'Collapse shortcuts hints bar' : 'Expand shortcuts hints bar';
+      }
+    }
+    if (!(options && options.silent)) {
+      savePreferences({ hintsExpanded: isHintsExpanded });
+    }
+    return isHintsExpanded;
+  }
+
+  /** @param {boolean} [forceState] @param {{ silent?: boolean }} [options] */
+  function toggleCleanHudMode(forceState, options) {
+    const next = typeof forceState === 'boolean' ? forceState : !isCleanHudMode;
+    isCleanHudMode = next;
+    if (next) {
+      setViewPopoverOpen(false);
+      setUnitPopoverOpen(false);
+      setRealViewPopoverOpen(false);
+    }
+    if (typeof document !== 'undefined') {
+      document.body?.classList?.toggle('clean-hud', next);
+      const btnClean = document.getElementById('btn-clean-hud');
+      btnClean?.classList?.toggle('active', next);
+      btnClean?.setAttribute?.('aria-pressed', next ? 'true' : 'false');
+      const exitBtn = document.getElementById('btn-exit-clean-hud');
+      if (exitBtn) exitBtn.style.display = next ? 'inline-flex' : 'none';
+    }
+    notifyViewportInset(isDrawerOpen && !next, false);
+    if (!(options && options.silent)) {
+      toast(next ? 'Clean Presentation Mode: ON (Press H or Esc to restore)' : 'HUD Restored');
+    }
+    return next;
+  }
+
+  function syncViewControlsUi() {
+    if (typeof document === 'undefined') return;
+    const setChk = (/** @type {string} */ id, /** @type {boolean} */ val) => {
+      const el = /** @type {HTMLInputElement | null} */ (document.getElementById(id));
+      if (el) el.checked = Boolean(val);
+    };
+    setChk('chk-view-grid', store.get('gridVisible') !== false);
+    setChk('chk-view-shadow', store.get('contactShadowVisible') !== false);
+    setChk('chk-view-origin', Boolean(store.get('originAxesVisible')));
+    setChk('chk-view-bbox', isBoundingBoxActive);
+    setChk('chk-view-cube', store.get('viewCubeVisible') !== false);
+    setChk('chk-view-triad', store.get('triadVisible') !== false);
+
+    const orbitMode = String(store.get('orbitMode') || 'free');
+    document.querySelectorAll?.('[data-orbit-mode]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.orbitMode || el.getAttribute?.('data-orbit-mode')) === orbitMode;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+
+    const upMode = String(store.get('upAxisMode') || 'auto');
+    document.querySelectorAll?.('[data-up-axis]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.upAxis || el.getAttribute?.('data-up-axis')) === upMode;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+    const flipBtn = document.getElementById('btn-up-axis-flip');
+    if (flipBtn) {
+      const flipped = Boolean(store.get('upAxisFlipped'));
+      flipBtn.classList?.toggle('active', flipped);
+      flipBtn.setAttribute?.('aria-pressed', flipped ? 'true' : 'false');
+    }
+
+    const edgeStyle = String(store.get('edgeStyle') || 'auto');
+    document.querySelectorAll?.('[data-edge-style]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.edgeStyle || el.getAttribute?.('data-edge-style')) === edgeStyle;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+
+    document.querySelectorAll?.('[data-matcap-preset]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.matcapPreset || el.getAttribute?.('data-matcap-preset')) === activeMatcapPreset;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+
+    const zSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('zebra-freq-slider'));
+    if (zSlider) zSlider.value = String(activeZebraFreq);
+    const zVal = document.getElementById('zebra-freq-val');
+    if (zVal) zVal.textContent = String(activeZebraFreq);
+    document.querySelectorAll?.('[data-zebra-dir]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.zebraDir || el.getAttribute?.('data-zebra-dir')) === activeZebraDirection;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+
+    syncDisplayModeToolbarUi(getDisplayModes()?.getDisplayMode?.() || store.get('displayMode') || 'shaded_edges');
+  }
+
+  /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
+  function setGridVisibleState(visible, options) {
+    const next = Boolean(visible);
+    if (typeof deps.setGridVisible === 'function') {
+      deps.setGridVisible(next);
+    } else if (typeof getRendererCore()?.setGridVisible === 'function') {
+      getRendererCore().setGridVisible(next);
+    } else {
+      const gh = getGridHelper();
+      if (gh) gh.visible = next;
+    }
+    if (store.get('gridVisible') !== next) store.set('gridVisible', next);
+    savePreferences({ gridVisible: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) toast(`Floor Grid: ${next ? 'ON' : 'OFF'}`);
+    return next;
+  }
+
+  /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
+  function setContactShadowVisibleState(visible, options) {
+    const next = Boolean(visible);
+    if (typeof deps.setContactShadowVisible === 'function') {
+      deps.setContactShadowVisible(next);
+    } else if (typeof getRendererCore()?.setContactShadowVisible === 'function') {
+      getRendererCore().setContactShadowVisible(next);
+    }
+    if (store.get('contactShadowVisible') !== next) store.set('contactShadowVisible', next);
+    savePreferences({ contactShadowVisible: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) toast(`Contact Shadow: ${next ? 'ON' : 'OFF'}`);
+    return next;
+  }
+
+  /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
+  function setOriginAxesVisibleState(visible, options) {
+    const next = Boolean(visible);
+    if (typeof deps.setOriginAxesVisible === 'function') {
+      deps.setOriginAxesVisible(next);
+    } else if (typeof getRendererCore()?.setOriginAxesVisible === 'function') {
+      getRendererCore().setOriginAxesVisible(next);
+    }
+    if (store.get('originAxesVisible') !== next) store.set('originAxesVisible', next);
+    savePreferences({ originAxesVisible: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) toast(`Origin Axes: ${next ? 'ON' : 'OFF'}`);
+    return next;
+  }
+
+  /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
+  function setViewCubeVisibleState(visible, options) {
+    const next = Boolean(visible);
+    if (typeof deps.setViewCubeVisible === 'function') {
+      deps.setViewCubeVisible(next);
+    }
+    if (typeof document !== 'undefined') {
+      const vc = document.getElementById('viewcube-container');
+      if (vc) vc.style.display = next ? 'flex' : 'none';
+    }
+    if (store.get('viewCubeVisible') !== next) store.set('viewCubeVisible', next);
+    savePreferences({ viewCubeVisible: next });
+    syncViewControlsUi();
+    if (!(options && options.silent)) toast(`ViewCube: ${next ? 'ON' : 'OFF'}`);
+    return next;
+  }
+
+  /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
+  function setTriadVisibleState(visible, options) {
+    const next = Boolean(visible);
+    if (typeof deps.setTriadVisible === 'function') {
+      deps.setTriadVisible(next);
+    }
+    if (typeof document !== 'undefined') {
+      const triad = document.getElementById('triad-container');
+      if (triad) triad.style.display = next ? 'block' : 'none';
+    }
+    if (store.get('triadVisible') !== next) store.set('triadVisible', next);
+    savePreferences({ triadVisible: next });
+    syncViewControlsUi();
+    if (!(options && options.silent)) toast(`Axis Triad: ${next ? 'ON' : 'OFF'}`);
+    return next;
+  }
+
+  /** @param {'free'|'turntable'} mode @param {{ silent?: boolean }} [options] */
+  function setOrbitModeState(mode, options) {
+    const next = ORBIT_MODES.includes(mode) ? mode : 'free';
+    if (typeof deps.setOrbitMode === 'function') {
+      deps.setOrbitMode(next);
+    } else {
+      getRendererCore()?.orbitController?.setOrbitMode?.(next);
+    }
+    if (store.get('orbitMode') !== next) store.set('orbitMode', next);
+    savePreferences({ orbitMode: next });
+    syncViewControlsUi();
+    if (!(options && options.silent)) {
+      toast(`Orbit Mode: ${next === 'turntable' ? 'Turntable' : 'Free CAD'}`);
+    }
+    return next;
+  }
+
+  /** @param {'auto'|'Y'|'Z'|'X'} mode @param {{ silent?: boolean }} [options] */
+  function setUpAxisModeState(mode, options) {
+    const next = UP_AXIS_MODES.includes(mode) ? mode : 'auto';
+    if (typeof deps.setUpAxisMode === 'function') {
+      deps.setUpAxisMode(next);
+    } else {
+      getRendererCore()?.upAxisController?.setMode?.(next);
+    }
+    if (store.get('upAxisMode') !== next) store.set('upAxisMode', next);
+    savePreferences({ upAxisMode: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) {
+      toast(`Up-Axis: ${next === 'auto' ? 'Auto' : next}`);
+    }
+    return next;
+  }
+
+  /** @param {{ silent?: boolean }} [options] */
+  function toggleUpAxisFlipState(options) {
+    if (typeof deps.toggleUpAxisFlip === 'function') {
+      deps.toggleUpAxisFlip();
+    } else if (typeof getRendererCore()?.upAxisController?.toggleFlip === 'function') {
+      getRendererCore().upAxisController.toggleFlip();
+    } else {
+      store.set('upAxisFlipped', !Boolean(store.get('upAxisFlipped')));
+    }
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) {
+      toast(`Up-Axis Flip: ${store.get('upAxisFlipped') ? 'Inverted' : 'Normal'}`);
+    }
+    return Boolean(store.get('upAxisFlipped'));
+  }
+
+  /** @param {'auto'|'dark'|'light'|'subtle'} style @param {{ silent?: boolean }} [options] */
+  function setEdgeStyleState(style, options) {
+    const next = EDGE_STYLE_MODES.includes(style) ? style : 'auto';
+    if (typeof deps.setEdgeStyle === 'function') {
+      deps.setEdgeStyle(next);
+    } else if (typeof getRendererCore()?.setEdgeStyle === 'function') {
+      getRendererCore().setEdgeStyle(next);
+    }
+    if (store.get('edgeStyle') !== next) store.set('edgeStyle', next);
+    savePreferences({ edgeStyle: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) {
+      toast(`Edge Style: ${next.toUpperCase()}`);
+    }
+    return next;
+  }
+
+  /** @param {string} preset @param {{ silent?: boolean, keepDisplayMode?: boolean }} [options] */
+  function setMatcapPresetState(preset, options) {
+    const next = MATCAP_PRESET_IDS.includes(preset) ? preset : 'industrial_clay';
+    activeMatcapPreset = next;
+    if (typeof deps.setMatcapPreset === 'function') {
+      deps.setMatcapPreset(next);
+    } else {
+      /** @type {any} */ (getDisplayModes())?.setMatcapPreset?.(next);
+    }
+    if (!(options && options.keepDisplayMode) && store.get('displayMode') !== 'matcap') {
+      delegateDisplayMode('matcap', { silent: true });
+    }
+    savePreferences({ matcapPreset: next });
+    syncViewControlsUi();
+    reqRender(2);
+    if (!(options && options.silent)) toast(`Matcap Preset: ${next.replace('_', ' ')}`);
+    return next;
+  }
+
+  /** @param {{ frequency?: number, direction?: 'horizontal'|'vertical' }} [opts] @param {{ silent?: boolean, keepDisplayMode?: boolean }} [options] */
+  function setZebraOptionsState(opts = {}, options) {
+    if (typeof opts.frequency === 'number' && isFinite(opts.frequency)) {
+      activeZebraFreq = Math.max(6, Math.min(48, Math.round(opts.frequency)));
+    }
+    if (opts.direction === 'horizontal' || opts.direction === 'vertical') {
+      activeZebraDirection = opts.direction;
+    }
+    const payload = { frequency: activeZebraFreq, direction: activeZebraDirection };
+    if (typeof deps.setZebraOptions === 'function') {
+      deps.setZebraOptions(payload);
+    } else {
+      /** @type {any} */ (getDisplayModes())?.setZebraOptions?.(payload);
+    }
+    if (!(options && options.keepDisplayMode) && store.get('displayMode') !== 'zebra') {
+      delegateDisplayMode('zebra', { silent: true });
+    }
+    savePreferences({ zebraFreq: activeZebraFreq, zebraDirection: activeZebraDirection });
+    syncViewControlsUi();
+    reqRender(2);
+    return payload;
+  }
+
+  /** @param {number} deg @param {{ silent?: boolean }} [options] */
+  function setRealViewEnvRotation(deg, options) {
+    const val = Math.max(0, Math.min(360, Math.round(Number(deg) || 0)));
+    activeRealViewEnvRot = val;
+    if (typeof document !== 'undefined') {
+      const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('rv-env-rot-slider'));
+      if (slider) slider.value = String(val);
+      const out = document.getElementById('rv-env-rot-val');
+      if (out) out.textContent = `${val}°`;
+    }
+    const rv = /** @type {any} */ (getRealView());
+    if (typeof deps.setRealViewEnvRotation === 'function') deps.setRealViewEnvRotation(val);
+    else rv?.setEnvRotation?.(val);
+    if (!(options && options.silent)) savePreferences({ envRotation: val });
+    reqRender(2);
+    return val;
+  }
+
+  /** @param {number} blur @param {{ silent?: boolean }} [options] */
+  function setRealViewFloorBlur(blur, options) {
+    const num = Number(blur);
+    const val = Math.max(0, Math.min(1, isFinite(num) ? num : 0.35));
+    activeRealViewFloorBlur = val;
+    if (typeof document !== 'undefined') {
+      const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('rv-floor-blur-slider'));
+      if (slider) slider.value = String(val);
+      const out = document.getElementById('rv-floor-blur-val');
+      if (out) out.textContent = `${Math.round(val * 100)}%`;
+    }
+    const rv = /** @type {any} */ (getRealView());
+    if (typeof deps.setRealViewFloorBlur === 'function') deps.setRealViewFloorBlur(val);
+    else rv?.setFloorBlur?.(val);
+    if (!(options && options.silent)) savePreferences({ realViewFloorBlur: val });
+    reqRender(2);
+    return val;
+  }
+
+  /** @param {number} refl @param {{ silent?: boolean }} [options] */
+  function setRealViewFloorReflectivity(refl, options) {
+    const num = Number(refl);
+    const val = Math.max(0, Math.min(1, isFinite(num) ? num : 0.4));
+    activeRealViewFloorRefl = val;
+    if (typeof document !== 'undefined') {
+      const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('rv-floor-refl-slider'));
+      if (slider) slider.value = String(val);
+      const out = document.getElementById('rv-floor-refl-val');
+      if (out) out.textContent = `${Math.round(val * 100)}%`;
+    }
+    const rv = /** @type {any} */ (getRealView());
+    if (typeof deps.setRealViewFloorReflectivity === 'function') deps.setRealViewFloorReflectivity(val);
+    else rv?.setFloorReflectivity?.(val);
+    if (!(options && options.silent)) savePreferences({ realViewFloorReflectivity: val });
+    reqRender(2);
+    return val;
+  }
+
   /**
-   * Bind all 8 previously-dead toolbar buttons (#btn-reset, #btn-view-iso/top/front/right,
-   * #btn-edges, #btn-wireframe, #btn-autorotate) cleanly.
+   * Bind all toolbar buttons, ViewCube mini controls, Info Badge actions, Hints toggle & Clean HUD button cleanly.
    */
   function initToolbarControls() {
     if (typeof document === 'undefined') return;
@@ -468,8 +1195,33 @@ export function createWorkbenchUI(deps = {}) {
     bindClick('btn-edges', triggerEdgesToggle);
     bindClick('btn-wireframe', triggerWireframeToggle);
     bindClick('btn-autorotate', triggerAutoRotateToggle);
+    bindClick('btn-blueprint-dock', () => { triggerBlueprintToggle(); });
+    bindClick('btn-exit-clean-hud', () => { toggleCleanHudMode(false); });
+    bindClick('btn-toggle-hints', () => { setHintsExpanded(!isHintsExpanded); });
 
-    // ViewCube Home & Ortho/Persp buttons
+    // Top-left Info Badge interactions
+    bindClick('badge-filename', () => {
+      const name = String(document.getElementById('badge-filename')?.textContent || deps.getModelName?.() || store.get('modelName') || '').trim();
+      if (!name || name === 'Loading STEP Model...') return;
+      const sent = postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: name });
+      if (!sent && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(name).catch(() => {});
+      }
+      toast(`Copied filename: ${name}`);
+    });
+    bindClick('btn-reveal-file', () => {
+      const fileName = String(deps.getModelName?.() || store.get('modelName') || document.getElementById('badge-filename')?.textContent || '').trim();
+      const sent = postHost({ type: 'REVEAL_FILE', action: 'REVEAL_FILE', fileName });
+      if (!sent) toast('Reveal in Explorer requires QuickLook desktop host');
+    });
+    bindClick('btn-open-external', () => {
+      const fileName = String(deps.getModelName?.() || store.get('modelName') || document.getElementById('badge-filename')?.textContent || '').trim();
+      const sent = postHost({ type: 'OPEN_EXTERNAL', action: 'OPEN_EXTERNAL', fileName });
+      if (!sent) toast('Open in CAD app requires QuickLook desktop host');
+    });
+    bindClick('btn-collapse-badge', () => { setBadgeCollapsed(!isBadgeCollapsed); });
+
+    // ViewCube Home, Roll & Ortho/Persp buttons
     bindClick('vc-btn-home', () => triggerStandardView('iso'));
     bindClick('vc-btn-persp', () => {
       const framing = getCameraFraming();
@@ -484,6 +1236,11 @@ export function createWorkbenchUI(deps = {}) {
         savePreferences({ defaultCameraMode: isOrtho ? 'ortho' : 'persp' });
       }
     });
+    const vc = getViewCubeEngine();
+    if (!vc || typeof vc.getHitboxes !== 'function' || vc.getHitboxes().length === 0) {
+      bindClick('vc-btn-roll-ccw', () => { getViewCubeEngine()?.rollCamera?.(-Math.PI / 2); });
+      bindClick('vc-btn-roll-cw', () => { getViewCubeEngine()?.rollCamera?.(Math.PI / 2); });
+    }
 
     // Shortcuts '?' overlay button
     bindClick('btn-toggle-shortcuts', () => toggleShortcutsModal());
@@ -498,6 +1255,7 @@ export function createWorkbenchUI(deps = {}) {
 
     // Explode toolbar button (2-stage cycle: 0% -> 25% -> 100% -> 0%)
     bindClick('btn-explode', () => triggerExplodeCycle());
+    syncInfoBadgeMetadata();
   }
 
   /**
@@ -580,12 +1338,26 @@ export function createWorkbenchUI(deps = {}) {
       { id: 'mode-hlr', category: 'Display Modes', label: 'Display: Hidden Line Removed (HLR)', shortcut: '', action: () => delegateDisplayMode('hlr') },
       { id: 'mode-matcap', category: 'Display Modes', label: 'Display: Matcap Studio Clay', shortcut: '', action: () => delegateDisplayMode('matcap') },
       { id: 'mode-zebra', category: 'Display Modes', label: 'Display: Zebra Continuity Stripes', shortcut: '', action: () => delegateDisplayMode('zebra') },
+      { id: 'mode-xray-all', category: 'Display Modes', label: 'Display: X-Ray All Bodies', shortcut: '', action: () => delegateDisplayMode('xray_all') },
       { id: 'mode-realview', category: 'Display Modes', label: 'Toggle RealView Studio PBR Reflections', shortcut: '', action: () => document.getElementById('btn-realview')?.click() },
       { id: 'rv-scene-light', category: 'Display Modes', label: 'RealView Scene: 3-Point Light Studio', shortcut: '', action: () => selectRealViewScene('sw_studio_light') },
       { id: 'rv-scene-dark', category: 'Display Modes', label: 'RealView Scene: Dark Studio', shortcut: '', action: () => selectRealViewScene('industrial_dark') },
       { id: 'rv-scene-showroom', category: 'Display Modes', label: 'RealView Scene: Showroom Reflections', shortcut: '', action: () => selectRealViewScene('showroom') },
-      { id: 'rv-ssao-toggle', category: 'Display Modes', label: 'Toggle SSAO Ambient Occlusion', shortcut: '', action: () => toggleSsaoControl() },
+      { id: 'rv-scene-workshop', category: 'Display Modes', label: 'RealView Scene: Warm Workshop', shortcut: '', action: () => selectRealViewScene('warm_workshop') },
+      { id: 'rv-scene-cove', category: 'Display Modes', label: 'RealView Scene: White Cyclorama Cove', shortcut: '', action: () => selectRealViewScene('white_cyclorama') },
+      { id: 'rv-ssao-toggle', category: 'Display Modes', label: 'Toggle GTAO Ambient Occlusion', shortcut: '', action: () => toggleSsaoControl() },
 
+      { id: 'scene-view-menu', category: 'Scene & View Controls', label: 'Open View & Display Settings Popover', shortcut: 'V', action: () => setViewPopoverOpen(true) },
+      { id: 'scene-grid', category: 'Scene & View Controls', label: 'Toggle Floor Grid', shortcut: 'G', action: () => setGridVisibleState(!(store.get('gridVisible') !== false)) },
+      { id: 'scene-shadow', category: 'Scene & View Controls', label: 'Toggle Ground Contact Shadow', shortcut: '', action: () => setContactShadowVisibleState(!(store.get('contactShadowVisible') !== false)) },
+      { id: 'scene-origin', category: 'Scene & View Controls', label: 'Toggle Origin Axes (0,0,0)', shortcut: '', action: () => setOriginAxesVisibleState(!Boolean(store.get('originAxesVisible'))) },
+      { id: 'scene-viewcube', category: 'Scene & View Controls', label: 'Toggle 3D ViewCube', shortcut: '', action: () => setViewCubeVisibleState(!(store.get('viewCubeVisible') !== false)) },
+      { id: 'scene-triad', category: 'Scene & View Controls', label: 'Toggle Axis Triad', shortcut: '', action: () => setTriadVisibleState(!(store.get('triadVisible') !== false)) },
+      { id: 'scene-clean-hud', category: 'Scene & View Controls', label: 'Toggle Clean Presentation Mode', shortcut: 'H', action: () => toggleCleanHudMode() },
+      { id: 'scene-orbit-free', category: 'Scene & View Controls', label: 'Orbit Mode: Free CAD', shortcut: '', action: () => setOrbitModeState('free') },
+      { id: 'scene-orbit-turntable', category: 'Scene & View Controls', label: 'Orbit Mode: Turntable', shortcut: '', action: () => setOrbitModeState('turntable') },
+
+      { id: 'tool-drawer', category: 'Workbench Tools', label: 'Toggle Inspector Drawer', shortcut: 'Tab', action: () => toggleDrawer(activeTab || 'tree') },
       { id: 'tool-tree', category: 'Workbench Tools', label: 'Open Model & Assembly Tree', shortcut: 'T', action: () => openDrawer('tree') },
       { id: 'tool-measure', category: 'Workbench Tools', label: 'Open Smart Measure Caliper', shortcut: 'M', action: () => openDrawer('measure') },
       { id: 'tool-measure-angle', category: 'Workbench Tools', label: 'Measure: 3-Point Angle', shortcut: '', action: () => { openDrawer('measure'); document.getElementById('btn-measure-angle')?.click(); } },
@@ -597,7 +1369,7 @@ export function createWorkbenchUI(deps = {}) {
       { id: 'tool-mass', category: 'Workbench Tools', label: 'Open Physical Properties & Mass', shortcut: 'P', action: () => openDrawer('mass') },
       { id: 'tool-analysis', category: 'Workbench Tools', label: 'Open Engineering CAD Analysis', shortcut: 'A', action: () => openDrawer('analysis') },
       { id: 'tool-capture', category: 'Workbench Tools', label: 'Open 3-Mode Capture Studio', shortcut: 'K', action: () => openDrawer('export') },
-      { id: 'tool-blueprint', category: 'Workbench Tools', label: 'Open 2D Engineering Blueprint Studio', shortcut: '', action: () => getBlueprintEngine()?.openBlueprintPreview?.() },
+      { id: 'tool-blueprint', category: 'Workbench Tools', label: 'Open 2D Engineering Blueprint Studio', shortcut: 'D', action: () => triggerBlueprintToggle() },
       { id: 'tool-bom-csv', category: 'Workbench Tools', label: 'Export Assembly BOM (CSV)', shortcut: '', action: () => getCadInteractions()?.exportBomCsv?.() },
       { id: 'tool-bom-copy', category: 'Workbench Tools', label: 'Copy Assembly BOM Table', shortcut: '', action: () => getCadInteractions()?.copyBomTable?.() },
       { id: 'tool-explode', category: 'Workbench Tools', label: 'Toggle Exploded Assembly View', shortcut: 'X', action: () => document.getElementById('btn-explode')?.click() },
@@ -607,17 +1379,20 @@ export function createWorkbenchUI(deps = {}) {
       { id: 'tool-bbox', category: 'Workbench Tools', label: 'Toggle 3D Bounding Envelope', shortcut: 'B', action: () => toggleBoundingBox() },
 
       { id: 'cap-quick-copy', category: 'Capture Studio', label: 'Quick Copy 2× Studio Render to Clipboard', shortcut: 'Ctrl+Shift+C', action: () => getCaptureStudio()?.quickCopyStudioRender?.() },
-      { id: 'cap-mode-studio', category: 'Capture Studio', label: 'Capture Studio: Mode 1 — Studio Render', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-none')?.click(); } },
-      { id: 'cap-mode-review', category: 'Capture Studio', label: 'Capture Studio: Mode 2 — Engineering Review Shot', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-review')?.click(); } },
-      { id: 'cap-mode-iso', category: 'Capture Studio', label: 'Capture Studio: Mode 3 — ISO 7200 Spec Sheet', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-full')?.click(); } },
+      { id: 'cap-mode-studio', category: 'Capture Studio', label: 'Capture Studio: Mode 1: Studio Render', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-none')?.click(); } },
+      { id: 'cap-mode-review', category: 'Capture Studio', label: 'Capture Studio: Mode 2: Engineering Review Shot', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-review')?.click(); } },
+      { id: 'cap-mode-iso', category: 'Capture Studio', label: 'Capture Studio: Mode 3: ISO 7200 Spec Sheet', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-full')?.click(); } },
 
       { id: 'view-fit', category: 'Camera & Navigation', label: 'Zoom to Fit All', shortcut: 'F / R', action: () => triggerFitView() },
+      { id: 'view-normal-to', category: 'Camera & Navigation', label: 'Normal To Selected Face / Nearest Plane', shortcut: 'N', action: () => triggerNormalToView() },
       { id: 'view-iso', category: 'Camera & Navigation', label: 'Camera: Isometric View', shortcut: '1', action: () => triggerStandardView('iso') },
       { id: 'view-top', category: 'Camera & Navigation', label: 'Camera: Top Plan View', shortcut: '2', action: () => triggerStandardView('top') },
       { id: 'view-front', category: 'Camera & Navigation', label: 'Camera: Front Elevation View', shortcut: '3', action: () => triggerStandardView('front') },
       { id: 'view-right', category: 'Camera & Navigation', label: 'Camera: Right Profile View', shortcut: '4', action: () => triggerStandardView('right') },
       { id: 'view-ortho', category: 'Camera & Navigation', label: 'Toggle Orthographic / Perspective Camera', shortcut: 'O', action: () => document.getElementById('vc-btn-persp')?.click() },
       { id: 'view-autorotate', category: 'Camera & Navigation', label: 'Toggle Auto-Rotate', shortcut: '', action: () => triggerAutoRotateToggle() },
+      { id: 'view-bookmark-save-1', category: 'Camera & Navigation', label: 'Save Camera Bookmark Slot 1', shortcut: 'Shift+1', action: () => triggerBookmarkSave(1) },
+      { id: 'view-bookmark-recall-1', category: 'Camera & Navigation', label: 'Recall Camera Bookmark Slot 1', shortcut: 'Alt+1', action: () => triggerBookmarkRecall(1) },
 
       { id: 'pref-theme', category: 'Preferences', label: 'Toggle Theme (Industrial Dark / Studio Light)', shortcut: '', action: () => toggleTheme() },
       { id: 'pref-units', category: 'Preferences', label: 'Cycle Display Units (mm / cm / m / in / ft)', shortcut: 'U', action: () => cycleUnitsMulti() },
@@ -641,6 +1416,41 @@ export function createWorkbenchUI(deps = {}) {
         )
       : allCmds;
 
+    const bodies = getModelBodies();
+    if (q && bodies.length > 0) {
+      /** @type {Array<{id:string,category:string,label:string,shortcut:string,iconSvg:string,action:Function}>} */
+      const bodyCmds = [];
+      for (const b of bodies) {
+        const bName = String(b?.name || b?.displayName || `Body ${b?.id ?? ''}`).trim();
+        if (bName && bName.toLowerCase().includes(q)) {
+          const isSurface = Boolean(b?.isSurface);
+          bodyCmds.push({
+            id: `body-${b.id}`,
+            category: 'Model Parts & Bodies',
+            label: bName,
+            shortcut: 'Focus',
+            iconSvg: renderCadIcon(isSurface ? 'surfaceBody' : 'solidBody', { size: 14 }),
+            action: () => {
+              const tree = getAssemblyTree();
+              if (tree && typeof tree.selectAndFocusBody === 'function') {
+                if (store.get('selectedBodyId') === b.id && typeof tree.zoomToBody === 'function') {
+                  tree.zoomToBody(b.id);
+                } else {
+                  tree.selectAndFocusBody(b.id);
+                }
+              } else {
+                store.set('selectedBodyId', b.id);
+              }
+            }
+          });
+          if (bodyCmds.length >= 16) break;
+        }
+      }
+      if (bodyCmds.length > 0) {
+        filteredCommands = [...bodyCmds, ...filteredCommands];
+      }
+    }
+
     if (cmdPaletteSelectedIndex >= filteredCommands.length) cmdPaletteSelectedIndex = 0;
 
     listEl.innerHTML = '';
@@ -662,9 +1472,19 @@ export function createWorkbenchUI(deps = {}) {
       btn.setAttribute('role', 'option');
       btn.setAttribute('data-cmd-id', cmd.id);
 
+      const labelWrap = document.createElement('span');
+      labelWrap.className = 'cmd-palette-item-main';
+      if (cmd.iconSvg) {
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'cmd-palette-item-icon';
+        iconSpan.setAttribute('aria-hidden', 'true');
+        iconSpan.innerHTML = cmd.iconSvg;
+        labelWrap.appendChild(iconSpan);
+      }
       const labelSpan = document.createElement('span');
       labelSpan.textContent = cmd.label;
-      btn.appendChild(labelSpan);
+      labelWrap.appendChild(labelSpan);
+      btn.appendChild(labelWrap);
 
       if (cmd.shortcut) {
         const kbd = document.createElement('span');
@@ -843,6 +1663,11 @@ export function createWorkbenchUI(deps = {}) {
         setRealViewPopoverOpen(false);
         return 'realview-popover';
       }
+      const viewPop = document.getElementById('view-controls-popover');
+      if (viewPop && viewPop.classList?.contains('open')) {
+        setViewPopoverOpen(false);
+        return 'view-popover';
+      }
     }
 
     // 3. Modals
@@ -887,6 +1712,12 @@ export function createWorkbenchUI(deps = {}) {
       return 'command-palette';
     }
 
+    // 4b. Clean Presentation HUD
+    if (isCleanHudMode) {
+      toggleCleanHudMode(false, { silent: true });
+      return 'clean-hud';
+    }
+
     // 5. Right Inspector Drawer
     if (isDrawerOpen) {
       closeDrawer();
@@ -897,11 +1728,13 @@ export function createWorkbenchUI(deps = {}) {
     if (store.get('isMeasureActive')) {
       getMeasureEngine()?.toggleMeasureMode?.(false);
       store.set('isMeasureActive', false);
+      syncToolActiveStateUi();
       return 'measure-tool';
     }
     if (store.get('isSectionActive')) {
       getSectionEngine()?.toggleSectionView?.(false);
       store.set('isSectionActive', false);
+      syncToolActiveStateUi();
       return 'section-tool';
     }
 
@@ -918,10 +1751,15 @@ export function createWorkbenchUI(deps = {}) {
    * Reset all UI state cleanly for pooled WebView2 RESET_SCENE / new model load.
    */
   function resetUiForNewModel() {
+    userPausedMeasure = false;
+    userPausedSection = false;
     getCadInteractions()?.closeContextMenu?.();
     getAppearancePopover()?.closeColorPickerPopover?.();
     setUnitPopoverOpen(false);
     setRealViewPopoverOpen(false);
+    setViewPopoverOpen(false);
+    if (isCleanHudMode) toggleCleanHudMode(false, { silent: true });
+    setBadgeCollapsed(false, { silent: true });
     if (isCmdPaletteOpen) closeCommandPalette();
     if (isShortcutsModalOpen) closeShortcutsModal();
     if (isDrawerOpen) closeDrawer();
@@ -946,6 +1784,13 @@ export function createWorkbenchUI(deps = {}) {
       if (dimText) dimText.textContent = '';
       const badgeDim = document.getElementById('badge-dim');
       if (badgeDim) badgeDim.style.display = 'none';
+      const swDesc = document.getElementById('badge-sw-desc');
+      if (swDesc) {
+        swDesc.textContent = '';
+        swDesc.style.display = 'none';
+      }
+      const formatPill = document.getElementById('badge-format-pill');
+      if (formatPill) formatPill.textContent = 'STEP';
       const isoBanner = document.getElementById('isolate-banner');
       if (isoBanner) isoBanner.style.display = 'none';
       const verEl = document.getElementById('hint-version-text');
@@ -954,6 +1799,7 @@ export function createWorkbenchUI(deps = {}) {
       if (appBadge) appBadge.textContent = getAutoUpdater()?.getCurrentVersion?.() || APP_CURRENT_VERSION;
     }
 
+    syncToolActiveStateUi();
     reportInputFocus(false);
   }
 
@@ -1041,21 +1887,116 @@ export function createWorkbenchUI(deps = {}) {
   }
 
   // =========================================================================
-  // 9. Right Inspector Drawer, RealView v2, Section Dual-Plane & Pro Tools
+  // 9. Right Inspector Drawer, Resize/Edge Handle, Multi-Tool Coexistence & RealView v3
   // =========================================================================
   function getDrawerWidthPx() {
     if (typeof document !== 'undefined') {
+      const docStyle = /** @type {any} */ (document.documentElement?.style);
+      const inlineRaw = docStyle
+        ? (typeof docStyle.getPropertyValue === 'function'
+            ? docStyle.getPropertyValue('--token-drawer-width')
+            : docStyle['--token-drawer-width'])
+        : '';
+      if (inlineRaw) {
+        const parsedInline = parseFloat(inlineRaw);
+        if (isFinite(parsedInline) && parsedInline > 0) return clampDrawerWidth(parsedInline);
+      }
       const drawer = document.getElementById('inspector-drawer');
       if (drawer && typeof drawer.offsetWidth === 'number' && drawer.offsetWidth > 0) {
-        return drawer.offsetWidth;
-      }
-      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && document.documentElement) {
-        const raw = window.getComputedStyle(document.documentElement).getPropertyValue('--token-drawer-width');
-        const parsed = parseFloat(raw);
-        if (isFinite(parsed) && parsed > 0) return parsed;
+        return clampDrawerWidth(drawer.offsetWidth);
       }
     }
-    return 360;
+    return drawerWidthPx;
+  }
+
+  /** @param {number} widthPx @param {{ persist?: boolean }} [options] */
+  function applyDrawerWidthPx(widthPx, options) {
+    const w = clampDrawerWidth(widthPx);
+    drawerWidthPx = w;
+    if (typeof document !== 'undefined') {
+      const docStyle = /** @type {any} */ (document.documentElement?.style);
+      if (docStyle) {
+        if (typeof docStyle.setProperty === 'function') {
+          docStyle.setProperty('--token-drawer-width', `${w}px`);
+        } else {
+          docStyle['--token-drawer-width'] = `${w}px`;
+        }
+      }
+      const handle = document.getElementById('drawer-resize-handle');
+      handle?.setAttribute?.('aria-valuenow', String(w));
+    }
+    if (isDrawerOpen && !isCleanHudMode) {
+      notifyViewportInset(true, false);
+    }
+    if (!options || options.persist !== false) {
+      savePreferences({ drawerWidthPx: w });
+    }
+    return w;
+  }
+
+  function syncDrawerEdgeAndResizeUi() {
+    if (typeof document === 'undefined') return;
+    const edgeBtn = document.getElementById('btn-drawer-edge-toggle');
+    if (edgeBtn) {
+      edgeBtn.classList?.toggle('open', isDrawerOpen);
+      edgeBtn.setAttribute?.('aria-expanded', isDrawerOpen ? 'true' : 'false');
+      edgeBtn.title = isDrawerOpen ? 'Collapse Inspector [Tab]' : 'Expand Inspector [Tab]';
+    }
+    const handle = document.getElementById('drawer-resize-handle');
+    handle?.setAttribute?.('aria-valuenow', String(getDrawerWidthPx()));
+  }
+
+  function syncToolActiveStateUi() {
+    if (typeof document === 'undefined') return;
+    const isSecOn = Boolean(store.get('isSectionActive'));
+    const isMeasOn = Boolean(store.get('isMeasureActive'));
+    const pinnedList = getMeasureEngine()?.getPinnedMeasurements?.();
+    const hasPins = Array.isArray(pinnedList) && pinnedList.length > 0;
+    const isExplodeOn = Number(store.get('currentExplodePercent')) > 0;
+    const isolatedId = store.get('isolatedBodyId');
+    const isIsolated = isolatedId !== null && isolatedId !== undefined && isolatedId !== -1;
+    const isAnalysisOn = Boolean(
+      store.get('analysisMode') ||
+      getCadAnalysis()?.isDraftActive?.() ||
+      getCadAnalysis()?.isComActive?.()
+    );
+
+    const btnSecPill = document.getElementById('btn-section-active-toggle');
+    if (btnSecPill) {
+      btnSecPill.classList?.toggle('active', isSecOn);
+      btnSecPill.setAttribute?.('aria-pressed', isSecOn ? 'true' : 'false');
+      btnSecPill.textContent = isSecOn ? 'Section: ON' : 'Section: OFF';
+    }
+    const btnMeasPill = document.getElementById('btn-measure-active-toggle');
+    if (btnMeasPill) {
+      btnMeasPill.classList?.toggle('active', isMeasOn);
+      btnMeasPill.setAttribute?.('aria-pressed', isMeasOn ? 'true' : 'false');
+      btnMeasPill.textContent = isMeasOn ? 'Measure: ON' : 'Measure: OFF';
+    }
+
+    const dotStates = {
+      tree: isExplodeOn || isIsolated,
+      measure: isMeasOn || hasPins,
+      section: isSecOn,
+      analysis: isAnalysisOn
+    };
+    Object.entries(dotStates).forEach(([tabName, isActiveTool]) => {
+      const dot = document.querySelector?.(`.drawer-tab[data-tab="${tabName}"] .drawer-tab-dot`);
+      dot?.classList?.toggle('tool-active', Boolean(isActiveTool));
+    });
+
+    const targetToolId = isDrawerOpen
+      ? ((/** @type {Record<string, string>} */ (MAP_TAB_TO_TOOL))[activeTab] || null)
+      : null;
+    Object.entries(MAP_TOOL_TO_TAB).forEach(([btnId]) => {
+      const btn = document.getElementById(btnId);
+      if (!btn) return;
+      const toolLive =
+        (btnId === 'btn-measure' && (isMeasOn || hasPins)) ||
+        (btnId === 'btn-section' && isSecOn) ||
+        (btnId === 'btn-analysis' && isAnalysisOn);
+      btn.classList?.toggle('active', btnId === targetToolId || toolLive);
+    });
   }
 
   /** @param {boolean} openState @param {boolean} [immediate] */
@@ -1072,7 +2013,7 @@ export function createWorkbenchUI(deps = {}) {
       typeof bodyCount === 'number' && isFinite(bodyCount) ? bodyCount : getModelBodies().length;
     if (count > 1) {
       openDrawer('tree');
-      notifyViewportInset(true, true);
+      notifyViewportInset(!isCleanHudMode, true);
     } else {
       if (isDrawerOpen) closeDrawer();
       notifyViewportInset(false, true);
@@ -1084,7 +2025,7 @@ export function createWorkbenchUI(deps = {}) {
     const drawer = document.getElementById('inspector-drawer');
     if (!drawer) return;
 
-    drawer.querySelectorAll('.drawer-tab').forEach((tabBtn) => {
+    drawer.querySelectorAll?.('.drawer-tab')?.forEach((tabBtn) => {
       const btn = /** @type {any} */ (tabBtn);
       if (btn._v4TabBound) return;
       btn._v4TabBound = true;
@@ -1105,6 +2046,68 @@ export function createWorkbenchUI(deps = {}) {
       }
     });
 
+    const edgeToggle = /** @type {any} */ (document.getElementById('btn-drawer-edge-toggle'));
+    if (edgeToggle && !edgeToggle._v4EdgeBound) {
+      edgeToggle._v4EdgeBound = true;
+      edgeToggle.addEventListener('click', (/** @type {any} */ e) => {
+        e?.preventDefault?.();
+        e?.stopPropagation?.();
+        toggleDrawer(activeTab || 'tree');
+      });
+    }
+
+    const resizeHandle = /** @type {any} */ (document.getElementById('drawer-resize-handle'));
+    if (resizeHandle && !resizeHandle._v4ResizeBound) {
+      resizeHandle._v4ResizeBound = true;
+      const startDrag = (/** @type {any} */ startEvent) => {
+        if (typeof startEvent?.clientX !== 'number') return;
+        startEvent.preventDefault?.();
+        const startX = startEvent.clientX;
+        const startWidth = getDrawerWidthPx();
+        document.body?.classList?.add('drawer-resizing');
+
+        const onMove = (/** @type {any} */ moveEvent) => {
+          const clientX = typeof moveEvent?.clientX === 'number' ? moveEvent.clientX : startX;
+          applyDrawerWidthPx(startWidth + (startX - clientX), { persist: false });
+        };
+        const onUp = () => {
+          document.body?.classList?.remove('drawer-resizing');
+          savePreferences({ drawerWidthPx });
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('mouseup', onUp);
+          }
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('mousemove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('mouseup', onUp);
+        }
+      };
+      resizeHandle.addEventListener('pointerdown', startDrag);
+      resizeHandle.addEventListener('mousedown', startDrag);
+      resizeHandle.addEventListener('keydown', (/** @type {any} */ e) => {
+        const key = e?.key || '';
+        const step = e?.shiftKey ? 48 : 16;
+        if (key === 'ArrowLeft') {
+          e.preventDefault?.();
+          applyDrawerWidthPx(getDrawerWidthPx() + step);
+        } else if (key === 'ArrowRight') {
+          e.preventDefault?.();
+          applyDrawerWidthPx(getDrawerWidthPx() - step);
+        } else if (key === 'Home') {
+          e.preventDefault?.();
+          applyDrawerWidthPx(DRAWER_MIN_WIDTH_PX);
+        } else if (key === 'End') {
+          e.preventDefault?.();
+          applyDrawerWidthPx(DRAWER_MAX_WIDTH_PX);
+        }
+      });
+    }
+
     Object.entries(MAP_TOOL_TO_TAB).forEach(([btnId, tabName]) => {
       const btn = /** @type {any} */ (document.getElementById(btnId));
       if (btn && !btn._v4DrawerToolBound) {
@@ -1116,6 +2119,8 @@ export function createWorkbenchUI(deps = {}) {
         });
       }
     });
+    syncDrawerEdgeAndResizeUi();
+    syncToolActiveStateUi();
   }
 
   function toggleDrawer(tabName = 'tree') {
@@ -1130,8 +2135,9 @@ export function createWorkbenchUI(deps = {}) {
     isDrawerOpen = true;
     drawer.classList?.add('open');
     document.body?.classList?.add('drawer-open');
-    notifyViewportInset(true, false);
+    notifyViewportInset(!isCleanHudMode, false);
     switchDrawerTab(tabName);
+    syncDrawerEdgeAndResizeUi();
   }
 
   function closeDrawer() {
@@ -1144,26 +2150,18 @@ export function createWorkbenchUI(deps = {}) {
     document.body?.classList?.remove('drawer-open');
     notifyViewportInset(false, false);
 
-    Object.keys(MAP_TOOL_TO_TAB).forEach((btnId) => {
-      document.getElementById(btnId)?.classList?.remove('active');
-    });
-    drawer.querySelectorAll('.drawer-tab').forEach((t) => t.classList?.remove('active'));
+    drawer.querySelectorAll?.('.drawer-tab')?.forEach((t) => t.classList?.remove('active'));
 
-    if (closingTab === 'measure' && store.get('isMeasureActive')) {
-      getMeasureEngine()?.toggleMeasureMode?.(false);
-    }
-    if (closingTab === 'section' && store.get('isSectionActive')) {
-      getSectionEngine()?.toggleSectionView?.(false);
-    }
+    // Multi-tool coexistence: closing drawer preserves active Section View, Measure/Pins & Exploded View.
     if (closingTab === 'export') {
       getCaptureStudio()?.onCaptureStudioVisibilityChanged?.(false);
     }
     const analysis = getCadAnalysis();
-    if (analysis) {
-      if (analysis.isPickingFace?.()) analysis.stopFacePicking?.();
-      analysis.hideDraftLegend?.();
-      if (analysis.isDraftActive?.()) analysis.toggleDraftAngle?.(false);
+    if (analysis && analysis.isPickingFace?.()) {
+      analysis.stopFacePicking?.();
     }
+    syncDrawerEdgeAndResizeUi();
+    syncToolActiveStateUi();
     reportInputFocus(false);
   }
 
@@ -1175,7 +2173,7 @@ export function createWorkbenchUI(deps = {}) {
     const drawer = document.getElementById('inspector-drawer');
     if (!drawer) return;
 
-    drawer.querySelectorAll('.drawer-tab').forEach((t) => {
+    drawer.querySelectorAll?.('.drawer-tab')?.forEach((t) => {
       const el = /** @type {HTMLElement} */ (t);
       const isNowActive = el.dataset?.tab === tabName;
       el.classList?.toggle('active', isNowActive);
@@ -1184,7 +2182,7 @@ export function createWorkbenchUI(deps = {}) {
       }
     });
 
-    drawer.querySelectorAll('.drawer-tab-content, .drawer-tab-pane').forEach((c) => {
+    drawer.querySelectorAll?.('.drawer-tab-content, .drawer-tab-pane')?.forEach((c) => {
       const el = /** @type {HTMLElement} */ (c);
       const isActive = el.dataset?.tab === tabName;
       el.style.display = isActive ? 'flex' : 'none';
@@ -1206,42 +2204,34 @@ export function createWorkbenchUI(deps = {}) {
       if (el) el.style.display = 'flex';
     }
 
-    const targetToolId = (/** @type {Record<string, string>} */ (MAP_TAB_TO_TOOL))[tabName] || null;
-    Object.keys(MAP_TOOL_TO_TAB).forEach((btnId) => {
-      const btn = document.getElementById(btnId);
-      btn?.classList?.toggle('active', isDrawerOpen && btnId === targetToolId);
-    });
-
+    // Multi-tool coexistence: switching tabs preserves active Section View, Measure/Pins & Exploded View.
     if (previousTab !== tabName) {
-      if (previousTab === 'measure' && store.get('isMeasureActive')) {
-        getMeasureEngine()?.toggleMeasureMode?.(false);
-      }
-      if (previousTab === 'section' && store.get('isSectionActive')) {
-        getSectionEngine()?.toggleSectionView?.(false);
-      }
       if (previousTab === 'export') {
         getCaptureStudio()?.onCaptureStudioVisibilityChanged?.(false);
       }
       const analysis = getCadAnalysis();
-      if (analysis) {
-        if (analysis.isPickingFace?.()) analysis.stopFacePicking?.();
-        if (previousTab === 'analysis') {
-          analysis.hideDraftLegend?.();
-          if (analysis.isDraftActive?.()) analysis.toggleDraftAngle?.(false);
-        }
+      if (analysis && analysis.isPickingFace?.()) {
+        analysis.stopFacePicking?.();
       }
     }
 
     if (tabName === 'measure') {
-      if (!store.get('isMeasureActive')) getMeasureEngine()?.toggleMeasureMode?.(true);
+      if (!store.get('isMeasureActive') && !userPausedMeasure) {
+        getMeasureEngine()?.toggleMeasureMode?.(true);
+      }
+      const mc = document.getElementById('measure-card');
+      if (mc) mc.style.display = 'flex';
     } else if (tabName === 'section') {
-      if (!store.get('isSectionActive')) getSectionEngine()?.toggleSectionView?.(true);
+      if (!store.get('isSectionActive') && !userPausedSection) {
+        getSectionEngine()?.toggleSectionView?.(true);
+      }
     } else if (tabName === 'mass') {
       getMaterialsEngine()?.updatePhysicalPropertiesCard?.();
     } else if (tabName === 'export') {
       getCaptureStudio()?.init?.();
       getCaptureStudio()?.onCaptureStudioVisibilityChanged?.(isDrawerOpen);
     }
+    syncToolActiveStateUi();
   }
 
   /** @param {string} sceneId */
@@ -1257,13 +2247,16 @@ export function createWorkbenchUI(deps = {}) {
     if (badge) badge.textContent = (/** @type {Record<string, string>} */ (REALVIEW_SCENE_LABELS))[normalized] || normalized;
   }
 
-  /** @param {string} sceneId */
-  function selectRealViewScene(sceneId) {
+  /** @param {string} sceneId @param {{ silent?: boolean }} [options] */
+  function selectRealViewScene(sceneId, options) {
     const normalized = String(sceneId || 'industrial_dark').trim().toLowerCase();
-    getRealView()?.setRealViewScene?.(normalized, { enableRealView: true });
+    getRealView()?.setRealViewScene?.(normalized, { enableRealView: !(options && options.silent) });
     syncRealViewSceneUi(normalized);
-    document.getElementById('btn-realview')?.classList?.add('active');
-    toast(`RealView Studio: ${(/** @type {Record<string, string>} */ (REALVIEW_SCENE_LABELS))[normalized] || normalized}`);
+    if (!(options && options.silent)) {
+      document.getElementById('btn-realview')?.classList?.add('active');
+      toast(`RealView Studio: ${(/** @type {Record<string, string>} */ (REALVIEW_SCENE_LABELS))[normalized] || normalized}`);
+    }
+    savePreferences({ realViewScene: normalized });
   }
 
   /** @param {boolean} enabled */
@@ -1353,6 +2346,32 @@ export function createWorkbenchUI(deps = {}) {
 
   function setupMeasureAndSectionControls() {
     if (typeof document === 'undefined') return;
+
+    const btnMeasureActiveToggle = /** @type {any} */ (document.getElementById('btn-measure-active-toggle'));
+    if (btnMeasureActiveToggle && !btnMeasureActiveToggle._v4MeasureBound) {
+      btnMeasureActiveToggle._v4MeasureBound = true;
+      btnMeasureActiveToggle.addEventListener('click', () => {
+        const next = !Boolean(store.get('isMeasureActive'));
+        userPausedMeasure = !next;
+        getMeasureEngine()?.toggleMeasureMode?.(next);
+        if (store.get('isMeasureActive') !== next) store.set('isMeasureActive', next);
+        const mc = document.getElementById('measure-card');
+        if (mc && isDrawerOpen && activeTab === 'measure') mc.style.display = 'flex';
+        syncToolActiveStateUi();
+      });
+    }
+
+    const btnSectionActiveToggle = /** @type {any} */ (document.getElementById('btn-section-active-toggle'));
+    if (btnSectionActiveToggle && !btnSectionActiveToggle._v4Bound) {
+      btnSectionActiveToggle._v4Bound = true;
+      btnSectionActiveToggle.addEventListener('click', () => {
+        const next = !Boolean(store.get('isSectionActive'));
+        userPausedSection = !next;
+        getSectionEngine()?.toggleSectionView?.(next);
+        if (store.get('isSectionActive') !== next) store.set('isSectionActive', next);
+        syncToolActiveStateUi();
+      });
+    }
 
     // Measure v2 + v4 pro tools (Pin, Clear Pins, Copy, Clear, Wall, Clearance, 3-Point Angle, Partial Arc Radius)
     const btnPinMeasure = /** @type {any} */ (document.getElementById('btn-pin-measure'));
@@ -1588,7 +2607,9 @@ export function createWorkbenchUI(deps = {}) {
     const rvSceneIdFallbacks = [
       { id: 'btn-rv-scene-light', scene: 'sw_studio_light' },
       { id: 'btn-rv-scene-dark', scene: 'industrial_dark' },
-      { id: 'btn-rv-scene-showroom', scene: 'showroom' }
+      { id: 'btn-rv-scene-showroom', scene: 'showroom' },
+      { id: 'btn-rv-scene-workshop', scene: 'warm_workshop' },
+      { id: 'btn-rv-scene-cove', scene: 'white_cyclorama' }
     ];
     rvSceneIdFallbacks.forEach(({ id, scene }) => {
       const btn = /** @type {any} */ (document.getElementById(id));
@@ -1600,6 +2621,19 @@ export function createWorkbenchUI(deps = {}) {
         });
       }
     });
+
+    const bindRvSlider = (/** @type {string} */ id, /** @type {(v: number) => void} */ handler) => {
+      const slider = /** @type {any} */ (document.getElementById(id));
+      if (!slider || slider._v4Bound) return;
+      slider._v4Bound = true;
+      slider.addEventListener('input', () => {
+        const val = parseFloat(slider.value);
+        if (isFinite(val)) handler(val);
+      });
+    };
+    bindRvSlider('rv-env-rot-slider', (v) => setRealViewEnvRotation(v));
+    bindRvSlider('rv-floor-blur-slider', (v) => setRealViewFloorBlur(v));
+    bindRvSlider('rv-floor-refl-slider', (v) => setRealViewFloorReflectivity(v));
 
     const chkSsao = /** @type {any} */ (document.getElementById('chk-ssao-toggle'));
     if (chkSsao && !chkSsao._v4Bound) {
@@ -1662,7 +2696,96 @@ export function createWorkbenchUI(deps = {}) {
       ) {
         setRealViewPopoverOpen(false);
       }
+      const viewPop = document.getElementById('view-controls-popover');
+      const viewWrap = document.getElementById('view-menu-wrap');
+      if (viewPop?.classList?.contains('open') && (!viewWrap || !target || !viewWrap.contains?.(target))) {
+        setViewPopoverOpen(false);
+      }
     });
+  }
+
+  function setupViewControlsPopover() {
+    if (typeof document === 'undefined') return;
+
+    const btnViewMenu = /** @type {any} */ (document.getElementById('btn-view-menu'));
+    if (btnViewMenu && !btnViewMenu._v4ViewBound) {
+      btnViewMenu._v4ViewBound = true;
+      btnViewMenu.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        const pop = document.getElementById('view-controls-popover');
+        setViewPopoverOpen(!Boolean(pop?.classList?.contains('open')));
+      });
+    }
+
+    const btnCleanHud = /** @type {any} */ (document.getElementById('btn-clean-hud'));
+    if (btnCleanHud && !btnCleanHud._v4ViewBound) {
+      btnCleanHud._v4ViewBound = true;
+      btnCleanHud.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        toggleCleanHudMode();
+      });
+    }
+
+    const bindChk = (/** @type {string} */ id, /** @type {(checked: boolean) => void} */ fn) => {
+      const chk = /** @type {any} */ (document.getElementById(id));
+      if (!chk || chk._v4ViewBound) return;
+      chk._v4ViewBound = true;
+      chk.addEventListener('change', () => fn(Boolean(chk.checked)));
+    };
+    bindChk('chk-view-grid', (v) => setGridVisibleState(v));
+    bindChk('chk-view-shadow', (v) => setContactShadowVisibleState(v));
+    bindChk('chk-view-origin', (v) => setOriginAxesVisibleState(v));
+    bindChk('chk-view-bbox', (v) => toggleBoundingBox(v));
+    bindChk('chk-view-cube', (v) => setViewCubeVisibleState(v));
+    bindChk('chk-view-triad', (v) => setTriadVisibleState(v));
+
+    const bindIdList = (/** @type {Array<[string, () => void]>} */ pairs) => {
+      for (const [id, fn] of pairs) {
+        const el = /** @type {any} */ (document.getElementById(id));
+        if (!el || el._v4ViewBound) continue;
+        el._v4ViewBound = true;
+        el.addEventListener('click', (/** @type {any} */ e) => {
+          e?.stopPropagation?.();
+          fn();
+        });
+      }
+    };
+
+    bindIdList([
+      ['btn-orbit-free', () => setOrbitModeState('free')],
+      ['btn-orbit-turntable', () => setOrbitModeState('turntable')],
+      ['btn-up-axis-auto', () => setUpAxisModeState('auto')],
+      ['btn-up-axis-y', () => setUpAxisModeState('Y')],
+      ['btn-up-axis-z', () => setUpAxisModeState('Z')],
+      ['btn-up-axis-x', () => setUpAxisModeState('X')],
+      ['btn-up-axis-flip', () => toggleUpAxisFlipState()],
+      ['btn-edge-style-auto', () => setEdgeStyleState('auto')],
+      ['btn-edge-style-dark', () => setEdgeStyleState('dark')],
+      ['btn-edge-style-light', () => setEdgeStyleState('light')],
+      ['btn-edge-style-subtle', () => setEdgeStyleState('subtle')],
+      ['btn-dm-shaded-edges', () => delegateDisplayMode('shaded_edges')],
+      ['btn-dm-shaded', () => delegateDisplayMode('shaded')],
+      ['btn-dm-wireframe', () => delegateDisplayMode('wireframe')],
+      ['btn-dm-hlr', () => delegateDisplayMode('hlr')],
+      ['btn-dm-matcap', () => delegateDisplayMode('matcap')],
+      ['btn-dm-zebra', () => delegateDisplayMode('zebra')],
+      ['btn-dm-xray-all', () => delegateDisplayMode('xray_all')],
+      ['btn-matcap-clay', () => setMatcapPresetState('industrial_clay')],
+      ['btn-matcap-wax', () => setMatcapPresetState('red_wax')],
+      ['btn-matcap-chrome', () => setMatcapPresetState('chrome_inspect')],
+      ['btn-matcap-ceramic', () => setMatcapPresetState('studio_ceramic')],
+      ['btn-zebra-horiz', () => setZebraOptionsState({ direction: 'horizontal' })],
+      ['btn-zebra-vert', () => setZebraOptionsState({ direction: 'vertical' })]
+    ]);
+
+    const zSlider = /** @type {any} */ (document.getElementById('zebra-freq-slider'));
+    if (zSlider && !zSlider._v4ViewBound) {
+      zSlider._v4ViewBound = true;
+      zSlider.addEventListener('input', () => {
+        const freq = parseFloat(zSlider.value);
+        if (isFinite(freq)) setZebraOptionsState({ frequency: freq });
+      });
+    }
   }
 
   // =========================================================================
@@ -1861,6 +2984,8 @@ export function createWorkbenchUI(deps = {}) {
     isBoundingBoxActive = enable !== undefined ? Boolean(enable) : !isBoundingBoxActive;
     if (typeof document !== 'undefined') {
       document.getElementById('btn-bbox-hud')?.classList?.toggle('active', isBoundingBoxActive);
+      const chk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-view-bbox'));
+      if (chk) chk.checked = isBoundingBoxActive;
     }
 
     const scene = getScene();
@@ -2004,19 +3129,65 @@ export function createWorkbenchUI(deps = {}) {
 
       // Skip single-key shortcuts when typing in editable text inputs
       if (isEditableElement(e.target)) return;
-      if (e.ctrlKey || e.altKey || e.metaKey) return;
 
-      // Space: Immediate QuickLook close unless in text input
-      if (code === 'Space' || rawKey === ' ') {
-        e.preventDefault?.();
-        postHost({ type: 'REQUEST_CLOSE_PREVIEW', action: 'REQUEST_CLOSE_PREVIEW' });
-        return;
+      // Alt+1..5: Recall Camera Bookmark
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        const m = code.match(/^(?:Digit|Numpad)([1-5])$/);
+        const slot = m ? Number(m[1]) : (/^[1-5]$/.test(normKey) ? Number(normKey) : 0);
+        if (slot >= 1 && slot <= 5) {
+          e.preventDefault?.();
+          triggerBookmarkRecall(slot);
+          return;
+        }
       }
+
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
 
       // '?' / Persian '؟' / Shift+Slash: Shortcuts modal
       if (rawKey === '?' || rawKey === '؟' || (e.shiftKey && code === 'Slash')) {
         e.preventDefault?.();
         toggleShortcutsModal();
+        return;
+      }
+
+      // Shift+1..5: Save Camera Bookmark | Shift+Arrows: Step Orbit 15 deg
+      if (e.shiftKey) {
+        const m = code.match(/^(?:Digit|Numpad)([1-5])$/);
+        if (m) {
+          e.preventDefault?.();
+          triggerBookmarkSave(Number(m[1]));
+          return;
+        }
+        const step = Math.PI / 12;
+        if (code === 'ArrowLeft' || rawKey === 'ArrowLeft') { e.preventDefault?.(); stepOrbitByArrow(step, 0); return; }
+        if (code === 'ArrowRight' || rawKey === 'ArrowRight') { e.preventDefault?.(); stepOrbitByArrow(-step, 0); return; }
+        if (code === 'ArrowUp' || rawKey === 'ArrowUp') { e.preventDefault?.(); stepOrbitByArrow(0, step); return; }
+        if (code === 'ArrowDown' || rawKey === 'ArrowDown') { e.preventDefault?.(); stepOrbitByArrow(0, -step); return; }
+      }
+
+      // Tab (when focus is not inside a UI control/input) or ']': Toggle Inspector Drawer
+      if (code === 'Tab' || rawKey === 'Tab') {
+        const tgt = /** @type {any} */ (e.target);
+        const tag = tgt?.tagName ? String(tgt.tagName).toUpperCase() : '';
+        const isUiControl =
+          tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A' ||
+          (typeof tgt?.getAttribute === 'function' && tgt.getAttribute('tabindex') !== null && Number(tgt.getAttribute('tabindex')) >= 0);
+        if (!isUiControl && !isCmdPaletteOpen && !isShortcutsModalOpen) {
+          e.preventDefault?.();
+          toggleDrawer(activeTab || 'tree');
+        }
+        return;
+      }
+      if (code === 'BracketRight' || rawKey === ']') {
+        e.preventDefault?.();
+        toggleDrawer(activeTab || 'tree');
+        return;
+      }
+
+      // Space: Immediate QuickLook close unless in text input
+      if (code === 'Space' || rawKey === ' ') {
+        e.preventDefault?.();
+        postHost({ type: 'REQUEST_CLOSE_PREVIEW', action: 'REQUEST_CLOSE_PREVIEW' });
         return;
       }
 
@@ -2057,6 +3228,23 @@ export function createWorkbenchUI(deps = {}) {
         case 'KeyB':
           toggleBoundingBox();
           return;
+        case 'KeyG':
+          setGridVisibleState(!(store.get('gridVisible') !== false));
+          return;
+        case 'KeyH':
+          toggleCleanHudMode();
+          return;
+        case 'KeyN':
+          triggerNormalToView();
+          return;
+        case 'KeyD':
+          triggerBlueprintToggle();
+          return;
+        case 'KeyV': {
+          const pop = document.getElementById('view-controls-popover');
+          setViewPopoverOpen(!Boolean(pop?.classList?.contains('open')));
+          return;
+        }
         case 'KeyT':
           toggleDrawer('tree');
           return;
@@ -2120,6 +3308,23 @@ export function createWorkbenchUI(deps = {}) {
         case 'b':
           toggleBoundingBox();
           break;
+        case 'g':
+          setGridVisibleState(!(store.get('gridVisible') !== false));
+          break;
+        case 'h':
+          toggleCleanHudMode();
+          break;
+        case 'n':
+          triggerNormalToView();
+          break;
+        case 'd':
+          triggerBlueprintToggle();
+          break;
+        case 'v': {
+          const pop = document.getElementById('view-controls-popover');
+          setViewPopoverOpen(!Boolean(pop?.classList?.contains('open')));
+          break;
+        }
         case 't':
           toggleDrawer('tree');
           break;
@@ -2180,13 +3385,17 @@ export function createWorkbenchUI(deps = {}) {
         const count = typeof payload?.bodyCount === 'number' ? payload.bodyCount : getModelBodies().length;
         updateExplodeToolState(undefined, count);
         applyDefaultDrawerForModel(count);
+        syncInfoBadgeMetadata(payload || {});
         updateBoundingBoxBadge();
+        syncToolActiveStateUi();
+        syncViewControlsUi();
         if (isBoundingBoxActive) toggleBoundingBox(true);
       })
     );
     unsubscribers.push(
       store.on('sectionChanged', (/** @type {any} */ payload) => {
         syncSectionV31Ui(payload);
+        syncToolActiveStateUi();
       })
     );
     unsubscribers.push(
@@ -2198,6 +3407,45 @@ export function createWorkbenchUI(deps = {}) {
           syncExplodeUi(pct);
         }
         updateExplodeToolState();
+        syncToolActiveStateUi();
+      })
+    );
+    unsubscribers.push(
+      store.on('upAxisChanged', () => {
+        syncViewControlsUi();
+      })
+    );
+    unsubscribers.push(
+      store.on('selectionChanged', () => {
+        syncToolActiveStateUi();
+      })
+    );
+    unsubscribers.push(
+      store.on('change', (/** @type {any} */ payload) => {
+        const k = payload?.key;
+        if (!k) return;
+        if (
+          k === 'isMeasureActive' ||
+          k === 'isSectionActive' ||
+          k === 'isolatedBodyId' ||
+          k === 'analysisMode'
+        ) {
+          syncToolActiveStateUi();
+        } else if (
+          k === 'gridVisible' ||
+          k === 'contactShadowVisible' ||
+          k === 'originAxesVisible' ||
+          k === 'viewCubeVisible' ||
+          k === 'triadVisible' ||
+          k === 'orbitMode' ||
+          k === 'upAxisMode' ||
+          k === 'upAxisFlipped' ||
+          k === 'edgeStyle'
+        ) {
+          syncViewControlsUi();
+        } else if (k === 'modelName' || k === 'activeCadFormat' || k === 'modelDescription') {
+          syncInfoBadgeMetadata();
+        }
       })
     );
   }
@@ -2221,6 +3469,28 @@ export function createWorkbenchUI(deps = {}) {
       if (prefs.defaultCameraMode === 'persp') {
         getCameraFraming()?.setProjectionMode?.('persp', true);
       }
+      applyDrawerWidthPx(prefs.drawerWidthPx, { persist: false });
+      setHintsExpanded(prefs.hintsExpanded, { silent: true });
+      setGridVisibleState(prefs.gridVisible, { silent: true });
+      setContactShadowVisibleState(prefs.contactShadowVisible, { silent: true });
+      setOriginAxesVisibleState(prefs.originAxesVisible, { silent: true });
+      setViewCubeVisibleState(prefs.viewCubeVisible, { silent: true });
+      setTriadVisibleState(prefs.triadVisible, { silent: true });
+      setOrbitModeState(/** @type {'free'|'turntable'} */ (prefs.orbitMode), { silent: true });
+      setUpAxisModeState(/** @type {'auto'|'Y'|'Z'|'X'} */ (prefs.upAxisMode), { silent: true });
+      setEdgeStyleState(/** @type {'auto'|'dark'|'light'|'subtle'} */ (prefs.edgeStyle), { silent: true });
+      setMatcapPresetState(prefs.matcapPreset, { silent: true, keepDisplayMode: true });
+      setZebraOptionsState(
+        { frequency: prefs.zebraFreq, direction: /** @type {'horizontal'|'vertical'} */ (prefs.zebraDirection) },
+        { silent: true, keepDisplayMode: true }
+      );
+      syncRealViewSceneUi(prefs.realViewScene);
+      setRealViewEnvRotation(prefs.envRotation, { silent: true });
+      setRealViewFloorBlur(prefs.realViewFloorBlur, { silent: true });
+      setRealViewFloorReflectivity(prefs.realViewFloorReflectivity, { silent: true });
+      syncViewControlsUi();
+      syncToolActiveStateUi();
+      syncDrawerEdgeAndResizeUi();
     } finally {
       isApplyingSavedPrefs = false;
     }
@@ -2235,6 +3505,7 @@ export function createWorkbenchUI(deps = {}) {
     createDrawerStructure();
     setupCommandPalette();
     setupRealViewAndUnitPopovers();
+    setupViewControlsPopover();
     setupMeasureAndSectionControls();
     setupAnalysisAndExportListeners();
 
@@ -2312,6 +3583,32 @@ export function createWorkbenchUI(deps = {}) {
     syncUnitUi,
     applyDefaultDrawerForModel,
     getDrawerWidthPx,
+    applyDrawerWidthPx,
+    setViewPopoverOpen,
+    toggleCleanHudMode,
+    isCleanHudMode: () => isCleanHudMode,
+    setHintsExpanded,
+    isHintsExpanded: () => isHintsExpanded,
+    setBadgeCollapsed,
+    syncInfoBadgeMetadata,
+    syncToolActiveStateUi,
+    syncViewControlsUi,
+    setGridVisibleState,
+    setContactShadowVisibleState,
+    setOriginAxesVisibleState,
+    setViewCubeVisibleState,
+    setTriadVisibleState,
+    setOrbitModeState,
+    setUpAxisModeState,
+    toggleUpAxisFlipState,
+    setEdgeStyleState,
+    setMatcapPresetState,
+    setZebraOptionsState,
+    setRealViewEnvRotation,
+    setRealViewFloorBlur,
+    setRealViewFloorReflectivity,
+    triggerNormalToView,
+    triggerBlueprintToggle,
     isInputFocused: () => _isInputFocused,
     setInputFocused: reportInputFocus
   };

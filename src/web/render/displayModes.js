@@ -1,18 +1,22 @@
 /**
- * QuickLook CAD Studio v4 - Display Modes Engine (ES module, Three.js 0.187.0)
+ * QuickLook CAD Studio v4.5 - Display Modes Engine (ES module, Three.js 0.187.0)
  *
  * Single authoritative setDisplayMode(mode) supporting:
- *   'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra'
+ *   'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra' | 'xray_all'
  *
- * Fixes:
+ * Enhancements:
+ * - 4 calibrated procedural Matcap presets ('industrial_clay', 'red_wax', 'chrome_inspect', 'studio_ceramic').
+ * - Configurable Zebra striping (frequency + horizontal/vertical orientation).
+ * - Technical Fresnel edge-enhanced X-Ray All shader respecting section clippingPlanes.
  * - Safely converts hex strings via new THREE.Color(hex) (zero black meshes on custom colors!).
- * - Syncs edge visibility, clipping planes, grid, contact shadow, and RealView state cleanly.
  */
 
 import * as THREE from 'three';
 import { cadStore } from '../core/cadStore.js';
 
-/** @typedef {'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra'} DisplayMode */
+/** @typedef {'shaded_edges' | 'shaded' | 'wireframe' | 'hlr' | 'matcap' | 'zebra' | 'xray_all'} DisplayMode */
+/** @typedef {'industrial_clay' | 'red_wax' | 'chrome_inspect' | 'studio_ceramic'} MatcapPresetName */
+/** @typedef {'horizontal' | 'vertical'} ZebraOrientation */
 
 /** @type {readonly DisplayMode[]} */
 export const VALID_DISPLAY_MODES = Object.freeze([
@@ -21,8 +25,60 @@ export const VALID_DISPLAY_MODES = Object.freeze([
   'wireframe',
   'hlr',
   'matcap',
-  'zebra'
+  'zebra',
+  'xray_all'
 ]);
+
+/** @type {readonly MatcapPresetName[]} */
+export const MATCAP_PRESETS = Object.freeze([
+  'industrial_clay',
+  'red_wax',
+  'chrome_inspect',
+  'studio_ceramic'
+]);
+
+const MATCAP_PRESET_CONFIG = Object.freeze({
+  industrial_clay: {
+    clayBase: 0x9a7b62,
+    clayHighlight: 0xf5e6d8,
+    clayShadow: 0x2d2420,
+    rimColor: 0xe2c7b0,
+    specPower: 28.0,
+    specStrength: 0.38,
+    fresnelStrength: 0.45,
+    metalSheen: 0.0
+  },
+  red_wax: {
+    clayBase: 0x9c2c24,
+    clayHighlight: 0xffb3a1,
+    clayShadow: 0x2a0808,
+    rimColor: 0xff6b57,
+    specPower: 42.0,
+    specStrength: 0.55,
+    fresnelStrength: 0.52,
+    metalSheen: 0.05
+  },
+  chrome_inspect: {
+    clayBase: 0x8ea0b5,
+    clayHighlight: 0xffffff,
+    clayShadow: 0x0d1420,
+    rimColor: 0xdbeafe,
+    specPower: 96.0,
+    specStrength: 0.92,
+    fresnelStrength: 0.65,
+    metalSheen: 1.0
+  },
+  studio_ceramic: {
+    clayBase: 0xd8dee6,
+    clayHighlight: 0xffffff,
+    clayShadow: 0x475569,
+    rimColor: 0xf8fafc,
+    specPower: 64.0,
+    specStrength: 0.65,
+    fresnelStrength: 0.38,
+    metalSheen: 0.15
+  }
+});
 
 /**
  * Safely convert any color representation (hex string '#ff6600', '0xff6600', number 0xff6600,
@@ -72,128 +128,250 @@ let _matcapMaterial = null;
 let _zebraMaterial = null;
 /** @type {THREE.MeshBasicMaterial | null} */
 let _hlrMaterial = null;
+/** @type {THREE.ShaderMaterial | null} */
+let _xrayMaterial = null;
 
-export function getMatcapDisplayMaterial() {
-  if (_matcapMaterial) return _matcapMaterial;
-  _matcapMaterial = new THREE.ShaderMaterial({
-    uniforms: {
-      uClayBase: { value: new THREE.Color(0x9a7b62) },
-      uClayHighlight: { value: new THREE.Color(0xf5e6d8) },
-      uClayShadow: { value: new THREE.Color(0x2d2420) },
-      uRimColor: { value: new THREE.Color(0xe2c7b0) }
-    },
-    vertexShader: /* glsl */ `
-      #include <common>
-      #include <clipping_planes_pars_vertex>
-      varying vec3 vViewNormal;
-      varying vec3 vViewPosition;
-      void main() {
-        #include <beginnormal_vertex>
-        #include <defaultnormal_vertex>
-        vViewNormal = normalize(transformedNormal);
-        #include <begin_vertex>
-        #include <project_vertex>
-        vViewPosition = -mvPosition.xyz;
-        #include <clipping_planes_vertex>
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      #include <common>
-      #include <clipping_planes_pars_fragment>
-      uniform vec3 uClayBase;
-      uniform vec3 uClayHighlight;
-      uniform vec3 uClayShadow;
-      uniform vec3 uRimColor;
-      varying vec3 vViewNormal;
-      varying vec3 vViewPosition;
-      void main() {
-        #include <clipping_planes_fragment>
-        vec3 n = normalize(vViewNormal);
-        if (!gl_FrontFacing) n = -n;
-        vec3 v = normalize(vViewPosition);
-        vec3 keyDir = normalize(vec3(0.45, 0.72, 0.52));
-        vec3 fillDir = normalize(vec3(-0.6, -0.35, 0.72));
-        float keyDiff = max(dot(n, keyDir), 0.0);
-        float fillDiff = max(dot(n, fillDir), 0.0) * 0.35;
-        vec3 halfVec = normalize(keyDir + v);
-        float spec = pow(max(dot(n, halfVec), 0.0), 28.0) * 0.38;
-        float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.45;
-        float hemi = n.y * 0.5 + 0.5;
-        vec3 col = mix(uClayShadow, uClayBase, smoothstep(0.0, 0.85, keyDiff + fillDiff + hemi * 0.25));
-        col = mix(col, uClayHighlight, clamp(spec + keyDiff * 0.28, 0.0, 1.0));
-        col += uRimColor * fresnel;
-        gl_FragColor = vec4(col, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }
-    `,
-    side: THREE.DoubleSide,
-    clipping: true,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1
-  });
-  _matcapMaterial.userData.isMatcapDisplayShader = true;
+/**
+ * Resolve and update the shared procedural Matcap ShaderMaterial for any of the 4 presets.
+ * @param {string} [presetName='industrial_clay']
+ */
+export function getMatcapDisplayMaterial(presetName = 'industrial_clay') {
+  const key = MATCAP_PRESETS.includes(/** @type {MatcapPresetName} */ (presetName))
+    ? /** @type {MatcapPresetName} */ (presetName)
+    : 'industrial_clay';
+  const cfg = MATCAP_PRESET_CONFIG[key];
+
+  if (!_matcapMaterial) {
+    _matcapMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uClayBase: { value: new THREE.Color(cfg.clayBase) },
+        uClayHighlight: { value: new THREE.Color(cfg.clayHighlight) },
+        uClayShadow: { value: new THREE.Color(cfg.clayShadow) },
+        uRimColor: { value: new THREE.Color(cfg.rimColor) },
+        uSpecPower: { value: cfg.specPower },
+        uSpecStrength: { value: cfg.specStrength },
+        uFresnelStrength: { value: cfg.fresnelStrength },
+        uMetalSheen: { value: cfg.metalSheen }
+      },
+      vertexShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_vertex>
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <beginnormal_vertex>
+          #include <defaultnormal_vertex>
+          vViewNormal = normalize(transformedNormal);
+          #include <begin_vertex>
+          #include <project_vertex>
+          vViewPosition = -mvPosition.xyz;
+          #include <clipping_planes_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_fragment>
+        uniform vec3 uClayBase;
+        uniform vec3 uClayHighlight;
+        uniform vec3 uClayShadow;
+        uniform vec3 uRimColor;
+        uniform float uSpecPower;
+        uniform float uSpecStrength;
+        uniform float uFresnelStrength;
+        uniform float uMetalSheen;
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <clipping_planes_fragment>
+          vec3 n = normalize(vViewNormal);
+          if (!gl_FrontFacing) n = -n;
+          vec3 v = normalize(vViewPosition);
+          vec3 keyDir = normalize(vec3(0.45, 0.72, 0.52));
+          vec3 fillDir = normalize(vec3(-0.6, -0.35, 0.72));
+          float keyDiff = max(dot(n, keyDir), 0.0);
+          float fillDiff = max(dot(n, fillDir), 0.0) * 0.35;
+          vec3 halfVec = normalize(keyDir + v);
+          float spec = pow(max(dot(n, halfVec), 0.0), uSpecPower) * uSpecStrength;
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * uFresnelStrength;
+          float hemi = n.y * 0.5 + 0.5;
+          vec3 col = mix(uClayShadow, uClayBase, smoothstep(0.0, 0.85, keyDiff + fillDiff + hemi * 0.25));
+          if (uMetalSheen > 0.01) {
+            vec3 refl = reflect(-v, n);
+            float horizonBand = smoothstep(-0.16, 0.22, refl.y);
+            float studioStrip = pow(max(0.0, 1.0 - abs(refl.y - 0.55) * 3.5), 2.0);
+            vec3 chromeCol = mix(uClayShadow, uClayHighlight, horizonBand * 0.68 + studioStrip * 0.45);
+            col = mix(col, chromeCol, clamp(uMetalSheen, 0.0, 1.0));
+          }
+          col = mix(col, uClayHighlight, clamp(spec + keyDiff * 0.24, 0.0, 1.0));
+          col += uRimColor * fresnel;
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      side: THREE.DoubleSide,
+      clipping: true,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1
+    });
+    _matcapMaterial.userData.isMatcapDisplayShader = true;
+  } else {
+    _matcapMaterial.uniforms.uClayBase.value.setHex(cfg.clayBase);
+    _matcapMaterial.uniforms.uClayHighlight.value.setHex(cfg.clayHighlight);
+    _matcapMaterial.uniforms.uClayShadow.value.setHex(cfg.clayShadow);
+    _matcapMaterial.uniforms.uRimColor.value.setHex(cfg.rimColor);
+    _matcapMaterial.uniforms.uSpecPower.value = cfg.specPower;
+    _matcapMaterial.uniforms.uSpecStrength.value = cfg.specStrength;
+    _matcapMaterial.uniforms.uFresnelStrength.value = cfg.fresnelStrength;
+    _matcapMaterial.uniforms.uMetalSheen.value = cfg.metalSheen;
+  }
+
+  _matcapMaterial.userData.matcapPreset = key;
   return _matcapMaterial;
 }
 
-export function getZebraDisplayMaterial() {
-  if (_zebraMaterial) return _zebraMaterial;
-  _zebraMaterial = new THREE.ShaderMaterial({
-    uniforms: {
-      uStripeFreq: { value: 22.0 },
-      uLightColor: { value: new THREE.Color(0xf8fafc) },
-      uDarkColor: { value: new THREE.Color(0x0f172a) },
-      uAccentColor: { value: new THREE.Color(0xf97316) }
-    },
-    vertexShader: /* glsl */ `
-      #include <common>
-      #include <clipping_planes_pars_vertex>
-      varying vec3 vViewNormal;
-      varying vec3 vViewPosition;
-      void main() {
-        #include <beginnormal_vertex>
-        #include <defaultnormal_vertex>
-        vViewNormal = normalize(transformedNormal);
-        #include <begin_vertex>
-        #include <project_vertex>
-        vViewPosition = -mvPosition.xyz;
-        #include <clipping_planes_vertex>
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      #include <common>
-      #include <clipping_planes_pars_fragment>
-      uniform float uStripeFreq;
-      uniform vec3 uLightColor;
-      uniform vec3 uDarkColor;
-      uniform vec3 uAccentColor;
-      varying vec3 vViewNormal;
-      varying vec3 vViewPosition;
-      void main() {
-        #include <clipping_planes_fragment>
-        vec3 n = normalize(vViewNormal);
-        if (!gl_FrontFacing) n = -n;
-        vec3 v = normalize(vViewPosition);
-        vec3 r = reflect(-v, n);
-        float wave = sin((r.y + r.x * 0.35) * uStripeFreq);
-        float stripe = smoothstep(-0.15, 0.15, wave);
-        float fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.5);
-        vec3 col = mix(uDarkColor, uLightColor, stripe);
-        col = mix(col, uAccentColor, fresnel * 0.28);
-        gl_FragColor = vec4(col, 1.0);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-      }
-    `,
-    side: THREE.DoubleSide,
-    clipping: true,
-    polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1
-  });
-  _zebraMaterial.userData.isZebraDisplayShader = true;
+/**
+ * @param {{ frequency?: number, orientation?: ZebraOrientation }} [options]
+ */
+export function getZebraDisplayMaterial(options) {
+  if (!_zebraMaterial) {
+    _zebraMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uStripeFreq: { value: 22.0 },
+        uOrientation: { value: 0.0 },
+        uLightColor: { value: new THREE.Color(0xf8fafc) },
+        uDarkColor: { value: new THREE.Color(0x0f172a) },
+        uAccentColor: { value: new THREE.Color(0xf97316) }
+      },
+      vertexShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_vertex>
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <beginnormal_vertex>
+          #include <defaultnormal_vertex>
+          vViewNormal = normalize(transformedNormal);
+          #include <begin_vertex>
+          #include <project_vertex>
+          vViewPosition = -mvPosition.xyz;
+          #include <clipping_planes_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_fragment>
+        uniform float uStripeFreq;
+        uniform float uOrientation;
+        uniform vec3 uLightColor;
+        uniform vec3 uDarkColor;
+        uniform vec3 uAccentColor;
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <clipping_planes_fragment>
+          vec3 n = normalize(vViewNormal);
+          if (!gl_FrontFacing) n = -n;
+          vec3 v = normalize(vViewPosition);
+          vec3 r = reflect(-v, n);
+          float axisCoord = uOrientation > 0.5 ? (r.x + r.y * 0.25) : (r.y + r.x * 0.35);
+          float wave = sin(axisCoord * uStripeFreq);
+          float stripe = smoothstep(-0.15, 0.15, wave);
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.5);
+          vec3 col = mix(uDarkColor, uLightColor, stripe);
+          col = mix(col, uAccentColor, fresnel * 0.28);
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      side: THREE.DoubleSide,
+      clipping: true,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1
+    });
+    _zebraMaterial.userData.isZebraDisplayShader = true;
+  }
+
+  if (options && typeof options === 'object') {
+    if (typeof options.frequency === 'number' && Number.isFinite(options.frequency)) {
+      _zebraMaterial.uniforms.uStripeFreq.value = Math.max(4.0, Math.min(80.0, options.frequency));
+    }
+    if (options.orientation === 'horizontal' || options.orientation === 'vertical') {
+      _zebraMaterial.uniforms.uOrientation.value = options.orientation === 'vertical' ? 1.0 : 0.0;
+    }
+  }
   return _zebraMaterial;
+}
+
+/**
+ * Fresnel edge-enhanced translucent technical X-Ray shader respecting section clippingPlanes.
+ * @param {boolean} [isLight=false]
+ */
+export function getXrayDisplayMaterial(isLight = false) {
+  const coreHex = isLight ? 0x2563eb : 0x38bdf8;
+  const rimHex = isLight ? 0x1e3a8a : 0xbae6fd;
+
+  if (!_xrayMaterial) {
+    _xrayMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        uCoreColor: { value: new THREE.Color(coreHex) },
+        uRimColor: { value: new THREE.Color(rimHex) },
+        uCoreOpacity: { value: isLight ? 0.10 : 0.08 },
+        uRimOpacity: { value: isLight ? 0.82 : 0.78 }
+      },
+      vertexShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_vertex>
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <beginnormal_vertex>
+          #include <defaultnormal_vertex>
+          vViewNormal = normalize(transformedNormal);
+          #include <begin_vertex>
+          #include <project_vertex>
+          vViewPosition = -mvPosition.xyz;
+          #include <clipping_planes_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        #include <common>
+        #include <clipping_planes_pars_fragment>
+        uniform vec3 uCoreColor;
+        uniform vec3 uRimColor;
+        uniform float uCoreOpacity;
+        uniform float uRimOpacity;
+        varying vec3 vViewNormal;
+        varying vec3 vViewPosition;
+        void main() {
+          #include <clipping_planes_fragment>
+          vec3 n = normalize(vViewNormal);
+          vec3 v = normalize(vViewPosition);
+          float ndv = clamp(abs(dot(n, v)), 0.0, 1.0);
+          float fresnel = pow(1.0 - ndv, 2.2);
+          vec3 col = mix(uCoreColor, uRimColor, fresnel);
+          float alpha = clamp(mix(uCoreOpacity, uRimOpacity, fresnel), 0.04, 0.92);
+          gl_FragColor = vec4(col, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      clipping: true
+    });
+    _xrayMaterial.userData.isXrayDisplayShader = true;
+  } else {
+    _xrayMaterial.uniforms.uCoreColor.value.setHex(coreHex);
+    _xrayMaterial.uniforms.uRimColor.value.setHex(rimHex);
+    _xrayMaterial.uniforms.uCoreOpacity.value = isLight ? 0.10 : 0.08;
+    _xrayMaterial.uniforms.uRimOpacity.value = isLight ? 0.82 : 0.78;
+  }
+  return _xrayMaterial;
 }
 
 /** @param {boolean} isLight */
@@ -226,6 +404,10 @@ export function disposeDisplayModeMaterials() {
   if (_hlrMaterial) {
     _hlrMaterial.dispose();
     _hlrMaterial = null;
+  }
+  if (_xrayMaterial) {
+    _xrayMaterial.dispose();
+    _xrayMaterial = null;
   }
 }
 
@@ -274,6 +456,65 @@ export function createDisplayModes(deps = {}) {
   let currentMode = /** @type {DisplayMode} */ (store.get('displayMode') || 'shaded_edges');
   let isWireframeActive = currentMode === 'wireframe';
   let isEdgesActive = currentMode === 'shaded_edges' || currentMode === 'hlr';
+  /** @type {MatcapPresetName} */
+  let activeMatcapPreset = MATCAP_PRESETS.includes(store.get('matcapPreset'))
+    ? store.get('matcapPreset')
+    : 'industrial_clay';
+  let zebraFrequency = 22.0;
+  /** @type {ZebraOrientation} */
+  let zebraOrientation = 'horizontal';
+
+  /**
+   * Select one of the 4 procedural Matcap presets ('industrial_clay' | 'red_wax' | 'chrome_inspect' | 'studio_ceramic').
+   * @param {string} name
+   * @param {{ activate?: boolean }} [opts]
+   * @returns {MatcapPresetName | null}
+   */
+  function setMatcapPreset(name, opts = {}) {
+    const normalized = String(name || '').trim().toLowerCase();
+    if (!MATCAP_PRESETS.includes(/** @type {MatcapPresetName} */ (normalized))) {
+      return null;
+    }
+    activeMatcapPreset = /** @type {MatcapPresetName} */ (normalized);
+    getMatcapDisplayMaterial(activeMatcapPreset);
+    store.set('matcapPreset', activeMatcapPreset, { silent: true });
+    if (opts && opts.activate && currentMode !== 'matcap') {
+      setDisplayMode('matcap');
+    } else {
+      requestRender(3);
+    }
+    return activeMatcapPreset;
+  }
+
+  /** @returns {MatcapPresetName} */
+  function getMatcapPreset() {
+    return activeMatcapPreset;
+  }
+
+  /**
+   * Configure Zebra curvature stripe frequency & reflection orientation.
+   * @param {{ frequency?: number, orientation?: ZebraOrientation }} [opts]
+   * @returns {{ frequency: number, orientation: ZebraOrientation }}
+   */
+  function setZebraOptions(opts = {}) {
+    if (opts && typeof opts === 'object') {
+      if (typeof opts.frequency === 'number' && Number.isFinite(opts.frequency)) {
+        zebraFrequency = Math.max(4.0, Math.min(80.0, opts.frequency));
+      }
+      if (opts.orientation === 'horizontal' || opts.orientation === 'vertical') {
+        zebraOrientation = opts.orientation;
+      }
+    }
+    getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation });
+    store.set('zebraOptions', { frequency: zebraFrequency, orientation: zebraOrientation }, { silent: true });
+    requestRender(3);
+    return { frequency: zebraFrequency, orientation: zebraOrientation };
+  }
+
+  /** @returns {{ frequency: number, orientation: ZebraOrientation }} */
+  function getZebraOptions() {
+    return { frequency: zebraFrequency, orientation: zebraOrientation };
+  }
 
   /**
    * Authoritative display mode switcher.
@@ -316,12 +557,16 @@ export function createDisplayModes(deps = {}) {
         baseMat.color.copy(resolved);
       }
 
-      if (targetMode === 'matcap' && !b.isGhosted) {
-        const matcapMat = getMatcapDisplayMaterial();
+      if (targetMode === 'xray_all') {
+        const xrayMat = getXrayDisplayMaterial(isLight);
+        xrayMat.clippingPlanes = activeClips;
+        b.mesh.material = xrayMat;
+      } else if (targetMode === 'matcap' && !b.isGhosted) {
+        const matcapMat = getMatcapDisplayMaterial(activeMatcapPreset);
         matcapMat.clippingPlanes = activeClips;
         b.mesh.material = matcapMat;
       } else if (targetMode === 'zebra' && !b.isGhosted) {
-        const zebraMat = getZebraDisplayMaterial();
+        const zebraMat = getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation });
         zebraMat.clippingPlanes = activeClips;
         b.mesh.material = zebraMat;
       } else if (targetMode === 'hlr' && !b.isGhosted) {
@@ -376,10 +621,16 @@ export function createDisplayModes(deps = {}) {
   }
 
   return {
+    MATCAP_PRESETS,
     setDisplayMode,
     getDisplayMode: () => currentMode,
     isWireframeActive: () => isWireframeActive,
     isEdgesActive: () => isEdgesActive,
+    setMatcapPreset,
+    getMatcapPreset,
+    setZebraOptions,
+    getZebraOptions,
+    getXrayDisplayMaterial,
     applyBodyColor,
     dispose: disposeDisplayModeMaterials
   };

@@ -59,6 +59,7 @@ describe('Wave 4.1: Reflector.js True Orthographic + Perspective Reflection & FB
     assertEqual(reflector.material.transparent, true, 'Reflector material enables alpha fade blending');
 
     let renderCalls = 0;
+    let totalRenderPasses = 0;
     let renderedCam = null;
     let clipPlanesDuringPass = null;
     const mockRenderer = {
@@ -70,9 +71,12 @@ describe('Wave 4.1: Reflector.js True Orthographic + Perspective Reflection & FB
       setRenderTarget: () => {},
       clear: () => {},
       render: (scn, cam) => {
-        renderCalls++;
-        renderedCam = cam;
-        clipPlanesDuringPass = mockRenderer.clippingPlanes ? mockRenderer.clippingPlanes.slice() : [];
+        totalRenderPasses++;
+        if (scn === env.scene) {
+          renderCalls++;
+          renderedCam = cam;
+          clipPlanesDuringPass = mockRenderer.clippingPlanes ? mockRenderer.clippingPlanes.slice() : [];
+        }
       },
       state: { buffers: { depth: { setMask: () => {} } } }
     };
@@ -90,6 +94,7 @@ describe('Wave 4.1: Reflector.js True Orthographic + Perspective Reflection & FB
     // Must execute mirrored orthographic reflection pass cleanly without NaN
     reflector.onBeforeRender(mockRenderer, env.scene, orthoCam);
     assertEqual(renderCalls, 1, 'Reflector executes true planar reflection pass in orthographic mode');
+    assertEqual(totalRenderPasses, 3, 'Reflector executes 1 scene pass + 2 separable roughness blur passes');
     assertTrue(Boolean(renderedCam && renderedCam.isOrthographicCamera), 'Virtual reflection camera is an OrthographicCamera');
     // Camera at y = +50 mirrored across floor y = -10 -> y = -70
     assertCloseTo(renderedCam.position.y, -70, 1e-4, 'Virtual ortho camera mirrored across floorY = -10');

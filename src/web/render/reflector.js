@@ -21,6 +21,7 @@ import * as THREE from 'three';
  * @property {number} [fadeEnd]
  * @property {number} [reflectivity]
  * @property {number} [verticalFadeHeight]
+ * @property {number} [blurStrength]
  * @property {typeof ReflectorShader} [shader]
  */
 
@@ -28,7 +29,9 @@ export const ReflectorShader = {
   uniforms: {
     color: { value: null },
     tDiffuse: { value: null },
+    tBlurred: { value: null },
     textureMatrix: { value: null },
+    uBlurStrength: { value: 0.35 },
     uFadeStart: { value: 0.0 },
     uFadeEnd: { value: 500.0 },
     uReflectivity: { value: 0.42 },
@@ -39,12 +42,17 @@ export const ReflectorShader = {
   },
   vertexShader: /* glsl */ `
     uniform mat4 textureMatrix;
+    uniform vec3 uFloorOrigin;
+    uniform vec3 uFloorNormal;
     varying vec4 vUv;
     varying vec3 vWorldPos;
+    varying float vHeightAboveFloor;
 
     void main() {
       vec4 worldPosition = modelMatrix * vec4(position, 1.0);
       vWorldPos = worldPosition.xyz;
+      vec3 floorN = normalize(uFloorNormal);
+      vHeightAboveFloor = max(0.0, dot(vWorldPos - uFloorOrigin, floorN));
       vUv = textureMatrix * vec4(position, 1.0);
       gl_Position = projectionMatrix * viewMatrix * worldPosition;
     }
@@ -52,6 +60,8 @@ export const ReflectorShader = {
   fragmentShader: /* glsl */ `
     uniform vec3 color;
     uniform sampler2D tDiffuse;
+    uniform sampler2D tBlurred;
+    uniform float uBlurStrength;
     uniform float uFadeStart;
     uniform float uFadeEnd;
     uniform float uReflectivity;
@@ -62,11 +72,13 @@ export const ReflectorShader = {
 
     varying vec4 vUv;
     varying vec3 vWorldPos;
+    varying float vHeightAboveFloor;
 
     void main() {
       float wSafe = max(abs(vUv.w), 1e-5);
-      vec2 projUv = vUv.xy / wSafe;
-      vec4 base = texture2D(tDiffuse, clamp(projUv, vec2(0.001), vec2(0.999)));
+      vec2 projUv = clamp(vUv.xy / wSafe, vec2(0.001), vec2(0.999));
+      vec4 crisp = texture2D(tDiffuse, projUv);
+      vec4 blurred = texture2D(tBlurred, projUv);
 
       // World-space radial distance from floor origin along the reflector plane
       vec3 floorN = normalize(uFloorNormal);
@@ -76,11 +88,16 @@ export const ReflectorShader = {
       float radialDist = length(planarOffset);
       float radialFade = 1.0 - smoothstep(uFadeStart, max(uFadeEnd, uFadeStart + 0.001), radialDist);
 
+      // Progressive satin floor blur driven by height above floor and radial distance
+      float heightScale = max(uVerticalFadeHeight, 1.0);
+      float distFromOriginHeight = clamp(radialDist / heightScale, 0.0, 1.0);
+      float heightProgress = clamp(max(vHeightAboveFloor / heightScale, distFromOriginHeight), 0.0, 1.0);
+      float blurBlend = clamp(uBlurStrength * mix(0.28, 1.0, smoothstep(0.0, 1.0, heightProgress)), 0.0, 1.0);
+      vec4 base = mix(crisp, blurred, blurBlend);
+
       // World-space vertical/height fade relative to floor plane (screen-space independent)
       float camHeightAboveFloor = max(0.0, dot(uCameraPos - uFloorOrigin, floorN));
-      float heightScale = max(uVerticalFadeHeight, 1.0);
       float heightRatio = clamp(camHeightAboveFloor / heightScale, 0.0, 1.0);
-      float distFromOriginHeight = clamp(radialDist / heightScale, 0.0, 1.0);
       float verticalFalloff = mix(1.0, 0.28, smoothstep(0.0, 1.0, distFromOriginHeight))
                             * mix(0.65, 1.0, smoothstep(0.0, 0.35, heightRatio));
 
@@ -93,6 +110,36 @@ export const ReflectorShader = {
     }
   `
 };
+
+const REFLECTOR_BLUR_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = vec4(position.xy, 0.0, 1.0);
+  }
+`;
+
+const REFLECTOR_BLUR_FRAGMENT_SHADER = /* glsl */ `
+  uniform sampler2D tSource;
+  uniform vec2 uTexelSize;
+  uniform vec2 uDirection;
+  uniform float uBlurStrength;
+  varying vec2 vUv;
+
+  void main() {
+    float radius = 0.75 + clamp(uBlurStrength, 0.0, 1.0) * 3.75;
+    vec2 step1 = uDirection * uTexelSize * (1.3846153846 * radius);
+    vec2 step2 = uDirection * uTexelSize * (3.2307692308 * radius);
+
+    vec4 sum = texture2D(tSource, clamp(vUv, vec2(0.001), vec2(0.999))) * 0.2270270270;
+    sum += texture2D(tSource, clamp(vUv + step1, vec2(0.001), vec2(0.999))) * 0.3162162162;
+    sum += texture2D(tSource, clamp(vUv - step1, vec2(0.001), vec2(0.999))) * 0.3162162162;
+    sum += texture2D(tSource, clamp(vUv + step2, vec2(0.001), vec2(0.999))) * 0.0702702703;
+    sum += texture2D(tSource, clamp(vUv - step2, vec2(0.001), vec2(0.999))) * 0.0702702703;
+
+    gl_FragColor = sum;
+  }
+`;
 
 const NON_CLIPPING_CONSTANT = 1e9;
 
@@ -111,13 +158,17 @@ export class Reflector extends THREE.Mesh {
     /** @type {any} */
     const scope = this;
     const color = options.color !== undefined ? new THREE.Color(options.color) : new THREE.Color(0x7f7f7f);
-    const textureWidth = options.textureWidth || 512;
-    const textureHeight = options.textureHeight || 512;
+    let currentWidth = Math.max(1, Math.round(options.textureWidth || 512));
+    let currentHeight = Math.max(1, Math.round(options.textureHeight || 512));
     const clipBias = options.clipBias || 0;
     const shader = options.shader || ReflectorShader;
     const fadeStart = options.fadeStart !== undefined ? options.fadeStart : 0.0;
     const fadeEnd = options.fadeEnd !== undefined ? options.fadeEnd : 500.0;
     const reflectivity = options.reflectivity !== undefined ? options.reflectivity : 0.42;
+    let blurStrength = options.blurStrength !== undefined
+      ? Math.max(0.0, Math.min(1.0, Number(options.blurStrength)))
+      : 0.35;
+    if (!Number.isFinite(blurStrength)) blurStrength = 0.35;
     const verticalFadeHeight = options.verticalFadeHeight !== undefined
       ? options.verticalFadeHeight
       : Math.max(fadeEnd * 0.65, 50.0);
@@ -142,21 +193,59 @@ export class Reflector extends THREE.Mesh {
     const clipPlane = new THREE.Vector4();
     const view = new THREE.Vector3();
     const target = new THREE.Vector3();
+    const viewDir = new THREE.Vector3();
+    const crossTmp = new THREE.Vector3();
+    const fallbackCandidates = [
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(1, 0, 0)
+    ];
     const q = new THREE.Vector4();
     const textureMatrix = new THREE.Matrix4();
     const virtualPerspCamera = new THREE.PerspectiveCamera();
     const virtualOrthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1000, 1000);
 
-    const renderTarget = new THREE.WebGLRenderTarget(textureWidth, textureHeight, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      type: THREE.HalfFloatType
-    });
+    /**
+     * @param {number} w
+     * @param {number} h
+     * @param {boolean} withDepth
+     */
+    const createReflectorTarget = (w, h, withDepth) => {
+      const rt = new THREE.WebGLRenderTarget(w, h, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.HalfFloatType,
+        depthBuffer: withDepth,
+        stencilBuffer: false
+      });
+      if (!THREE.MathUtils.isPowerOfTwo(w) || !THREE.MathUtils.isPowerOfTwo(h)) {
+        rt.texture.generateMipmaps = false;
+      }
+      return rt;
+    };
 
-    if (!THREE.MathUtils.isPowerOfTwo(textureWidth) || !THREE.MathUtils.isPowerOfTwo(textureHeight)) {
-      renderTarget.texture.generateMipmaps = false;
-    }
+    let renderTarget = createReflectorTarget(currentWidth, currentHeight, true);
+    let blurTempTarget = createReflectorTarget(currentWidth, currentHeight, false);
+    let blurRenderTarget = createReflectorTarget(currentWidth, currentHeight, false);
+
+    const blurQuadGeom = new THREE.PlaneGeometry(2, 2);
+    const blurCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const blurMaterial = new THREE.ShaderMaterial({
+      uniforms: {
+        tSource: { value: renderTarget.texture },
+        uTexelSize: { value: new THREE.Vector2(1.0 / currentWidth, 1.0 / currentHeight) },
+        uDirection: { value: new THREE.Vector2(1, 0) },
+        uBlurStrength: { value: blurStrength }
+      },
+      vertexShader: REFLECTOR_BLUR_VERTEX_SHADER,
+      fragmentShader: REFLECTOR_BLUR_FRAGMENT_SHADER,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false
+    });
+    const blurScene = new THREE.Scene();
+    blurScene.add(new THREE.Mesh(blurQuadGeom, blurMaterial));
 
     const material = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.clone(shader.uniforms),
@@ -167,6 +256,8 @@ export class Reflector extends THREE.Mesh {
     });
 
     material.uniforms.tDiffuse.value = renderTarget.texture;
+    if (material.uniforms.tBlurred) material.uniforms.tBlurred.value = blurRenderTarget.texture;
+    if (material.uniforms.uBlurStrength) material.uniforms.uBlurStrength.value = blurStrength;
     material.uniforms.color.value = color;
     material.uniforms.textureMatrix.value = textureMatrix;
     if (material.uniforms.uFadeStart) material.uniforms.uFadeStart.value = fadeStart;
@@ -175,6 +266,59 @@ export class Reflector extends THREE.Mesh {
     if (material.uniforms.uVerticalFadeHeight) material.uniforms.uVerticalFadeHeight.value = verticalFadeHeight;
 
     this.material = material;
+
+    /**
+     * Set dual-pass floor roughness blur strength in [0.0 .. 1.0].
+     * @param {number} strength
+     */
+    this.setBlurStrength = function (strength) {
+      const num = Number(strength);
+      blurStrength = Number.isFinite(num) ? Math.max(0.0, Math.min(1.0, num)) : 0.35;
+      if (material.uniforms.uBlurStrength) material.uniforms.uBlurStrength.value = blurStrength;
+      blurMaterial.uniforms.uBlurStrength.value = blurStrength;
+      return blurStrength;
+    };
+
+    this.getBlurStrength = function () {
+      return blurStrength;
+    };
+
+    /**
+     * Resize internal reflection & blur targets cleanly (e.g. 2048x2048 for Capture Studio),
+     * disposing old GPU targets before reallocating.
+     * @param {number} width
+     * @param {number} height
+     */
+    this.setResolution = function (width, height) {
+      const nextW = Math.max(1, Math.round(Number(width) || 1024));
+      const nextH = Math.max(1, Math.round(Number(height) || 1024));
+      if (nextW === currentWidth && nextH === currentHeight) {
+        return { width: currentWidth, height: currentHeight };
+      }
+
+      if (renderTarget && typeof renderTarget.dispose === 'function') renderTarget.dispose();
+      if (blurTempTarget && typeof blurTempTarget.dispose === 'function') blurTempTarget.dispose();
+      if (blurRenderTarget && typeof blurRenderTarget.dispose === 'function') blurRenderTarget.dispose();
+
+      currentWidth = nextW;
+      currentHeight = nextH;
+      renderTarget = createReflectorTarget(currentWidth, currentHeight, true);
+      blurTempTarget = createReflectorTarget(currentWidth, currentHeight, false);
+      blurRenderTarget = createReflectorTarget(currentWidth, currentHeight, false);
+
+      material.uniforms.tDiffuse.value = renderTarget.texture;
+      if (material.uniforms.tBlurred) {
+        material.uniforms.tBlurred.value = blurStrength > 0.001 ? blurRenderTarget.texture : renderTarget.texture;
+      }
+      blurMaterial.uniforms.tSource.value = renderTarget.texture;
+      blurMaterial.uniforms.uTexelSize.value.set(1.0 / currentWidth, 1.0 / currentHeight);
+
+      return { width: currentWidth, height: currentHeight };
+    };
+
+    this.getResolution = function () {
+      return { width: currentWidth, height: currentHeight };
+    };
 
     /**
      * Update fade, tint, reflectivity, and vertical fade height uniforms in-place.
@@ -263,6 +407,33 @@ export class Reflector extends THREE.Mesh {
       activeVirtualCamera.up.set(0, 1, 0);
       activeVirtualCamera.up.applyMatrix4(rotationMatrix);
       activeVirtualCamera.up.reflect(normal);
+
+      // Guard virtual camera up vector against degeneracy/collinearity on Z-up, X-up, or top-down views
+      viewDir.subVectors(target, view);
+      if (viewDir.lengthSq() > 1e-10) {
+        viewDir.normalize();
+        const isTopDownAlongNormal = Math.abs(viewDir.dot(normal)) > 0.998;
+        const collinearWithView = activeVirtualCamera.up.lengthSq() < 1e-8 ||
+          crossTmp.crossVectors(activeVirtualCamera.up, viewDir).lengthSq() < 1e-6;
+        const collinearWithNormal = isTopDownAlongNormal &&
+          crossTmp.crossVectors(activeVirtualCamera.up, normal).lengthSq() < 1e-6;
+
+        if (collinearWithView || collinearWithNormal) {
+          let bestCandidate = fallbackCandidates[0];
+          let minAbsDot = Infinity;
+          for (let c = 0; c < fallbackCandidates.length; c++) {
+            const cand = fallbackCandidates[c];
+            const d = Math.max(Math.abs(cand.dot(viewDir)), isTopDownAlongNormal ? Math.abs(cand.dot(normal)) : 0);
+            if (d < minAbsDot) {
+              minAbsDot = d;
+              bestCandidate = cand;
+            }
+          }
+          activeVirtualCamera.up.copy(bestCandidate);
+        }
+      }
+      activeVirtualCamera.up.normalize();
+
       activeVirtualCamera.lookAt(target);
       activeVirtualCamera.updateMatrixWorld(true);
 
@@ -385,6 +556,24 @@ export class Reflector extends THREE.Mesh {
 
         if (renderer.autoClear === false) renderer.clear();
         renderer.render(scene, activeVirtualCamera);
+
+        if (blurStrength > 0.001) {
+          blurMaterial.uniforms.tSource.value = renderTarget.texture;
+          blurMaterial.uniforms.uDirection.value.set(1, 0);
+          renderer.setRenderTarget(blurTempTarget);
+          renderer.render(blurScene, blurCamera);
+
+          blurMaterial.uniforms.tSource.value = blurTempTarget.texture;
+          blurMaterial.uniforms.uDirection.value.set(0, 1);
+          renderer.setRenderTarget(blurRenderTarget);
+          renderer.render(blurScene, blurCamera);
+
+          if (material.uniforms.tBlurred) {
+            material.uniforms.tBlurred.value = blurRenderTarget.texture;
+          }
+        } else if (material.uniforms.tBlurred) {
+          material.uniforms.tBlurred.value = renderTarget.texture;
+        }
       } finally {
         if (isOrtho) {
           // Disable persistent clip plane IN-PLACE without altering renderer.clippingPlanes length
@@ -408,9 +597,29 @@ export class Reflector extends THREE.Mesh {
       return renderTarget;
     };
 
+    this.getBlurRenderTarget = function () {
+      return blurRenderTarget;
+    };
+
+    this.getBlurMaterial = function () {
+      return blurMaterial;
+    };
+
     this.dispose = function () {
       if (renderTarget && typeof renderTarget.dispose === 'function') {
         renderTarget.dispose();
+      }
+      if (blurTempTarget && typeof blurTempTarget.dispose === 'function') {
+        blurTempTarget.dispose();
+      }
+      if (blurRenderTarget && typeof blurRenderTarget.dispose === 'function') {
+        blurRenderTarget.dispose();
+      }
+      if (blurMaterial && typeof blurMaterial.dispose === 'function') {
+        blurMaterial.dispose();
+      }
+      if (blurQuadGeom && typeof blurQuadGeom.dispose === 'function') {
+        blurQuadGeom.dispose();
       }
       if (material && typeof material.dispose === 'function') {
         material.dispose();

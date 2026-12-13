@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self' https://step-viewer.local; script-src 'self' https://step-viewer.local; style-src 'self' 'unsafe-inline' https://step-viewer.local; connect-src 'self' https://step-viewer.local https://cad-stream.local https://api.github.com; img-src 'self' data: blob: https://step-viewer.local; worker-src 'self' blob:;">
   <title>QuickLook CAD Studio</title>
   <link rel="stylesheet" href="css/viewer.css">
@@ -135,14 +136,39 @@
 
   <!-- Minimalist Technical HUD Telemetry Badge (Top-Left) -->
   <div class="hud-badge" id="info-badge">
-    <div class="badge-title selectable-text" id="badge-filename">Loading STEP Model...</div>
-    <div class="hud-divider"></div>
-    <div class="badge-dim selectable-text" id="badge-dim" style="display: none;">
-      <span id="dim-text" class="selectable-text"></span>
+    <div class="badge-header-row">
+      <span id="badge-format-pill" class="badge-format-pill" title="CAD File Format">STEP</span>
+      <button type="button" class="badge-title badge-title-btn selectable-text" id="badge-filename" title="Click to copy filename">Loading STEP Model...</button>
+      <div class="badge-actions">
+        <button type="button" class="badge-action-btn" id="btn-reveal-file" title="Reveal in File Explorer" aria-label="Reveal in File Explorer">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+        </button>
+        <button type="button" class="badge-action-btn" id="btn-open-external" title="Open in Default CAD App" aria-label="Open in Default CAD App">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+        </button>
+        <button type="button" class="badge-action-btn" id="btn-collapse-badge" title="Collapse Info Badge" aria-label="Collapse Info Badge" aria-expanded="true">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="18 15 12 9 6 15"/>
+          </svg>
+        </button>
+      </div>
     </div>
-    <div class="badge-sub selectable-text" id="badge-status">
-      <span class="spinner" id="spinner"></span>
-      <span id="status-text" class="selectable-text">Initializing CAD Kernel...</span>
+    <div id="badge-sw-desc" class="badge-sw-desc selectable-text" style="display: none;"></div>
+    <div class="badge-meta-row" id="badge-meta-row">
+      <div class="badge-dim selectable-text" id="badge-dim" style="display: none;">
+        <span id="dim-text" class="selectable-text"></span>
+      </div>
+      <div class="hud-divider" id="badge-meta-divider"></div>
+      <div class="badge-sub selectable-text" id="badge-status">
+        <span class="spinner" id="spinner"></span>
+        <span id="status-text" class="selectable-text">Initializing CAD Kernel...</span>
+      </div>
     </div>
     <div class="progress-track" id="loading-progress-bar">
       <div class="progress-fill"></div>
@@ -299,30 +325,71 @@
         </svg>
         <span>Capture</span>
       </button>
+      <button type="button" class="btn" id="btn-blueprint-dock" title="2D Engineering Drawing Studio [D]">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2"/>
+          <path d="M3 9h18M9 21V9"/>
+        </svg>
+        <span>Drawing</span>
+      </button>
     </div>
   </div>
 
-  <!-- RealView v2 Studio Scene & SSAO Quick Controls Popover -->
-  <div id="realview-studio-popover" class="realview-studio-popover" role="region" aria-label="RealView v2 Studio Controls" aria-hidden="true">
+  <!-- RealView Studio Scene, Lighting & GTAO Quick Controls Popover -->
+  <div id="realview-studio-popover" class="realview-studio-popover" role="region" aria-label="RealView Studio Controls" aria-hidden="true">
     <div class="realview-pop-header">
-      <span class="realview-pop-title">REALVIEW v2 STUDIO</span>
+      <span class="realview-pop-title">REALVIEW STUDIO</span>
       <span id="realview-scene-badge" class="realview-pop-badge">Dark Studio</span>
     </div>
     <div class="realview-scene-grid" role="group" aria-label="RealView Studio Scene Presets">
-      <button type="button" class="realview-scene-btn" id="btn-rv-scene-light" data-realview-scene="sw_studio_light" title="SolidWorks 3-Point Light Studio">3-Point Light</button>
-      <button type="button" class="realview-scene-btn active" id="btn-rv-scene-dark" data-realview-scene="industrial_dark" title="Industrial Graphite Dark Studio">Dark Studio</button>
-      <button type="button" class="realview-scene-btn" id="btn-rv-scene-showroom" data-realview-scene="showroom" title="Showroom Dual-Strip Reflections">Showroom</button>
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-light" data-realview-scene="sw_studio_light" title="3-Point Light Studio">
+        <span class="rv-swatch rv-swatch-light" aria-hidden="true"></span>
+        <span>3-Point Light</span>
+      </button>
+      <button type="button" class="realview-scene-btn active" id="btn-rv-scene-dark" data-realview-scene="industrial_dark" title="Industrial Graphite Dark Studio">
+        <span class="rv-swatch rv-swatch-dark" aria-hidden="true"></span>
+        <span>Dark Studio</span>
+      </button>
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-showroom" data-realview-scene="showroom" title="Showroom Dual-Strip Reflections">
+        <span class="rv-swatch rv-swatch-showroom" aria-hidden="true"></span>
+        <span>Showroom</span>
+      </button>
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-workshop" data-realview-scene="warm_workshop" title="Warm Workshop Key Lighting">
+        <span class="rv-swatch rv-swatch-workshop" aria-hidden="true"></span>
+        <span>Warm Workshop</span>
+      </button>
+      <button type="button" class="realview-scene-btn" id="btn-rv-scene-cove" data-realview-scene="white_cyclorama" title="White Cyclorama Studio Cove">
+        <span class="rv-swatch rv-swatch-cove" aria-hidden="true"></span>
+        <span>White Cove</span>
+      </button>
+    </div>
+    <div class="realview-sliders-group">
+      <div class="rv-slider-row">
+        <label class="rv-slider-label" for="rv-env-rot-slider">HDRI Rotation</label>
+        <input type="range" id="rv-env-rot-slider" class="rv-slider" min="0" max="360" step="1" value="0" />
+        <span id="rv-env-rot-val" class="rv-slider-val">0°</span>
+      </div>
+      <div class="rv-slider-row">
+        <label class="rv-slider-label" for="rv-floor-blur-slider">Floor Blur</label>
+        <input type="range" id="rv-floor-blur-slider" class="rv-slider" min="0" max="1" step="0.05" value="0.35" />
+        <span id="rv-floor-blur-val" class="rv-slider-val">35%</span>
+      </div>
+      <div class="rv-slider-row">
+        <label class="rv-slider-label" for="rv-floor-refl-slider">Floor Reflectivity</label>
+        <input type="range" id="rv-floor-refl-slider" class="rv-slider" min="0" max="1" step="0.05" value="0.40" />
+        <span id="rv-floor-refl-val" class="rv-slider-val">40%</span>
+      </div>
     </div>
     <div class="realview-ssao-row">
-      <label class="realview-ssao-label" for="chk-ssao-toggle" title="Toggle Screen-Space Ambient Occlusion (Auto-off on heavy meshes)">
+      <label class="realview-ssao-label" for="chk-ssao-toggle" title="Toggle GTAO Ambient Occlusion (Auto-off on heavy meshes)">
         <input type="checkbox" id="chk-ssao-toggle" checked />
-        <span>SSAO (Ambient Occlusion)</span>
+        <span>GTAO (Ambient Occlusion)</span>
       </label>
-      <button type="button" id="btn-ssao-toggle" class="btn-xs active" aria-pressed="true" title="Toggle SSAO Ambient Occlusion">ON</button>
+      <button type="button" id="btn-ssao-toggle" class="btn-xs active" aria-pressed="true" title="Toggle GTAO Ambient Occlusion">ON</button>
     </div>
   </div>
 
-  <!-- Top-Right HUD Controls Cluster (Command Palette, BBox, Units, Theme, Cache) -->
+  <!-- Top-Right HUD Controls Cluster (Command Palette, BBox, View, Units, Theme, Cache) -->
   <div id="hud-top-right" class="hud-controls-cluster" role="toolbar" aria-label="HUD Overlays">
     <button class="btn hud-btn" id="btn-cmd-palette" title="Command Palette &amp; Display Modes [Ctrl+K]">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -339,6 +406,119 @@
       </svg>
       <span>Box</span>
     </button>
+    <div class="view-menu-wrap" id="view-menu-wrap">
+      <button type="button" class="btn hud-btn" id="btn-view-menu" title="View, Scene &amp; Display Controls [V]" aria-haspopup="true" aria-expanded="false" aria-controls="view-controls-popover">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+        <span>View</span>
+      </button>
+      <div id="view-controls-popover" class="view-controls-popover" role="region" aria-label="View &amp; Display Settings" aria-hidden="true">
+        <div class="view-pop-header">
+          <span class="view-pop-title">VIEW &amp; SCENE</span>
+          <button type="button" id="btn-clean-hud" class="btn-xs view-clean-btn" title="Hide HUD Chrome [H]">Clean HUD [H]</button>
+        </div>
+
+        <div class="view-pop-section">
+          <div class="view-pop-section-label">SCENE OVERLAYS</div>
+          <div class="view-toggles-grid">
+            <label class="view-chk-item" for="chk-view-grid" title="Toggle Floor Grid [G]">
+              <input type="checkbox" id="chk-view-grid" checked />
+              <span>Floor Grid</span>
+              <kbd>G</kbd>
+            </label>
+            <label class="view-chk-item" for="chk-view-shadow" title="Toggle Ground Contact Shadow">
+              <input type="checkbox" id="chk-view-shadow" checked />
+              <span>Shadow</span>
+            </label>
+            <label class="view-chk-item" for="chk-view-origin" title="Toggle Origin Axes (0,0,0)">
+              <input type="checkbox" id="chk-view-origin" />
+              <span>Origin Axes</span>
+            </label>
+            <label class="view-chk-item" for="chk-view-bbox" title="Toggle 3D Bounding Box [B]">
+              <input type="checkbox" id="chk-view-bbox" />
+              <span>Bounding Box</span>
+              <kbd>B</kbd>
+            </label>
+            <label class="view-chk-item" for="chk-view-cube" title="Show or hide 3D ViewCube">
+              <input type="checkbox" id="chk-view-cube" checked />
+              <span>ViewCube</span>
+            </label>
+            <label class="view-chk-item" for="chk-view-triad" title="Show or hide Axis Triad">
+              <input type="checkbox" id="chk-view-triad" checked />
+              <span>Axis Triad</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="view-pop-section">
+          <div class="view-pop-row-header">
+            <span class="view-pop-section-label">ORBIT MODE</span>
+          </div>
+          <div class="view-seg-group" role="group" aria-label="Orbit Mode">
+            <button type="button" id="btn-orbit-free" class="view-seg-btn active" data-orbit-mode="free" aria-pressed="true">Free CAD</button>
+            <button type="button" id="btn-orbit-turntable" class="view-seg-btn" data-orbit-mode="turntable" aria-pressed="false">Turntable</button>
+          </div>
+
+          <div class="view-pop-row-header">
+            <span class="view-pop-section-label">UP-AXIS</span>
+          </div>
+          <div class="view-seg-group view-seg-upaxis" role="group" aria-label="Up-Axis Orientation">
+            <button type="button" id="btn-up-axis-auto" class="view-seg-btn active" data-up-axis="auto" aria-pressed="true">Auto</button>
+            <button type="button" id="btn-up-axis-y" class="view-seg-btn" data-up-axis="Y" aria-pressed="false">Y</button>
+            <button type="button" id="btn-up-axis-z" class="view-seg-btn" data-up-axis="Z" aria-pressed="false">Z</button>
+            <button type="button" id="btn-up-axis-x" class="view-seg-btn" data-up-axis="X" aria-pressed="false">X</button>
+            <button type="button" id="btn-up-axis-flip" class="view-seg-btn" aria-pressed="false" title="Invert Up-Axis">Flip</button>
+          </div>
+
+          <div class="view-pop-row-header">
+            <span class="view-pop-section-label">EDGE STYLE</span>
+          </div>
+          <div class="view-seg-group view-seg-edges" role="group" aria-label="Edge Contrast Style">
+            <button type="button" id="btn-edge-style-auto" class="view-seg-btn active" data-edge-style="auto" aria-pressed="true">Auto</button>
+            <button type="button" id="btn-edge-style-dark" class="view-seg-btn" data-edge-style="dark" aria-pressed="false">Dark</button>
+            <button type="button" id="btn-edge-style-light" class="view-seg-btn" data-edge-style="light" aria-pressed="false">Light</button>
+            <button type="button" id="btn-edge-style-subtle" class="view-seg-btn" data-edge-style="subtle" aria-pressed="false">Subtle</button>
+          </div>
+        </div>
+
+        <div class="view-pop-section">
+          <div class="view-pop-section-label">DISPLAY MODE</div>
+          <div class="view-dm-grid" role="group" aria-label="Display Modes">
+            <button type="button" id="btn-dm-shaded-edges" class="view-dm-btn active" data-display-mode="shaded_edges" aria-pressed="true">Shaded + Edges</button>
+            <button type="button" id="btn-dm-shaded" class="view-dm-btn" data-display-mode="shaded" aria-pressed="false">Shaded</button>
+            <button type="button" id="btn-dm-wireframe" class="view-dm-btn" data-display-mode="wireframe" aria-pressed="false">Wireframe</button>
+            <button type="button" id="btn-dm-hlr" class="view-dm-btn" data-display-mode="hlr" aria-pressed="false">HLR</button>
+            <button type="button" id="btn-dm-matcap" class="view-dm-btn" data-display-mode="matcap" aria-pressed="false">Matcap</button>
+            <button type="button" id="btn-dm-zebra" class="view-dm-btn" data-display-mode="zebra" aria-pressed="false">Zebra</button>
+            <button type="button" id="btn-dm-xray-all" class="view-dm-btn view-dm-wide" data-display-mode="xray_all" aria-pressed="false">X-Ray All</button>
+          </div>
+
+          <div id="view-matcap-row" class="view-subopts-row" style="display: none;">
+            <span class="view-subopts-label">Matcap</span>
+            <div class="view-chip-group" role="group" aria-label="Matcap Material Preset">
+              <button type="button" id="btn-matcap-clay" class="view-chip-btn active" data-matcap-preset="industrial_clay" aria-pressed="true">Clay</button>
+              <button type="button" id="btn-matcap-wax" class="view-chip-btn" data-matcap-preset="red_wax" aria-pressed="false">Red Wax</button>
+              <button type="button" id="btn-matcap-chrome" class="view-chip-btn" data-matcap-preset="chrome_inspect" aria-pressed="false">Chrome</button>
+              <button type="button" id="btn-matcap-ceramic" class="view-chip-btn" data-matcap-preset="studio_ceramic" aria-pressed="false">Ceramic</button>
+            </div>
+          </div>
+
+          <div id="view-zebra-row" class="view-subopts-row" style="display: none;">
+            <div class="view-zebra-controls">
+              <label class="view-subopts-label" for="zebra-freq-slider">Freq</label>
+              <input type="range" id="zebra-freq-slider" class="rv-slider" min="6" max="48" step="2" value="22" />
+              <span id="zebra-freq-val" class="rv-slider-val">22</span>
+              <div class="view-zebra-dir-group" role="group" aria-label="Zebra Stripe Direction">
+                <button type="button" id="btn-zebra-horiz" class="view-chip-btn active" data-zebra-dir="horizontal" aria-pressed="true">H</button>
+                <button type="button" id="btn-zebra-vert" class="view-chip-btn" data-zebra-dir="vertical" aria-pressed="false">V</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
     <div class="unit-selector-wrap" id="unit-selector-wrap">
       <button class="btn hud-btn" id="btn-units" title="Select Display Units (mm / cm / m / in / ft) [U]" aria-haspopup="true" aria-expanded="false" aria-controls="unit-menu-popover">
         <span id="unit-indicator" class="unit-indicator">MM</span>
@@ -402,46 +582,70 @@
   <div id="viewcube-container" class="viewcube-container">
     <canvas id="viewcube-canvas" width="110" height="110"></canvas>
     <div class="viewcube-controls">
+      <button type="button" id="vc-btn-roll-ccw" class="vc-mini-btn" title="Roll Camera 90 deg CCW" aria-label="Roll camera 90 degrees counter-clockwise">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+          <path d="M3 3v5h5"/>
+        </svg>
+      </button>
       <button id="vc-btn-persp" class="vc-mini-btn active" title="Toggle Camera Projection (Orthographic / Perspective)">Ortho</button>
-      <button id="vc-btn-home" class="vc-mini-btn" title="Isometric Home [1]">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+      <button id="vc-btn-home" class="vc-mini-btn" title="Isometric Home [1]" aria-label="Isometric Home">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
           <polyline points="9 22 9 12 15 12 15 22"/>
+        </svg>
+      </button>
+      <button type="button" id="vc-btn-roll-cw" class="vc-mini-btn" title="Roll Camera 90 deg CW" aria-label="Roll camera 90 degrees clockwise">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12a9 9 0 1 1-3-6.7L21 8"/>
+          <path d="M21 3v5h-5"/>
         </svg>
       </button>
     </div>
   </div>
 
-  <!-- Unified Collapsible Right Inspector Drawer (Matte Industrial Surface) -->
+  <!-- Docked Collapsible Inspector Edge Handle -->
+  <button type="button" id="btn-drawer-edge-toggle" class="drawer-edge-toggle" title="Toggle Inspector [Tab]" aria-label="Toggle Inspector Drawer" aria-expanded="false" aria-controls="inspector-drawer">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <polyline points="15 18 9 12 15 6"/>
+    </svg>
+  </button>
+
+  <!-- Unified Collapsible & Resizable Right Inspector Drawer (Matte Industrial Surface) -->
   <div id="inspector-drawer" class="inspector-drawer">
+    <div id="drawer-resize-handle" class="drawer-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize Inspector Drawer" aria-valuemin="320" aria-valuemax="480" aria-valuenow="360" tabindex="0" title="Drag to resize panel (320px to 480px)"></div>
     <div class="drawer-header">
       <div class="drawer-tabs">
         <button class="drawer-tab active" data-tab="tree" title="Model Tree [T]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 10H3"/><path d="M21 6H3"/><path d="M21 14H3"/><path d="M21 18H3"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M21 10H3"/><path d="M21 6H3"/><path d="M21 14H3"/><path d="M21 18H3"/></svg>
           <span>Tree</span>
+          <span class="drawer-tab-dot" aria-hidden="true"></span>
         </button>
         <button class="drawer-tab" data-tab="measure" title="Smart Measure [M]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="m19 5-3-3-11 11 3 3 11-11Z"/><path d="m14 7 1 1"/><path d="m11 10 1 1"/><path d="m8 13 1 1"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m19 5-3-3-11 11 3 3 11-11Z"/><path d="m14 7 1 1"/><path d="m11 10 1 1"/><path d="m8 13 1 1"/></svg>
           <span>Measure</span>
+          <span class="drawer-tab-dot" aria-hidden="true"></span>
         </button>
         <button class="drawer-tab" data-tab="section" title="Cross Section [S]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20Z"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 1 0 20Z"/></svg>
           <span>Section</span>
+          <span class="drawer-tab-dot" aria-hidden="true"></span>
         </button>
         <button class="drawer-tab" data-tab="mass" title="Mass &amp; Materials [P]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><line x1="3" y1="6" x2="21" y2="6"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><line x1="3" y1="6" x2="21" y2="6"/></svg>
           <span>Mass</span>
         </button>
         <button class="drawer-tab" data-tab="analysis" title="CAD Analysis [A]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="3"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>
           <span>Analysis</span>
+          <span class="drawer-tab-dot" aria-hidden="true"></span>
         </button>
         <button class="drawer-tab" data-tab="export" title="Capture Studio &amp; Export [K]">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
           <span>Capture</span>
         </button>
       </div>
-      <button class="drawer-close-btn" id="btn-close-drawer" title="Close Drawer [Esc]">✕</button>
+      <button class="drawer-close-btn" id="btn-close-drawer" title="Close Drawer [Esc]" aria-label="Close Inspector Drawer">✕</button>
     </div>
     <div class="drawer-body" id="drawer-body">
       <!-- Tab 1: Model Tree -->
@@ -449,13 +653,12 @@
         <div id="tree-panel" class="tree-panel" style="display: flex;">
           <div class="tree-header">
             <div class="tree-header-title-wrap">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 6h16M4 12h10M4 18h14M8 6v12"/>
               </svg>
               <span class="tree-title">Model Tree</span>
               <span id="tree-body-count" class="tree-count-badge">0 Bodies</span>
             </div>
-            <button id="btn-close-tree" class="btn-copy">✕</button>
           </div>
 
           <!-- Batch Control Bar -->
@@ -533,6 +736,10 @@
 
       <!-- Tab 2: Smart Measure -->
       <div id="drawer-tab-measure" class="drawer-tab-content drawer-tab-pane" data-tab="measure" style="display: none;">
+        <div class="panel-tool-toggle-bar">
+          <span class="panel-tool-toggle-label">Caliper Mode</span>
+          <button type="button" id="btn-measure-active-toggle" class="tool-active-pill" aria-pressed="false" title="Enable or disable Smart Measure Caliper">Measure: OFF</button>
+        </div>
         <div id="measure-card" class="measure-card" style="display: flex;">
           <div class="measure-header-row">
             <div class="measure-title-wrap">
@@ -583,6 +790,10 @@
       <!-- Tab 3: Cross Section -->
       <div id="drawer-tab-section" class="drawer-tab-content drawer-tab-pane" data-tab="section" style="display: none;">
         <div id="section-panel" class="section-panel" style="display: flex;">
+          <div class="panel-tool-toggle-bar">
+            <span class="panel-tool-toggle-label">Cross-Section Cut</span>
+            <button type="button" id="btn-section-active-toggle" class="tool-active-pill" aria-pressed="false" title="Enable or disable Cross-Section Plane Cut">Section: OFF</button>
+          </div>
           <div class="tool-group">
             <button class="btn-sm active" id="btn-sec-x" title="Cut along X Plane">X</button>
             <button class="btn-sm" id="btn-sec-y" title="Cut along Y Plane">Y</button>
@@ -676,12 +887,11 @@
         <div id="props-card" class="measure-card" style="display: flex;">
           <div class="measure-header-row">
             <div class="measure-title-wrap">
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3v18M6 8l6-5 6 5M4 14l2-6 2 6a4 4 0 0 1-4 0zM16 14l2-6 2 6a4 4 0 0 1-4 0z"/>
               </svg>
               <div class="measure-title">Physical Properties &amp; Mass</div>
             </div>
-            <button id="btn-close-props" class="btn-copy">✕</button>
           </div>
           <div class="props-stats-block selectable-text">
             <div><span class="props-stat-label">Volume:</span> <strong id="prop-vol" class="props-stat-value selectable-text">-</strong></div>
@@ -880,14 +1090,13 @@
         <div id="snapshot-panel" class="snapshot-panel" style="display: flex;">
           <div class="snap-panel-header">
             <div class="snap-panel-title">
-              <svg viewBox="0 0 24 24" class="snap-icon" fill="none" stroke="currentColor" stroke-width="1.5">
+              <svg viewBox="0 0 24 24" class="snap-icon" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                 <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                 <circle cx="12" cy="13" r="4"/>
               </svg>
               <span>Capture Studio</span>
             </div>
             <span id="snap-live-res-readout" class="snap-res-pill">2560 × 1440 px</span>
-            <button id="btn-close-snapshot" class="btn-copy">✕</button>
           </div>
 
           <!-- 1. 3-Mode Capture Studio Selector -->
@@ -1057,7 +1266,7 @@
             <!-- 2D Review Callout / Revision Note Input -->
             <div id="snap-review-callout-container" class="snap-input-group">
               <span class="snap-sub-label">2D REVIEW CALLOUT / ENGINEERING NOTE:</span>
-              <input type="text" id="snap-review-callout" class="snap-text-input" placeholder="e.g. CRITICAL DATUM A — CHECK CLEARANCE 0.25mm" maxlength="120" />
+              <input type="text" id="snap-review-callout" class="snap-text-input" placeholder="e.g. CRITICAL DATUM A - CHECK CLEARANCE 0.25mm" maxlength="120" />
             </div>
 
             <!-- Optional QR PLM Link Input (Shown only when QR is opted in) -->
@@ -1302,27 +1511,36 @@
 
   <!-- Floating Shortcuts Hints Bar -->
   <div class="hints" id="hints-bar" role="complementary" aria-label="Keyboard Shortcuts">
-    <span>Scroll: Zoom</span><span class="hint-sep">|</span>
-    <span>Middle: Rotate</span><span class="hint-sep">|</span>
-    <span>Left/Right: Pan</span><span class="hint-sep">|</span>
-    <span>1-4: Views</span><span class="hint-sep">|</span>
-    <span>F: Fit</span><span class="hint-sep">|</span>
-    <span>O: Ortho/Persp</span><span class="hint-sep">|</span>
-    <span class="hint-secondary">B: Box</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span>M: Measure</span>
-    <span id="hint-measure-clear" class="hint-measure-active" style="display: none;">
-      <span class="hint-sep">|</span>
-      <span class="hint-key-accent">[C] Clear Measure</span>
-    </span><span class="hint-sep">|</span>
-    <span>S: Section</span><span class="hint-sep">|</span>
-    <span class="hint-secondary">T: Tree</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">X: Explode</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">A: Analysis</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">P: Mass</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">K: Capture</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span class="hint-secondary">Ctrl+K: Cmd</span><span class="hint-sep hint-secondary-sep">|</span>
-    <span>?: Shortcuts</span>
+    <div id="hints-bar-items" class="hints-bar-items">
+      <span>Left: Pan</span><span class="hint-sep">|</span>
+      <span>Middle: Rotate</span><span class="hint-sep">|</span>
+      <span>Right: Menu</span><span class="hint-sep">|</span>
+      <span>G: Grid</span><span class="hint-sep">|</span>
+      <span class="hint-secondary">N: Normal To</span><span class="hint-sep hint-secondary-sep">|</span>
+      <span class="hint-secondary">D: Drawing</span><span class="hint-sep hint-secondary-sep">|</span>
+      <span class="hint-secondary">H: Clean</span><span class="hint-sep hint-secondary-sep">|</span>
+      <span>Tab: Drawer</span>
+      <span id="hint-measure-clear" class="hint-measure-active" style="display: none;">
+        <span class="hint-sep">|</span>
+        <span class="hint-key-accent">[C] Clear Measure</span>
+      </span>
+    </div>
+    <button type="button" id="btn-toggle-hints" class="hints-collapse-btn" title="Collapse or expand shortcuts hints bar" aria-label="Toggle shortcuts hints bar" aria-expanded="true" aria-controls="hints-bar-items">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="15 18 9 12 15 6"/>
+      </svg>
+      <span class="hints-restore-label">Hints</span>
+    </button>
   </div>
+
+  <!-- Clean Presentation Mode Restore Pill -->
+  <button type="button" id="btn-exit-clean-hud" class="hud-pill-btn exit-clean-hud-btn" style="display: none;" title="Exit Clean Presentation Mode [H or Esc]" aria-label="Exit Clean Presentation Mode">
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+      <circle cx="12" cy="12" r="3"/>
+    </svg>
+    <span>Show HUD [H]</span>
+  </button>
 
   <!-- Bottom-Right Floating HUD Cluster (Stacked Update & Shortcuts Toggle) -->
   <div class="bottom-hud-cluster" id="bottom-hud-cluster" role="region" aria-label="QuickLook HUD Controls">
@@ -1342,7 +1560,7 @@
   <!-- SolidWorks Preview Thumbnail Fallback -->
   <div id="sw-preview-fallback" class="sw-preview-fallback" style="display: none;" role="region" aria-label="SolidWorks Preview Thumbnail">
     <div class="sw-preview-card">
-      <div class="sw-preview-badge">SolidWorks Preview Thumbnail — No cached 3D DisplayLists</div>
+      <div class="sw-preview-badge">SolidWorks Preview Thumbnail (No cached 3D DisplayLists)</div>
       <img id="sw-preview-img" class="sw-preview-img" alt="SolidWorks Preview Thumbnail" />
       <div id="sw-preview-caption" class="sw-preview-caption selectable-text"></div>
     </div>
@@ -1435,28 +1653,36 @@
           <div class="shortcuts-cat-title">Camera &amp; Views</div>
           <div class="shortcut-row"><kbd>1</kbd>–<kbd>4</kbd><span>Iso / Top / Front / Right View</span></div>
           <div class="shortcut-row"><kbd>F</kbd> / <kbd>R</kbd><span>Zoom to Fit / Reset Camera</span></div>
+          <div class="shortcut-row"><kbd>N</kbd><span>Normal To Selected Face / Plane</span></div>
           <div class="shortcut-row"><kbd>O</kbd><span>Toggle Ortho / Perspective</span></div>
-          <div class="shortcut-row"><kbd>B</kbd><span>Toggle 3D Bounding Envelope</span></div>
+          <div class="shortcut-row"><kbd>Shift+1..5</kbd><span>Save Camera Bookmark (1-5)</span></div>
+          <div class="shortcut-row"><kbd>Alt+1..5</kbd><span>Recall Camera Bookmark</span></div>
         </div>
         <div class="shortcuts-category">
-          <div class="shortcuts-cat-title">Display &amp; Units</div>
-          <div class="shortcut-row"><kbd>E</kbd><span>Toggle Shaded + B-Rep Edges</span></div>
-          <div class="shortcut-row"><kbd>W</kbd><span>Toggle Wireframe Mesh</span></div>
+          <div class="shortcuts-cat-title">Display &amp; Scene</div>
+          <div class="shortcut-row"><kbd>E</kbd> / <kbd>W</kbd><span>Edges / Wireframe Mode</span></div>
+          <div class="shortcut-row"><kbd>G</kbd> / <kbd>B</kbd><span>Floor Grid / Bounding Box</span></div>
+          <div class="shortcut-row"><kbd>V</kbd><span>View &amp; Display Popover</span></div>
+          <div class="shortcut-row"><kbd>H</kbd><span>Clean Presentation HUD</span></div>
           <div class="shortcut-row"><kbd>U</kbd><span>Cycle Units (mm / cm / m / in / ft)</span></div>
-          <div class="shortcut-row"><kbd>Ctrl+K</kbd><span>Open Command Palette</span></div>
+          <div class="shortcut-row"><kbd>Ctrl+K</kbd><span>Command &amp; Body Search</span></div>
         </div>
         <div class="shortcuts-category">
-          <div class="shortcuts-cat-title">Workbench &amp; Capture</div>
+          <div class="shortcuts-cat-title">Workbench &amp; Drawing</div>
+          <div class="shortcut-row"><kbd>Tab</kbd> / <kbd>]</kbd><span>Toggle Inspector Drawer</span></div>
           <div class="shortcut-row"><kbd>T</kbd> / <kbd>M</kbd> / <kbd>S</kbd><span>Tree / Measure / Section</span></div>
           <div class="shortcut-row"><kbd>X</kbd> / <kbd>A</kbd> / <kbd>P</kbd> / <kbd>K</kbd><span>Explode / Analysis / Mass / Capture</span></div>
+          <div class="shortcut-row"><kbd>D</kbd><span>2D Engineering Drawing Studio</span></div>
           <div class="shortcut-row"><kbd>Ctrl+Shift+C</kbd><span>Quick Copy 2× Studio Render</span></div>
           <div class="shortcut-row"><kbd>?</kbd><span>Toggle Shortcuts Overlay</span></div>
         </div>
         <div class="shortcuts-category">
-          <div class="shortcuts-cat-title">3D Viewport Interactions</div>
+          <div class="shortcuts-cat-title">3D Viewport &amp; QuickLook</div>
+          <div class="shortcut-row"><kbd>Left</kbd> / <kbd>Middle</kbd><span>Pan / Orbit 3D Viewport</span></div>
+          <div class="shortcut-row"><kbd>Right-Click</kbd><span>Part Context Menu</span></div>
           <div class="shortcut-row"><kbd>Alt+Hover</kbd><span>Temporary X-Ray Ghost Part</span></div>
-          <div class="shortcut-row"><kbd>Right-Click</kbd><span>Part Context Menu (Hide/Isolate/Ghost)</span></div>
-          <div class="shortcut-row"><kbd>Esc</kbd><span>Dismiss Active Layer / Close Preview</span></div>
+          <div class="shortcut-row"><kbd>Arrows</kbd><span>Prev/Next File (Shift+Arrows: Orbit)</span></div>
+          <div class="shortcut-row"><kbd>Esc</kbd><span>Dismiss Active Layer / Close</span></div>
           <div class="shortcut-row"><kbd>Space</kbd><span>Close QuickLook Preview</span></div>
         </div>
       </div>

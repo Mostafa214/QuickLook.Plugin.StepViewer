@@ -1,16 +1,18 @@
 /**
- * QuickLook CAD Studio v4 - RealView Studio Lighting & Planar Floor Engine (Three.js 0.187.0)
+ * QuickLook CAD Studio v4.5 - RealView v3 Studio Lighting, Physical PBR & Planar Floor Engine (Three.js 0.187.0)
  *
- * - 3 Float32/Float16 procedural HDRI PMREM studio presets: sw_studio_light, industrial_dark, showroom.
- * - Dynamically repositions RealView floor (realViewReflector, realViewFloorDisc, groundShadowPlane)
- *   and expands keyLight.shadow.camera frustum during Exploded View WITHOUT per-frame geometry allocation.
- * - Preserves RealView gradient backdrop when switching Light/Dark theme.
- * - Standardizes realViewSceneChanged detail payload to { presetId }.
+ * - 5 Float32 procedural 512x256 HDRI PMREM studio presets:
+ *   sw_studio_light, industrial_dark, showroom, warm_workshop, white_cyclorama.
+ * - Live HDRI + key/rim rotation, floor reflectivity/blur, shadow softness, and exposure override.
+ * - Lossless MeshPhysicalMaterial PBR upgrade/restore when toggling RealView.
+ * - Coordinate-preserving Up-Axis floor alignment via computeFloorFrameForBox.
+ * - Dedicated transparent-background Alpha Shadow-Catcher pass for Capture Studio.
  */
 
 import * as THREE from 'three';
 import { cadStore } from '../core/cadStore.js';
 import { Reflector } from './reflector.js';
+import { computeFloorFrameForBox } from './upAxisFrame.js';
 
 export const REALVIEW_SCENE_PRESETS = Object.freeze({
   sw_studio_light: {
@@ -21,6 +23,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     floorFadeRgb: '248, 250, 252',
     reflectorColor: 0xf4f7fb,
     reflectivity: 0.42,
+    floorBlur: 0.35,
     shadowOpacity: 0.26,
     exposure: 1.22,
     keyMult: 1.42,
@@ -28,6 +31,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     ambientMult: 1.30,
     horizonTint: { cool: [0.68, 0.76, 0.86], warm: [0.88, 0.85, 0.80] },
     floorTint: [0.22, 0.24, 0.28],
+    floorBounce: [0.36, 0.40, 0.46],
     domeTint: [0.30, 0.34, 0.40],
     softboxes: [
       { u0: 0.22, v0: 0.84, su: 0.16, sv: 0.11, r: 3.8, g: 3.75, b: 3.65 },
@@ -35,6 +39,9 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
       { u0: 0.14, v0: 0.66, su: 0.06, sv: 0.15, r: 2.9, g: 2.8, b: 2.65 },
       { u0: 0.64, v0: 0.68, su: 0.06, sv: 0.15, r: 2.7, g: 2.9, b: 3.25 },
       { u0: 0.88, v0: 0.72, su: 0.05, sv: 0.12, r: 2.4, g: 2.5, b: 2.7 }
+    ],
+    rimStrips: [
+      { u0: 0.48, v0: 0.56, su: 0.28, sv: 0.025, r: 1.6, g: 1.7, b: 1.85 }
     ]
   },
   industrial_dark: {
@@ -45,6 +52,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     floorFadeRgb: '24, 31, 44',
     reflectorColor: 0x64748b,
     reflectivity: 0.36,
+    floorBlur: 0.38,
     shadowOpacity: 0.42,
     exposure: 1.24,
     keyMult: 1.48,
@@ -52,6 +60,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     ambientMult: 1.18,
     horizonTint: { cool: [0.32, 0.48, 0.65], warm: [0.58, 0.46, 0.36] },
     floorTint: [0.04, 0.05, 0.07],
+    floorBounce: [0.10, 0.13, 0.17],
     domeTint: [0.09, 0.105, 0.14],
     softboxes: [
       { u0: 0.21, v0: 0.82, su: 0.14, sv: 0.10, r: 3.4, g: 3.3, b: 3.15 },
@@ -59,6 +68,10 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
       { u0: 0.16, v0: 0.66, su: 0.05, sv: 0.14, r: 2.8, g: 2.6, b: 2.35 },
       { u0: 0.63, v0: 0.68, su: 0.05, sv: 0.15, r: 2.3, g: 2.75, b: 3.25 },
       { u0: 0.87, v0: 0.65, su: 0.04, sv: 0.10, r: 2.1, g: 2.3, b: 2.6 }
+    ],
+    rimStrips: [
+      { u0: 0.38, v0: 0.55, su: 0.24, sv: 0.02, r: 1.35, g: 1.65, b: 2.05 },
+      { u0: 0.86, v0: 0.54, su: 0.14, sv: 0.022, r: 1.85, g: 1.45, b: 1.15 }
     ]
   },
   showroom: {
@@ -69,6 +82,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     floorFadeRgb: '31, 37, 49',
     reflectorColor: 0xdbe4f0,
     reflectivity: 0.48,
+    floorBlur: 0.26,
     shadowOpacity: 0.36,
     exposure: 1.28,
     keyMult: 1.55,
@@ -76,6 +90,7 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     ambientMult: 1.22,
     horizonTint: { cool: [0.38, 0.56, 0.78], warm: [0.76, 0.56, 0.38] },
     floorTint: [0.05, 0.06, 0.08],
+    floorBounce: [0.14, 0.17, 0.22],
     domeTint: [0.07, 0.08, 0.11],
     softboxes: [
       { u0: 0.26, v0: 0.86, su: 0.22, sv: 0.055, r: 4.1, g: 3.45, b: 2.65 },
@@ -83,6 +98,69 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
       { u0: 0.12, v0: 0.62, su: 0.04, sv: 0.18, r: 3.6, g: 2.85, b: 2.0 },
       { u0: 0.62, v0: 0.62, su: 0.04, sv: 0.18, r: 2.1, g: 3.05, b: 4.0 },
       { u0: 0.90, v0: 0.72, su: 0.05, sv: 0.14, r: 2.8, g: 2.9, b: 3.2 }
+    ],
+    rimStrips: [
+      { u0: 0.50, v0: 0.91, su: 0.36, sv: 0.025, r: 3.2, g: 3.4, b: 3.7 },
+      { u0: 0.32, v0: 0.52, su: 0.20, sv: 0.02, r: 1.8, g: 1.5, b: 1.2 }
+    ]
+  },
+  warm_workshop: {
+    id: 'warm_workshop',
+    label: 'CNC Warm Workshop',
+    isLight: false,
+    backdropStops: ['#12100e', '#1e1a16', '#26211c', '#1a1714'],
+    floorFadeRgb: '26, 23, 20',
+    reflectorColor: 0xd6c7b2,
+    reflectivity: 0.38,
+    floorBlur: 0.42,
+    shadowOpacity: 0.40,
+    exposure: 1.24,
+    keyMult: 1.50,
+    rimMult: 2.15,
+    ambientMult: 1.18,
+    horizonTint: { cool: [0.34, 0.44, 0.58], warm: [0.92, 0.64, 0.38] },
+    floorTint: [0.055, 0.048, 0.042],
+    floorBounce: [0.16, 0.12, 0.09],
+    domeTint: [0.10, 0.09, 0.085],
+    softboxes: [
+      { u0: 0.24, v0: 0.80, su: 0.15, sv: 0.10, r: 4.2, g: 3.25, b: 2.25 },
+      { u0: 0.72, v0: 0.82, su: 0.13, sv: 0.09, r: 2.15, g: 2.65, b: 3.35 },
+      { u0: 0.14, v0: 0.64, su: 0.06, sv: 0.15, r: 3.4, g: 2.55, b: 1.7 },
+      { u0: 0.62, v0: 0.66, su: 0.05, sv: 0.16, r: 1.85, g: 2.35, b: 3.05 },
+      { u0: 0.88, v0: 0.70, su: 0.045, sv: 0.11, r: 2.2, g: 2.4, b: 2.8 }
+    ],
+    rimStrips: [
+      { u0: 0.44, v0: 0.55, su: 0.24, sv: 0.022, r: 1.9, g: 1.45, b: 1.05 },
+      { u0: 0.78, v0: 0.56, su: 0.18, sv: 0.02, r: 1.3, g: 1.65, b: 2.15 }
+    ]
+  },
+  white_cyclorama: {
+    id: 'white_cyclorama',
+    label: 'White Infinity Cyclorama',
+    isLight: true,
+    backdropStops: ['#e8edf2', '#f4f7fa', '#ffffff', '#ffffff'],
+    floorFadeRgb: '255, 255, 255',
+    reflectorColor: 0xffffff,
+    reflectivity: 0.34,
+    floorBlur: 0.32,
+    shadowOpacity: 0.22,
+    exposure: 1.18,
+    keyMult: 1.38,
+    rimMult: 1.85,
+    ambientMult: 1.34,
+    horizonTint: { cool: [0.84, 0.88, 0.94], warm: [0.96, 0.94, 0.91] },
+    floorTint: [0.38, 0.40, 0.44],
+    floorBounce: [0.58, 0.60, 0.64],
+    domeTint: [0.46, 0.49, 0.54],
+    softboxes: [
+      { u0: 0.25, v0: 0.85, su: 0.20, sv: 0.12, r: 4.1, g: 4.1, b: 4.05 },
+      { u0: 0.75, v0: 0.84, su: 0.20, sv: 0.12, r: 3.9, g: 3.95, b: 4.05 },
+      { u0: 0.10, v0: 0.66, su: 0.07, sv: 0.16, r: 3.1, g: 3.1, b: 3.05 },
+      { u0: 0.56, v0: 0.68, su: 0.08, sv: 0.14, r: 3.0, g: 3.05, b: 3.15 },
+      { u0: 0.90, v0: 0.68, su: 0.06, sv: 0.14, r: 2.9, g: 2.95, b: 3.1 }
+    ],
+    rimStrips: [
+      { u0: 0.50, v0: 0.56, su: 0.34, sv: 0.028, r: 2.2, g: 2.25, b: 2.35 }
     ]
   }
 });
@@ -100,7 +178,8 @@ export function resolveRealViewPreset(presetId, isLightTheme = false) {
 }
 
 /**
- * Build procedural HDR float & LDR byte equirectangular dome data.
+ * Build 512x256 (or custom size) procedural Float32 HDR & LDR byte equirectangular dome data
+ * with smooth cosine-weighted softboxes, directional rim strips, horizon balance, and floor bounce.
  * @param {number} width
  * @param {number} height
  * @param {string | boolean} [presetOrFlag]
@@ -120,16 +199,18 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
         { u0: 0.72, v0: 0.76, su: 0.16, sv: 0.12, r: 1.75, g: 1.85, b: 2.05 },
         { u0: 0.12, v0: 0.58, su: 0.08, sv: 0.14, r: 1.45, g: 1.40, b: 1.32 }
       ];
+  const rimStrips = preset && Array.isArray(preset.rimStrips) ? preset.rimStrips : [];
 
   const floorTint = preset ? preset.floorTint : [0.04, 0.05, 0.07];
+  const floorBounce = preset && preset.floorBounce ? preset.floorBounce : [0.10, 0.12, 0.15];
   const domeTint = preset ? preset.domeTint : [0.09, 0.105, 0.14];
   const horizonCool = preset ? preset.horizonTint.cool : [0.32, 0.48, 0.65];
   const horizonWarm = preset ? preset.horizonTint.warm : [0.58, 0.46, 0.36];
 
   for (let y = 0; y < height; y++) {
-    const v = y / (height - 1);
+    const v = height > 1 ? y / (height - 1) : 0.5;
     for (let x = 0; x < width; x++) {
-      const u = x / (width - 1);
+      const u = width > 1 ? x / (width - 1) : 0.5;
       const phi = u * Math.PI * 2;
 
       let r = domeTint[0];
@@ -137,10 +218,11 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
       let b = domeTint[2];
 
       if (v < 0.44) {
-        const t = Math.pow(v / 0.44, 2.0);
-        r = floorTint[0] + t * domeTint[0];
-        g = floorTint[1] + t * domeTint[1];
-        b = floorTint[2] + t * domeTint[2];
+        const t = Math.pow(v / 0.44, 1.8);
+        const bounceLobe = 0.5 + 0.5 * Math.cos((1.0 - v / 0.44) * Math.PI * 0.85);
+        r = floorTint[0] + t * domeTint[0] + floorBounce[0] * bounceLobe * 0.45;
+        g = floorTint[1] + t * domeTint[1] + floorBounce[1] * bounceLobe * 0.45;
+        b = floorTint[2] + t * domeTint[2] + floorBounce[2] * bounceLobe * 0.45;
       } else if (v <= 0.58) {
         const band = Math.max(0, 1.0 - Math.abs((v - 0.50) / 0.08));
         const smoothBand = 0.5 - 0.5 * Math.cos(band * Math.PI);
@@ -148,14 +230,15 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
         const hr = horizonCool[0] + (horizonWarm[0] - horizonCool[0]) * warmFactor;
         const hg = horizonCool[1] + (horizonWarm[1] - horizonCool[1]) * warmFactor;
         const hb = horizonCool[2] + (horizonWarm[2] - horizonCool[2]) * warmFactor;
-        r = domeTint[0] + hr * smoothBand * 0.75;
-        g = domeTint[1] + hg * smoothBand * 0.75;
-        b = domeTint[2] + hb * smoothBand * 0.75;
+        r = domeTint[0] + hr * smoothBand * 0.78;
+        g = domeTint[1] + hg * smoothBand * 0.78;
+        b = domeTint[2] + hb * smoothBand * 0.78;
       } else {
         const domeT = (v - 0.58) / 0.42;
-        r = domeTint[0] + domeT * 0.08;
-        g = domeTint[1] + domeT * 0.09;
-        b = domeTint[2] + domeT * 0.12;
+        const zenithCurve = 0.5 - 0.5 * Math.cos(domeT * Math.PI * 0.5);
+        r = domeTint[0] + zenithCurve * 0.09;
+        g = domeTint[1] + zenithCurve * 0.10;
+        b = domeTint[2] + zenithCurve * 0.13;
       }
 
       for (let s = 0; s < softboxes.length; s++) {
@@ -170,6 +253,23 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
           r += sb.r * w;
           g += sb.g * w;
           b += sb.b * w;
+        }
+      }
+
+      for (let s = 0; s < rimStrips.length; s++) {
+        const rs = rimStrips[s];
+        let du = Math.abs(u - rs.u0);
+        if (du > 0.5) du = 1.0 - du;
+        const dv = Math.abs(v - rs.v0);
+        const normU = Math.min(1.0, du / rs.su);
+        const normV = Math.min(1.0, dv / rs.sv);
+        if (normU < 1.0 && normV < 1.0) {
+          const wu = 0.5 + 0.5 * Math.cos(normU * Math.PI);
+          const wv = 0.5 + 0.5 * Math.cos(normV * Math.PI);
+          const w = wu * wv * wv;
+          r += rs.r * w;
+          g += rs.g * w;
+          b += rs.b * w;
         }
       }
 
@@ -191,7 +291,7 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
 }
 
 /**
- * Generate a PMREM environment texture from the procedural studio dome.
+ * Generate a PMREM environment texture from the 512x256 procedural studio dome.
  * @param {THREE.WebGLRenderer | null} renderer
  * @param {string | boolean} presetOrFlag
  */
@@ -199,8 +299,8 @@ export function generatePmremFromProceduralDome(renderer, presetOrFlag) {
   if (!renderer || typeof renderer.compile !== 'function' || typeof THREE.PMREMGenerator !== 'function') {
     return null;
   }
-  const width = 256;
-  const height = 128;
+  const width = 512;
+  const height = 256;
   const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, presetOrFlag);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
@@ -225,6 +325,8 @@ export function generatePmremFromProceduralDome(renderer, presetOrFlag) {
       if (target && target.texture) {
         target.texture.userData = {
           isHdrFloatDome: true,
+          domeWidth: width,
+          domeHeight: height,
           presetId: typeof presetOrFlag === 'string' ? presetOrFlag : (presetOrFlag ? 'industrial_dark' : 'studio')
         };
         return target.texture;
@@ -320,17 +422,28 @@ export function createFloorFadeTexture(presetId) {
 }
 
 /**
- * Expand keyLight directional shadow frustum to fit a bounding box (e.g. during Exploded View).
+ * Expand keyLight directional shadow frustum to fit a bounding box (e.g. during Exploded View),
+ * optionally aligning light azimuth to an active Up-Axis floor frame and studio HDRI rotation.
  * @param {THREE.DirectionalLight | null} keyLight
  * @param {THREE.Box3} box
+ * @param {{ frame?: { quaternion: THREE.Quaternion, normal: THREE.Vector3 }, envRotationRad?: number }} [opts]
  */
-export function updateKeyLightShadowFrustum(keyLight, box) {
+export function updateKeyLightShadowFrustum(keyLight, box, opts = {}) {
   if (!keyLight || !keyLight.shadow || !box || box.isEmpty()) return;
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   const maxDim = Math.max(size.x, size.y, size.z, 1.0);
 
   const lightDir = new THREE.Vector3(1.2, 2.0, 1.5).normalize();
+  if (opts && opts.frame && opts.frame.quaternion) {
+    lightDir.applyQuaternion(opts.frame.quaternion);
+    if (typeof opts.envRotationRad === 'number' && opts.envRotationRad !== 0 && opts.frame.normal) {
+      lightDir.applyAxisAngle(opts.frame.normal, opts.envRotationRad);
+    }
+  } else if (opts && typeof opts.envRotationRad === 'number' && opts.envRotationRad !== 0) {
+    lightDir.applyAxisAngle(new THREE.Vector3(0, 1, 0), opts.envRotationRad);
+  }
+
   const d = Math.max(maxDim * 1.5, 0.1);
   const shadowDistance = Math.max(maxDim * 2.5, 10.0);
 
@@ -347,6 +460,76 @@ export function updateKeyLightShadowFrustum(keyLight, box) {
   keyLight.shadow.camera.updateProjectionMatrix();
 }
 
+const _vecZ = new THREE.Vector3(0, 0, 1);
+const _vecY = new THREE.Vector3(0, 1, 0);
+const _baseRimDir = new THREE.Vector3(-1.0, 1.5, -2.0).normalize();
+const _rotQuat = new THREE.Quaternion();
+
+/**
+ * Copy standard material fields onto a MeshPhysicalMaterial instance cleanly.
+ * @param {any} src
+ * @param {THREE.MeshPhysicalMaterial} dst
+ */
+function copyMaterialPropsToPhysical(src, dst) {
+  if (src.color && dst.color) dst.color.copy(src.color);
+  if (src.emissive && dst.emissive) dst.emissive.copy(src.emissive);
+  if (typeof src.emissiveIntensity === 'number') dst.emissiveIntensity = src.emissiveIntensity;
+  dst.vertexColors = Boolean(src.vertexColors);
+  dst.metalness = typeof src.metalness === 'number' ? src.metalness : 0.35;
+  dst.roughness = typeof src.roughness === 'number' ? src.roughness : 0.34;
+  dst.envMapIntensity = typeof src.envMapIntensity === 'number' ? src.envMapIntensity : 1.0;
+  dst.opacity = typeof src.opacity === 'number' ? src.opacity : 1.0;
+  dst.transparent = Boolean(src.transparent);
+  dst.depthWrite = typeof src.depthWrite === 'boolean' ? src.depthWrite : true;
+  dst.depthTest = typeof src.depthTest === 'boolean' ? src.depthTest : true;
+  dst.side = src.side !== undefined ? src.side : THREE.FrontSide;
+  dst.wireframe = Boolean(src.wireframe);
+  dst.flatShading = Boolean(src.flatShading);
+  dst.alphaTest = typeof src.alphaTest === 'number' ? src.alphaTest : 0;
+  dst.polygonOffset = Boolean(src.polygonOffset);
+  dst.polygonOffsetFactor = typeof src.polygonOffsetFactor === 'number' ? src.polygonOffsetFactor : 0;
+  dst.polygonOffsetUnits = typeof src.polygonOffsetUnits === 'number' ? src.polygonOffsetUnits : 0;
+  dst.clipShadows = Boolean(src.clipShadows);
+  if (Array.isArray(src.clippingPlanes)) dst.clippingPlanes = src.clippingPlanes;
+  if (src.map) dst.map = src.map;
+  if (src.normalMap) dst.normalMap = src.normalMap;
+  if (src.normalScale && dst.normalScale) dst.normalScale.copy(src.normalScale);
+  if (src.roughnessMap) dst.roughnessMap = src.roughnessMap;
+  if (src.metalnessMap) dst.metalnessMap = src.metalnessMap;
+  if (src.aoMap) dst.aoMap = src.aoMap;
+  if (typeof src.aoMapIntensity === 'number') dst.aoMapIntensity = src.aoMapIntensity;
+  if (src.bumpMap) dst.bumpMap = src.bumpMap;
+  if (typeof src.bumpScale === 'number') dst.bumpScale = src.bumpScale;
+  if (src.userData && typeof src.userData === 'object') {
+    dst.userData = { ...src.userData };
+  }
+  if (typeof src.onBeforeCompile === 'function') {
+    dst.onBeforeCompile = src.onBeforeCompile;
+  }
+  if (typeof src.customProgramCacheKey === 'function') {
+    dst.customProgramCacheKey = src.customProgramCacheKey;
+  }
+}
+
+/**
+ * Snapshot RealView-mutable PBR fields from a material before RealView modifies them.
+ * @param {any} mat
+ */
+function snapshotOriginalMaterialAttrs(mat) {
+  return {
+    metalness: typeof mat.metalness === 'number' ? mat.metalness : 0.35,
+    roughness: typeof mat.roughness === 'number' ? mat.roughness : 0.34,
+    envMapIntensity: typeof mat.envMapIntensity === 'number' ? mat.envMapIntensity : 1.0,
+    clearcoat: typeof mat.clearcoat === 'number' ? mat.clearcoat : 0.0,
+    clearcoatRoughness: typeof mat.clearcoatRoughness === 'number' ? mat.clearcoatRoughness : 0.0,
+    anisotropy: typeof mat.anisotropy === 'number' ? mat.anisotropy : 0.0,
+    sheen: typeof mat.sheen === 'number' ? mat.sheen : 0.0,
+    sheenRoughness: typeof mat.sheenRoughness === 'number' ? mat.sheenRoughness : 1.0,
+    ior: typeof mat.ior === 'number' ? mat.ior : 1.5,
+    specularIntensity: typeof mat.specularIntensity === 'number' ? mat.specularIntensity : 1.0
+  };
+}
+
 /**
  * Create a RealView Studio engine bound to the render context.
  * @param {{
@@ -354,6 +537,8 @@ export function updateKeyLightShadowFrustum(keyLight, box) {
  *   getScene: () => (THREE.Scene | null),
  *   getRenderer: () => (THREE.WebGLRenderer | null),
  *   getModelGroup: () => (THREE.Object3D | null),
+ *   getModelBodies?: () => any[],
+ *   getUpAxisController?: () => { getPreset?: () => any, getCustomFloorPlane?: () => any } | null,
  *   getLights: () => { ambientLight: any, keyLight: THREE.DirectionalLight | null, fillLight: any, rimLight: any },
  *   getGridHelper?: () => (THREE.Object3D | null),
  *   getContactShadowMesh?: () => (THREE.Mesh | null),
@@ -370,6 +555,26 @@ export function createRealViewEngine(ctx) {
   let isRealViewActive = false;
   let activeRealViewScene = 'industrial_dark';
   let userSelectedScene = false;
+
+  // Live studio dial state
+  let envRotationDeg = 0;
+  /** @type {number | null} */
+  let floorReflectivityOverride = null;
+  /** @type {number | null} */
+  let floorBlurOverride = null;
+  let shadowSoftness = 0.5;
+  /** @type {number | null} */
+  let exposureOverride = null;
+
+  // Alpha Shadow-Catcher state (for transparent cutout PNGs)
+  let alphaShadowCatcherEnabled = false;
+  /** @type {THREE.Color | THREE.Texture | null | undefined} */
+  let alphaCatcherSavedBackground = undefined;
+  /** @type {number | null} */
+  let alphaCatcherSavedOpacity = null;
+
+  /** @type {any} */
+  let lastUpAxisEvent = null;
 
   /** @type {(Reflector & Record<string, any>) | null} */
   let realViewReflector = null;
@@ -390,8 +595,126 @@ export function createRealViewEngine(ctx) {
   /** @type {{ ambient: number, key: number, rim: number } | null} */
   let savedLights = null;
 
+  /**
+   * Track upgraded material entries for lossless restore on RealView OFF.
+   * @type {Array<{ mesh: THREE.Mesh, body: any, slotIndex: number, isArraySlot: boolean, origMat: any, physMat: THREE.MeshPhysicalMaterial, origAttrs: ReturnType<typeof snapshotOriginalMaterialAttrs> }>}
+   */
+  const upgradedMaterialRecords = [];
+
   /** @type {Array<() => void>} */
   const unsubscribers = [];
+
+  /**
+   * Resolve active Up-Axis floor frame for a bounding box via upAxisController, last event, or store.
+   * @param {THREE.Box3 | null} box
+   */
+  function resolveFloorFrame(box) {
+    const upCtrl = ctx.getUpAxisController ? ctx.getUpAxisController() : null;
+    if (upCtrl && typeof upCtrl.getPreset === 'function') {
+      const customPlane = typeof upCtrl.getCustomFloorPlane === 'function' ? upCtrl.getCustomFloorPlane() : null;
+      return computeFloorFrameForBox(box, upCtrl.getPreset(), customPlane);
+    }
+    if (lastUpAxisEvent) {
+      const spec = lastUpAxisEvent.preset || lastUpAxisEvent.effectiveAxisId || lastUpAxisEvent.up || 'Y';
+      return computeFloorFrameForBox(box, spec, lastUpAxisEvent.customFloorPlane || null);
+    }
+    const effAxis = store.get('effectiveUpAxis') || (store.get('upAxisFlipped') ? '-Y' : 'Y');
+    return computeFloorFrameForBox(box, effAxis, null);
+  }
+
+  function getActiveFloorNormal() {
+    const upCtrl = ctx.getUpAxisController ? ctx.getUpAxisController() : null;
+    if (upCtrl && typeof upCtrl.getPreset === 'function') {
+      const p = upCtrl.getPreset();
+      if (p && p.up) return new THREE.Vector3(p.up[0], p.up[1], p.up[2]).normalize();
+    }
+    if (lastUpAxisEvent && lastUpAxisEvent.up) {
+      const u = lastUpAxisEvent.up;
+      return new THREE.Vector3(u.x ?? u[0] ?? 0, u.y ?? u[1] ?? 1, u.z ?? u[2] ?? 0).normalize();
+    }
+    const effAxis = store.get('effectiveUpAxis') || 'Y';
+    const frame = computeFloorFrameForBox(null, effAxis, null);
+    return frame.normal;
+  }
+
+  function getEffectiveReflectivity(preset) {
+    return floorReflectivityOverride !== null ? floorReflectivityOverride : preset.reflectivity;
+  }
+
+  function getEffectiveFloorBlur(preset) {
+    if (floorBlurOverride !== null) return floorBlurOverride;
+    return typeof preset.floorBlur === 'number' ? preset.floorBlur : 0.35;
+  }
+
+  function getEffectiveExposure(preset) {
+    return exposureOverride !== null ? exposureOverride : preset.exposure;
+  }
+
+  function applyShadowSoftnessVisuals() {
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+    const lights = ctx.getLights();
+    if (lights && lights.keyLight && lights.keyLight.shadow) {
+      lights.keyLight.shadow.radius = 1.0 + shadowSoftness * 5.0;
+    }
+    if (groundShadowPlane && groundShadowPlane.material && !Array.isArray(groundShadowPlane.material)) {
+      const mat = /** @type {THREE.ShadowMaterial} */ (groundShadowPlane.material);
+      if (alphaShadowCatcherEnabled) {
+        mat.opacity = Math.min(0.45, Math.max(0.22, preset.shadowOpacity * 0.90 * (1.15 - shadowSoftness * 0.35)));
+      } else {
+        mat.opacity = Math.min(0.85, Math.max(0.05, preset.shadowOpacity * (1.15 - shadowSoftness * 0.35)));
+      }
+      mat.needsUpdate = true;
+    }
+    const renderer = ctx.getRenderer();
+    if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+  }
+
+  function applyEnvironmentAndLightRotation() {
+    const scene = ctx.getScene();
+    const rad = THREE.MathUtils.degToRad(envRotationDeg);
+    const upVec = getActiveFloorNormal();
+
+    if (scene && scene.environmentRotation) {
+      if (Math.abs(upVec.y - 1.0) < 1e-4 && Math.abs(upVec.x) < 1e-4 && Math.abs(upVec.z) < 1e-4) {
+        scene.environmentRotation.set(0, rad, 0);
+      } else {
+        _rotQuat.setFromAxisAngle(upVec, rad);
+        scene.environmentRotation.setFromQuaternion(_rotQuat);
+      }
+    }
+
+    const modelGroup = ctx.getModelGroup();
+    const box = modelGroup && modelGroup.children.length > 0 ? new THREE.Box3().setFromObject(modelGroup) : null;
+    const hasBox = Boolean(box && !box.isEmpty());
+    const frame = resolveFloorFrame(hasBox ? box : null);
+    const lights = ctx.getLights();
+
+    if (lights && lights.keyLight) {
+      if (hasBox) {
+        updateKeyLightShadowFrustum(lights.keyLight, box, { frame, envRotationRad: rad });
+      } else {
+        const keyDir = new THREE.Vector3(1.2, 2.0, 1.5).normalize().applyQuaternion(frame.quaternion);
+        if (rad !== 0) keyDir.applyAxisAngle(frame.normal, rad);
+        lights.keyLight.position.copy(keyDir);
+      }
+    }
+
+    if (lights && lights.rimLight) {
+      const rimDir = _baseRimDir.clone().applyQuaternion(frame.quaternion);
+      if (rad !== 0) rimDir.applyAxisAngle(frame.normal, rad);
+      if (hasBox) {
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z, 1.0);
+        lights.rimLight.position.copy(center).addScaledVector(rimDir, Math.max(maxDim * 2.5, 10.0));
+      } else {
+        lights.rimLight.position.copy(rimDir);
+      }
+    }
+
+    const renderer = ctx.getRenderer();
+    if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+  }
 
   function getEnvTextureForPreset(presetId) {
     const id = REALVIEW_SCENE_PRESETS[presetId] ? presetId : 'industrial_dark';
@@ -431,7 +754,7 @@ export function createRealViewEngine(ctx) {
   }
 
   /**
-   * Build floor meshes once for a model bounding box.
+   * Build floor meshes once for a model bounding box aligned via computeFloorFrameForBox.
    * @param {boolean} active
    */
   function updateRealViewFloor(active) {
@@ -452,17 +775,17 @@ export function createRealViewEngine(ctx) {
     const box = new THREE.Box3().setFromObject(modelGroup);
     if (box.isEmpty()) return;
 
-    const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 10);
+    const frame = resolveFloorFrame(box);
     const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
 
     disposeFloor();
     if (contactShadow) contactShadow.visible = false;
 
-    floorBaseRadius = Math.max(maxDim * 5.5, 60);
+    floorBaseRadius = Math.max(frame.span * 5.5, maxDim * 5.5, 60);
 
-    // 1. Real-Time Planar Floor Reflection (zero per-frame clippingPlanes mutation)
+    // 1. Real-Time Planar Floor Reflection (zero per-frame clippingPlanes mutation + Kawase roughness blur)
     const refGeom = new THREE.CircleGeometry(floorBaseRadius, 64);
     realViewReflector = new Reflector(refGeom, {
       clipBias: 0.002,
@@ -471,11 +794,13 @@ export function createRealViewEngine(ctx) {
       color: preset.reflectorColor,
       fadeStart: maxDim * 0.25,
       fadeEnd: floorBaseRadius * 0.82,
-      reflectivity: preset.reflectivity,
+      reflectivity: getEffectiveReflectivity(preset),
+      blurStrength: getEffectiveFloorBlur(preset),
       verticalFadeHeight: maxDim * 2.5
     });
-    realViewReflector.rotation.x = -Math.PI / 2;
-    realViewReflector.position.set(center.x, box.min.y - 0.015, center.z);
+    realViewReflector.quaternion.setFromUnitVectors(_vecZ, frame.normal);
+    realViewReflector.position.copy(frame.position).addScaledVector(frame.normal, -0.015);
+    realViewReflector.visible = !alphaShadowCatcherEnabled;
     realViewReflector.name = 'realview_floor_reflector';
     scene.add(realViewReflector);
 
@@ -489,7 +814,9 @@ export function createRealViewEngine(ctx) {
       depthWrite: false
     });
     realViewFloorDisc = new THREE.Mesh(discGeom, discMat);
-    realViewFloorDisc.position.set(center.x, box.min.y - 0.010, center.z);
+    realViewFloorDisc.quaternion.copy(frame.quaternion);
+    realViewFloorDisc.position.copy(frame.position).addScaledVector(frame.normal, -0.010);
+    realViewFloorDisc.visible = !alphaShadowCatcherEnabled;
     realViewFloorDisc.name = 'realview_floor_disc';
     scene.add(realViewFloorDisc);
 
@@ -502,13 +829,14 @@ export function createRealViewEngine(ctx) {
       depthWrite: false
     });
     groundShadowPlane = new THREE.Mesh(planeGeom, planeMat);
-    groundShadowPlane.position.set(center.x, box.min.y - 0.005, center.z);
+    groundShadowPlane.quaternion.copy(frame.quaternion);
+    groundShadowPlane.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
     groundShadowPlane.receiveShadow = true;
     groundShadowPlane.name = 'realview_ground_shadow_plane';
     scene.add(groundShadowPlane);
 
-    const lights = ctx.getLights();
-    updateKeyLightShadowFrustum(lights.keyLight, box);
+    applyShadowSoftnessVisuals();
+    applyEnvironmentAndLightRotation();
 
     if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
     requestRender(2);
@@ -516,7 +844,7 @@ export function createRealViewEngine(ctx) {
 
   /**
    * Dynamically reposition existing RealView floor meshes & expand keyLight shadow frustum
-   * (e.g. during Exploded View) with ZERO per-frame geometry allocation!
+   * (e.g. during Exploded View or Up-Axis change) with ZERO per-frame geometry allocation!
    * @param {THREE.Box3} [boxOverride]
    */
   function syncFloorToModelBounds(boxOverride) {
@@ -524,14 +852,15 @@ export function createRealViewEngine(ctx) {
     const box = boxOverride || (modelGroup ? new THREE.Box3().setFromObject(modelGroup) : null);
     if (!box || box.isEmpty()) return false;
 
-    const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(size.x, size.y, size.z, 10);
-    const targetRadius = Math.max(maxDim * 5.5, 60);
+    const frame = resolveFloorFrame(box);
+    const targetRadius = Math.max(frame.span * 5.5, maxDim * 5.5, 60);
     const scaleRatio = floorBaseRadius > 0 ? Math.max(1.0, targetRadius / floorBaseRadius) : 1.0;
 
     if (realViewReflector) {
-      realViewReflector.position.set(center.x, box.min.y - 0.015, center.z);
+      realViewReflector.quaternion.setFromUnitVectors(_vecZ, frame.normal);
+      realViewReflector.position.copy(frame.position).addScaledVector(frame.normal, -0.015);
       realViewReflector.scale.set(scaleRatio, scaleRatio, 1);
       realViewReflector.setFadeOptions({
         fadeStart: maxDim * 0.25,
@@ -540,21 +869,213 @@ export function createRealViewEngine(ctx) {
       });
     }
     if (realViewFloorDisc) {
-      realViewFloorDisc.position.set(center.x, box.min.y - 0.010, center.z);
+      realViewFloorDisc.quaternion.copy(frame.quaternion);
+      realViewFloorDisc.position.copy(frame.position).addScaledVector(frame.normal, -0.010);
       realViewFloorDisc.scale.set(scaleRatio, 1, scaleRatio);
     }
     if (groundShadowPlane) {
-      groundShadowPlane.position.set(center.x, box.min.y - 0.005, center.z);
+      groundShadowPlane.quaternion.copy(frame.quaternion);
+      groundShadowPlane.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
       groundShadowPlane.scale.set(scaleRatio, 1, scaleRatio);
     }
 
-    const lights = ctx.getLights();
-    updateKeyLightShadowFrustum(lights.keyLight, box);
+    applyEnvironmentAndLightRotation();
 
     const renderer = ctx.getRenderer();
     if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
     requestRender(2);
     return true;
+  }
+
+  /**
+   * Collect unique CAD body/mesh targets for Physical PBR upgrade and lossless restoration.
+   */
+  function collectPbrTargetEntries() {
+    /** @type {Array<{ mesh: THREE.Mesh, body: any }>} */
+    const entries = [];
+    /** @type {Set<THREE.Object3D>} */
+    const seenMeshes = new Set();
+
+    const bodies = (ctx.getModelBodies ? ctx.getModelBodies() : null) || store.get('modelBodies') || [];
+    if (Array.isArray(bodies)) {
+      for (const body of bodies) {
+        if (!body || !body.mesh || !body.mesh.isMesh) continue;
+        if (body.isGhosted || body.mesh.userData?.isGhosted) continue;
+        seenMeshes.add(body.mesh);
+        entries.push({ mesh: body.mesh, body });
+      }
+    }
+
+    const modelGroup = ctx.getModelGroup();
+    if (modelGroup) {
+      modelGroup.traverse((child) => {
+        const mesh = /** @type {THREE.Mesh} */ (child);
+        if (!mesh.isMesh || seenMeshes.has(mesh)) return;
+        if (mesh.userData?.isGhosted || mesh.userData?.isEdgeOverlay) return;
+        if (typeof mesh.name === 'string' && mesh.name.startsWith('realview_')) return;
+        seenMeshes.add(mesh);
+        entries.push({ mesh, body: null });
+      });
+    }
+    return entries;
+  }
+
+  /**
+   * Apply calibrated Physical PBR attributes (clearcoat, anisotropy, sheen, IOR/reflectivity)
+   * on a MeshPhysicalMaterial instance using cached pre-RealView baseline attributes.
+   * @param {THREE.MeshPhysicalMaterial} physMat
+   * @param {ReturnType<typeof snapshotOriginalMaterialAttrs>} origAttrs
+   * @param {THREE.Mesh} mesh
+   * @param {any} body
+   */
+  function applyPhysicalPbrTuning(physMat, origAttrs, mesh, body) {
+    const isCustom = Boolean(mesh.userData?.hasCustomMaterial || body?.materialPreset);
+    const opacity = typeof physMat.opacity === 'number' ? physMat.opacity : 1.0;
+    const baseMetalness = origAttrs.metalness;
+    const triSurface = physMat.userData?.triplanarMicroSurface;
+    const presetName = String(body?.materialPreset || '');
+
+    if (opacity < 0.99) {
+      physMat.ior = 1.49;
+      physMat.specularIntensity = 0.85;
+      physMat.clearcoat = 0.85;
+      physMat.clearcoatRoughness = Math.min(origAttrs.clearcoatRoughness || 0.08, 0.12);
+      physMat.envMapIntensity = isCustom ? 2.2 : 2.3;
+    } else if (!isCustom || baseMetalness >= 0.5) {
+      if (!isCustom) {
+        physMat.metalness = 0.65;
+        physMat.roughness = 0.18;
+      }
+      physMat.clearcoat = 0.14;
+      physMat.clearcoatRoughness = 0.18;
+      physMat.envMapIntensity = 2.3;
+      const isBrushed =
+        triSurface === 'brushed_metal' ||
+        /brushed|steel|aluminum|titanium|copper|brass|bronze/i.test(presetName) ||
+        (!triSurface && (!isCustom || baseMetalness >= 0.5));
+      if (isBrushed) {
+        physMat.anisotropy = 0.35;
+      }
+    } else {
+      physMat.sheen = 0.18;
+      physMat.sheenRoughness = 0.55;
+      physMat.envMapIntensity = Math.max(origAttrs.envMapIntensity, 2.0);
+    }
+    physMat.needsUpdate = true;
+  }
+
+  function upgradeMaterialsToPhysical() {
+    if (upgradedMaterialRecords.length > 0) {
+      for (const rec of upgradedMaterialRecords) {
+        applyPhysicalPbrTuning(rec.physMat, rec.origAttrs, rec.mesh, rec.body);
+      }
+      return;
+    }
+
+    const entries = collectPbrTargetEntries();
+    for (const { mesh, body } of entries) {
+      // Prefer body.material if available so displayMode overrides (matcap/zebra/hlr) stay intact
+      const bodyMat = body && body.material ? body.material : null;
+      const sourceRaw = bodyMat || mesh.material;
+      if (!sourceRaw) continue;
+
+      const isArray = Array.isArray(sourceRaw);
+      const mats = isArray ? sourceRaw : [sourceRaw];
+      for (let i = 0; i < mats.length; i++) {
+        const origMat = /** @type {any} */ (mats[i]);
+        if (!origMat || origMat.isShaderMaterial) continue;
+
+        const origAttrs = origMat.userData?._rvOriginalAttrs
+          ? { ...origMat.userData._rvOriginalAttrs }
+          : snapshotOriginalMaterialAttrs(origMat);
+        origMat.userData = origMat.userData || {};
+        origMat.userData._rvOriginalAttrs = origAttrs;
+
+        if (!mesh.userData) mesh.userData = {};
+        if (!mesh.userData.realViewOriginalMaterials) mesh.userData.realViewOriginalMaterials = [];
+        mesh.userData.realViewOriginalMaterials[i] = { material: origMat, attrs: { ...origAttrs } };
+
+        /** @type {THREE.MeshPhysicalMaterial} */
+        let physMat;
+        if (origMat.isMeshPhysicalMaterial) {
+          physMat = origMat;
+        } else {
+          physMat = new THREE.MeshPhysicalMaterial();
+          copyMaterialPropsToPhysical(origMat, physMat);
+          physMat.userData._rvSourceMaterial = origMat;
+          physMat.userData._rvUpgraded = true;
+
+          if (isArray) {
+            if (body && Array.isArray(body.material)) body.material[i] = physMat;
+            if (Array.isArray(mesh.material) && mesh.material[i] === origMat) {
+              mesh.material[i] = physMat;
+            }
+          } else {
+            if (body && body.material === origMat) body.material = physMat;
+            if (mesh.material === origMat) mesh.material = physMat;
+          }
+        }
+
+        applyPhysicalPbrTuning(physMat, origAttrs, mesh, body);
+        upgradedMaterialRecords.push({
+          mesh,
+          body,
+          slotIndex: i,
+          isArraySlot: isArray,
+          origMat,
+          physMat,
+          origAttrs
+        });
+      }
+    }
+  }
+
+  function restoreMaterialsFromPhysical() {
+    while (upgradedMaterialRecords.length > 0) {
+      const rec = upgradedMaterialRecords.pop();
+      if (!rec) continue;
+      const { mesh, body, slotIndex, isArraySlot, origMat, physMat, origAttrs } = rec;
+
+      // Sync any user color / wireframe / clipping changes made while RealView was active
+      if (physMat && origMat && physMat !== origMat) {
+        if (physMat.color && origMat.color) origMat.color.copy(physMat.color);
+        origMat.wireframe = Boolean(physMat.wireframe);
+        origMat.vertexColors = Boolean(physMat.vertexColors);
+        if (Array.isArray(physMat.clippingPlanes)) origMat.clippingPlanes = physMat.clippingPlanes;
+      }
+
+      origMat.metalness = origAttrs.metalness;
+      origMat.roughness = origAttrs.roughness;
+      origMat.envMapIntensity = origAttrs.envMapIntensity;
+      if ('clearcoat' in origMat) origMat.clearcoat = origAttrs.clearcoat;
+      if ('clearcoatRoughness' in origMat) origMat.clearcoatRoughness = origAttrs.clearcoatRoughness;
+      if ('anisotropy' in origMat) origMat.anisotropy = origAttrs.anisotropy;
+      if ('sheen' in origMat) origMat.sheen = origAttrs.sheen;
+      if ('sheenRoughness' in origMat) origMat.sheenRoughness = origAttrs.sheenRoughness;
+      if ('ior' in origMat) origMat.ior = origAttrs.ior;
+      if ('specularIntensity' in origMat) origMat.specularIntensity = origAttrs.specularIntensity;
+      origMat.needsUpdate = true;
+
+      if (origMat.userData) delete origMat.userData._rvOriginalAttrs;
+      if (mesh.userData && mesh.userData.realViewOriginalMaterials) {
+        delete mesh.userData.realViewOriginalMaterials;
+      }
+
+      if (physMat && physMat !== origMat) {
+        if (isArraySlot) {
+          if (body && Array.isArray(body.material) && body.material[slotIndex] === physMat) {
+            body.material[slotIndex] = origMat;
+          }
+          if (Array.isArray(mesh.material) && mesh.material[slotIndex] === physMat) {
+            mesh.material[slotIndex] = origMat;
+          }
+        } else {
+          if (body && body.material === physMat) body.material = origMat;
+          if (mesh.material === physMat) mesh.material = origMat;
+        }
+        physMat.dispose();
+      }
+    }
   }
 
   /**
@@ -576,16 +1097,18 @@ export function createRealViewEngine(ctx) {
     if (scene && isRealViewActive) {
       const studioEnv = ctx.getStudioEnvTexture ? ctx.getStudioEnvTexture() : null;
       scene.environment = realViewEnvTexture || studioEnv || null;
-      if (!realViewSavedBackground) realViewSavedBackground = scene.background;
-      if (realViewBackdropTex) realViewBackdropTex.dispose();
-      realViewBackdropTex = createRealViewBackdropTexture(preset.id);
-      if (realViewBackdropTex && displayMode !== 'hlr') {
-        scene.background = realViewBackdropTex;
+      if (!alphaShadowCatcherEnabled) {
+        if (!realViewSavedBackground) realViewSavedBackground = scene.background;
+        if (realViewBackdropTex) realViewBackdropTex.dispose();
+        realViewBackdropTex = createRealViewBackdropTexture(preset.id);
+        if (realViewBackdropTex && displayMode !== 'hlr') {
+          scene.background = realViewBackdropTex;
+        }
       }
     }
 
     if (renderer && isRealViewActive) {
-      renderer.toneMappingExposure = preset.exposure;
+      renderer.toneMappingExposure = getEffectiveExposure(preset);
     }
 
     const lights = ctx.getLights();
@@ -642,7 +1165,6 @@ export function createRealViewEngine(ctx) {
     const preset = resolveRealViewPreset(activeRealViewScene, isLight);
     const scene = ctx.getScene();
     const renderer = ctx.getRenderer();
-    const modelGroup = ctx.getModelGroup();
     const gridHelper = ctx.getGridHelper ? ctx.getGridHelper() : null;
     const displayMode = ctx.getDisplayMode ? ctx.getDisplayMode() : (store.get('displayMode') || 'shaded_edges');
 
@@ -658,15 +1180,21 @@ export function createRealViewEngine(ctx) {
         : (studioEnv || null);
 
       if (isRealViewActive) {
-        if (!realViewSavedBackground) realViewSavedBackground = scene.background;
-        if (realViewBackdropTex) realViewBackdropTex.dispose();
-        realViewBackdropTex = createRealViewBackdropTexture(preset.id);
-        if (realViewBackdropTex && displayMode !== 'hlr') {
-          scene.background = realViewBackdropTex;
+        if (!alphaShadowCatcherEnabled) {
+          if (!realViewSavedBackground) realViewSavedBackground = scene.background;
+          if (realViewBackdropTex) realViewBackdropTex.dispose();
+          realViewBackdropTex = createRealViewBackdropTexture(preset.id);
+          if (realViewBackdropTex && displayMode !== 'hlr') {
+            scene.background = realViewBackdropTex;
+          }
         }
       } else {
         if (realViewSavedBackground) {
-          scene.background = realViewSavedBackground;
+          if (!alphaShadowCatcherEnabled) {
+            scene.background = realViewSavedBackground;
+          } else {
+            alphaCatcherSavedBackground = realViewSavedBackground;
+          }
           realViewSavedBackground = null;
         }
         if (realViewBackdropTex) {
@@ -681,7 +1209,9 @@ export function createRealViewEngine(ctx) {
     }
 
     if (renderer) {
-      renderer.toneMappingExposure = isRealViewActive ? preset.exposure : (isLight ? 0.98 : 1.08);
+      renderer.toneMappingExposure = isRealViewActive
+        ? getEffectiveExposure(preset)
+        : (exposureOverride !== null ? exposureOverride : (isLight ? 0.98 : 1.08));
     }
 
     const lights = ctx.getLights();
@@ -705,37 +1235,243 @@ export function createRealViewEngine(ctx) {
 
     updateRealViewFloor(isRealViewActive);
 
-    if (modelGroup) {
-      modelGroup.traverse((child) => {
-        const mesh = /** @type {THREE.Mesh} */ (child);
-        if (!mesh.isMesh || !mesh.material || mesh.userData?.isGhosted) return;
-        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-        const isCustom = Boolean(mesh.userData?.hasCustomMaterial);
-        for (const mat of mats) {
-          const std = /** @type {any} */ (mat);
-          if (!std || std.isShaderMaterial) continue;
-          if (isRealViewActive) {
-            std.envMapIntensity = isCustom ? 2.2 : 2.5;
-            if (!isCustom) {
-              std.metalness = 0.65;
-              std.roughness = 0.18;
-            }
-          } else {
-            std.envMapIntensity = 1.0;
-            if (!isCustom) {
-              std.metalness = 0.35;
-              std.roughness = 0.34;
-            }
-          }
-          std.needsUpdate = true;
-        }
-      });
+    if (isRealViewActive) {
+      upgradeMaterialsToPhysical();
+      applyEnvironmentAndLightRotation();
+    } else {
+      restoreMaterialsFromPhysical();
     }
 
     if (ctx.onSsaoEvaluate) ctx.onSsaoEvaluate();
     store.emit('realViewSceneChanged', { presetId: activeRealViewScene });
     requestRender(3);
     return Boolean(isRealViewActive);
+  }
+
+  /**
+   * Rotate studio HDRI environment around the active Up-Axis and sweep keyLight/rimLight azimuth in lockstep.
+   * @param {number} degrees
+   */
+  function setEnvRotation(degrees) {
+    const num = Number(degrees);
+    envRotationDeg = Number.isFinite(num) ? (((num % 360) + 360) % 360) : 0;
+    applyEnvironmentAndLightRotation();
+    store.set('realViewEnvRotation', envRotationDeg, { silent: true });
+    store.emit('realViewSettingsChanged', {
+      envRotation: envRotationDeg,
+      floorReflectivity: getFloorReflectivity(),
+      floorBlur: getFloorBlur(),
+      shadowSoftness,
+      exposureOverride
+    });
+    requestRender(2);
+    return envRotationDeg;
+  }
+
+  function getEnvRotation() {
+    return envRotationDeg;
+  }
+
+  /**
+   * Override planar floor reflectivity in [0.0 .. 1.0] (or pass null to reset to preset default).
+   * @param {number | null} value
+   */
+  function setFloorReflectivity(value) {
+    if (value === null || value === undefined) {
+      floorReflectivityOverride = null;
+    } else {
+      const num = Number(value);
+      floorReflectivityOverride = Number.isFinite(num) ? Math.max(0.0, Math.min(1.0, num)) : null;
+    }
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+    const eff = getEffectiveReflectivity(preset);
+    if (realViewReflector && typeof realViewReflector.setFadeOptions === 'function') {
+      realViewReflector.setFadeOptions({ reflectivity: eff });
+    }
+    store.set('realViewFloorReflectivity', eff, { silent: true });
+    requestRender(2);
+    return eff;
+  }
+
+  function getFloorReflectivity() {
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+    return getEffectiveReflectivity(preset);
+  }
+
+  /**
+   * Override planar floor satin roughness blur in [0.0 .. 1.0] (or null to reset to preset default).
+   * @param {number | null} value
+   */
+  function setFloorBlur(value) {
+    if (value === null || value === undefined) {
+      floorBlurOverride = null;
+    } else {
+      const num = Number(value);
+      floorBlurOverride = Number.isFinite(num) ? Math.max(0.0, Math.min(1.0, num)) : null;
+    }
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+    const eff = getEffectiveFloorBlur(preset);
+    if (realViewReflector && typeof realViewReflector.setBlurStrength === 'function') {
+      realViewReflector.setBlurStrength(eff);
+    }
+    store.set('realViewFloorBlur', eff, { silent: true });
+    requestRender(2);
+    return eff;
+  }
+
+  function getFloorBlur() {
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+    return getEffectiveFloorBlur(preset);
+  }
+
+  /**
+   * Adjust shadow penumbra softness in [0.0 .. 1.0] (updates keyLight.shadow.radius & ground shadow opacity).
+   * @param {number | null} value
+   */
+  function setShadowSoftness(value) {
+    if (value === null || value === undefined) {
+      shadowSoftness = 0.5;
+    } else {
+      const num = Number(value);
+      shadowSoftness = Number.isFinite(num) ? Math.max(0.0, Math.min(1.0, num)) : 0.5;
+    }
+    applyShadowSoftnessVisuals();
+    store.set('realViewShadowSoftness', shadowSoftness, { silent: true });
+    requestRender(2);
+    return shadowSoftness;
+  }
+
+  function getShadowSoftness() {
+    return shadowSoftness;
+  }
+
+  /**
+   * Override toneMappingExposure in [0.6 .. 1.8], or pass null to restore preset/theme default.
+   * @param {number | string | null} value
+   */
+  function setExposureOverride(value) {
+    if (value === null || value === undefined || (typeof value === 'string' && value.trim() === '')) {
+      exposureOverride = null;
+    } else {
+      const num = Number(value);
+      exposureOverride = Number.isFinite(num) ? Math.max(0.6, Math.min(1.8, num)) : null;
+    }
+    const renderer = ctx.getRenderer();
+    const isLight = store.get('theme') === 'light';
+    const preset = resolveRealViewPreset(activeRealViewScene, isLight);
+    if (renderer) {
+      renderer.toneMappingExposure = exposureOverride !== null
+        ? exposureOverride
+        : (isRealViewActive ? preset.exposure : (isLight ? 0.98 : 1.08));
+    }
+    store.set('realViewExposureOverride', exposureOverride, { silent: true });
+    requestRender(2);
+    return exposureOverride;
+  }
+
+  function getExposureOverride() {
+    return exposureOverride;
+  }
+
+  /**
+   * Enable or disable dedicated transparent-background shadow-catcher mode for Capture Studio
+   * transparent PNG cutouts: hides realViewReflector & realViewFloorDisc while retaining
+   * groundShadowPlane with calibrated soft shadow opacity + HDRI PMREM reflections on the model.
+   * @param {boolean} enabled
+   */
+  function configureAlphaShadowCatcher(enabled) {
+    const next = Boolean(enabled);
+    const scene = ctx.getScene();
+    const renderer = ctx.getRenderer();
+    const modelGroup = ctx.getModelGroup();
+    const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+
+    if (next) {
+      if (!alphaShadowCatcherEnabled) {
+        alphaCatcherSavedBackground = scene ? scene.background : undefined;
+      }
+      alphaShadowCatcherEnabled = true;
+
+      if (scene) {
+        scene.background = null;
+        if (!scene.environment) {
+          const envTex = realViewEnvTexture || getEnvTextureForPreset(preset.id) || (ctx.getStudioEnvTexture ? ctx.getStudioEnvTexture() : null);
+          if (envTex) scene.environment = envTex;
+        }
+      }
+
+      if (realViewReflector) realViewReflector.visible = false;
+      if (realViewFloorDisc) realViewFloorDisc.visible = false;
+
+      if (!groundShadowPlane && scene && modelGroup && modelGroup.children.length > 0) {
+        const box = new THREE.Box3().setFromObject(modelGroup);
+        if (!box.isEmpty()) {
+          const size = box.getSize(new THREE.Vector3());
+          const maxDim = Math.max(size.x, size.y, size.z, 10);
+          const frame = resolveFloorFrame(box);
+          const radius = Math.max(frame.span * 5.5, maxDim * 5.5, 60);
+          const planeGeom = new THREE.PlaneGeometry(radius * 1.8, radius * 1.8);
+          planeGeom.rotateX(-Math.PI / 2);
+          const planeMat = new THREE.ShadowMaterial({
+            opacity: preset.shadowOpacity,
+            transparent: true,
+            depthWrite: false
+          });
+          groundShadowPlane = new THREE.Mesh(planeGeom, planeMat);
+          groundShadowPlane.quaternion.copy(frame.quaternion);
+          groundShadowPlane.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
+          groundShadowPlane.receiveShadow = true;
+          groundShadowPlane.name = 'realview_ground_shadow_plane';
+          groundShadowPlane.userData._createdForAlphaShadowCatcher = true;
+          scene.add(groundShadowPlane);
+        }
+      }
+
+      if (groundShadowPlane) {
+        groundShadowPlane.visible = true;
+        if (groundShadowPlane.material && !Array.isArray(groundShadowPlane.material)) {
+          const mat = /** @type {THREE.ShadowMaterial} */ (groundShadowPlane.material);
+          if (alphaCatcherSavedOpacity === null) alphaCatcherSavedOpacity = mat.opacity;
+          mat.opacity = Math.min(0.45, Math.max(0.22, preset.shadowOpacity * 0.90 * (1.15 - shadowSoftness * 0.35)));
+          mat.needsUpdate = true;
+        }
+      }
+    } else {
+      alphaShadowCatcherEnabled = false;
+      if (realViewReflector) realViewReflector.visible = Boolean(isRealViewActive);
+      if (realViewFloorDisc) realViewFloorDisc.visible = Boolean(isRealViewActive);
+
+      if (groundShadowPlane) {
+        if (groundShadowPlane.userData?._createdForAlphaShadowCatcher && !isRealViewActive) {
+          if (scene) scene.remove(groundShadowPlane);
+          if (groundShadowPlane.geometry) groundShadowPlane.geometry.dispose();
+          if (groundShadowPlane.material && !Array.isArray(groundShadowPlane.material)) {
+            groundShadowPlane.material.dispose();
+          }
+          groundShadowPlane = null;
+        } else if (groundShadowPlane.material && !Array.isArray(groundShadowPlane.material)) {
+          const mat = /** @type {THREE.ShadowMaterial} */ (groundShadowPlane.material);
+          if (alphaCatcherSavedOpacity !== null) {
+            mat.opacity = alphaCatcherSavedOpacity;
+          } else {
+            applyShadowSoftnessVisuals();
+          }
+          mat.needsUpdate = true;
+        }
+      }
+      alphaCatcherSavedOpacity = null;
+
+      if (scene && alphaCatcherSavedBackground !== undefined) {
+        scene.background = isRealViewActive && realViewBackdropTex
+          ? realViewBackdropTex
+          : alphaCatcherSavedBackground;
+        alphaCatcherSavedBackground = undefined;
+      }
+    }
+
+    if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+    requestRender(2);
+    return alphaShadowCatcherEnabled;
   }
 
   /**
@@ -761,19 +1497,23 @@ export function createRealViewEngine(ctx) {
       // Refresh RealView gradient & lighting (never overwrite with flat solid color!)
       applyPresetVisuals(activeRealViewScene);
     } else {
-      if (renderer) renderer.toneMappingExposure = isLight ? 0.98 : 1.08;
+      if (renderer) {
+        renderer.toneMappingExposure = exposureOverride !== null
+          ? exposureOverride
+          : (isLight ? 0.98 : 1.08);
+      }
       if (lights.ambientLight) lights.ambientLight.intensity = baseAmbient;
       if (lights.keyLight) lights.keyLight.intensity = baseKey;
       if (lights.rimLight) lights.rimLight.intensity = baseRim;
       if (contactShadow && contactShadow.material && !Array.isArray(contactShadow.material)) {
         contactShadow.material.opacity = isLight ? 0.22 : 0.30;
       }
-      if (scene) {
+      if (scene && !alphaShadowCatcherEnabled) {
         scene.background = new THREE.Color(isLight ? 0xf1f5f9 : 0x191c22);
       }
     }
 
-    if (displayMode === 'hlr' && scene) {
+    if (displayMode === 'hlr' && scene && !alphaShadowCatcherEnabled) {
       scene.background = new THREE.Color(isLight ? 0xf8fafc : 0x0b0f17);
     }
     requestRender(3);
@@ -783,6 +1523,18 @@ export function createRealViewEngine(ctx) {
   unsubscribers.push(
     store.on('explodeChanged', () => {
       syncFloorToModelBounds();
+    })
+  );
+
+  // Subscribe to upAxisChanged so floor meshes & lighting track Y/Z/X/custom up-axis cleanly
+  unsubscribers.push(
+    store.on('upAxisChanged', (payload) => {
+      lastUpAxisEvent = payload || null;
+      if (isRealViewActive) {
+        syncFloorToModelBounds();
+      } else {
+        applyEnvironmentAndLightRotation();
+      }
     })
   );
 
@@ -799,6 +1551,7 @@ export function createRealViewEngine(ctx) {
       const unsub = unsubscribers.pop();
       if (unsub) unsub();
     }
+    restoreMaterialsFromPhysical();
     disposeFloor();
     if (realViewBackdropTex) {
       realViewBackdropTex.dispose();
@@ -821,6 +1574,18 @@ export function createRealViewEngine(ctx) {
     syncFloorToModelBounds,
     updateThemeLighting,
     disposeRealViewFloor: disposeFloor,
+    setEnvRotation,
+    getEnvRotation,
+    setFloorReflectivity,
+    getFloorReflectivity,
+    setFloorBlur,
+    getFloorBlur,
+    setShadowSoftness,
+    getShadowSoftness,
+    setExposureOverride,
+    getExposureOverride,
+    configureAlphaShadowCatcher,
+    isAlphaShadowCatcherEnabled: () => Boolean(alphaShadowCatcherEnabled),
     getFloorObjects: () => ({
       realViewReflector,
       realViewFloorDisc,

@@ -567,6 +567,30 @@ export function formatVolumeValue(volMm3, unit) {
 
 const STORAGE_CUSTOM_MATERIALS_KEY = 'quicklook_custom_materials_v1';
 const STORAGE_INFILL_KEY = 'quicklook_infill_v1';
+const STORAGE_FILAMENT_PRICE_KEY = 'quicklook_filament_price_per_kg_v1';
+
+/** @param {number} fallback */
+function loadPersistedFilamentPrice(fallback = 25.0) {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return fallback;
+    const raw = localStorage.getItem(STORAGE_FILAMENT_PRICE_KEY);
+    if (raw === null || raw === '') return fallback;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 0 ? num : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+/** @param {number} price */
+function savePersistedFilamentPrice(price) {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return;
+    localStorage.setItem(STORAGE_FILAMENT_PRICE_KEY, String(price));
+  } catch (_) {
+    // Ignore storage quota / sandbox errors
+  }
+}
 
 /** @returns {MaterialDef[]} */
 function loadPersistedCustomMaterials() {
@@ -627,6 +651,7 @@ export function createMaterialsEngine(deps = {}) {
   /** @type {MaterialDef[]} */
   let customMaterials = loadPersistedCustomMaterials();
   let currentInfillPercent = loadPersistedInfill(20);
+  let filamentPricePerKg = loadPersistedFilamentPrice(25.0);
   let isMassPanelInitialized = false;
   /** @type {{ onMaterialApplied?: (mat: MaterialDef) => void, showToast?: (msg: string, level?: string) => void }} */
   let panelOpts = {};
@@ -985,6 +1010,7 @@ export function createMaterialsEngine(deps = {}) {
         isResin ? `${printMetrics.effectiveVolCm3.toFixed(2)} mL` : `${printMetrics.filamentLengthMeters.toFixed(2)} m`
       );
       setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}% of 1kg spool`);
+      setText('print-est-cost', `$${(printMetrics.massKg * filamentPricePerKg).toFixed(2)}`);
 
       syncInfillDomControls();
       renderMaterialsUI(volMm3 / 1000.0);
@@ -1140,19 +1166,40 @@ export function createMaterialsEngine(deps = {}) {
   }
 
   /**
-   * Compute print/mass metrics using canonical g/cm^3 & mm^3.
+   * Set 3D print filament price per kg (currency units/kg) and persist cleanly.
+   * @param {number} price
+   */
+  function setFilamentPricePerKg(price) {
+    const num = Number(price);
+    if (!Number.isFinite(num) || num < 0) return filamentPricePerKg;
+    filamentPricePerKg = num;
+    savePersistedFilamentPrice(filamentPricePerKg);
+    store.set('filamentPricePerKg', filamentPricePerKg, { silent: true });
+    if (isMassPanelInitialized) {
+      updatePhysicalPropertiesCard();
+    }
+    return filamentPricePerKg;
+  }
+
+  function getFilamentPricePerKg() {
+    return filamentPricePerKg;
+  }
+
+  /**
+   * Compute print/mass metrics using canonical g/cm^3 & mm^3, including estimated filament cost.
    * @param {number} [customVolMm3]
    * @param {number} [customDensity]
    * @param {number} [customInfill]
    * @param {string} [unit]
+   * @param {number} [customPricePerKg]
    */
-  function getPrintMetrics(customVolMm3, customDensity, customInfill, unit) {
+  function getPrintMetrics(customVolMm3, customDensity, customInfill, unit, customPricePerKg) {
     const props = store.get('modelPhysicalProps');
     const volMm3 = customVolMm3 !== undefined ? customVolMm3 : (props ? props.volumeMm3 || 0 : 0);
     const activeMat = getSelectedMaterial();
     const density = customDensity !== undefined ? customDensity : (activeMat ? activeMat.density : 1.24);
     const infill = customInfill !== undefined ? clampInfill(customInfill) : currentInfillPercent;
-    return computePhysicalProperties({
+    const base = computePhysicalProperties({
       volumeMm3: volMm3,
       areaMm2: props ? props.areaMm2 || 0 : 0,
       bboxMm: props ? props.bbox : undefined,
@@ -1160,6 +1207,99 @@ export function createMaterialsEngine(deps = {}) {
       infillPercent: infill,
       unit: unit || store.get('currentUnit')
     });
+    const pricePerKg = customPricePerKg !== undefined && Number.isFinite(Number(customPricePerKg)) && Number(customPricePerKg) >= 0
+      ? Number(customPricePerKg)
+      : filamentPricePerKg;
+    const estimatedCost = base.massKg * pricePerKg;
+    return {
+      ...base,
+      pricePerKg,
+      estimatedCost,
+      formatted: {
+        ...base.formatted,
+        cost: `$${estimatedCost.toFixed(2)}`
+      }
+    };
+  }
+
+  /**
+   * Compute sorted per-body assembly mass breakdown table (descending by massGrams).
+   * Falls back to store.get('modelBodies') when omitted.
+   * @param {any[] | { bodies?: any[], includeHidden?: boolean, visibleOnly?: boolean }} [bodiesOrOpts]
+   * @returns {Array<{ bodyId: string | number, name: string, materialName: string, density: number, volumeMm3: number, massGrams: number, percentOfTotal: number, visible: boolean }>}
+   */
+  function getAssemblyMassBreakdown(bodiesOrOpts) {
+    let rawBodies;
+    let visibleOnly = false;
+    if (Array.isArray(bodiesOrOpts)) {
+      rawBodies = bodiesOrOpts;
+    } else if (bodiesOrOpts && typeof bodiesOrOpts === 'object') {
+      rawBodies = Array.isArray(bodiesOrOpts.bodies) ? bodiesOrOpts.bodies : (store.get('modelBodies') || []);
+      visibleOnly = Boolean(bodiesOrOpts.visibleOnly || bodiesOrOpts.includeHidden === false);
+    } else {
+      rawBodies = store.get('modelBodies') || [];
+    }
+
+    if (!Array.isArray(rawBodies) || rawBodies.length === 0) return [];
+
+    const activeMat = getSelectedMaterial();
+    const fallbackProps = store.get('modelPhysicalProps');
+    const rows = [];
+
+    for (let i = 0; i < rawBodies.length; i++) {
+      const b = rawBodies[i];
+      if (!b) continue;
+      const visible = b.visible !== undefined ? Boolean(b.visible) : (b.mesh ? Boolean(b.mesh.visible) : true);
+      if (visibleOnly && !visible) continue;
+
+      const bodyId = b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : i);
+      const name = String(b.name || b.mesh?.name || `Body ${i + 1}`);
+
+      const matLookup = b.materialId
+        ? findMaterial(b.materialId)
+        : (b.materialPreset ? findMaterial(b.materialPreset) : null);
+      const density = (typeof b.materialDensity === 'number' && Number.isFinite(b.materialDensity) && b.materialDensity > 0)
+        ? b.materialDensity
+        : (matLookup ? matLookup.density : (activeMat ? activeMat.density : 2.70));
+      const materialName = String(
+        b.materialPreset ||
+        (matLookup ? matLookup.name : (activeMat ? activeMat.name : 'Aluminum 6061-T6'))
+      );
+
+      let rawVol = typeof b.data?.volumeMm3 === 'number'
+        ? b.data.volumeMm3
+        : (typeof b.volumeMm3 === 'number'
+          ? b.volumeMm3
+          : (typeof b.mesh?.userData?.volumeMm3 === 'number' ? b.mesh.userData.volumeMm3 : 0));
+      let volumeMm3 = Math.abs(Number.isFinite(Number(rawVol)) ? Number(rawVol) : 0);
+      if (volumeMm3 === 0 && rawBodies.length === 1 && fallbackProps && typeof fallbackProps.volumeMm3 === 'number') {
+        volumeMm3 = Math.abs(Number(fallbackProps.volumeMm3) || 0);
+      }
+
+      const massGrams = (volumeMm3 / 1000.0) * density;
+      rows.push({
+        bodyId,
+        name,
+        materialName,
+        density,
+        volumeMm3,
+        massGrams,
+        percentOfTotal: 0,
+        visible
+      });
+    }
+
+    const totalMassGrams = rows.reduce((sum, r) => sum + r.massGrams, 0);
+    for (const r of rows) {
+      r.percentOfTotal = totalMassGrams > 0 ? (r.massGrams / totalMassGrams) * 100.0 : 0;
+    }
+
+    rows.sort((a, b) => {
+      if (b.massGrams !== a.massGrams) return b.massGrams - a.massGrams;
+      return String(a.name).localeCompare(String(b.name));
+    });
+
+    return rows;
   }
 
   return {
@@ -1174,7 +1314,10 @@ export function createMaterialsEngine(deps = {}) {
     deleteCustomMaterial,
     setInfill,
     getInfill: () => currentInfillPercent,
+    setFilamentPricePerKg,
+    getFilamentPricePerKg,
     getPrintMetrics,
+    getAssemblyMassBreakdown,
     updatePhysicalPropertiesCard,
     renderMaterialsUI,
     initMassPanel,
