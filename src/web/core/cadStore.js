@@ -45,7 +45,8 @@ export const STANDARD_EVENTS = Object.freeze({
   themeChanged: 'themeChanged',
   displayModeChanged: 'displayModeChanged',
   renderRequested: 'renderRequested',
-  analysisModeChanged: 'analysisModeChanged'
+  analysisModeChanged: 'analysisModeChanged',
+  upAxisChanged: 'upAxisChanged'
 });
 
 const G_PER_OZ = 28.349523125;
@@ -170,7 +171,10 @@ function createInitialState() {
     currentMeasuredValue: '', isPropsActive: false, currentUnit: 'mm', modelPhysicalProps: null,
     currentExplodePercent: 0, isExplodeTrailsActive: true, explodeTrailsGroup: null, explodeAnimId: null,
     explodeAnchorBodyId: null, isExplodeInitialized: false, explodeFrameState: null,
-    theme: 'dark', displayMode: 'shaded_edges', analysisMode: null
+    theme: 'dark', displayMode: 'shaded_edges', analysisMode: null,
+    upAxisMode: 'auto', effectiveUpAxis: 'Y', upAxisFlipped: false,
+    orbitMode: 'free', gridVisible: true, contactShadowVisible: true, originAxesVisible: false,
+    viewCubeVisible: true, triadVisible: true, edgeStyle: 'auto', cameraBookmarks: []
   };
 }
 
@@ -194,7 +198,7 @@ const PER_MODEL_KEYS = [
   'selectedFaceGroup', 'previewFaceGroup', 'selectedFaceInfo', 'faceHighlightMesh', 'measurePoints',
   'modelEdgeFeatures', 'modelCadVertices', 'hoverEdgeMesh', 'currentHoverTarget', 'selectedCadEntities',
   'currentMeasuredValue', 'modelPhysicalProps', 'currentExplodePercent', 'explodeAnimId', 'explodeAnchorBodyId',
-  'isExplodeInitialized', 'explodeFrameState', 'analysisMode'
+  'isExplodeInitialized', 'explodeFrameState', 'analysisMode', 'cameraBookmarks'
 ];
 
 /**

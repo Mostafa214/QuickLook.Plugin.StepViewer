@@ -9,6 +9,7 @@
 
 import * as THREE from 'three';
 import { cadStore } from '../core/cadStore.js';
+import { UP_AXIS_PRESETS, resolveUpAxisPreset } from './upAxisFrame.js';
 
 export const VIEWCUBE_FACE_NAMES = Object.freeze(['RIGHT', 'LEFT', 'TOP', 'BOTTOM', 'FRONT', 'BACK']);
 
@@ -85,6 +86,15 @@ const CUBE_FACE_QUADS = [
   { faceIdx: 5, normal: [0, 0, -1], corners: [[H, H, -H], [-H, H, -H], [-H, -H, -H], [H, -H, -H]] }
 ];
 
+const TRIAD_AXES = Object.freeze([
+  { id: '+X', dir: [1, 0, 0], label: 'X', color: '#EF4444', positive: true },
+  { id: '-X', dir: [-1, 0, 0], label: '-X', color: 'rgba(239, 68, 68, 0.55)', positive: false },
+  { id: '+Y', dir: [0, 1, 0], label: 'Y', color: '#22C55E', positive: true },
+  { id: '-Y', dir: [0, -1, 0], label: '-Y', color: 'rgba(34, 197, 94, 0.55)', positive: false },
+  { id: '+Z', dir: [0, 0, 1], label: 'Z', color: '#3B82F6', positive: true },
+  { id: '-Z', dir: [0, 0, -1], label: '-Z', color: 'rgba(59, 130, 246, 0.55)', positive: false }
+]);
+
 /**
  * Create a crisp theme-aware face CanvasTexture (or headless metadata texture in Node tests).
  * @param {string} label
@@ -158,6 +168,7 @@ export function createViewCubeFaceTexture(label, isHovered = false, theme = 'dar
  *   getCamera?: () => (THREE.Camera | null),
  *   getControls?: () => any,
  *   getModelGroup?: () => (THREE.Object3D | null),
+ *   getUpAxisController?: () => any,
  *   computeSafeCameraDistance?: (box: THREE.Box3, padding?: number) => number,
  *   tweenCamera?: (targetPos: THREE.Vector3, targetLookAt: THREE.Vector3, targetUp?: THREE.Vector3, duration?: number) => void,
  *   toggleProjectionMode?: () => void
@@ -182,6 +193,10 @@ export function createViewCubeEngine(deps = {}) {
   let cubeCanvas = null;
   /** @type {CanvasRenderingContext2D | null} */
   let cubeCtx2d = null;
+  /** @type {HTMLCanvasElement | null} */
+  let triadCanvas = null;
+  /** @type {CanvasRenderingContext2D | null} */
+  let triadCtx2d = null;
 
   /** @type {THREE.Mesh[]} */
   const hitboxMeshes = [];
@@ -192,6 +207,15 @@ export function createViewCubeEngine(deps = {}) {
   /** @type {THREE.Texture[]} */
   let faceTexturesHover = [];
 
+  /** @type {Array<{ id: string, x: number, y: number, canvasX: number, canvasY: number, depth: number, positive: boolean, dir: readonly number[], label: string, color: string }>} */
+  let triadTipHitboxes = [];
+  /** @type {string | null} */
+  let hoveredTriadAxis = null;
+
+  const basisQuat = new THREE.Quaternion();
+  const basisQuatInv = new THREE.Quaternion();
+  const basisMatrix = new THREE.Matrix4();
+
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
   const tmpVec = new THREE.Vector3();
@@ -199,6 +223,26 @@ export function createViewCubeEngine(deps = {}) {
 
   /** @type {Array<() => void>} */
   const unsubscribers = [];
+
+  function syncBasisFromPreset(presetInput) {
+    const preset = resolveUpAxisPreset(presetInput);
+    const right = new THREE.Vector3(preset.right[0], preset.right[1], preset.right[2]).normalize();
+    const up = new THREE.Vector3(preset.up[0], preset.up[1], preset.up[2]).normalize();
+    const front = new THREE.Vector3(preset.front[0], preset.front[1], preset.front[2]).normalize();
+    basisMatrix.makeBasis(right, up, front);
+    basisQuat.setFromRotationMatrix(basisMatrix);
+    basisQuatInv.copy(basisQuat).invert();
+  }
+
+  function syncBasisFromUpAxis() {
+    const upCtrl = deps.getUpAxisController ? deps.getUpAxisController() : null;
+    if (upCtrl && typeof upCtrl.getPreset === 'function') {
+      syncBasisFromPreset(upCtrl.getPreset());
+      return;
+    }
+    const effId = store.get('effectiveUpAxis') || 'Y';
+    syncBasisFromPreset(UP_AXIS_PRESETS[effId] || effId);
+  }
 
   function disposeFaceTextures() {
     for (const t of faceTexturesNormal) if (t) t.dispose();
@@ -260,16 +304,7 @@ export function createViewCubeEngine(deps = {}) {
     hoveredHitbox = null;
   }
 
-  /** @param {string} orientationKey */
-  function rotateToOrientation(orientationKey) {
-    const camera = deps.getCamera ? deps.getCamera() : null;
-    const controls = deps.getControls ? deps.getControls() : null;
-    if (!camera || !controls) return;
-
-    const key = String(orientationKey || 'ISO').toUpperCase();
-    const orient = VIEWCUBE_ORIENTATIONS[key] || VIEWCUBE_ORIENTATIONS.ISO;
-
-    const center = controls.target.clone();
+  function resolveSafeCameraDistance() {
     let dist = 100;
     const modelGroup = deps.getModelGroup ? deps.getModelGroup() : null;
     if (modelGroup && modelGroup.children.length > 0) {
@@ -283,19 +318,143 @@ export function createViewCubeEngine(deps = {}) {
         }
       }
     }
+    return dist;
+  }
 
-    const dir = new THREE.Vector3(orient.dir[0], orient.dir[1], orient.dir[2]).normalize();
-    const targetPos = center.clone().addScaledVector(dir, dist);
-    const targetUp = new THREE.Vector3(orient.up[0], orient.up[1], orient.up[2]).normalize();
+  /** @param {string} orientationKey */
+  function rotateToOrientation(orientationKey) {
+    const camera = deps.getCamera ? deps.getCamera() : null;
+    const controls = deps.getControls ? deps.getControls() : null;
+    if (!camera || !controls) return;
+
+    syncBasisFromUpAxis();
+
+    const key = String(orientationKey || 'ISO').toUpperCase();
+    const orient = VIEWCUBE_ORIENTATIONS[key] || VIEWCUBE_ORIENTATIONS.ISO;
+
+    const center = controls.target.clone();
+    const dist = resolveSafeCameraDistance();
+
+    const localDir = new THREE.Vector3(orient.dir[0], orient.dir[1], orient.dir[2]).normalize();
+    let localUp = new THREE.Vector3(orient.up[0], orient.up[1], orient.up[2]).normalize();
+    if (Math.abs(localDir.dot(localUp)) > 0.999) {
+      localUp.set(0, 0, localDir.y >= 0 ? -1 : 1);
+    }
+
+    const worldDir = localDir.applyQuaternion(basisQuat).normalize();
+    const worldUp = localUp.applyQuaternion(basisQuat).normalize();
+    const targetPos = center.clone().addScaledVector(worldDir, dist);
 
     if (deps.tweenCamera) {
-      deps.tweenCamera(targetPos, center, targetUp, 450);
+      deps.tweenCamera(targetPos, center, worldUp, 450);
     } else {
+      camera.up.copy(worldUp);
       camera.position.copy(targetPos);
-      camera.up.copy(targetUp);
+      camera.lookAt(center);
       controls.target.copy(center);
       controls.update();
+      update();
     }
+  }
+
+  /**
+   * Roll the active camera around its view direction by angleRad (e.g. +-Math.PI / 2).
+   * @param {number} [angleRad]
+   * @param {{ duration?: number }} [options]
+   */
+  function rollCamera(angleRad = Math.PI / 2, options = {}) {
+    const camera = deps.getCamera ? deps.getCamera() : null;
+    const controls = deps.getControls ? deps.getControls() : null;
+    if (!camera || !controls) return null;
+
+    const target = controls.target ? controls.target.clone() : new THREE.Vector3();
+    const forward = target.clone().sub(camera.position);
+    if (forward.lengthSq() < 1e-10) {
+      camera.getWorldDirection(forward);
+    }
+    if (forward.lengthSq() < 1e-10) forward.set(0, 0, -1);
+    forward.normalize();
+
+    const curUp = (camera.up && camera.up.lengthSq() > 1e-8)
+      ? camera.up.clone().normalize()
+      : new THREE.Vector3(0, 1, 0);
+    curUp.addScaledVector(forward, -curUp.dot(forward));
+    if (curUp.lengthSq() < 1e-8) {
+      curUp.set(0, 1, 0).addScaledVector(forward, -forward.y);
+      if (curUp.lengthSq() < 1e-8) curUp.set(1, 0, 0);
+    }
+    curUp.normalize();
+
+    const qRoll = new THREE.Quaternion().setFromAxisAngle(forward, Number(angleRad) || 0);
+    const nextUp = curUp.clone().applyQuaternion(qRoll).normalize();
+    const duration = typeof options.duration === 'number' ? options.duration : 220;
+
+    if (deps.tweenCamera) {
+      deps.tweenCamera(camera.position.clone(), target, nextUp, duration);
+    } else {
+      camera.up.copy(nextUp);
+      camera.lookAt(target);
+      controls.target.copy(target);
+      controls.update();
+      update();
+    }
+    return nextUp;
+  }
+
+  /**
+   * Snap camera smoothly along a world triad axis ('+X'|'-X'|'+Y'|'-Y'|'+Z'|'-Z').
+   * @param {string} axisId
+   * @param {{ duration?: number }} [options]
+   */
+  function snapToAxis(axisId, options = {}) {
+    const camera = deps.getCamera ? deps.getCamera() : null;
+    const controls = deps.getControls ? deps.getControls() : null;
+    if (!camera || !controls) return null;
+
+    const normalized = String(axisId || '+X').trim().toUpperCase();
+    const canonicalId = (normalized === 'X' || normalized === 'Y' || normalized === 'Z')
+      ? ('+' + normalized)
+      : normalized;
+    const axisEntry = TRIAD_AXES.find((a) => a.id === canonicalId);
+    if (!axisEntry) return null;
+
+    syncBasisFromUpAxis();
+    const upCtrl = deps.getUpAxisController ? deps.getUpAxisController() : null;
+    const activeUp = upCtrl && typeof upCtrl.getEffectiveUpVector === 'function'
+      ? upCtrl.getEffectiveUpVector()
+      : new THREE.Vector3(0, 1, 0).applyQuaternion(basisQuat).normalize();
+
+    const dir = new THREE.Vector3(axisEntry.dir[0], axisEntry.dir[1], axisEntry.dir[2]).normalize();
+    const targetUp = activeUp.clone().addScaledVector(dir, -activeUp.dot(dir));
+    if (targetUp.lengthSq() < 1e-6) {
+      const preset = upCtrl && typeof upCtrl.getPreset === 'function'
+        ? upCtrl.getPreset()
+        : UP_AXIS_PRESETS.Y;
+      const frontVec = new THREE.Vector3(preset.front[0], preset.front[1], preset.front[2]).normalize();
+      const cand = dir.dot(activeUp) >= 0 ? frontVec.negate() : frontVec;
+      cand.addScaledVector(dir, -cand.dot(dir));
+      if (cand.lengthSq() > 1e-6) targetUp.copy(cand).normalize();
+      else targetUp.set(0, Math.abs(dir.y) < 0.9 ? 1 : 0, Math.abs(dir.y) < 0.9 ? 0 : -1).normalize();
+    } else {
+      targetUp.normalize();
+    }
+
+    const center = controls.target ? controls.target.clone() : new THREE.Vector3();
+    const dist = resolveSafeCameraDistance();
+    const targetPos = center.clone().addScaledVector(dir, dist);
+    const duration = typeof options.duration === 'number' ? options.duration : 350;
+
+    if (deps.tweenCamera) {
+      deps.tweenCamera(targetPos, center, targetUp, duration);
+    } else {
+      camera.up.copy(targetUp);
+      camera.position.copy(targetPos);
+      camera.lookAt(center);
+      controls.target.copy(center);
+      controls.update();
+      update();
+    }
+    return { axis: axisEntry.id, targetPos, targetUp };
   }
 
   function projectToCubeCanvas(x, y, z, w, h) {
@@ -376,21 +535,127 @@ export function createViewCubeEngine(deps = {}) {
     }
   }
 
+  function renderTriad2D() {
+    const mainCam = deps.getCamera ? deps.getCamera() : null;
+    const camQuatInv = mainCam ? mainCam.quaternion.clone().invert() : new THREE.Quaternion();
+
+    const w = (triadCanvas && triadCanvas.width > 0) ? triadCanvas.width : 70;
+    const h = (triadCanvas && triadCanvas.height > 0) ? triadCanvas.height : 70;
+    const cssW = 70;
+    const cssH = 70;
+    const cx = w * 0.5;
+    const cy = h * 0.5;
+    const armCss = 22;
+    const armPx = (w / cssW) * armCss;
+
+    const projected = TRIAD_AXES.map((ax) => {
+      tmpVec.set(ax.dir[0], ax.dir[1], ax.dir[2]).applyQuaternion(camQuatInv);
+      return {
+        id: ax.id,
+        label: ax.label,
+        color: ax.color,
+        positive: ax.positive,
+        dir: ax.dir,
+        x: cssW * 0.5 + tmpVec.x * armCss,
+        y: cssH * 0.5 - tmpVec.y * armCss,
+        canvasX: cx + tmpVec.x * armPx,
+        canvasY: cy - tmpVec.y * armPx,
+        depth: tmpVec.z
+      };
+    });
+
+    triadTipHitboxes = projected;
+    if (!triadCtx2d || !triadCanvas) return;
+
+    const ctx = triadCtx2d;
+    const scale = w / cssW;
+    const isLight = currentTheme === 'light';
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // Draw back-to-front so foreground tips sit cleanly above rear axes
+    const ordered = projected.slice().sort((a, b) => a.depth - b.depth);
+    for (const item of ordered) {
+      const isHovered = hoveredTriadAxis === item.id;
+      ctx.save();
+      ctx.beginPath();
+      if (!item.positive) {
+        ctx.setLineDash([2.5 * scale, 2.5 * scale]);
+      }
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(item.canvasX, item.canvasY);
+      ctx.strokeStyle = isHovered ? '#F97316' : item.color;
+      ctx.lineWidth = (item.positive ? 1.8 : 1.1) * scale;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const tipRadius = (isHovered ? 5.5 : (item.positive ? 3.5 : 2.6)) * scale;
+      ctx.beginPath();
+      ctx.arc(item.canvasX, item.canvasY, tipRadius, 0, Math.PI * 2);
+      ctx.fillStyle = isHovered ? '#EA580C' : item.color;
+      ctx.fill();
+
+      if (item.positive || isHovered) {
+        ctx.font = `700 ${Math.round(9.5 * scale)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+        ctx.fillStyle = isHovered ? '#F97316' : (isLight ? '#0F172A' : '#E2E8F0');
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const dx = item.canvasX - cx;
+        const dy = item.canvasY - cy;
+        const len = Math.hypot(dx, dy) || 1;
+        const labelDist = 8.5 * scale;
+        ctx.fillText(item.label, item.canvasX + (dx / len) * labelDist, item.canvasY + (dy / len) * labelDist);
+      }
+      ctx.restore();
+    }
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.4 * scale, 0, Math.PI * 2);
+    ctx.fillStyle = isLight ? '#475569' : '#94A3B8';
+    ctx.fill();
+  }
+
+  /**
+   * Hit-test clickable triad axis tips in CSS coordinates (0..70).
+   * @param {number} cssX
+   * @param {number} cssY
+   * @param {number} [maxRadius=13]
+   */
+  function hitTestTriadTip(cssX, cssY, maxRadius = 13) {
+    let best = null;
+    for (const tip of triadTipHitboxes) {
+      const dist = Math.hypot(cssX - tip.x, cssY - tip.y);
+      if (dist > maxRadius) continue;
+      if (!best || tip.depth > best.tip.depth + 0.12 || (Math.abs(tip.depth - best.tip.depth) <= 0.12 && dist < best.dist)) {
+        best = { tip, dist };
+      }
+    }
+    return best ? best.tip : null;
+  }
+
   function update() {
     if (!isInitialized || !cubeCamera || !cubeMesh) return;
     const mainCam = deps.getCamera ? deps.getCamera() : null;
     if (mainCam) {
-      cubeCamera.position.set(0, 0, 3.5).applyQuaternion(mainCam.quaternion);
-      cubeCamera.quaternion.copy(mainCam.quaternion);
+      const relQuat = basisQuatInv.clone().multiply(mainCam.quaternion);
+      cubeCamera.position.set(0, 0, 3.5).applyQuaternion(relQuat);
+      cubeCamera.quaternion.copy(relQuat);
       cubeCamera.updateMatrixWorld(true);
       cubeCamera.updateProjectionMatrix();
     }
     renderViewCube2D();
+    renderTriad2D();
   }
 
   /**
    * Initialize the ViewCube scene graph and optional DOM canvas bindings.
-   * @param {{ canvas?: HTMLCanvasElement | null, theme?: 'dark' | 'light' }} [options]
+   * @param {{
+   *   canvas?: HTMLCanvasElement | null,
+   *   triadCanvas?: HTMLCanvasElement | null,
+   *   rollCcwBtn?: HTMLElement | null,
+   *   rollCwBtn?: HTMLElement | null,
+   *   theme?: 'dark' | 'light'
+   * }} [options]
    */
   function init(options = {}) {
     if (options.theme) {
@@ -399,9 +664,15 @@ export function createViewCubeEngine(deps = {}) {
       currentTheme = store.get('theme') === 'light' ? 'light' : 'dark';
     }
 
+    syncBasisFromUpAxis();
+
     cubeCanvas = options.canvas !== undefined
       ? options.canvas
       : (typeof document !== 'undefined' ? /** @type {HTMLCanvasElement | null} */ (document.getElementById('viewcube-canvas')) : null);
+
+    triadCanvas = options.triadCanvas !== undefined
+      ? options.triadCanvas
+      : (typeof document !== 'undefined' ? /** @type {HTMLCanvasElement | null} */ (document.getElementById('triad-canvas')) : null);
 
     cubeScene = new THREE.Scene();
     cubeCamera = new THREE.OrthographicCamera(-1.4, 1.4, 1.4, -1.4, 0.1, 50);
@@ -416,6 +687,18 @@ export function createViewCubeEngine(deps = {}) {
         cubeCanvas.style.height = '110px';
       }
       cubeCtx2d = typeof cubeCanvas.getContext === 'function' ? cubeCanvas.getContext('2d') : null;
+    }
+
+    if (triadCanvas) {
+      const dpr = Math.min((typeof window !== 'undefined' && window.devicePixelRatio) || 1, 2.0);
+      triadCanvas.width = Math.round(70 * dpr);
+      triadCanvas.height = Math.round(70 * dpr);
+      if (triadCanvas.style) {
+        triadCanvas.style.width = '70px';
+        triadCanvas.style.height = '70px';
+        triadCanvas.style.pointerEvents = 'auto';
+      }
+      triadCtx2d = typeof triadCanvas.getContext === 'function' ? triadCanvas.getContext('2d') : null;
     }
 
     faceTexturesNormal = VIEWCUBE_FACE_NAMES.map((name) => createViewCubeFaceTexture(name, false, currentTheme));
@@ -518,11 +801,92 @@ export function createViewCubeEngine(deps = {}) {
       });
     }
 
+    if (triadCanvas && typeof triadCanvas.addEventListener === 'function') {
+      const getTriadCssCoords = (e) => {
+        const rect = typeof triadCanvas.getBoundingClientRect === 'function'
+          ? triadCanvas.getBoundingClientRect()
+          : { left: 0, top: 0, width: 70, height: 70 };
+        const rw = rect.width > 0 ? rect.width : 70;
+        const rh = rect.height > 0 ? rect.height : 70;
+        return {
+          x: ((Number(e.clientX) - (rect.left || 0)) / rw) * 70,
+          y: ((Number(e.clientY) - (rect.top || 0)) / rh) * 70
+        };
+      };
+      const onTriadMove = (e) => {
+        const pt = getTriadCssCoords(e);
+        const hit = hitTestTriadTip(pt.x, pt.y);
+        const nextHover = hit ? hit.id : null;
+        if (nextHover !== hoveredTriadAxis) {
+          hoveredTriadAxis = nextHover;
+          renderTriad2D();
+        }
+        if (triadCanvas.style) {
+          triadCanvas.style.cursor = hit ? 'pointer' : 'default';
+        }
+      };
+      const onTriadLeave = () => {
+        if (hoveredTriadAxis !== null) {
+          hoveredTriadAxis = null;
+          renderTriad2D();
+        }
+        if (triadCanvas.style) triadCanvas.style.cursor = 'default';
+      };
+      const onTriadClick = (e) => {
+        const pt = getTriadCssCoords(e);
+        const hit = hitTestTriadTip(pt.x, pt.y);
+        if (hit) {
+          snapToAxis(hit.id);
+        }
+      };
+      triadCanvas.addEventListener('pointermove', onTriadMove);
+      triadCanvas.addEventListener('pointerleave', onTriadLeave);
+      triadCanvas.addEventListener('click', onTriadClick);
+      unsubscribers.push(() => {
+        triadCanvas.removeEventListener('pointermove', onTriadMove);
+        triadCanvas.removeEventListener('pointerleave', onTriadLeave);
+        triadCanvas.removeEventListener('click', onTriadClick);
+      });
+    }
+
+    const rollCcwBtn = options.rollCcwBtn !== undefined
+      ? options.rollCcwBtn
+      : (typeof document !== 'undefined' ? document.getElementById('vc-btn-roll-ccw') : null);
+    const rollCwBtn = options.rollCwBtn !== undefined
+      ? options.rollCwBtn
+      : (typeof document !== 'undefined' ? document.getElementById('vc-btn-roll-cw') : null);
+    if (rollCcwBtn && typeof rollCcwBtn.addEventListener === 'function') {
+      const onRollCcw = (e) => {
+        e?.preventDefault?.();
+        rollCamera(Math.PI / 2);
+      };
+      rollCcwBtn.addEventListener('click', onRollCcw);
+      unsubscribers.push(() => rollCcwBtn.removeEventListener?.('click', onRollCcw));
+    }
+    if (rollCwBtn && typeof rollCwBtn.addEventListener === 'function') {
+      const onRollCw = (e) => {
+        e?.preventDefault?.();
+        rollCamera(-Math.PI / 2);
+      };
+      rollCwBtn.addEventListener('click', onRollCw);
+      unsubscribers.push(() => rollCwBtn.removeEventListener?.('click', onRollCw));
+    }
+
     // Automatically rebuild face textures on themeChanged
     unsubscribers.push(
       store.on('themeChanged', (payload) => {
         const theme = payload && (payload.value || payload.theme);
         if (theme) setTheme(theme);
+      })
+    );
+    unsubscribers.push(
+      store.on('upAxisChanged', (payload) => {
+        if (payload && payload.preset) {
+          syncBasisFromPreset(payload.preset);
+        } else {
+          syncBasisFromUpAxis();
+        }
+        update();
       })
     );
 
@@ -552,6 +916,10 @@ export function createViewCubeEngine(deps = {}) {
       if (hb.material && !Array.isArray(hb.material)) hb.material.dispose();
     }
     hitboxMeshes.length = 0;
+    triadTipHitboxes = [];
+    hoveredTriadAxis = null;
+    triadCanvas = null;
+    triadCtx2d = null;
     cubeScene = null;
     cubeCamera = null;
     isInitialized = false;
@@ -564,6 +932,10 @@ export function createViewCubeEngine(deps = {}) {
     getTheme: () => currentTheme,
     getFaceTextures: () => ({ normal: faceTexturesNormal.slice(), hover: faceTexturesHover.slice() }),
     rotateToOrientation,
+    rollCamera,
+    snapToAxis,
+    getBasisQuaternion: () => basisQuat.clone(),
+    getTriadHitboxes: () => triadTipHitboxes.map((t) => ({ ...t })),
     orientations: VIEWCUBE_ORIENTATIONS,
     getHitboxes: () => hitboxMeshes,
     dispose

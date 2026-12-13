@@ -13,10 +13,11 @@
  */
 
 import * as THREE from 'three';
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 
 import { cadStore } from '../core/cadStore.js';
+import { createCadOrbitController } from './cadOrbitController.js';
+import { createUpAxisController, computeFloorFrameForBox } from './upAxisFrame.js';
 import { createCameraFraming } from './cameraFraming.js';
 import { createSsaoPipeline } from './ssaoPipeline.js';
 import { createRealViewEngine, generatePmremFromProceduralDome, updateKeyLightShadowFrustum } from './realViewEngine.js';
@@ -26,6 +27,19 @@ import { createExplodedView } from './explodedView.js';
 import { createViewCubeEngine } from './viewCubeEngine.js';
 import { createMaterialsEngine } from './materialsEngine.js';
 
+/** @typedef {'auto' | 'dark' | 'light' | 'subtle'} EdgeStyle */
+
+/**
+ * Normalize edge style token.
+ * @param {unknown} style
+ * @returns {EdgeStyle}
+ */
+function normalizeEdgeStyle(style) {
+  const s = typeof style === 'string' ? style.trim().toLowerCase() : 'auto';
+  if (s === 'dark' || s === 'light' || s === 'subtle') return s;
+  return 'auto';
+}
+
 /**
  * @typedef {Object} ModelCacheAdapter
  * @property {(cacheKey: string, modelData: any, meta?: any) => (Promise<any> | any)} [saveModel]
@@ -34,7 +48,7 @@ import { createMaterialsEngine } from './materialsEngine.js';
  */
 
 /**
- * Configure CAD-standard mouse navigation on OrbitControls (Left/Right: PAN, Middle: ROTATE)
+ * Configure CAD-standard mouse navigation on orbit controls (Left: PAN, Middle: ROTATE, Right: null)
  * and suppress the browser context menu on the viewport canvas.
  * @param {any} controls
  * @param {EventTarget | null} [domElement]
@@ -45,7 +59,7 @@ export function applyCadMouseNavigation(controls, domElement) {
     controls.mouseButtons = {
       LEFT: THREE.MOUSE.PAN,
       MIDDLE: THREE.MOUSE.ROTATE,
-      RIGHT: THREE.MOUSE.PAN
+      RIGHT: null
     };
   }
   if (domElement && typeof domElement.addEventListener === 'function') {
@@ -223,7 +237,7 @@ export function createRendererCore(options = {}) {
   let perspCamera = null;
   /** @type {THREE.OrthographicCamera | null} */
   let orthoCamera = null;
-  /** @type {OrbitControls | null} */
+  /** @type {any} */
   let controls = null;
 
   /** @type {THREE.HemisphereLight | null} */
@@ -248,6 +262,20 @@ export function createRendererCore(options = {}) {
   const measureGroup = new THREE.Group();
   const explodeTrailsGroup = new THREE.Group();
   const sectionStencilGroup = new THREE.Group();
+  const originAxesGroup = new THREE.Group();
+  originAxesGroup.name = 'origin_axes_triad';
+
+  let gridVisible = store.get('gridVisible') !== undefined ? Boolean(store.get('gridVisible')) : true;
+  let contactShadowVisible = store.get('contactShadowVisible') !== undefined ? Boolean(store.get('contactShadowVisible')) : true;
+  let originAxesVisible = Boolean(store.get('originAxesVisible'));
+  /** @type {EdgeStyle} */
+  let currentEdgeStyle = normalizeEdgeStyle(store.get('edgeStyle'));
+  originAxesGroup.visible = originAxesVisible;
+
+  const upAxisController = createUpAxisController(store);
+  const cursorRaycaster = new THREE.Raycaster();
+  const _tmpColor = new THREE.Color();
+  const _tmpSrgb = new THREE.Color();
 
   /** @type {any[]} */
   let modelBodies = [];
@@ -264,6 +292,7 @@ export function createRendererCore(options = {}) {
   let animFrameId = null;
   const lastCameraPos = new THREE.Vector3(Infinity, Infinity, Infinity);
   const lastCameraQuat = new THREE.Quaternion();
+  const lastCameraUp = new THREE.Vector3(Infinity, Infinity, Infinity);
   let lastCameraZoom = -1;
 
   // Injected ModelCache adapter (optional until modelCache.js merges)
@@ -314,15 +343,42 @@ export function createRendererCore(options = {}) {
         if (baseSize > 0) {
           const box = new THREE.Box3().setFromObject(modelGroup);
           if (!box.isEmpty()) {
-            const size = box.getSize(new THREE.Vector3());
-            const center = box.getCenter(new THREE.Vector3());
-            const neededW = Math.max(size.x * 2.0, size.z * 2.0, baseSize);
-            const scaleXZ = Math.max(1.0, neededW / baseSize);
-            contactShadowMesh.position.x = center.x;
-            contactShadowMesh.position.z = center.z;
-            contactShadowMesh.scale.set(scaleXZ, 1, scaleXZ);
+            const frame = computeFloorFrameForBox(box, upAxisController.getPreset(), upAxisController.getCustomFloorPlane());
+            const neededW = Math.max(frame.span * 2.0, baseSize);
+            const scaleSpan = Math.max(1.0, neededW / baseSize);
+            contactShadowMesh.position.copy(frame.position).addScaledVector(frame.normal, -0.01);
+            contactShadowMesh.quaternion.copy(frame.quaternion);
+            contactShadowMesh.scale.set(scaleSpan, 1, scaleSpan);
           }
         }
+      }
+    }));
+    unsubscribers.push(store.on('upAxisChanged', () => {
+      if (controls && typeof controls.setUpAxisVector === 'function') {
+        controls.setUpAxisVector(upAxisController.getEffectiveUpVector());
+      }
+      syncFloorAndLightToUpAxis();
+      viewCubeEngine.update();
+      invalidateShadowMapAndRender(3);
+    }));
+    unsubscribers.push(store.on('displayModeChanged', (payload) => {
+      const mode = (payload && (payload.value || payload.displayMode)) || displayModes.getDisplayMode();
+      syncDisplayModeOverlays(mode);
+    }));
+    unsubscribers.push(store.on('change', (payload) => {
+      if (!payload) return;
+      const { key, value } = payload;
+      if (key === 'orbitMode' && controls && typeof controls.setOrbitMode === 'function') {
+        controls.setOrbitMode(value);
+        requestRender(2);
+      } else if (key === 'gridVisible' && Boolean(value) !== gridVisible) {
+        setGridVisible(value);
+      } else if (key === 'contactShadowVisible' && Boolean(value) !== contactShadowVisible) {
+        setContactShadowVisible(value);
+      } else if (key === 'originAxesVisible' && Boolean(value) !== originAxesVisible) {
+        setOriginAxesVisible(value);
+      } else if (key === 'edgeStyle' && normalizeEdgeStyle(value) !== currentEdgeStyle) {
+        setEdgeStyle(value);
       }
     }));
   }
@@ -393,6 +449,30 @@ export function createRendererCore(options = {}) {
     requestRender
   });
 
+  /**
+   * Re-apply v4.5 edge style and grid/shadow visibility after display mode changes
+   * (including idempotent setDisplayMode calls).
+   * @param {string} mode
+   */
+  function syncDisplayModeOverlays(mode) {
+    if (mode !== 'hlr') {
+      setEdgeStyle(currentEdgeStyle);
+    }
+    if (gridHelper) {
+      gridHelper.visible = gridVisible && !realViewEngine.isActive() && mode !== 'hlr';
+    }
+    if (contactShadowMesh && !realViewEngine.isActive()) {
+      contactShadowMesh.visible = contactShadowVisible && mode !== 'hlr';
+    }
+  }
+
+  const origSetDisplayMode = displayModes.setDisplayMode;
+  displayModes.setDisplayMode = (mode, override) => {
+    const appliedMode = origSetDisplayMode(mode, override);
+    syncDisplayModeOverlays(appliedMode);
+    return appliedMode;
+  };
+
   const cameraFraming = createCameraFraming({
     getCamera: () => camera,
     setCamera: (cam) => {
@@ -406,28 +486,15 @@ export function createRendererCore(options = {}) {
     getControls: () => controls,
     getModelGroup: () => modelGroup,
     getRenderer: () => renderer,
+    getUpAxisController: () => upAxisController,
+    store,
     requestRender,
-    onAutoFit: (box, center, size) => {
+    onAutoFit: (box) => {
       sectionEngine.setSectionBox(box);
+      const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 1);
       ssaoPipeline.setModelRadius(maxDim * 0.5);
-
-      if (scene) {
-        if (gridHelper) scene.remove(gridHelper);
-        gridHelper = new THREE.GridHelper(Math.max(maxDim * 2.5, 20), 20, 0x2d3340, 0x1f232c);
-        gridHelper.position.set(center.x, box.min.y - 0.02, center.z);
-        gridHelper.visible = !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
-        scene.add(gridHelper);
-      }
-
-      if (realViewEngine.isActive()) {
-        realViewEngine.updateRealViewFloor(true);
-      } else {
-        updateGroundContactShadow(box, center, size);
-      }
-
-      updateKeyLightShadowFrustum(keyLight, box);
-      if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+      syncFloorAndLightToUpAxis(box);
     },
     onViewCubeUpdate: () => viewCubeEngine.update()
   });
@@ -448,17 +515,229 @@ export function createRendererCore(options = {}) {
     getCamera: () => camera,
     getControls: () => controls,
     getModelGroup: () => modelGroup,
+    getUpAxisController: () => upAxisController,
     computeSafeCameraDistance: (box, padding) => cameraFraming.computeSafeCameraDistance(box, padding),
     tweenCamera: (pos, target, up, dur) => cameraFraming.tweenCamera(pos, target, up, dur),
     toggleProjectionMode: () => cameraFraming.toggleProjectionMode()
   });
 
   /**
+   * Compute sRGB perceptual luminance [0..1] for a body under THREE.ColorManagement.
+   * @param {any} body
+   */
+  function computeBodyLuminance(body) {
+    _tmpColor.setHex(0xb8c0cc);
+    if (body) {
+      if (body.customColor) {
+        _tmpColor.copy(resolveThreeColor(body.customColor));
+      } else if (body.material && !body.material.vertexColors && body.material.color) {
+        _tmpColor.copy(body.material.color);
+      } else if (body.mesh?.geometry?.attributes?.color) {
+        const colAttr = body.mesh.geometry.attributes.color;
+        const count = colAttr.count;
+        if (count > 0) {
+          const step = Math.max(1, Math.floor(count / 64));
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          let samples = 0;
+          for (let i = 0; i < count; i += step) {
+            r += colAttr.getX(i);
+            g += colAttr.getY(i);
+            b += colAttr.getZ(i);
+            samples++;
+          }
+          if (samples > 0) {
+            _tmpColor.setRGB(r / samples, g / samples, b / samples);
+          }
+        }
+      } else if (body.originalColor) {
+        _tmpColor.copy(body.originalColor);
+      }
+    }
+    _tmpColor.getRGB(_tmpSrgb, THREE.SRGBColorSpace);
+    return 0.2126 * _tmpSrgb.r + 0.7152 * _tmpSrgb.g + 0.0722 * _tmpSrgb.b;
+  }
+
+  function rebuildOriginAxes(axisLength = 25) {
+    while (originAxesGroup.children.length > 0) {
+      const obj = /** @type {THREE.Line} */ (originAxesGroup.children[0]);
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material && !Array.isArray(obj.material)) obj.material.dispose();
+      originAxesGroup.remove(obj);
+    }
+    const len = Math.max(Number(axisLength) || 25, 1);
+    const specs = [
+      { axis: 'X', dir: [len, 0, 0], color: 0xef4444 },
+      { axis: 'Y', dir: [0, len, 0], color: 0x22c55e },
+      { axis: 'Z', dir: [0, 0, len], color: 0x3b82f6 }
+    ];
+    for (const s of specs) {
+      const geom = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(s.dir[0], s.dir[1], s.dir[2])
+      ]);
+      const mat = new THREE.LineBasicMaterial({ color: s.color, transparent: true, opacity: 0.92, depthTest: true });
+      const line = new THREE.Line(geom, mat);
+      line.name = 'origin_axis_' + s.axis;
+      line.userData = { axis: s.axis };
+      originAxesGroup.add(line);
+    }
+    originAxesGroup.visible = originAxesVisible;
+  }
+
+  /** @param {boolean} visible */
+  function setGridVisible(visible) {
+    gridVisible = Boolean(visible);
+    store.set('gridVisible', gridVisible, { silent: true });
+    if (gridHelper) {
+      gridHelper.visible = gridVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+    }
+    requestRender(2);
+    return gridVisible;
+  }
+
+  /** @param {boolean} visible */
+  function setContactShadowVisible(visible) {
+    contactShadowVisible = Boolean(visible);
+    store.set('contactShadowVisible', contactShadowVisible, { silent: true });
+    if (contactShadowMesh) {
+      contactShadowMesh.visible = contactShadowVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+    }
+    requestRender(2);
+    return contactShadowVisible;
+  }
+
+  /** @param {boolean} visible */
+  function setOriginAxesVisible(visible) {
+    originAxesVisible = Boolean(visible);
+    store.set('originAxesVisible', originAxesVisible, { silent: true });
+    if (originAxesGroup.children.length === 0) {
+      let maxDim = 25;
+      if (modelGroup.children.length > 0) {
+        const box = new THREE.Box3().setFromObject(modelGroup);
+        if (!box.isEmpty()) {
+          const sz = box.getSize(new THREE.Vector3());
+          maxDim = Math.max(sz.x, sz.y, sz.z, 1);
+        }
+      }
+      rebuildOriginAxes(Math.max(maxDim * 0.45, 10));
+    }
+    originAxesGroup.visible = originAxesVisible;
+    requestRender(2);
+    return originAxesVisible;
+  }
+
+  /**
+   * Set CAD edge appearance style ('auto' | 'dark' | 'light' | 'subtle').
+   * In 'auto', inspects per-body sRGB luminance and picks light edges (0xdbeafe) on dark parts
+   * and crisp slate (0x0f172a) on light/metallic parts.
+   * @param {string} style
+   */
+  function setEdgeStyle(style) {
+    const nextStyle = normalizeEdgeStyle(style);
+    currentEdgeStyle = nextStyle;
+    store.set('edgeStyle', nextStyle, { silent: true });
+
+    const isHlr = displayModes.getDisplayMode() === 'hlr';
+    for (const b of modelBodies) {
+      if (!b || !b.edgesMat) continue;
+      if (isHlr) continue;
+
+      if (nextStyle === 'dark') {
+        b.edgesMat.color.setHex(0x0f172a);
+        b.edgesMat.opacity = b.isGhosted ? 0.45 : 0.85;
+      } else if (nextStyle === 'light') {
+        b.edgesMat.color.setHex(0xdbeafe);
+        b.edgesMat.opacity = b.isGhosted ? 0.45 : 0.90;
+      } else if (nextStyle === 'subtle') {
+        const lum = computeBodyLuminance(b);
+        b.edgesMat.color.setHex(lum < 0.24 ? 0x94a3b8 : 0x334155);
+        b.edgesMat.opacity = b.isGhosted ? 0.25 : 0.40;
+      } else {
+        const lum = computeBodyLuminance(b);
+        b.edgesMat.color.setHex(lum < 0.24 ? 0xdbeafe : 0x0f172a);
+        b.edgesMat.opacity = b.isGhosted ? 0.45 : 0.85;
+      }
+      b.edgesMat.needsUpdate = true;
+    }
+    requestRender(2);
+    return currentEdgeStyle;
+  }
+
+  /**
+   * Align GridHelper, contact shadow mesh, RealView floor, and directional keyLight
+   * to the active Up-Axis Frame without mutating raw model vertex buffers.
+   * @param {THREE.Box3} [boxOverride]
+   */
+  function syncFloorAndLightToUpAxis(boxOverride) {
+    if (!modelGroup || modelGroup.children.length === 0) return;
+    const box = boxOverride || new THREE.Box3().setFromObject(modelGroup);
+    if (!box || box.isEmpty()) return;
+
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 1);
+    const frame = computeFloorFrameForBox(box, upAxisController.getPreset(), upAxisController.getCustomFloorPlane());
+
+    if (scene) {
+      if (gridHelper) {
+        scene.remove(gridHelper);
+        if (gridHelper.geometry) gridHelper.geometry.dispose();
+        if (gridHelper.material && !Array.isArray(gridHelper.material)) gridHelper.material.dispose();
+      }
+      const gridSize = Math.max(frame.span * 2.5, maxDim * 2.5, 20);
+      gridHelper = new THREE.GridHelper(gridSize, 20, 0x2d3340, 0x1f232c);
+      gridHelper.position.copy(frame.position).addScaledVector(frame.normal, -0.02);
+      gridHelper.quaternion.copy(frame.quaternion);
+      gridHelper.visible = gridVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+      scene.add(gridHelper);
+    }
+
+    if (realViewEngine.isActive()) {
+      realViewEngine.updateRealViewFloor(true);
+      if (scene) {
+        const rvDisc = scene.getObjectByName('realview_floor_disc');
+        const rvShadow = scene.getObjectByName('realview_ground_shadow_plane');
+        const rvReflector = scene.getObjectByName('realview_floor_reflector');
+        if (rvDisc) {
+          rvDisc.position.copy(frame.position).addScaledVector(frame.normal, -0.010);
+          rvDisc.quaternion.copy(frame.quaternion);
+        }
+        if (rvShadow) {
+          rvShadow.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
+          rvShadow.quaternion.copy(frame.quaternion);
+        }
+        if (rvReflector) {
+          rvReflector.position.copy(frame.position).addScaledVector(frame.normal, -0.015);
+          const reflQ = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), frame.normal);
+          rvReflector.quaternion.copy(reflQ);
+        }
+      }
+    } else {
+      updateGroundContactShadow(box, center, size, frame);
+    }
+
+    updateKeyLightShadowFrustum(keyLight, box);
+    if (keyLight) {
+      const shadowDistance = Math.max(maxDim * 2.5, 10.0);
+      const localLightDir = new THREE.Vector3(1.2, 2.0, 1.5).normalize().applyQuaternion(frame.quaternion);
+      keyLight.position.copy(center).addScaledVector(localLightDir, shadowDistance);
+      keyLight.target.position.copy(center);
+      keyLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    rebuildOriginAxes(Math.max(maxDim * 0.45, 10));
+    if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
+  }
+
+  /**
    * @param {THREE.Box3} box
    * @param {THREE.Vector3} center
    * @param {THREE.Vector3} size
+   * @param {{ position: THREE.Vector3, quaternion: THREE.Quaternion, normal: THREE.Vector3, span: number }} [frameOverride]
    */
-  function updateGroundContactShadow(box, center, size) {
+  function updateGroundContactShadow(box, center, size, frameOverride) {
     if (!scene || !box || box.isEmpty()) return;
     if (!contactShadowMaterial) {
       contactShadowMaterial = new THREE.ShadowMaterial({
@@ -471,15 +750,17 @@ export function createRendererCore(options = {}) {
       scene.remove(contactShadowMesh);
       if (contactShadowMesh.geometry) contactShadowMesh.geometry.dispose();
     }
-    const shadowW = Math.max(size.x * 2.0, size.z * 2.0, 20);
+    const frame = frameOverride || computeFloorFrameForBox(box, upAxisController.getPreset(), upAxisController.getCustomFloorPlane());
+    const shadowW = Math.max(frame.span * 2.0, 20);
     const geom = new THREE.PlaneGeometry(shadowW, shadowW);
     geom.rotateX(-Math.PI / 2);
     contactShadowMesh = new THREE.Mesh(geom, contactShadowMaterial);
-    contactShadowMesh.position.set(center.x, box.min.y - 0.01, center.z);
+    contactShadowMesh.position.copy(frame.position).addScaledVector(frame.normal, -0.01);
+    contactShadowMesh.quaternion.copy(frame.quaternion);
     contactShadowMesh.receiveShadow = true;
     contactShadowMesh.name = 'ground_contact_shadow';
     contactShadowMesh.userData = { baseSize: shadowW };
-    contactShadowMesh.visible = !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
+    contactShadowMesh.visible = contactShadowVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
     scene.add(contactShadowMesh);
   }
 
@@ -894,6 +1175,13 @@ export function createRendererCore(options = {}) {
 
     ssaoPipeline.evaluateAutoSsao(totalTriangles, realViewEngine.isActive());
 
+    // Auto-detect optimal up-axis (strictly read-only; never mutates raw CAD vertex coordinates)
+    upAxisController.applyAutoForModel(activeCadFormat, modelBodies, data);
+    if (controls && typeof controls.setUpAxisVector === 'function') {
+      controls.setUpAxisVector(upAxisController.getEffectiveUpVector());
+    }
+    setEdgeStyle(currentEdgeStyle);
+
     // Default to Orthographic Camera on model load
     if (camera && !/** @type {any} */ (camera).isOrthographicCamera) {
       cameraFraming.setProjectionMode('ortho');
@@ -945,6 +1233,8 @@ export function createRendererCore(options = {}) {
     }
     if (gridHelper && scene) {
       scene.remove(gridHelper);
+      if (gridHelper.geometry) gridHelper.geometry.dispose();
+      if (gridHelper.material && !Array.isArray(gridHelper.material)) gridHelper.material.dispose();
       gridHelper = null;
     }
 
@@ -978,11 +1268,13 @@ export function createRendererCore(options = {}) {
     if (!camera) return false;
     const posDiff = camera.position.distanceToSquared(lastCameraPos);
     const quatDot = Math.abs(camera.quaternion.dot(lastCameraQuat));
+    const upDiff = camera.up.distanceToSquared(lastCameraUp);
     const curZoom = /** @type {any} */ (camera).zoom || 1;
     const zoomDiff = Math.abs(curZoom - lastCameraZoom);
-    if (posDiff > 1e-8 || (1.0 - quatDot) > 1e-7 || zoomDiff > 1e-6) {
+    if (posDiff > 1e-8 || (1.0 - quatDot) > 1e-7 || upDiff > 1e-8 || zoomDiff > 1e-6) {
       lastCameraPos.copy(camera.position);
       lastCameraQuat.copy(camera.quaternion);
+      lastCameraUp.copy(camera.up);
       lastCameraZoom = curZoom;
       return true;
     }
@@ -1035,6 +1327,8 @@ export function createRendererCore(options = {}) {
     scene.add(measureGroup);
     scene.add(explodeTrailsGroup);
     scene.add(sectionStencilGroup);
+    scene.add(originAxesGroup);
+    rebuildOriginAxes(25);
 
     const w = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
     const h = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
@@ -1072,11 +1366,39 @@ export function createRendererCore(options = {}) {
     studioEnvTexture = generatePmremFromProceduralDome(renderer, false);
     if (studioEnvTexture) scene.environment = studioEnvTexture;
 
-    controls = initOpts.controls || new OrbitControls(camera, renderer.domElement);
+    controls = initOpts.controls || createCadOrbitController(camera, renderer.domElement, {
+      upAxis: upAxisController.getEffectiveUpVector(),
+      orbitMode: store.get('orbitMode') || 'free'
+    });
     if (!initOpts.controls && controls) {
       controls.enableDamping = true;
       controls.dampingFactor = 0.08;
       controls.screenSpacePanning = true;
+      if (typeof controls.setRaycastProvider === 'function') {
+        controls.setRaycastProvider((clientX, clientY) => {
+          if (!camera || !modelBodies || modelBodies.length === 0) return null;
+          const ndc = cameraFraming.getViewportMouseNDC(clientX, clientY);
+          cursorRaycaster.setFromCamera(ndc, camera);
+          /** @type {THREE.Object3D[]} */
+          const targets = [];
+          for (const b of modelBodies) {
+            if (b && b.mesh && b.mesh.visible) targets.push(b.mesh);
+          }
+          if (targets.length === 0) return null;
+          const hits = cursorRaycaster.intersectObjects(targets, false);
+          if (!hits || hits.length === 0) return null;
+          const activeClips = sectionEngine.getActiveSectionPlanes ? sectionEngine.getActiveSectionPlanes() : [];
+          if (activeClips && activeClips.length > 0) {
+            for (const h of hits) {
+              if (activeClips.every((pl) => pl.distanceToPoint(h.point) >= -1e-4)) {
+                return h.point;
+              }
+            }
+            return null;
+          }
+          return hits[0].point;
+        });
+      }
     }
     unsubscribers.push(applyCadMouseNavigation(controls, renderer.domElement));
     if (controls && typeof controls.addEventListener === 'function') {
@@ -1167,6 +1489,12 @@ export function createRendererCore(options = {}) {
       studioEnvTexture.dispose();
       studioEnvTexture = null;
     }
+    while (originAxesGroup.children.length > 0) {
+      const obj = /** @type {THREE.Line} */ (originAxesGroup.children[0]);
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material && !Array.isArray(obj.material)) obj.material.dispose();
+      originAxesGroup.remove(obj);
+    }
     if (controls) {
       controls.dispose();
       controls = null;
@@ -1208,6 +1536,16 @@ export function createRendererCore(options = {}) {
     getModelBodies: () => modelBodies,
     getMeasureGroup: () => measureGroup,
     getModelEdgeFeatures: () => modelEdgeFeatures,
+    getGridHelper: () => gridHelper,
+    getContactShadowMesh: () => contactShadowMesh,
+    getOriginAxesGroup: () => originAxesGroup,
+    // Up-Axis, Orbit & Viewport Helpers
+    upAxisController,
+    get orbitController() { return controls; },
+    setGridVisible,
+    setContactShadowVisible,
+    setOriginAxesVisible,
+    setEdgeStyle,
     // Sub-engine APIs
     cameraFraming,
     ssaoPipeline,

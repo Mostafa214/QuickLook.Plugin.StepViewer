@@ -714,7 +714,7 @@ test('rendererCore: per-face brepFaces paints 3 distinct colors without bleeding
   assert.equal(body.edgeMesh.geometry.attributes.position.count, 5, 'edgeLines must keep original pre-split position attribute');
   assert.equal(body.edgeMesh.geometry.index.count, 6);
 
-  // Verify CAD mouse navigation mapping (LEFT: PAN, MIDDLE: ROTATE, RIGHT: PAN) + contextmenu preventDefault
+  // Verify CAD mouse navigation mapping (LEFT: PAN, MIDDLE: ROTATE, RIGHT: null) + contextmenu preventDefault
   const mockControls = { mouseButtons: null };
   let ctxHandler = null;
   let prevented = false;
@@ -725,7 +725,7 @@ test('rendererCore: per-face brepFaces paints 3 distinct colors without bleeding
   const cleanupNav = applyCadMouseNavigation(mockControls, /** @type {any} */ (mockDom));
   assert.equal(mockControls.mouseButtons.LEFT, THREE.MOUSE.PAN);
   assert.equal(mockControls.mouseButtons.MIDDLE, THREE.MOUSE.ROTATE);
-  assert.equal(mockControls.mouseButtons.RIGHT, THREE.MOUSE.PAN);
+  assert.equal(mockControls.mouseButtons.RIGHT, null);
   assert.ok(typeof ctxHandler === 'function');
   ctxHandler({ preventDefault() { prevented = true; } });
   assert.equal(prevented, true);

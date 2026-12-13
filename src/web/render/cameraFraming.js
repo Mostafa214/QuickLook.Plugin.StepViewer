@@ -121,6 +121,9 @@ export function computeSafeCameraDistance(targetBox, padding = 1.25, opts = {}) 
  *   getControls: () => any,
  *   getModelGroup: () => (THREE.Object3D | null),
  *   getRenderer?: () => (THREE.WebGLRenderer | null),
+ *   getUpAxisController?: () => any,
+ *   upAxisController?: any,
+ *   store?: any,
  *   requestRender?: (frames?: number) => void,
  *   onCameraSwitched?: (mode: 'ortho' | 'persp', cam: THREE.Camera) => void,
  *   onAutoFit?: (box: THREE.Box3, center: THREE.Vector3, size: THREE.Vector3, distance: number) => void,
@@ -145,7 +148,66 @@ export function createCameraFraming(ctx) {
   /** @type {{ reqId: number, prevDamping: boolean } | null} */
   let activeCameraTween = null;
 
+  /** @type {Map<number, { slot: number, label: string, position: [number, number, number], target: [number, number, number], up: [number, number, number], zoom: number, isOrtho: boolean, savedAt: number }>} */
+  const bookmarksBySlot = new Map();
+
   const requestRender = ctx.requestRender || (() => {});
+
+  function getUpController() {
+    if (typeof ctx.getUpAxisController === 'function') return ctx.getUpAxisController();
+    return ctx.upAxisController || null;
+  }
+
+  /** @returns {Record<string, THREE.Vector3>} */
+  function getActiveStandardViews() {
+    const upCtrl = getUpController();
+    if (upCtrl && typeof upCtrl.getStandardViews === 'function') {
+      return upCtrl.getStandardViews();
+    }
+    return {
+      iso: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.iso).normalize(),
+      top: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.top),
+      bottom: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.bottom),
+      front: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.front),
+      back: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.back),
+      right: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.right),
+      left: new THREE.Vector3(...STANDARD_VIEW_DIRECTIONS.left),
+      up: new THREE.Vector3(0, 1, 0)
+    };
+  }
+
+  function getActiveUpVector() {
+    const upCtrl = getUpController();
+    if (upCtrl && typeof upCtrl.getEffectiveUpVector === 'function') {
+      return upCtrl.getEffectiveUpVector();
+    }
+    return new THREE.Vector3(0, 1, 0);
+  }
+
+  /**
+   * Ensure an up vector is strictly non-collinear with (eyePos - lookTarget) for Matrix4.lookAt.
+   * @param {THREE.Vector3} eyePos
+   * @param {THREE.Vector3} lookTarget
+   * @param {THREE.Vector3} desiredUp
+   */
+  function resolveOrthogonalUp(eyePos, lookTarget, desiredUp) {
+    const dir = eyePos.clone().sub(lookTarget);
+    if (dir.lengthSq() < 1e-10) {
+      return desiredUp && desiredUp.lengthSq() > 1e-8 ? desiredUp.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    }
+    dir.normalize();
+    const base = desiredUp && desiredUp.lengthSq() > 1e-8 ? desiredUp.clone().normalize() : getActiveUpVector();
+    const proj = base.clone().addScaledVector(dir, -base.dot(dir));
+    if (proj.lengthSq() > 1e-6) {
+      return proj.normalize();
+    }
+    const views = getActiveStandardViews();
+    const fallback = dir.dot(views.up) >= 0 ? views.front.clone().negate() : views.front.clone();
+    fallback.addScaledVector(dir, -fallback.dot(dir));
+    if (fallback.lengthSq() > 1e-6) return fallback.normalize();
+    const alt = Math.abs(dir.z) < 0.9 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(1, 0, 0);
+    return alt.addScaledVector(dir, -alt.dot(dir)).normalize();
+  }
 
   function applyInsetToAllCameras(insetPx, viewport) {
     const ortho = ctx.getOrthoCamera();
@@ -231,14 +293,14 @@ export function createCameraFraming(ctx) {
   }
 
   /**
-   * Spherical geodesic quaternion slerp camera tween (zero OrbitControls roll).
+   * Spherical geodesic quaternion slerp camera tween (supports free tumble & arbitrary up axes).
    * @param {THREE.Vector3} targetPos
    * @param {THREE.Vector3 | null} targetLookAt
-   * @param {THREE.Vector3} [targetUp]
+   * @param {THREE.Vector3 | null} [targetUp]
    * @param {number} [duration=350]
    * @param {number | null} [targetZoom=null]
    */
-  function tweenCamera(targetPos, targetLookAt, targetUp = new THREE.Vector3(0, 1, 0), duration = 350, targetZoom = null) {
+  function tweenCamera(targetPos, targetLookAt, targetUp = null, duration = 350, targetZoom = null) {
     const camera = ctx.getCamera();
     const controls = ctx.getControls();
     if (!camera || !controls) return;
@@ -253,24 +315,27 @@ export function createCameraFraming(ctx) {
     const adjustedTargetPos = targetPos.clone();
     const endDist = Math.max(adjustedTargetPos.distanceTo(endTarget), 0.001);
 
-    // Prevent OrbitControls polar singularity on TOP / BOTTOM views
-    const horizDist = Math.hypot(adjustedTargetPos.x - endTarget.x, adjustedTargetPos.z - endTarget.z);
-    if (horizDist < Math.max(endDist * 1e-4, 1e-5)) {
-      const signY = adjustedTargetPos.y >= endTarget.y ? 1 : -1;
-      adjustedTargetPos.z = endTarget.z + signY * Math.max(endDist * 1e-4, 1e-4);
-    }
+    const candidateUp = (targetUp && targetUp.lengthSq() > 1e-8)
+      ? targetUp.clone().normalize()
+      : getActiveUpVector();
+    const safeDestUp = resolveOrthogonalUp(adjustedTargetPos, endTarget, candidateUp);
+    const destMat = new THREE.Matrix4().lookAt(adjustedTargetPos, endTarget, safeDestUp);
+    const destQuat = new THREE.Quaternion().setFromRotationMatrix(destMat);
+    const finalCamUp = new THREE.Vector3(0, 1, 0).applyQuaternion(destQuat).normalize();
 
     // Immediate snap in headless environments or duration <= 0
     if (duration <= 0 || typeof requestAnimationFrame !== 'function') {
-      camera.up.copy(targetUp || new THREE.Vector3(0, 1, 0));
+      camera.up.copy(finalCamUp);
       camera.position.copy(adjustedTargetPos);
-      camera.lookAt(endTarget);
+      camera.quaternion.copy(destQuat);
       controls.target.copy(endTarget);
       if (/** @type {any} */ (camera).isOrthographicCamera && typeof targetZoom === 'number' && targetZoom > 0) {
         camera.zoom = targetZoom;
         camera.updateProjectionMatrix();
       }
       controls.update();
+      camera.up.copy(finalCamUp);
+      camera.quaternion.copy(destQuat);
       requestRender(2);
       if (ctx.onViewCubeUpdate) ctx.onViewCubeUpdate();
       return;
@@ -291,19 +356,16 @@ export function createCameraFraming(ctx) {
     );
     const startZoom = hasTargetZoom ? (camera.zoom || 1) : 1;
 
-    const worldUp = new THREE.Vector3(0, 1, 0);
-    const m = new THREE.Matrix4().lookAt(adjustedTargetPos, endTarget, worldUp);
-    const targetQuat = new THREE.Quaternion().setFromRotationMatrix(m);
-
     const startQuat = camera.quaternion.clone();
     if (Number.isNaN(startQuat.x) || startQuat.lengthSq() < 1e-4) {
-      const mStart = new THREE.Matrix4().lookAt(startPos, startTarget, worldUp);
+      const safeStartUp = resolveOrthogonalUp(startPos, startTarget, camera.up);
+      const mStart = new THREE.Matrix4().lookAt(startPos, startTarget, safeStartUp);
       startQuat.setFromRotationMatrix(mStart);
     }
 
-    const destQuat = targetQuat.clone();
-    if (startQuat.dot(destQuat) < 0) {
-      destQuat.set(-destQuat.x, -destQuat.y, -destQuat.z, -destQuat.w);
+    const shortestDestQuat = destQuat.clone();
+    if (startQuat.dot(shortestDestQuat) < 0) {
+      shortestDestQuat.set(-shortestDestQuat.x, -shortestDestQuat.y, -shortestDestQuat.z, -shortestDestQuat.w);
     }
 
     const startTime = performance.now();
@@ -313,20 +375,22 @@ export function createCameraFraming(ctx) {
       const progress = Math.min(elapsed / duration, 1.0);
       const ease = 1 - Math.pow(1 - progress, 3);
 
-      const curQuat = startQuat.clone().slerp(destQuat, ease);
+      const curQuat = startQuat.clone().slerp(shortestDestQuat, ease);
       const curDist = THREE.MathUtils.lerp(startDist, endDist, ease);
       const curTarget = startTarget.clone().lerp(endTarget, ease);
 
       const camDir = new THREE.Vector3(0, 0, 1).applyQuaternion(curQuat);
       const newPos = curTarget.clone().addScaledVector(camDir, curDist);
+      const curUp = new THREE.Vector3(0, 1, 0).applyQuaternion(curQuat).normalize();
 
-      camera.up.set(0, 1, 0);
+      camera.up.copy(curUp);
       camera.position.copy(newPos);
       camera.quaternion.copy(curQuat);
       controls.target.copy(curTarget);
       controls.update();
       camera.quaternion.copy(curQuat);
       camera.position.copy(newPos);
+      camera.up.copy(curUp);
 
       if (hasTargetZoom) {
         camera.zoom = THREE.MathUtils.lerp(startZoom, /** @type {number} */ (targetZoom), ease);
@@ -339,7 +403,8 @@ export function createCameraFraming(ctx) {
       if (progress < 1.0) {
         activeCameraTween = { reqId: requestAnimationFrame(step), prevDamping };
       } else {
-        camera.up.set(0, 1, 0);
+        camera.up.copy(finalCamUp);
+        camera.quaternion.copy(destQuat);
         controls.enableDamping = prevDamping;
         controls.update();
         activeCameraTween = null;
@@ -513,13 +578,18 @@ export function createCameraFraming(ctx) {
     }
     applyInsetToAllCameras(currentViewportInsetPx, options.viewport);
 
-    const isoDir = new THREE.Vector3(1, 0.85, 1).normalize();
+    const views = getActiveStandardViews();
+    const isoDir = views.iso.clone().normalize();
+    const isoUp = views.up.clone().normalize();
     const targetPos = center.clone().addScaledVector(isoDir, cameraDistance);
 
-    camera.up.set(0, 1, 0);
+    camera.up.copy(isoUp);
     camera.position.copy(targetPos);
     camera.lookAt(center);
     controls.target.copy(center);
+    if (typeof controls.setUpAxisVector === 'function') {
+      controls.setUpAxisVector(isoUp);
+    }
     controls.update();
 
     initialCameraState.position.copy(targetPos);
@@ -543,13 +613,14 @@ export function createCameraFraming(ctx) {
   }
 
   /**
-   * Snap or tween to a standard CAD view ('iso' | 'top' | 'front' | 'right' | 'back' | 'left' | 'bottom').
+   * Snap or tween to a standard CAD view ('iso' | 'top' | 'front' | 'right' | 'back' | 'left' | 'bottom')
+   * parameterized by the active Up-Axis Frame.
    * @param {'iso' | 'top' | 'front' | 'right' | 'back' | 'left' | 'bottom'} viewName
-   * @param {{ duration?: number }} [options]
+   * @param {{ duration?: number, preserveZoom?: boolean }} [options]
    */
   function setStandardView(viewName, options = {}) {
     const key = String(viewName || 'iso').toLowerCase();
-    const rawDir = STANDARD_VIEW_DIRECTIONS[key] || STANDARD_VIEW_DIRECTIONS.iso;
+    const views = getActiveStandardViews();
     const modelGroup = ctx.getModelGroup();
     const controls = ctx.getControls();
 
@@ -567,11 +638,173 @@ export function createCameraFraming(ctx) {
       center = controls.target.clone();
     }
 
-    const dir = new THREE.Vector3(rawDir[0], rawDir[1], rawDir[2]).normalize();
+    const dir = (views[key] || views.iso).clone().normalize();
+    let targetUp = views.up.clone();
+    if (key === 'top') targetUp = views.front.clone().negate();
+    else if (key === 'bottom') targetUp = views.front.clone();
+
     const targetPos = center.clone().addScaledVector(dir, dist);
     const duration = typeof options.duration === 'number' ? options.duration : 350;
-    tweenCamera(targetPos, center, new THREE.Vector3(0, 1, 0), duration, 1.0);
-    return { view: key, targetPos, center, distance: dist };
+    const targetZoom = options.preserveZoom ? null : 1.0;
+    tweenCamera(targetPos, center, targetUp, duration, targetZoom);
+    return { view: key, targetPos, center, up: targetUp, distance: dist };
+  }
+
+  /**
+   * Align camera perpendicular to an arbitrary world face normal, choosing a stable orthogonal screen-up.
+   * @param {THREE.Vector3 | readonly number[]} worldNormal
+   * @param {THREE.Vector3 | readonly number[] | null} [focusPoint=null]
+   * @param {{ duration?: number, distance?: number, padding?: number, preserveDistance?: boolean, targetZoom?: number | null }} [options]
+   */
+  function alignNormalToFace(worldNormal, focusPoint = null, options = {}) {
+    const camera = ctx.getCamera();
+    const controls = ctx.getControls();
+    if (!camera || !controls) return null;
+
+    let normal;
+    if (worldNormal instanceof THREE.Vector3) {
+      normal = worldNormal.clone();
+    } else if (Array.isArray(worldNormal) && worldNormal.length >= 3) {
+      normal = new THREE.Vector3(Number(worldNormal[0]) || 0, Number(worldNormal[1]) || 0, Number(worldNormal[2]) || 0);
+    } else {
+      normal = new THREE.Vector3(0, 0, 1);
+    }
+    if (normal.lengthSq() < 1e-10) normal.set(0, 0, 1);
+    normal.normalize();
+
+    let focus = null;
+    if (focusPoint instanceof THREE.Vector3) {
+      focus = focusPoint.clone();
+    } else if (Array.isArray(focusPoint) && focusPoint.length >= 3) {
+      focus = new THREE.Vector3(Number(focusPoint[0]) || 0, Number(focusPoint[1]) || 0, Number(focusPoint[2]) || 0);
+    }
+
+    const modelGroup = ctx.getModelGroup();
+    let box = null;
+    if (modelGroup && modelGroup.children.length > 0) {
+      box = new THREE.Box3().setFromObject(modelGroup);
+      if (box.isEmpty()) box = null;
+    }
+
+    if (!focus) {
+      if (box) focus = box.getCenter(new THREE.Vector3());
+      else if (controls.target) focus = controls.target.clone();
+      else focus = currentModelCenter.clone();
+    }
+
+    let dist;
+    if (typeof options.distance === 'number' && options.distance > 0) {
+      dist = options.distance;
+    } else if (options.preserveDistance) {
+      dist = Math.max(camera.position.distanceTo(controls.target || focus), 1e-3);
+    } else if (box) {
+      dist = safeDistance(box, options.padding ?? 1.25);
+    } else {
+      dist = Math.max(currentModelDistance, 10);
+    }
+
+    const views = getActiveStandardViews();
+    let screenUp = views.up.clone().addScaledVector(normal, -views.up.dot(normal));
+    if (screenUp.lengthSq() > 1e-4) {
+      screenUp.normalize();
+    } else {
+      const candidate = normal.dot(views.up) >= 0 ? views.front.clone().negate() : views.front.clone();
+      screenUp = candidate.addScaledVector(normal, -candidate.dot(normal));
+      if (screenUp.lengthSq() < 1e-4) {
+        screenUp = resolveOrthogonalUp(focus.clone().addScaledVector(normal, dist), focus, views.up);
+      } else {
+        screenUp.normalize();
+      }
+    }
+
+    const targetPos = focus.clone().addScaledVector(normal, dist);
+    const duration = typeof options.duration === 'number' ? options.duration : 350;
+    tweenCamera(targetPos, focus, screenUp, duration, options.targetZoom ?? null);
+    return { position: targetPos, target: focus, normal, up: screenUp, distance: dist };
+  }
+
+  function syncBookmarksToStore() {
+    if (ctx.store && typeof ctx.store.set === 'function') {
+      ctx.store.set('cameraBookmarks', getCameraBookmarks());
+    }
+  }
+
+  /**
+   * Save current camera pose into bookmark slot 1..5.
+   * @param {number} slot
+   * @param {string} [label]
+   */
+  function saveCameraBookmark(slot, label) {
+    const slotNum = Math.floor(Number(slot));
+    const camera = ctx.getCamera();
+    const controls = ctx.getControls();
+    if (!Number.isInteger(slotNum) || slotNum < 1 || slotNum > 5 || !camera || !controls) return null;
+
+    /** @type {{ slot: number, label: string, position: [number, number, number], target: [number, number, number], up: [number, number, number], zoom: number, isOrtho: boolean, savedAt: number }} */
+    const entry = {
+      slot: slotNum,
+      label: (typeof label === 'string' && label.trim()) ? label.trim() : `View ${slotNum}`,
+      position: [camera.position.x, camera.position.y, camera.position.z],
+      target: [controls.target.x, controls.target.y, controls.target.z],
+      up: [camera.up.x, camera.up.y, camera.up.z],
+      zoom: Number(/** @type {any} */ (camera).zoom) || 1,
+      isOrtho: Boolean(/** @type {any} */ (camera).isOrthographicCamera),
+      savedAt: Date.now()
+    };
+    bookmarksBySlot.set(slotNum, entry);
+    syncBookmarksToStore();
+    return { ...entry, position: [...entry.position], target: [...entry.target], up: [...entry.up] };
+  }
+
+  /**
+   * Recall saved camera bookmark slot 1..5, preserving projection mode, zoom, target, and up vector.
+   * @param {number} slot
+   * @param {{ duration?: number }} [options]
+   */
+  function recallCameraBookmark(slot, options = {}) {
+    const slotNum = Math.floor(Number(slot));
+    const entry = bookmarksBySlot.get(slotNum);
+    const camera = ctx.getCamera();
+    const controls = ctx.getControls();
+    if (!entry || !camera || !controls) return null;
+
+    const currentlyOrtho = Boolean(/** @type {any} */ (camera).isOrthographicCamera);
+    if (entry.isOrtho !== currentlyOrtho) {
+      setProjectionMode(entry.isOrtho ? 'ortho' : 'persp');
+    }
+
+    const activeCam = ctx.getCamera();
+    const pos = new THREE.Vector3(entry.position[0], entry.position[1], entry.position[2]);
+    const tgt = new THREE.Vector3(entry.target[0], entry.target[1], entry.target[2]);
+    const up = new THREE.Vector3(entry.up[0], entry.up[1], entry.up[2]);
+    const duration = typeof options.duration === 'number' ? options.duration : 300;
+
+    tweenCamera(pos, tgt, up, duration, entry.isOrtho ? entry.zoom : null);
+    if (!entry.isOrtho && activeCam && typeof entry.zoom === 'number' && entry.zoom > 0) {
+      /** @type {any} */ (activeCam).zoom = entry.zoom;
+      if (typeof activeCam.updateProjectionMatrix === 'function') {
+        activeCam.updateProjectionMatrix();
+      }
+    }
+    return { ...entry, position: [...entry.position], target: [...entry.target], up: [...entry.up] };
+  }
+
+  function getCameraBookmarks() {
+    return Array.from(bookmarksBySlot.values())
+      .sort((a, b) => a.slot - b.slot)
+      .map((b) => ({ ...b, position: [...b.position], target: [...b.target], up: [...b.up] }));
+  }
+
+  /** @param {number} [slot] */
+  function clearCameraBookmarks(slot) {
+    if (slot !== undefined) {
+      const slotNum = Math.floor(Number(slot));
+      bookmarksBySlot.delete(slotNum);
+    } else {
+      bookmarksBySlot.clear();
+    }
+    syncBookmarksToStore();
+    return getCameraBookmarks();
   }
 
   /**
@@ -659,6 +892,11 @@ export function createCameraFraming(ctx) {
     autoFitCamera,
     fitView,
     setStandardView,
+    alignNormalToFace,
+    saveCameraBookmark,
+    recallCameraBookmark,
+    getCameraBookmarks,
+    clearCameraBookmarks,
     setProjectionMode,
     toggleProjectionMode: () => setProjectionMode(),
     setAutoRotate,

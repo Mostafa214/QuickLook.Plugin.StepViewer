@@ -5,11 +5,26 @@
 
 export {
   configureThreeGlobals,
+  applyCadMouseNavigation,
   detectCadFormat,
   watchDevicePixelRatio,
   buildIntactCachePayload,
   createRendererCore
 } from './rendererCore.js';
+
+export {
+  CadOrbitController,
+  createCadOrbitController
+} from './cadOrbitController.js';
+
+export {
+  UP_AXIS_PRESETS,
+  buildPresetFromUpVector,
+  resolveUpAxisPreset,
+  detectOptimalUpAxis,
+  computeFloorFrameForBox,
+  createUpAxisController
+} from './upAxisFrame.js';
 
 export {
   STANDARD_VIEW_DIRECTIONS,
