@@ -5,14 +5,33 @@ obj/
 *.suo
 *.userosscache
 *.sln.docstates
+*.tsbuildinfo
 
 # QuickLook Plugin Release Archive (distributed via GitHub Releases)
 *.qlplugin
 *.qlplugin.sha256
 dist/
+Assets/dist/
 
 # Packaging & Local Staging
 StepViewer-Release-Staging/
+
+# Local AI Tooling, Agent Manuals, Memory, Plans & Task Specs (NEVER push to GitHub)
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+.antigravityignore
+.cbmignore
+.codebase-memory/
+planner-memory/
+tasks/
+docs/PROGRESS.md
+docs/PROGRESS_ARCHIVE_*.md
+docs/plans/
+docs/superpowers/
+.agent/
+.agents/
+Agents/
 
 # Test & Diagnostic Scripts / Scratch Logs
 VerifyPhase*.ps1
@@ -26,9 +45,6 @@ screenshot_manshor.ps1
 stream_test.log
 test_artifacts/
 scratch/
-docs/superpowers/
-.agents/
-Agents/
 .tmp_chrome_*/
 
 # Screenshots and Test Captures
@@ -43,6 +59,7 @@ SHAFT HONARI -P1.stp
 *.stp
 *.step
 *.stl
+!sample_box.step
 !tests/fixtures/**
 
 # Node tooling
