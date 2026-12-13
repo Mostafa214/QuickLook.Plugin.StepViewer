@@ -19,13 +19,26 @@ export const HOVER_GHOST_OPACITY = 0.18;
 const MENU_ID = 'cad-context-menu';
 const VIEWPORT_MARGIN_PX = 8;
 
+/** @type {Readonly<Record<string, string>>} */
 const ICONS = Object.freeze({
+  normalTo: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M12 3v9"/><polyline points="8.5 6.5 12 3 15.5 6.5"/></svg>',
+  setFloor: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 19h18"/><rect x="7" y="9" width="10" height="7" rx="1"/><path d="M12 3v4"/><polyline points="9.5 5 12 7.5 14.5 5"/></svg>',
+  sectionFace: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1.5"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="7" y1="15" x2="10" y2="18"/><line x1="12" y1="15" x2="15" y2="18"/></svg>',
   hide: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
   isolate: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>',
   ghost: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="12" height="12" rx="1.5"/><rect x="9" y="9" width="12" height="12" rx="1.5" stroke-dasharray="3 2"/></svg>',
   focus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>',
   appearance: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="9.5" cy="9.5" r="1.2" fill="currentColor"/><circle cx="14.5" cy="9.5" r="1.2" fill="currentColor"/><circle cx="8.5" cy="14" r="1.2" fill="currentColor"/><path d="M14 14.5a2 2 0 0 0 2 2h2"/></svg>',
-  showAll: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>'
+  copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="1.5"/><path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5V4A1.5 1.5 0 0 1 4 2.5h9.5A1.5 1.5 0 0 1 15 4v1"/></svg>',
+  anchor: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="6" r="2.5"/><path d="M12 8.5v12"/><path d="M7 11.5h10"/><path d="M5 15a7 7 0 0 0 14 0"/></svg>',
+  showAll: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+  fitAll: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5"/><path d="M20 9V4h-5"/><path d="M4 15v5h5"/><path d="M20 15v5h-5"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>',
+  resetCam: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>',
+  grid: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="1"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/><line x1="15" y1="3" x2="15" y2="21"/></svg>',
+  realView: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3"/><path d="M12 19v3"/><path d="M4.9 4.9l2.1 2.1"/><path d="M17 17l2.1 2.1"/><path d="M2 12h3"/><path d="M19 12h3"/></svg>',
+  upAxis: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><polyline points="8 9 12 5 16 9"/><path d="M5 19h14"/></svg>',
+  capture: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h4l2-2.5h4L16 7h4a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 20H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 7z"/><circle cx="12" cy="13.5" r="3.5"/></svg>',
+  drawing: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="13" y1="15" x2="13" y2="20"/><rect x="6" y="7" width="5" height="5"/></svg>'
 });
 
 /**
@@ -333,8 +346,12 @@ export function createCadInteractions(deps = {}) {
   /** @type {HTMLElement | null} */
   let menuElement = null;
   let isMenuOpen = false;
+  /** @type {'part' | 'canvas' | null} */
+  let activeMenuKind = null;
   /** @type {any} */
   let activeContextBody = null;
+  /** @type {{ body: any, worldNormal: THREE.Vector3, hitPoint: THREE.Vector3 | null, timestamp: number } | null} */
+  let lastHoveredFace = null;
 
   let isAltHeld = false;
   let isPointerDragging = false;
@@ -342,8 +359,88 @@ export function createCadInteractions(deps = {}) {
   let activeHoverGhostedBody = null;
   const originalMaterialState = new WeakMap();
   const cachedRaycaster = new THREE.Raycaster();
+  const _tmpMat4 = new THREE.Matrix4();
+  const _tmpInstMat4 = new THREE.Matrix4();
+  const _tmpNormalMat3 = new THREE.Matrix3();
 
   const rightDown = { active: false, hasDown: false, moved: false, x: 0, y: 0 };
+
+  /**
+   * Extract world-space face normal and hit point from a raycast hit result.
+   * @param {{ body: any, hit: any } | null} hitResult
+   * @returns {{ body: any, worldNormal: THREE.Vector3, hitPoint: THREE.Vector3 | null, timestamp: number } | null}
+   */
+  function extractHitFaceData(hitResult) {
+    if (!hitResult || !hitResult.body) return null;
+    const hit = hitResult.hit || null;
+    const hitPoint = hit && hit.point ? hit.point.clone() : null;
+    let worldNormal = null;
+
+    if (hit && hit.face && hit.face.normal) {
+      worldNormal = hit.face.normal.clone();
+      const obj = hit.object;
+      if (obj && obj.matrixWorld) {
+        _tmpMat4.copy(obj.matrixWorld);
+        if (obj.isInstancedMesh && typeof hit.instanceId === 'number' && typeof obj.getMatrixAt === 'function') {
+          obj.getMatrixAt(hit.instanceId, _tmpInstMat4);
+          _tmpMat4.multiply(_tmpInstMat4);
+        }
+        _tmpNormalMat3.getNormalMatrix(_tmpMat4);
+        worldNormal.applyMatrix3(_tmpNormalMat3);
+      }
+      if (worldNormal.lengthSq() > 1e-10) {
+        worldNormal.normalize();
+      } else {
+        worldNormal = null;
+      }
+    }
+
+    if (!worldNormal && hit && hit.normal) {
+      worldNormal = new THREE.Vector3().copy(hit.normal);
+      if (worldNormal.lengthSq() > 1e-10) worldNormal.normalize();
+      else worldNormal = null;
+    }
+
+    if (!worldNormal) {
+      const cam = getCamera();
+      if (cam && hitPoint) {
+        worldNormal = cam.position.clone().sub(hitPoint);
+        if (worldNormal.lengthSq() > 1e-10) worldNormal.normalize();
+        else worldNormal = new THREE.Vector3(0, 1, 0);
+      } else {
+        worldNormal = new THREE.Vector3(0, 1, 0);
+      }
+    }
+
+    return {
+      body: hitResult.body,
+      worldNormal,
+      hitPoint,
+      timestamp: Date.now()
+    };
+  }
+
+  /** @param {{ body?: any, worldNormal?: any, hitPoint?: any } | null} faceData */
+  function setLastHoveredFace(faceData) {
+    if (!faceData || !faceData.worldNormal) {
+      lastHoveredFace = null;
+      return null;
+    }
+    const n = new THREE.Vector3().copy(faceData.worldNormal);
+    if (n.lengthSq() < 1e-10) return null;
+    n.normalize();
+    lastHoveredFace = {
+      body: faceData.body || null,
+      worldNormal: n,
+      hitPoint: faceData.hitPoint ? new THREE.Vector3().copy(faceData.hitPoint) : null,
+      timestamp: Date.now()
+    };
+    return lastHoveredFace;
+  }
+
+  function getLastHoveredFace() {
+    return lastHoveredFace;
+  }
 
   /** @param {string} msg @param {string} [level] */
   function toast(msg, level) {
@@ -542,11 +639,154 @@ export function createCadInteractions(deps = {}) {
     return btn;
   }
 
-  /** @param {string} actionId @param {any} body @param {any} _evt @param {{ x: number, y: number }} menuPos */
-  function invokeBodyAction(actionId, body, _evt, menuPos) {
+  /** @param {string | number} bodyId */
+  function zoomToBody(bodyId) {
+    const tree = deps.assemblyTree || null;
+    if (tree && typeof tree.zoomToBody === 'function') {
+      return tree.zoomToBody(bodyId);
+    }
+    if (tree && typeof tree.selectAndFocusBody === 'function') {
+      return tree.selectAndFocusBody(bodyId);
+    }
+    if (typeof deps.cameraFraming?.focusOnBody === 'function') {
+      return deps.cameraFraming.focusOnBody(bodyId);
+    }
+    return false;
+  }
+
+  /** @param {THREE.Vector3} worldNormal @param {THREE.Vector3 | null} hitPoint */
+  function invokeAlignNormalToFace(worldNormal, hitPoint) {
+    if (!worldNormal) return false;
+    if (typeof deps.alignNormalToFace === 'function') {
+      return deps.alignNormalToFace(worldNormal, hitPoint, { duration: 350 });
+    }
+    if (typeof deps.cameraFraming?.alignNormalToFace === 'function') {
+      return deps.cameraFraming.alignNormalToFace(worldNormal, hitPoint, { duration: 350 });
+    }
+    return false;
+  }
+
+  /** @param {THREE.Vector3} worldNormal @param {THREE.Vector3 | null} hitPoint */
+  function invokeAlignFaceAsFloor(worldNormal, hitPoint) {
+    if (!worldNormal) return null;
+    let res = null;
+    if (typeof deps.alignFaceAsFloor === 'function') {
+      res = deps.alignFaceAsFloor(worldNormal, hitPoint);
+    } else if (typeof deps.upAxisController?.alignFaceAsFloor === 'function') {
+      res = deps.upAxisController.alignFaceAsFloor(worldNormal, hitPoint);
+    }
+    if (res) {
+      toast('Floor aligned to selected face');
+      reqRender(3);
+    }
+    return res;
+  }
+
+  /** @param {THREE.Vector3} worldNormal @param {THREE.Vector3 | null} hitPoint */
+  function invokeSectionFromFace(worldNormal, hitPoint) {
+    const sec = deps.sectionEngine || null;
+    if (!sec || !worldNormal) return false;
+    if (typeof sec.alignToFace === 'function') {
+      sec.alignToFace(worldNormal, hitPoint);
+      toast('Section plane aligned to face');
+      reqRender(3);
+      return true;
+    }
+
+    const box = new THREE.Box3();
+    for (const b of getBodies()) {
+      if (b && b.mesh && !isBodyHidden(b)) {
+        box.expandByObject(b.mesh);
+      }
+    }
+    if (!box.isEmpty()) {
+      sec.setSectionBox?.(box);
+    }
+
+    const ax = Math.abs(worldNormal.x);
+    const ay = Math.abs(worldNormal.y);
+    const az = Math.abs(worldNormal.z);
+    /** @type {'x' | 'y' | 'z'} */
+    const domAxis = ax >= ay && ax >= az ? 'x' : (ay >= az ? 'y' : 'z');
+
+    sec.setSectionAxis?.(domAxis);
+    const shouldFlip = worldNormal[domAxis] < 0;
+    const curState = typeof sec.getState === 'function' ? sec.getState() : null;
+    if (!curState || curState.sectionFlipped !== shouldFlip) {
+      sec.flipPrimaryPlane?.(shouldFlip);
+    }
+
+    let ratio = 0.5;
+    if (hitPoint && !box.isEmpty()) {
+      const span = Math.max(box.max[domAxis] - box.min[domAxis], 1e-6);
+      const raw = (hitPoint[domAxis] - box.min[domAxis]) / span;
+      ratio = Math.max(0.02, Math.min(0.98, raw));
+    }
+    sec.setPrimaryOffset?.(ratio);
+    sec.toggleSectionView?.(true);
+    toast('Section plane aligned to face');
+    reqRender(3);
+    return true;
+  }
+
+  /** @param {string} text */
+  async function copyTextHostFirst(text) {
+    const clean = String(text || '');
+    if (!clean) return 'empty';
+    if (postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: clean })) {
+      toast(`Copied "${clean}"`);
+      return 'webview';
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(clean);
+        toast(`Copied "${clean}"`);
+        return 'clipboard';
+      } catch (_) {
+        // ignore clipboard denial
+      }
+    }
+    toast('Clipboard copy is unavailable in this environment.', 'warning');
+    return 'none';
+  }
+
+  /** @param {HTMLElement} menu */
+  function appendMenuSeparator(menu) {
+    const sep = document.createElement('div');
+    sep.setAttribute('role', 'separator');
+    sep.className = 'cad-ctx-sep';
+    sep.style.cssText = 'height:1px;margin:4px 0;background:var(--token-divider, #262B35);';
+    menu.appendChild(sep);
+  }
+
+  /** @param {HTMLElement} menu @param {number} clientX @param {number} clientY */
+  function positionMenuWithinViewport(menu, clientX, clientY) {
+    menu.style.display = 'block';
+    const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+    const vh = (typeof window !== 'undefined' && window.innerHeight) || 720;
+    const rect = menu.getBoundingClientRect?.();
+    const menuW = menu.offsetWidth || rect?.width || 224;
+    const menuH = menu.offsetHeight || rect?.height || 260;
+    const cx = Math.max(VIEWPORT_MARGIN_PX, Math.min(Number(clientX) || 0, Math.max(VIEWPORT_MARGIN_PX, vw - menuW - VIEWPORT_MARGIN_PX)));
+    const cy = Math.max(VIEWPORT_MARGIN_PX, Math.min(Number(clientY) || 0, Math.max(VIEWPORT_MARGIN_PX, vh - menuH - VIEWPORT_MARGIN_PX)));
+    menu.style.left = Math.round(cx) + 'px';
+    menu.style.top = Math.round(cy) + 'px';
+  }
+
+  /** @param {string} actionId @param {any} body @param {any} _evt @param {{ x: number, y: number }} menuPos @param {{ worldNormal?: THREE.Vector3, hitPoint?: THREE.Vector3 | null } | null} [faceCtx] */
+  function invokeBodyAction(actionId, body, _evt, menuPos, faceCtx = null) {
     if (!body) return;
     const tree = deps.assemblyTree || null;
-    if (actionId === 'hide') {
+    const normal = faceCtx?.worldNormal || lastHoveredFace?.worldNormal || new THREE.Vector3(0, 1, 0);
+    const hitPoint = faceCtx?.hitPoint || lastHoveredFace?.hitPoint || null;
+
+    if (actionId === 'normal-to-face') {
+      invokeAlignNormalToFace(normal, hitPoint);
+    } else if (actionId === 'set-face-floor') {
+      invokeAlignFaceAsFloor(normal, hitPoint);
+    } else if (actionId === 'section-from-face') {
+      invokeSectionFromFace(normal, hitPoint);
+    } else if (actionId === 'hide') {
       if (activeHoverGhostedBody === body) restoreHoverGhost();
       tree?.setBodyVisibility?.(body.id, false);
     } else if (actionId === 'isolate') {
@@ -555,7 +795,7 @@ export function createCadInteractions(deps = {}) {
       if (activeHoverGhostedBody === body) restoreHoverGhost();
       tree?.setBodyGhostMode?.(body.id, !body.isGhosted);
     } else if (actionId === 'focus') {
-      tree?.zoomToBody?.(body.id);
+      zoomToBody(body.id);
     } else if (actionId === 'appearance') {
       const px = menuPos ? menuPos.x : 120;
       const py = menuPos ? menuPos.y : 120;
@@ -564,13 +804,59 @@ export function createCadInteractions(deps = {}) {
         clientY: py,
         getBoundingClientRect: () => ({ left: px, top: py, right: px, bottom: py, width: 0, height: 0 })
       });
+    } else if (actionId === 'copy-name') {
+      copyTextHostFirst(body.name ? String(body.name) : 'Unnamed Part');
+    } else if (actionId === 'explode-anchor') {
+      if (typeof deps.explodedView?.setExplodeAnchor === 'function') {
+        deps.explodedView.setExplodeAnchor(body.id);
+      } else {
+        store.set('explodeAnchorBodyId', body.id);
+      }
+      toast(`Explode anchor: ${body.name || 'Part ' + body.id}`);
     } else if (actionId === 'show-all') {
       tree?.showAllBodies?.();
     }
   }
 
-  /** @param {any} body @param {number} clientX @param {number} clientY */
-  function openContextMenu(body, clientX, clientY) {
+  /** @param {string} actionId */
+  function invokeCanvasAction(actionId) {
+    if (actionId === 'fit-all') {
+      if (typeof deps.fitView === 'function') deps.fitView();
+      else deps.cameraFraming?.fitView?.();
+    } else if (actionId === 'reset-camera') {
+      if (typeof deps.resetCamera === 'function') deps.resetCamera();
+      else deps.cameraFraming?.resetCamera?.();
+    } else if (actionId === 'toggle-grid') {
+      if (typeof deps.toggleGrid === 'function') deps.toggleGrid();
+      else store.set('gridVisible', !Boolean(store.get('gridVisible')));
+    } else if (actionId === 'toggle-realview') {
+      if (typeof deps.toggleRealView === 'function') deps.toggleRealView();
+      else deps.realView?.toggleRealViewMode?.();
+    } else if (actionId === 'switch-up-axis') {
+      if (typeof deps.switchUpAxisCycle === 'function') {
+        deps.switchUpAxisCycle();
+      } else if (typeof deps.upAxisController?.setMode === 'function') {
+        const cur = String(deps.upAxisController.getEffectiveAxisId?.() || store.get('effectiveUpAxis') || 'Y');
+        deps.upAxisController.setMode(cur.endsWith('Z') ? 'Y' : 'Z');
+      } else {
+        const cur = String(store.get('effectiveUpAxis') || 'Y');
+        store.set('upAxisMode', cur.endsWith('Z') ? 'Y' : 'Z');
+      }
+    } else if (actionId === 'quick-copy-render') {
+      deps.quickCopyStudioRender?.();
+    } else if (actionId === 'open-drawing') {
+      deps.openBlueprintPreview?.();
+    }
+  }
+
+  /**
+   * Open the upgraded Part / Face Context Menu.
+   * @param {any} body
+   * @param {number} clientX
+   * @param {number} clientY
+   * @param {{ worldNormal?: THREE.Vector3, hitPoint?: THREE.Vector3 | null } | null} [hitData]
+   */
+  function openContextMenu(body, clientX, clientY, hitData = null) {
     if (typeof document === 'undefined' || !body) return null;
     const menu = ensureMenuElement();
     if (!menu) return null;
@@ -583,44 +869,88 @@ export function createCadInteractions(deps = {}) {
     header.textContent = body.name ? String(body.name) : 'Unnamed Part';
     menu.appendChild(header);
 
-    const sep = document.createElement('div');
-    sep.setAttribute('role', 'separator');
-    sep.className = 'cad-ctx-sep';
-    sep.style.cssText = 'height:1px;margin:4px 0;background:var(--token-divider, #262B35);';
-    menu.appendChild(sep);
+    appendMenuSeparator(menu);
+
+    const faceCtx = hitData && hitData.worldNormal
+      ? setLastHoveredFace({ body, worldNormal: hitData.worldNormal, hitPoint: hitData.hitPoint || null })
+      : (lastHoveredFace && lastHoveredFace.body === body ? lastHoveredFace : null);
 
     const menuPos = { x: clientX, y: clientY };
-    const actions = [
+    const faceActions = [
+      { id: 'normal-to-face', label: 'Normal To Face [N]', icon: ICONS.normalTo },
+      { id: 'set-face-floor', label: 'Set Face as Floor', icon: ICONS.setFloor },
+      { id: 'section-from-face', label: 'Section From Face', icon: ICONS.sectionFace }
+    ];
+    for (const act of faceActions) {
+      menu.appendChild(createMenuItemElement(act.id, act.label, act.icon, (evt) => invokeBodyAction(act.id, body, evt, menuPos, faceCtx)));
+    }
+
+    appendMenuSeparator(menu);
+
+    /** @type {Array<{ id: string, label: string, icon: string }>} */
+    const bodyActions = [
       { id: 'hide', label: 'Hide Part', icon: ICONS.hide },
       { id: 'isolate', label: 'Isolate Part', icon: ICONS.isolate },
       { id: 'ghost', label: 'Toggle Transparent', icon: ICONS.ghost },
       { id: 'focus', label: 'Zoom to Part', icon: ICONS.focus },
-      { id: 'appearance', label: 'Change Appearance...', icon: ICONS.appearance }
+      { id: 'appearance', label: 'Change Appearance...', icon: ICONS.appearance },
+      { id: 'copy-name', label: 'Copy Part Name', icon: ICONS.copy }
     ];
-    for (const act of actions) {
-      menu.appendChild(createMenuItemElement(act.id, act.label, act.icon, (evt) => invokeBodyAction(act.id, body, evt, menuPos)));
+    if (getBodies().length > 1) {
+      bodyActions.push({ id: 'explode-anchor', label: 'Set as Explode Anchor', icon: ICONS.anchor });
     }
+    for (const act of bodyActions) {
+      menu.appendChild(createMenuItemElement(act.id, act.label, act.icon, (evt) => invokeBodyAction(act.id, body, evt, menuPos, faceCtx)));
+    }
+
     if (hasAnyHiddenOrIsolatedBody()) {
-      const sep2 = document.createElement('div');
-      sep2.setAttribute('role', 'separator');
-      sep2.className = 'cad-ctx-sep';
-      sep2.style.cssText = 'height:1px;margin:4px 0;background:var(--token-divider, #262B35);';
-      menu.appendChild(sep2);
-      menu.appendChild(createMenuItemElement('show-all', 'Show All Parts', ICONS.showAll, (evt) => invokeBodyAction('show-all', body, evt, menuPos)));
+      appendMenuSeparator(menu);
+      menu.appendChild(createMenuItemElement('show-all', 'Show All Parts', ICONS.showAll, (evt) => invokeBodyAction('show-all', body, evt, menuPos, faceCtx)));
     }
 
-    menu.style.display = 'block';
-    const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
-    const vh = (typeof window !== 'undefined' && window.innerHeight) || 720;
-    const rect = menu.getBoundingClientRect?.();
-    const menuW = menu.offsetWidth || rect?.width || 224;
-    const menuH = menu.offsetHeight || rect?.height || 230;
-    const cx = Math.max(VIEWPORT_MARGIN_PX, Math.min(Number(clientX) || 0, Math.max(VIEWPORT_MARGIN_PX, vw - menuW - VIEWPORT_MARGIN_PX)));
-    const cy = Math.max(VIEWPORT_MARGIN_PX, Math.min(Number(clientY) || 0, Math.max(VIEWPORT_MARGIN_PX, vh - menuH - VIEWPORT_MARGIN_PX)));
-    menu.style.left = Math.round(cx) + 'px';
-    menu.style.top = Math.round(cy) + 'px';
-
+    positionMenuWithinViewport(menu, clientX, clientY);
     activeContextBody = body;
+    activeMenuKind = 'part';
+    isMenuOpen = true;
+    return menu;
+  }
+
+  /**
+   * Open the Empty Viewport Canvas Context Menu when right-clicking background space.
+   * @param {number} clientX
+   * @param {number} clientY
+   */
+  function openCanvasContextMenu(clientX, clientY) {
+    if (typeof document === 'undefined') return null;
+    const menu = ensureMenuElement();
+    if (!menu) return null;
+
+    while (menu.firstChild) menu.removeChild(menu.firstChild);
+
+    const header = document.createElement('div');
+    header.className = 'cad-ctx-header';
+    header.style.cssText = 'padding:6px 12px 5px 12px;font-size:11px;font-weight:600;letter-spacing:0.02em;color:var(--token-text-muted, #94A3B8);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    header.textContent = '3D Viewport';
+    menu.appendChild(header);
+
+    appendMenuSeparator(menu);
+
+    const canvasActions = [
+      { id: 'fit-all', label: 'Fit All [F]', icon: ICONS.fitAll },
+      { id: 'reset-camera', label: 'Reset Camera [R]', icon: ICONS.resetCam },
+      { id: 'toggle-grid', label: 'Toggle Floor Grid [G]', icon: ICONS.grid },
+      { id: 'toggle-realview', label: 'Toggle RealView Studio', icon: ICONS.realView },
+      { id: 'switch-up-axis', label: 'Switch Up-Axis (Y / Z)', icon: ICONS.upAxis },
+      { id: 'quick-copy-render', label: 'Quick Copy 2x Render [Ctrl+Shift+C]', icon: ICONS.capture },
+      { id: 'open-drawing', label: 'Open Drawing Studio [D]', icon: ICONS.drawing }
+    ];
+    for (const act of canvasActions) {
+      menu.appendChild(createMenuItemElement(act.id, act.label, act.icon, () => invokeCanvasAction(act.id)));
+    }
+
+    positionMenuWithinViewport(menu, clientX, clientY);
+    activeContextBody = null;
+    activeMenuKind = 'canvas';
     isMenuOpen = true;
     return menu;
   }
@@ -628,6 +958,7 @@ export function createCadInteractions(deps = {}) {
   function closeContextMenu() {
     if (menuElement) menuElement.style.display = 'none';
     activeContextBody = null;
+    activeMenuKind = null;
     isMenuOpen = false;
   }
 
@@ -787,11 +1118,23 @@ export function createCadInteractions(deps = {}) {
   // =========================================================================
   // 4. Lifecycle: init() & dispose()
   // =========================================================================
-  /** @param {any} target @param {string} type @param {Function} handler */
-  function addTrackedListener(target, type, handler) {
+  /** @param {any} target @param {string} type @param {Function} handler @param {boolean} [capture=false] */
+  function addTrackedListener(target, type, handler, capture = false) {
     if (!target || typeof target.addEventListener !== 'function') return;
-    target.addEventListener(type, handler);
-    unsubscribers.push(() => target.removeEventListener?.(type, handler));
+    target.addEventListener(type, handler, capture);
+    unsubscribers.push(() => target.removeEventListener?.(type, handler, capture));
+  }
+
+  /** @param {any} target */
+  function isEditableElementTarget(target) {
+    if (!target) return false;
+    const tag = String(target.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const type = String(target.type || 'text').toLowerCase();
+      return !['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color'].includes(type);
+    }
+    return Boolean(target.isContentEditable);
   }
 
   /** @param {{ container?: HTMLElement }} [options] */
@@ -812,6 +1155,11 @@ export function createCadInteractions(deps = {}) {
           rightDown.moved = false;
           rightDown.x = e.clientX;
           rightDown.y = e.clientY;
+          const hitResult = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
+          if (hitResult) {
+            const faceData = extractHitFaceData(hitResult);
+            if (faceData) lastHoveredFace = faceData;
+          }
         } else {
           isPointerDragging = true;
           closeContextMenu();
@@ -825,6 +1173,13 @@ export function createCadInteractions(deps = {}) {
           if (Math.hypot(e.clientX - rightDown.x, e.clientY - rightDown.y) >= DRAG_THRESHOLD_PX) {
             rightDown.moved = true;
             closeContextMenu();
+          }
+        }
+        if (!isPointerDragging && !rightDown.active && !isMenuOpen && !store.get('isMeasureActive')) {
+          const hoverHit = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
+          if (hoverHit) {
+            const faceData = extractHitFaceData(hoverHit);
+            if (faceData) lastHoveredFace = faceData;
           }
         }
         handleHoverGhostMove(e);
@@ -852,6 +1207,24 @@ export function createCadInteractions(deps = {}) {
         restoreHoverGhost();
       });
 
+      addTrackedListener(targetContainer, 'dblclick', (/** @type {MouseEvent} */ e) => {
+        if (!e) return;
+        if (store.get('isMeasureActive') || store.get('analysisMode') || store.get('isDraggingSectionGizmo')) {
+          return;
+        }
+        closeContextMenu();
+        const hitResult = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
+        if (hitResult && hitResult.body) {
+          const faceData = extractHitFaceData(hitResult);
+          if (faceData) lastHoveredFace = faceData;
+          zoomToBody(hitResult.body.id);
+        } else if (typeof deps.fitView === 'function') {
+          deps.fitView();
+        } else {
+          deps.cameraFraming?.fitView?.();
+        }
+      });
+
       addTrackedListener(targetContainer, 'contextmenu', (/** @type {MouseEvent} */ e) => {
         if (!e) return;
         if (store.get('isMeasureActive')) {
@@ -877,17 +1250,44 @@ export function createCadInteractions(deps = {}) {
         }
         const hitResult = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
         if (!hitResult || !hitResult.body) {
-          closeContextMenu();
+          openCanvasContextMenu(e.clientX, e.clientY);
           return;
         }
-        openContextMenu(hitResult.body, e.clientX, e.clientY);
+        const faceData = extractHitFaceData(hitResult);
+        if (faceData) lastHoveredFace = faceData;
+        openContextMenu(hitResult.body, e.clientX, e.clientY, faceData);
       });
     }
 
     if (typeof window !== 'undefined') {
       addTrackedListener(window, 'keydown', (/** @type {KeyboardEvent} */ e) => {
-        if (e && (e.key === 'Alt' || e.altKey)) isAltHeld = true;
-      });
+        if (!e) return;
+        if (e.key === 'Alt' || e.altKey) isAltHeld = true;
+
+        const isNormalToKey = e.code === 'KeyN' || (!e.code && (e.key === 'n' || e.key === 'N'));
+        if (
+          isNormalToKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !e.shiftKey &&
+          !store.get('isInputFocused') &&
+          !isEditableElementTarget(e.target) &&
+          !store.get('selectedFaceInfo') &&
+          lastHoveredFace &&
+          lastHoveredFace.worldNormal
+        ) {
+          const cmdOpen = typeof document !== 'undefined' && document.getElementById('command-palette-modal')?.classList?.contains('open');
+          const shortOpen = typeof document !== 'undefined' && document.getElementById('shortcuts-overlay-modal')?.classList?.contains('open');
+          if (!cmdOpen && !shortOpen) {
+            if (invokeAlignNormalToFace(lastHoveredFace.worldNormal, lastHoveredFace.hitPoint)) {
+              e.preventDefault?.();
+              e.stopImmediatePropagation?.();
+              toast('Aligned Normal To Face');
+            }
+          }
+        }
+      }, true);
       addTrackedListener(window, 'keyup', (/** @type {KeyboardEvent} */ e) => {
         if (e && (e.key === 'Alt' || !e.altKey)) {
           isAltHeld = false;
@@ -907,6 +1307,13 @@ export function createCadInteractions(deps = {}) {
         if (isMenuOpen) closeContextMenu();
       });
     }
+
+    unsubscribers.push(
+      store.on('modelLoaded', () => {
+        lastHoveredFace = null;
+        closeContextMenu();
+      })
+    );
 
     if (typeof document !== 'undefined') {
       const handleOutsidePointer = (/** @type {PointerEvent} */ e) => {
@@ -956,6 +1363,7 @@ export function createCadInteractions(deps = {}) {
     if (menuElement?.parentNode) menuElement.parentNode.removeChild(menuElement);
     menuElement = null;
     targetContainer = null;
+    lastHoveredFace = null;
     isAltHeld = false;
     isPointerDragging = false;
     rightDown.active = false;
@@ -970,10 +1378,16 @@ export function createCadInteractions(deps = {}) {
     init,
     dispose,
     openContextMenu,
+    openCanvasContextMenu,
     closeContextMenu,
     isContextMenuOpen: () => isMenuOpen,
+    getActiveMenuKind: () => activeMenuKind,
     getActiveContextBody: () => activeContextBody,
     getActiveHoverGhostedBody: () => activeHoverGhostedBody,
+    getLastHoveredFace,
+    setLastHoveredFace,
+    extractHitFaceData,
+    zoomToBody,
     restoreHoverGhost,
     raycastVisibleBody,
     computeBodyEnvelopeMm,

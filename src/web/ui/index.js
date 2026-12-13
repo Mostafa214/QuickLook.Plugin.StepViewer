@@ -3,6 +3,7 @@
  */
 
 export { createWorkbenchUI } from './workbenchUiEngine.js';
+export { CAD_ICONS, CAD_ICON_NAMES, renderCadIcon } from './cadIcons.js';
 export {
   formatBoundingEnvelope,
   computeAssemblyMassAndMaterial,

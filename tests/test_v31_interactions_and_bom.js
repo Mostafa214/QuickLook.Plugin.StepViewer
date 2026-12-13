@@ -274,10 +274,19 @@ function createTestEnv(options = {}) {
       if (set) set.delete(fn);
     },
     dispatchEvent: (evt) => {
-      const set = winListeners.get(evt.type);
+      const e = Object.assign({
+        preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.propagationStopped = true; },
+        stopImmediatePropagation() { this.immediatePropagationStopped = true; }
+      }, evt);
+      const set = winListeners.get(e.type);
       if (set) {
-        for (const fn of Array.from(set)) fn(evt);
+        for (const fn of Array.from(set)) {
+          fn(e);
+          if (e.immediatePropagationStopped) break;
+        }
       }
+      return e;
     }
   };
 
@@ -372,7 +381,35 @@ function createTestEnv(options = {}) {
     appearancePopover: {
       openColorPickerPopover: (...a) => win.openColorPickerPopover && win.openColorPickerPopover(...a)
     },
-    postHostMessage: (msg) => postedMessages.push(msg),
+    sectionEngine: options.sectionEngine || {
+      getActiveSectionPlanes: () => (store.get('isSectionActive') && store.get('sectionPlane') ? [store.get('sectionPlane')] : []),
+      setSectionBox: (box) => { apiCalls.push({ fn: 'sectionEngine.setSectionBox', args: [box] }); },
+      setSectionAxis: (axis) => { apiCalls.push({ fn: 'sectionEngine.setSectionAxis', args: [axis] }); },
+      flipPrimaryPlane: (flip) => { apiCalls.push({ fn: 'sectionEngine.flipPrimaryPlane', args: [flip] }); return flip; },
+      setPrimaryOffset: (ratio) => { apiCalls.push({ fn: 'sectionEngine.setPrimaryOffset', args: [ratio] }); return ratio; },
+      toggleSectionView: (enable) => { apiCalls.push({ fn: 'sectionEngine.toggleSectionView', args: [enable] }); return enable; },
+      getState: () => ({ sectionFlipped: false })
+    },
+    explodedView: options.explodedView || null,
+    alignNormalToFace: (n, pt, opts) => {
+      apiCalls.push({ fn: 'alignNormalToFace', args: [n, pt, opts] });
+      return true;
+    },
+    alignFaceAsFloor: (n, pt) => {
+      apiCalls.push({ fn: 'alignFaceAsFloor', args: [n, pt] });
+      return { effectiveAxisId: 'CUSTOM' };
+    },
+    fitView: () => { apiCalls.push({ fn: 'fitView', args: [] }); },
+    resetCamera: () => { apiCalls.push({ fn: 'resetCamera', args: [] }); },
+    toggleGrid: () => { apiCalls.push({ fn: 'toggleGrid', args: [] }); },
+    toggleRealView: () => { apiCalls.push({ fn: 'toggleRealView', args: [] }); },
+    switchUpAxisCycle: () => { apiCalls.push({ fn: 'switchUpAxisCycle', args: [] }); },
+    openBlueprintPreview: () => { apiCalls.push({ fn: 'openBlueprintPreview', args: [] }); },
+    quickCopyStudioRender: () => { apiCalls.push({ fn: 'quickCopyStudioRender', args: [] }); },
+    postHostMessage: (msg) => {
+      postedMessages.push(msg);
+      return options.postHostReturn !== undefined ? options.postHostReturn : true;
+    },
     requestRender: () => { renderCalls++; },
     showToast: (m) => toasts.push(m)
   });
@@ -526,11 +563,12 @@ async function runAll() {
     assert.strictEqual(header.children.length, 0, 'no injected child elements in header');
 
     const items = menu.querySelectorAll('[role="menuitem"]');
-    assert.strictEqual(items.length, 5, '5 standard actions when nothing is hidden/isolated');
+    assert.strictEqual(items.length, 9, '9 part actions (3 face + 6 body) when single body and nothing hidden');
     for (const item of items) {
       const iconHtml = item.querySelector('.cad-ctx-icon').innerHTML;
       assert.ok(iconHtml.includes('<svg') && iconHtml.includes('stroke-width="1.5"'), 'each item uses crisp 1.5px inline SVG');
       assert.ok(!/[\u{1F300}-\u{1FAFF}]/u.test(item.textContent), 'zero emojis in menu labels');
+      assert.strictEqual(item.textContent.includes('\u2014'), false, 'zero em dashes in menu labels');
     }
     env.CadInteractions.dispose();
   });
@@ -576,6 +614,9 @@ async function runAll() {
     env.CadInteractions.init();
 
     const expectedOrder = [
+      { action: 'normal-to-face', fn: 'alignNormalToFace' },
+      { action: 'set-face-floor', fn: 'alignFaceAsFloor' },
+      { action: 'section-from-face', fn: 'sectionEngine.toggleSectionView', args: [true] },
       { action: 'hide', fn: 'setBodyVisibility', args: [10, false] },
       { action: 'isolate', fn: 'isolateBody', args: [10] },
       { action: 'ghost', fn: 'setBodyGhostMode', args: [10, true] },
@@ -585,7 +626,10 @@ async function runAll() {
     ];
 
     for (const exp of expectedOrder) {
-      const menu = env.CadInteractions.openContextMenu(b1, 200, 200);
+      const menu = env.CadInteractions.openContextMenu(b1, 200, 200, {
+        worldNormal: new REAL_THREE.Vector3(0, 0, 1),
+        hitPoint: new REAL_THREE.Vector3(0, 0, 5)
+      });
       const btn = menu.querySelector(`[data-action="${exp.action}"]`);
       assert.ok(btn, `menu item "${exp.action}" should be rendered`);
       btn.click();
@@ -594,12 +638,27 @@ async function runAll() {
       assert.strictEqual(lastCall.fn, exp.fn, `action "${exp.action}" must call ${exp.fn}`);
       if (exp.args) {
         assert.deepStrictEqual(lastCall.args, exp.args);
-      } else {
+      } else if (exp.action === 'appearance') {
         // Appearance passes (body.id, anchorWithRect)
         assert.strictEqual(lastCall.args[0], 10);
         assert.strictEqual(typeof lastCall.args[1].getBoundingClientRect, 'function');
+      } else {
+        assert.ok(lastCall.args[0] && lastCall.args[0].isVector3, 'face action passes worldNormal Vector3');
       }
     }
+
+    // Copy Part Name + Set as Explode Anchor (multi-body)
+    const multiMenu = env.CadInteractions.openContextMenu(b1, 200, 200);
+    const copyBtn = multiMenu.querySelector('[data-action="copy-name"]');
+    assert.ok(copyBtn, 'copy-name action present');
+    copyBtn.click();
+    assert.ok(env.postedMessages.some((m) => m.type === 'COPY_TEXT' && m.text === 'Piston'));
+
+    const anchorMenu = env.CadInteractions.openContextMenu(b1, 200, 200);
+    const anchorBtn = anchorMenu.querySelector('[data-action="explode-anchor"]');
+    assert.ok(anchorBtn, 'explode-anchor action shown when bodies.length > 1');
+    anchorBtn.click();
+    assert.strictEqual(env.CadStore.get('explodeAnchorBodyId'), 10);
 
     // Verify AssemblyTree.zoomToBody fallback when window.focusOnBody is absent
     const env2 = createTestEnv({ useFocusOnBody: false, includeAssemblyTreeFallback: true });
@@ -935,6 +994,121 @@ async function runAll() {
     env.canvasContainer.dispatchEvent({ type: 'pointerup', button: 2, clientX: 400, clientY: 300 });
     env.canvasContainer.dispatchEvent({ type: 'contextmenu', button: 2, clientX: 400, clientY: 300 });
     assert.strictEqual(env.CadInteractions.isContextMenuOpen(), false, 'disposed engine does not react to events');
+  });
+
+  await test('Empty-Canvas Context Menu opens on background right-click & dispatches all 7 viewport actions', () => {
+    const env = createTestEnv();
+    const b1 = makeBoxBody(0, 'Center_Cube', [0, 0, 0], [10, 10, 10]);
+    env.CadStore.set('modelBodies', [b1]);
+    env.CadInteractions.init();
+
+    // Right-click corner (10, 10) misses the center cube -> opens Empty-Canvas Context Menu
+    env.canvasContainer.dispatchEvent({ type: 'pointerdown', button: 2, clientX: 10, clientY: 10 });
+    env.canvasContainer.dispatchEvent({ type: 'pointerup', button: 2, clientX: 10, clientY: 10 });
+    env.canvasContainer.dispatchEvent({ type: 'contextmenu', button: 2, clientX: 10, clientY: 10 });
+
+    assert.strictEqual(env.CadInteractions.isContextMenuOpen(), true);
+    assert.strictEqual(env.CadInteractions.getActiveMenuKind(), 'canvas');
+    assert.strictEqual(env.CadInteractions.getActiveContextBody(), null);
+
+    const expectedCanvas = [
+      ['fit-all', 'fitView'],
+      ['reset-camera', 'resetCamera'],
+      ['toggle-grid', 'toggleGrid'],
+      ['toggle-realview', 'toggleRealView'],
+      ['switch-up-axis', 'switchUpAxisCycle'],
+      ['quick-copy-render', 'quickCopyStudioRender'],
+      ['open-drawing', 'openBlueprintPreview']
+    ];
+    for (const [action, fnName] of expectedCanvas) {
+      const menu = env.CadInteractions.openCanvasContextMenu(10, 10);
+      const item = menu.querySelector(`[data-action="${action}"]`);
+      assert.ok(item, `empty-canvas action "${action}" exists`);
+      const iconHtml = item.querySelector('.cad-ctx-icon').innerHTML;
+      assert.ok(iconHtml.includes('<svg') && iconHtml.includes('stroke-width="1.5"'));
+      item.click();
+      const last = env.apiCalls[env.apiCalls.length - 1];
+      assert.strictEqual(last.fn, fnName);
+    }
+
+    env.CadInteractions.dispose();
+  });
+
+  await test('Double-click on part calls zoomToBody, double-click on empty canvas calls fitView, and Measure/Analysis suppress dblclick', () => {
+    const env = createTestEnv();
+    const b1 = makeBoxBody(42, 'Flange', [0, 0, 0], [10, 10, 10]);
+    env.CadStore.set('modelBodies', [b1]);
+    env.CadInteractions.init();
+
+    // Double-click center hits b1 -> focusOnBody(42)
+    env.canvasContainer.dispatchEvent({ type: 'dblclick', clientX: 400, clientY: 300 });
+    assert.strictEqual(env.apiCalls[env.apiCalls.length - 1].fn, 'focusOnBody');
+    assert.deepStrictEqual(env.apiCalls[env.apiCalls.length - 1].args, [42]);
+
+    // Double-click corner misses -> fitView()
+    env.canvasContainer.dispatchEvent({ type: 'dblclick', clientX: 12, clientY: 12 });
+    assert.strictEqual(env.apiCalls[env.apiCalls.length - 1].fn, 'fitView');
+
+    // Measure mode or analysis mode suppresses dblclick
+    const prevCount = env.apiCalls.length;
+    env.CadStore.set('isMeasureActive', true);
+    env.canvasContainer.dispatchEvent({ type: 'dblclick', clientX: 400, clientY: 300 });
+    env.CadStore.set('isMeasureActive', false);
+    env.CadStore.set('analysisMode', 'draft');
+    env.canvasContainer.dispatchEvent({ type: 'dblclick', clientX: 12, clientY: 12 });
+    assert.strictEqual(env.apiCalls.length, prevCount, 'dblclick ignored while Measure or Analysis active');
+
+    env.CadInteractions.dispose();
+  });
+
+  await test('Hover face normal extraction, KeyN Normal-To-Face, modelLoaded reset, and zero right-click camera shift', async () => {
+    const { createCadOrbitController } = await import(
+      require('node:url').pathToFileURL(path.join(ROOT, 'src/web/render/cadOrbitController.js')).href
+    );
+    const env = createTestEnv();
+    const b1 = makeBoxBody(7, 'Tilted_Plate', [0, 0, 0], [10, 10, 10]);
+    // Rotate +30 deg around Y so front face (+Z) world normal becomes (0.5, 0, 0.8660)
+    b1.mesh.rotation.y = Math.PI / 6;
+    b1.mesh.updateMatrixWorld(true);
+    env.CadStore.set('modelBodies', [b1]);
+
+    const orbitCtrl = createCadOrbitController(env.camera, env.canvasContainer);
+    const camPosBefore = env.camera.position.clone();
+    const targetBefore = orbitCtrl.target.clone();
+
+    env.CadInteractions.init();
+
+    // Hover over box center -> tracks lastHoveredFace with world normal ≈ (0.5, 0, 0.8660)
+    env.canvasContainer.dispatchEvent({ type: 'pointermove', clientX: 400, clientY: 300 });
+    const hovered = env.CadInteractions.getLastHoveredFace();
+    assert.ok(hovered && hovered.worldNormal, 'hover captures lastHoveredFace');
+    assert.ok(Math.abs(hovered.worldNormal.x - 0.5) < 1e-3, `rotated face normal X ≈ 0.5, got ${hovered.worldNormal.x}`);
+    assert.ok(Math.abs(hovered.worldNormal.z - Math.cos(Math.PI / 6)) < 1e-3, `rotated face normal Z ≈ 0.866, got ${hovered.worldNormal.z}`);
+
+    // Right-click + slight <4px move -> opens menu with ZERO camera/target shift
+    env.canvasContainer.dispatchEvent({ type: 'pointerdown', button: 2, pointerId: 3, clientX: 400, clientY: 300 });
+    env.canvasContainer.dispatchEvent({ type: 'pointermove', button: 2, pointerId: 3, clientX: 401, clientY: 301 });
+    env.canvasContainer.dispatchEvent({ type: 'pointerup', button: 2, pointerId: 3, clientX: 401, clientY: 301 });
+    env.canvasContainer.dispatchEvent({ type: 'contextmenu', button: 2, clientX: 401, clientY: 301 });
+    orbitCtrl.update();
+
+    assert.strictEqual(env.CadInteractions.isContextMenuOpen(), true);
+    assert.ok(env.camera.position.distanceTo(camPosBefore) < 1e-9, 'right-click never shifts camera');
+    assert.ok(orbitCtrl.target.distanceTo(targetBefore) < 1e-9, 'right-click never shifts target');
+
+    // KeyN aligns normal to lastHoveredFace and stops immediate propagation
+    const keyEvt = env.win.dispatchEvent({ type: 'keydown', code: 'KeyN', key: 'n', target: env.doc.body });
+    assert.strictEqual(keyEvt.immediatePropagationStopped, true);
+    const alignCall = env.apiCalls.find((c) => c.fn === 'alignNormalToFace');
+    assert.ok(alignCall, 'KeyN triggers alignNormalToFace');
+    assert.ok(Math.abs(alignCall.args[0].x - 0.5) < 1e-3);
+
+    // modelLoaded clears stale hovered face
+    env.CadStore.emit('modelLoaded', {});
+    assert.strictEqual(env.CadInteractions.getLastHoveredFace(), null);
+
+    orbitCtrl.dispose();
+    env.CadInteractions.dispose();
   });
 
   console.log(`\nResults: ${passedTests}/${totalTests} passed, ${failedTests} failed.\n`);

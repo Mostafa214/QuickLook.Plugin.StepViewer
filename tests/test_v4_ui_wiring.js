@@ -599,8 +599,10 @@ await runTest('Hygiene & CSP: 0 raw OS emojis, 0 #38bdf8, strict CSP & dist/app.
     checkClean(`src/web/ui/${f}`, fs.readFileSync(path.join(uiDir, f), 'utf8'));
   }
 
-  // Bottom hint pill updated for Left/Right pan
-  assert.equal(html.includes('Left/Right: Pan'), true, 'Assets/viewer.html hints bar must show Left/Right: Pan');
+  // Bottom hint pill updated for Left Pan + Right Menu + v4.5 shortcuts
+  assert.equal(html.includes('Left: Pan'), true, 'Assets/viewer.html hints bar must show Left: Pan');
+  assert.equal(html.includes('Right: Menu'), true, 'Assets/viewer.html hints bar must show Right: Menu');
+  assert.equal(html.includes('G: Grid'), true, 'Assets/viewer.html hints bar must show G: Grid');
 });
 
 // -------------------------------------------------------------------------
@@ -1155,6 +1157,154 @@ await runTest('v4 Track A: postHost returning false falls back cleanly and mater
     globalThis.Blob = prevBlob;
     globalThis.URL = prevUrl;
     Object.defineProperty(globalThis, 'navigator', { value: prevNav, configurable: true, writable: true });
+    dom.restore();
+  }
+});
+
+// -------------------------------------------------------------------------
+// Test 16: Wave 1 v4.5 Integration (UI Barrel, main.js Wiring & View/RealView Sync)
+// -------------------------------------------------------------------------
+await runTest('v4.5 Wave 1 Integration: ui/index.js exports cadIcons, main.js wires all Wave 1 subsystems & Zebra orientation bridges cleanly', async () => {
+  const uiIndex = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'ui', 'index.js')).href);
+  assert.equal(typeof uiIndex.renderCadIcon, 'function', 'ui/index.js exports renderCadIcon');
+  assert.ok(uiIndex.CAD_ICONS && uiIndex.CAD_ICON_NAMES.length >= 29, 'ui/index.js exports CAD_ICONS and CAD_ICON_NAMES');
+
+  const mainSrc = fs.readFileSync(path.join(ROOT, 'src/web/main.js'), 'utf8');
+  for (const sym of [
+    'upAxisController',
+    'orbitController',
+    'setGridVisible',
+    'setContactShadowVisible',
+    'setOriginAxesVisible',
+    'setEdgeStyle',
+    'setRealViewEnvRotation',
+    'setRealViewFloorBlur',
+    'setRealViewFloorReflectivity',
+    'setMatcapPreset',
+    'setZebraOptions',
+    'openBlueprintPreview',
+    'alignNormalToFace',
+    'alignFaceAsFloor',
+    'quickCopyStudioRender',
+    'badge-format-pill',
+    'syncInfoBadgeMetadata'
+  ]) {
+    assert.ok(mainSrc.includes(sym), `main.js must wire Wave 1 symbol "${sym}"`);
+  }
+
+  const { createRendererCore } = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'render', 'rendererCore.js')).href);
+  const dom = installMockDom([
+    'inspector-drawer',
+    'canvas-container',
+    'badge-filename',
+    'badge-format-pill',
+    'badge-sw-desc',
+    'zebra-freq-slider',
+    'zebra-freq-val',
+    'rv-env-rot-slider',
+    'rv-env-rot-val'
+  ]);
+  try {
+    const store = createCadStore();
+    const core = createRendererCore({ store });
+    const mockRenderer = {
+      capabilities: { isWebGL2: true, maxSamples: 4 },
+      clippingPlanes: [],
+      shadowMap: { enabled: true, autoUpdate: false, needsUpdate: false },
+      xr: { enabled: false },
+      state: { buffers: { depth: { setMask() {} } }, viewport() {} },
+      renderLists: { dispose() {} },
+      _w: 1024,
+      _h: 768,
+      domElement: dom.byId.get('canvas-container'),
+      getPixelRatio: () => 1,
+      setPixelRatio: () => {},
+      getSize: (o) => { o.set(1024, 768); return o; },
+      setSize: () => {},
+      getRenderTarget: () => null,
+      setRenderTarget: () => {},
+      clear: () => {},
+      render: () => {},
+      dispose: () => {}
+    };
+    const mockControls = {
+      target: { set() {}, copy() {}, clone() { return this; } },
+      mouseButtons: null,
+      orbitMode: 'free',
+      setOrbitMode(m) { this.orbitMode = m; },
+      setUpAxisVector() {},
+      setRaycastProvider() {},
+      addEventListener() {},
+      update: () => false,
+      dispose: () => {}
+    };
+    core.initViewport(null, { renderer: mockRenderer, controls: mockControls });
+    core.ingestTessellatedModel({
+      format: 'SLDPRT',
+      fileName: 'Housing.sldprt',
+      meshes: [
+        {
+          name: 'Housing_Body',
+          position: new Float32Array([0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 0, 10]),
+          index: new Uint32Array([0, 1, 2, 0, 1, 3, 1, 2, 3, 2, 0, 3])
+        }
+      ]
+    });
+
+    let bpOpened = 0;
+    const ui = createWorkbenchUI({
+      store,
+      rendererCore: core,
+      getRendererCore: () => core,
+      displayModes: core.displayModes,
+      realView: core.realViewEngine,
+      cameraFraming: core.cameraFraming,
+      upAxisController: core.upAxisController,
+      orbitController: mockControls,
+      setGridVisible: (v) => core.setGridVisible(v),
+      setContactShadowVisible: (v) => core.setContactShadowVisible(v),
+      setOriginAxesVisible: (v) => core.setOriginAxesVisible(v),
+      setEdgeStyle: (s) => core.setEdgeStyle(s),
+      setOrbitMode: (m) => mockControls.setOrbitMode(m),
+      setUpAxisMode: (m) => core.upAxisController.setMode(m),
+      toggleUpAxisFlip: () => core.upAxisController.toggleFlip(),
+      setMatcapPreset: (p) => core.displayModes.setMatcapPreset(p),
+      setZebraOptions: (opts) =>
+        core.displayModes.setZebraOptions({
+          frequency: opts?.frequency,
+          orientation: opts?.orientation || opts?.direction
+        }),
+      setRealViewEnvRotation: (deg) => core.realViewEngine.setEnvRotation(deg),
+      openBlueprintPreview: () => { bpOpened++; },
+      blueprintEngine: { openBlueprintPreview: () => { bpOpened++; } }
+    });
+    ui.init();
+
+    ui.setGridVisibleState(false);
+    assert.equal(core.getGridHelper().visible, false);
+    ui.setOriginAxesVisibleState(true);
+    assert.equal(core.getOriginAxesGroup().visible, true);
+    ui.setOrbitModeState('turntable');
+    assert.equal(mockControls.orbitMode, 'turntable');
+    ui.setUpAxisModeState('Z');
+    assert.equal(core.upAxisController.getEffectiveAxisId(), 'Z');
+    ui.setMatcapPresetState('chrome_inspect');
+    assert.equal(core.displayModes.getMatcapPreset(), 'chrome_inspect');
+    ui.setZebraOptionsState({ frequency: 24, direction: 'vertical' });
+    assert.deepEqual(core.displayModes.getZebraOptions(), { frequency: 24, orientation: 'vertical' });
+    ui.setRealViewEnvRotation(135);
+    assert.equal(core.realViewEngine.getEnvRotation(), 135);
+    ui.triggerBlueprintToggle();
+    assert.equal(bpOpened, 1);
+
+    ui.syncInfoBadgeMetadata({ fileName: 'Housing.sldprt', format: 'SLDPRT', description: 'Main Gearbox Housing' });
+    assert.equal(dom.byId.get('badge-filename').textContent, 'Housing.sldprt');
+    assert.equal(dom.byId.get('badge-format-pill').textContent, 'SLDPRT');
+    assert.equal(dom.byId.get('badge-sw-desc').textContent, 'Main Gearbox Housing');
+
+    ui.dispose();
+    core.dispose();
+  } finally {
     dom.restore();
   }
 });

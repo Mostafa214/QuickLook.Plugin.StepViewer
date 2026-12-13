@@ -115,6 +115,8 @@ export function bootstrapCadStudio() {
     if (typeof document === 'undefined') return;
     const nameEl = document.getElementById('badge-filename');
     if (nameEl && fileName) nameEl.textContent = fileName;
+    const formatPill = document.getElementById('badge-format-pill');
+    if (formatPill && activeFormat) formatPill.textContent = activeFormat;
     const statusEl = document.getElementById('status-text');
     if (statusEl && statusText !== undefined) statusEl.textContent = statusText;
     const spinnerEl = document.getElementById('spinner');
@@ -346,7 +348,36 @@ export function bootstrapCadStudio() {
     getModelName: () => activeFileName || 'model',
     assemblyTree,
     appearancePopover,
+    cameraFraming: rendererCore.cameraFraming,
+    upAxisController: rendererCore.upAxisController,
+    realView: rendererCore.realViewEngine,
+    displayModes: rendererCore.displayModes,
     sectionEngine: rendererCore.sectionEngine,
+    explodedView: rendererCore.explodedView,
+    alignNormalToFace: (worldNormal, hitPoint, opts) =>
+      rendererCore.cameraFraming.alignNormalToFace(worldNormal, hitPoint, opts),
+    alignFaceAsFloor: (worldNormal, hitPoint, opts) =>
+      rendererCore.upAxisController.alignFaceAsFloor(worldNormal, hitPoint, opts),
+    fitView: () => rendererCore.cameraFraming.fitView(),
+    resetCamera: () => rendererCore.cameraFraming.resetCamera(),
+    toggleGrid: () => {
+      const next = !Boolean(cadStore.get('gridVisible'));
+      if (workbenchUi && typeof workbenchUi.setGridVisibleState === 'function') {
+        return workbenchUi.setGridVisibleState(next);
+      }
+      return rendererCore.setGridVisible(next);
+    },
+    toggleRealView: () => rendererCore.realViewEngine.toggleRealViewMode(),
+    switchUpAxisCycle: () => {
+      const cur = String(rendererCore.upAxisController.getEffectiveAxisId() || cadStore.get('effectiveUpAxis') || 'Y');
+      const next = cur.endsWith('Z') ? 'Y' : 'Z';
+      if (workbenchUi && typeof workbenchUi.setUpAxisModeState === 'function') {
+        return workbenchUi.setUpAxisModeState(next);
+      }
+      return rendererCore.upAxisController.setMode(next);
+    },
+    openBlueprintPreview: () => blueprintSvgEngine.openBlueprintPreview(),
+    quickCopyStudioRender: () => captureStudio.quickCopyStudioRender(),
     postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n) => rendererCore.requestRender(n),
     showToast
@@ -360,11 +391,20 @@ export function bootstrapCadStudio() {
 
   workbenchUi = createWorkbenchUI({
     store: cadStore,
+    rendererCore,
+    getRendererCore: () => rendererCore,
     getScene: () => rendererCore.getScene(),
+    getCamera: () => rendererCore.getCamera(),
+    getControls: () => rendererCore.getControls(),
+    getGridHelper: () => rendererCore.getGridHelper?.() || null,
     getModelGroup: () => rendererCore.getModelGroup(),
     getModelBodies: () => rendererCore.getModelBodies(),
     getModelName: () => activeFileName || 'model',
+    getViewCubeEngine: () => rendererCore.viewCubeEngine,
     cameraFraming: rendererCore.cameraFraming,
+    upAxisController: rendererCore.upAxisController,
+    orbitController: rendererCore.orbitController,
+    viewCubeEngine: rendererCore.viewCubeEngine,
     displayModes: rendererCore.displayModes,
     realView: rendererCore.realViewEngine,
     ssao: rendererCore.ssaoPipeline,
@@ -380,6 +420,24 @@ export function bootstrapCadStudio() {
     captureStudio,
     cadInteractions,
     autoUpdater,
+    setGridVisible: (v) => rendererCore.setGridVisible(v),
+    setContactShadowVisible: (v) => rendererCore.setContactShadowVisible(v),
+    setOriginAxesVisible: (v) => rendererCore.setOriginAxesVisible(v),
+    setEdgeStyle: (s) => rendererCore.setEdgeStyle(s),
+    setOrbitMode: (m) => rendererCore.orbitController?.setOrbitMode?.(m),
+    setUpAxisMode: (m) => rendererCore.upAxisController.setMode(m),
+    toggleUpAxisFlip: () => rendererCore.upAxisController.toggleFlip(),
+    setMatcapPreset: (p) => rendererCore.displayModes.setMatcapPreset(p),
+    setZebraOptions: (opts) =>
+      rendererCore.displayModes.setZebraOptions({
+        frequency: opts?.frequency,
+        orientation: opts?.orientation || opts?.direction
+      }),
+    setRealViewEnvRotation: (deg) => rendererCore.realViewEngine.setEnvRotation(deg),
+    setRealViewFloorBlur: (v) => rendererCore.realViewEngine.setFloorBlur(v),
+    setRealViewFloorReflectivity: (v) => rendererCore.realViewEngine.setFloorReflectivity(v),
+    openBlueprintPreview: () => blueprintSvgEngine.openBlueprintPreview(),
+    focusBodyById: (id) => cadInteractions.zoomToBody(id),
     clearModel: () => rendererCore.clearModel(),
     postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n) => rendererCore.requestRender(n),
@@ -416,10 +474,34 @@ export function bootstrapCadStudio() {
     if (data.assemblyTree) {
       cadStore.set('assemblyTree', data.assemblyTree, { silent: true });
     }
+    const metaDesc = String(data?.meta?.description || data?.metadata?.description || data?.description || '').trim();
+    const metaHint = data?.upAxisHint || data?.meta?.upAxisHint || data?.metadata?.upAxisHint;
+    if (cadStore.get('upAxisMode') === 'auto' && metaHint && !data?.upAxisHint) {
+      const prevEffAxis = rendererCore.upAxisController.getEffectiveAxisId();
+      rendererCore.upAxisController.applyAutoForModel(activeFormat, bodies, { upAxisHint: metaHint });
+      if (rendererCore.upAxisController.getEffectiveAxisId() !== prevEffAxis) {
+        rendererCore.cameraFraming.autoFitCamera();
+      }
+    }
+    cadStore.patch(
+      {
+        modelName: activeFileName,
+        activeCadFormat: activeFormat,
+        modelDescription: metaDesc
+      },
+      { silent: true }
+    );
+
     assemblyTree.buildModelTree(bodies, data.assemblyTree || null);
     appearancePopover.updatePropsBodySelect();
     (/** @type {any} */ (rendererCore.materialsEngine)).updatePhysicalPropertiesCard?.();
     (/** @type {any} */ (rendererCore.sectionEngine)).syncDomFromState?.();
+    workbenchUi.syncInfoBadgeMetadata?.({
+      fileName: activeFileName,
+      format: activeFormat,
+      description: metaDesc
+    });
+    workbenchUi.syncViewControlsUi?.();
     workbenchUi.updateExplodeToolState();
     workbenchUi.updateBoundingBoxBadge();
     updateHudDimensions();
