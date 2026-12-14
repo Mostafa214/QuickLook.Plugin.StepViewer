@@ -58,13 +58,17 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     float centerRaw = texture2D(tDepth, vUv).r;
+    // Compute screen-space derivatives in uniform control flow BEFORE early background return
+    // (eliminates HLSL/ANGLE warning X3595 on WebGL2/D3D11)
+    vec3 centerPos = reconstructViewPos(vUv, centerRaw);
+    vec3 rawCross = cross(dFdx(centerPos), dFdy(centerPos));
+    float crossLen = length(rawCross);
+    vec3 derivNormal = crossLen > 1e-6 ? (rawCross / crossLen) : vec3(0.0, 0.0, 1.0);
     if (centerRaw >= 0.99995) {
       gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0);
       return;
     }
 
-    vec3 centerPos = reconstructViewPos(vUv, centerRaw);
-    vec3 derivNormal = normalize(cross(dFdx(centerPos), dFdy(centerPos)));
     vec3 viewNormal = derivNormal;
 
     if (uHasNormalTex > 0.5) {
@@ -570,10 +574,43 @@ export function createSsaoPipeline(deps = {}) {
     const prevClearAlpha = canManageClear ? renderer.getClearAlpha() : 1;
     if (canManageClear) renderer.getClearColor(savedClearColor);
 
+    /** @type {Array<{ obj: THREE.Object3D, visible: boolean }>} */
+    const hiddenPrepassObjs = [];
+    const hidePrepassHelpers = () => {
+      if (typeof scene.traverse !== 'function') return;
+      scene.traverse((obj) => {
+        if (!obj || obj === scene || !obj.visible) return;
+        const anyObj = /** @type {any} */ (obj);
+        const nm = typeof obj.name === 'string' ? obj.name : '';
+        const isHelperOrFloor =
+          Boolean(anyObj.isReflector) ||
+          Boolean(anyObj.isGridHelper) ||
+          Boolean(anyObj.isLine) ||
+          Boolean(anyObj.isLineSegments) ||
+          nm.startsWith('realview_') ||
+          nm === 'ground_contact_shadow' ||
+          nm === 'world_origin_axes';
+        if (isHelperOrFloor) {
+          hiddenPrepassObjs.push({ obj, visible: obj.visible });
+          obj.visible = false;
+        }
+      });
+    };
+    const restorePrepassHelpers = () => {
+      while (hiddenPrepassObjs.length > 0) {
+        const rec = hiddenPrepassObjs.pop();
+        if (rec) rec.obj.visible = rec.visible;
+      }
+    };
+
     try {
       // 1. 4x MSAA HalfFloatType color pass (linear HDR, no tone mapping yet)
       renderer.setRenderTarget(msaaColorTarget);
       renderer.render(scene, camera);
+
+      // Hide floor discs, reflector, contact shadow & wireframe/edge lines during depth/normal prepasses
+      // so stacked transparent studio floor meshes never z-fight or cast dark GTAO smears over the floor!
+      hidePrepassHelpers();
 
       // 2. 1x non-MSAA depth prepass into DepthTexture
       scene.background = null;
@@ -589,6 +626,7 @@ export function createSsaoPipeline(deps = {}) {
       renderer.render(scene, camera);
       if (canManageClear) renderer.setClearColor(savedClearColor, prevClearAlpha);
 
+      restorePrepassHelpers();
       scene.overrideMaterial = prevOverride;
       scene.background = prevBackground;
 
@@ -601,6 +639,7 @@ export function createSsaoPipeline(deps = {}) {
       renderer.render(compositeScene, quadCamera);
       return true;
     } catch (err) {
+      restorePrepassHelpers();
       if (canManageClear) renderer.setClearColor(savedClearColor, prevClearAlpha);
       scene.overrideMaterial = prevOverride;
       scene.background = prevBackground;

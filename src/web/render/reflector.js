@@ -95,14 +95,19 @@ export const ReflectorShader = {
       float blurBlend = clamp(uBlurStrength * mix(0.28, 1.0, smoothstep(0.0, 1.0, heightProgress)), 0.0, 1.0);
       vec4 base = mix(crisp, blurred, blurBlend);
 
+      // Reflect ONLY actual model pixels (background was cleared to alpha=0 during reflector pass)
+      float reflCoverage = clamp(base.a, 0.0, 1.0);
+      if (reflCoverage <= 0.002) discard;
+      vec3 unpremulRgb = base.rgb / max(reflCoverage, 0.002);
+
       // World-space vertical/height fade relative to floor plane (screen-space independent)
       float camHeightAboveFloor = max(0.0, dot(uCameraPos - uFloorOrigin, floorN));
       float heightRatio = clamp(camHeightAboveFloor / heightScale, 0.0, 1.0);
       float verticalFalloff = mix(1.0, 0.28, smoothstep(0.0, 1.0, distFromOriginHeight))
                             * mix(0.65, 1.0, smoothstep(0.0, 0.35, heightRatio));
 
-      float alpha = clamp(radialFade * radialFade * verticalFalloff * uReflectivity, 0.0, 0.92);
-      vec3 tinted = mix(base.rgb, base.rgb * color, 0.28);
+      float alpha = clamp(reflCoverage * radialFade * radialFade * verticalFalloff * uReflectivity, 0.0, 0.92);
+      vec3 tinted = mix(unpremulRgb, unpremulRgb * color, 0.22);
 
       gl_FragColor = vec4(tinted, alpha);
       #include <tonemapping_fragment>
@@ -230,7 +235,7 @@ export class Reflector extends THREE.Mesh {
     let blurRenderTarget = createReflectorTarget(currentWidth, currentHeight, false);
 
     const blurQuadGeom = new THREE.PlaneGeometry(2, 2);
-    const blurCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const blurCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
     const blurMaterial = new THREE.ShaderMaterial({
       uniforms: {
         tSource: { value: renderTarget.texture },
@@ -363,7 +368,7 @@ export class Reflector extends THREE.Mesh {
      * @param {THREE.Camera} camera
      */
     this.onBeforeRender = function (renderer, scene, camera) {
-      if (!camera || !renderer || !scene) return;
+      if (!camera || !renderer || !scene || scene.overrideMaterial) return;
 
       reflectorWorldPosition.setFromMatrixPosition(scope.matrixWorld);
       cameraWorldPosition.setFromMatrixPosition(camera.matrixWorld);
@@ -536,25 +541,56 @@ export class Reflector extends THREE.Mesh {
         projectionMatrix.elements[14] = clipPlane.w;
       }
 
-      if (renderer.outputColorSpace) {
-        renderTarget.texture.colorSpace = renderer.outputColorSpace;
-      }
+      // Keep HalfFloatType reflection & blur targets strictly in linear space (never SRGBColorSpace on HalfFloat)
+      renderTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurTempTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurRenderTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
       scope.visible = false;
+
+      // Temporarily hide sibling floor overlays sitting above the reflector so they never occlude the reflection
+      /** @type {Array<{ obj: THREE.Object3D, visible: boolean }>} */
+      const hiddenFloorSiblings = [];
+      if (Array.isArray(scene.children)) {
+        for (let ci = 0; ci < scene.children.length; ci++) {
+          const ch = scene.children[ci];
+          if (
+            ch &&
+            ch !== scope &&
+            ch.visible &&
+            (ch.name === 'realview_floor_disc' ||
+              ch.name === 'realview_ground_shadow_plane' ||
+              ch.name === 'ground_contact_shadow')
+          ) {
+            hiddenFloorSiblings.push({ obj: ch, visible: ch.visible });
+            ch.visible = false;
+          }
+        }
+      }
 
       const currentRenderTarget = renderer.getRenderTarget();
       const currentXrEnabled = renderer.xr ? renderer.xr.enabled : false;
       const currentShadowAutoUpdate = renderer.shadowMap ? renderer.shadowMap.autoUpdate : false;
+      const savedBackground = scene.background;
+      const canManageClear = typeof renderer.getClearColor === 'function' &&
+        typeof renderer.getClearAlpha === 'function' &&
+        typeof renderer.setClearColor === 'function';
+      const savedClearColor = canManageClear ? new THREE.Color() : null;
+      const savedClearAlpha = canManageClear ? renderer.getClearAlpha() : 1;
+      if (canManageClear && savedClearColor) renderer.getClearColor(savedClearColor);
 
       try {
         if (renderer.xr) renderer.xr.enabled = false;
         if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
 
+        // Render reflection against transparent background so ONLY the 3D model reflects on the studio floor
+        // (eliminating backdrop double-blend haze & dark halos around blurred reflections on light studios).
+        scene.background = null;
         renderer.setRenderTarget(renderTarget);
         if (renderer.state && renderer.state.buffers && renderer.state.buffers.depth) {
           renderer.state.buffers.depth.setMask(true);
         }
-
-        if (renderer.autoClear === false) renderer.clear();
+        if (canManageClear) renderer.setClearColor(0x000000, 0);
+        if (typeof renderer.clear === 'function') renderer.clear(true, true, false);
         renderer.render(scene, activeVirtualCamera);
 
         if (blurStrength > 0.001) {
@@ -575,6 +611,11 @@ export class Reflector extends THREE.Mesh {
           material.uniforms.tBlurred.value = renderTarget.texture;
         }
       } finally {
+        scene.background = savedBackground;
+        if (canManageClear && savedClearColor) renderer.setClearColor(savedClearColor, savedClearAlpha);
+        for (let hi = 0; hi < hiddenFloorSiblings.length; hi++) {
+          hiddenFloorSiblings[hi].obj.visible = hiddenFloorSiblings[hi].visible;
+        }
         if (isOrtho) {
           // Disable persistent clip plane IN-PLACE without altering renderer.clippingPlanes length
           persistentOrthoClipPlane.set(normal, NON_CLIPPING_CONSTANT);

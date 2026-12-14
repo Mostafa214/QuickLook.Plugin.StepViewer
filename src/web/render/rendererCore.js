@@ -427,6 +427,8 @@ export function createRendererCore(options = {}) {
     getScene: () => scene,
     getRenderer: () => renderer,
     getModelGroup: () => modelGroup,
+    getModelBodies: () => modelBodies,
+    getUpAxisController: () => upAxisController,
     getLights: () => ({ ambientLight, keyLight, fillLight, rimLight }),
     getGridHelper: () => gridHelper,
     getContactShadowMesh: () => contactShadowMesh,
@@ -1189,6 +1191,9 @@ export function createRendererCore(options = {}) {
     }, { silent: true });
 
     ssaoPipeline.evaluateAutoSsao(totalTriangles, realViewEngine.isActive());
+    if (realViewEngine.isActive() && typeof realViewEngine.refreshModelMaterials === 'function') {
+      realViewEngine.refreshModelMaterials();
+    }
 
     // Auto-detect optimal up-axis (strictly read-only; never mutates raw CAD vertex coordinates)
     upAxisController.applyAutoForModel(activeCadFormat, modelBodies, data);

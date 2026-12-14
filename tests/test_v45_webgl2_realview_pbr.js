@@ -578,6 +578,168 @@ test('materialsEngine: setFilamentPricePerKg, getPrintMetrics().estimatedCost & 
 });
 
 // =============================================================
+// 7. RealView Regressions: UV-less Anisotropy NaN Guard, SSAO Prepass Floor Isolation,
+//    Reflector Transparent Model-Only Pass & refreshModelMaterials()
+// =============================================================
+test('realView regressions: UV-less CAD anisotropy guard, SSAO floor isolation, reflector override/bg guard & renderOrder', async () => {
+  const THREE = await import('three');
+  const { createRealViewEngine } = await renderMod('realViewEngine.js');
+  const { Reflector, ReflectorShader } = await renderMod('reflector.js');
+  const { createSsaoPipeline, SSAO_OCCLUSION_FRAGMENT_SHADER } = await renderMod('ssaoPipeline.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  // 1. UV-less CAD BufferGeometry must force anisotropy = 0 to prevent Three.js USE_ANISOTROPY NaN black shading
+  const store = createCadStore();
+  const scene = new THREE.Scene();
+  const mockRenderer = createMockRenderer(true, 4);
+  const modelGroup = new THREE.Group();
+
+  const uvLessGeom = new THREE.BufferGeometry();
+  uvLessGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 20, 0, 0, 0, 20, 0]), 3));
+  uvLessGeom.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), 3));
+  const uvLessMat = new THREE.MeshStandardMaterial({ color: 0xb8c0cc, metalness: 0.4, roughness: 0.3 });
+  const uvLessMesh = new THREE.Mesh(uvLessGeom, uvLessMat);
+  uvLessMesh.name = 'STEP_UVLess_Body';
+  modelGroup.add(uvLessMesh);
+  const bodies = [{ id: 1, name: 'STEP_UVLess_Body', mesh: uvLessMesh, material: uvLessMat, visible: true }];
+  scene.add(modelGroup);
+
+  const rv = createRealViewEngine({
+    store,
+    getScene: () => scene,
+    getRenderer: () => /** @type {any} */ (mockRenderer),
+    getModelGroup: () => modelGroup,
+    getModelBodies: () => bodies,
+    getLights: () => ({ ambientLight: null, keyLight: null, fillLight: null, rimLight: null })
+  });
+
+  rv.toggleRealViewMode(true);
+  assert.equal(uvLessMesh.material.isMeshPhysicalMaterial, true);
+  assert.equal(uvLessMesh.material.anisotropy, 0, 'UV-less CAD mesh must keep anisotropy=0');
+
+  // Floor renderOrder determinism & toneMapped=false on studio pool disc
+  const { realViewFloorDisc, realViewReflector, groundShadowPlane } = rv.getFloorObjects();
+  assert.ok(realViewFloorDisc && realViewReflector && groundShadowPlane);
+  assert.equal(realViewFloorDisc.material.toneMapped, false, 'studio pool disc avoids AgX mismatch');
+  assert.ok(realViewFloorDisc.renderOrder < realViewReflector.renderOrder);
+  assert.ok(realViewReflector.renderOrder < groundShadowPlane.renderOrder);
+
+  // 2. Loading a new UV-less body while RealView is active -> refreshModelMaterials upgrades it cleanly
+  modelGroup.remove(uvLessMesh);
+  const nextGeom = new THREE.BufferGeometry();
+  nextGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 0, 15, 0, 0, 0, 15, 0]), 3));
+  nextGeom.setAttribute('normal', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), 3));
+  const nextMat = new THREE.MeshStandardMaterial({ color: 0xd0d4dc, metalness: 0.35, roughness: 0.32 });
+  const nextMesh = new THREE.Mesh(nextGeom, nextMat);
+  modelGroup.add(nextMesh);
+  bodies.length = 0;
+  bodies.push({ id: 2, name: 'Reloaded_STEP_Body', mesh: nextMesh, material: nextMat, visible: true });
+
+  rv.refreshModelMaterials();
+  assert.equal(nextMesh.material.isMeshPhysicalMaterial, true, 'reloaded CAD mesh upgraded while RealView active');
+  assert.equal(nextMesh.material.anisotropy, 0, 'reloaded UV-less CAD mesh keeps anisotropy=0');
+
+  // 3. Reflector skips scene.overrideMaterial, hides floor siblings, clears background, uses LinearSRGBColorSpace
+  const refl = new Reflector(new THREE.CircleGeometry(100, 16), { textureWidth: 256, textureHeight: 256 });
+  refl.rotation.x = -Math.PI / 2;
+  refl.position.set(0, -0.015, 0);
+  refl.updateMatrixWorld(true);
+  const reflScene = new THREE.Scene();
+  const savedBg = new THREE.Color(0x112233);
+  reflScene.background = savedBg;
+  const siblingDisc = new THREE.Mesh(new THREE.CircleGeometry(100, 8), new THREE.MeshBasicMaterial());
+  siblingDisc.name = 'realview_floor_disc';
+  const siblingShadow = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshBasicMaterial());
+  siblingShadow.name = 'realview_ground_shadow_plane';
+  reflScene.add(refl, siblingDisc, siblingShadow);
+
+  const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 1000);
+  cam.position.set(50, 50, 50);
+  cam.lookAt(0, 0, 0);
+  cam.updateMatrixWorld(true);
+  cam.updateProjectionMatrix();
+
+  const reflPassSnapshots = [];
+  const origRender = mockRenderer.render.bind(mockRenderer);
+  mockRenderer.render = (s, c) => {
+    reflPassSnapshots.push({
+      bg: s.background,
+      discVisible: siblingDisc.visible,
+      shadowVisible: siblingShadow.visible
+    });
+    origRender(s, c);
+  };
+
+  // Override material guard -> zero passes
+  reflScene.overrideMaterial = new THREE.MeshDepthMaterial();
+  refl.onBeforeRender(/** @type {any} */ (mockRenderer), reflScene, cam);
+  assert.equal(reflPassSnapshots.length, 0, 'Reflector skips rendering when scene.overrideMaterial is active');
+  reflScene.overrideMaterial = null;
+
+  // Normal pass -> clears background & hides siblings during reflection, then restores all
+  refl.onBeforeRender(/** @type {any} */ (mockRenderer), reflScene, cam);
+  assert.ok(reflPassSnapshots.length >= 1);
+  assert.equal(reflPassSnapshots[0].bg, null, 'Reflector renders model-only pass with scene.background=null');
+  assert.equal(reflPassSnapshots[0].discVisible, false, 'Reflector hides realview_floor_disc during pass');
+  assert.equal(reflPassSnapshots[0].shadowVisible, false, 'Reflector hides realview_ground_shadow_plane during pass');
+  assert.equal(reflScene.background, savedBg, 'Reflector restores scene.background');
+  assert.equal(siblingDisc.visible, true, 'Reflector restores realview_floor_disc visibility');
+  assert.equal(siblingShadow.visible, true, 'Reflector restores realview_ground_shadow_plane visibility');
+  assert.equal(refl.getRenderTarget().texture.colorSpace, THREE.LinearSRGBColorSpace);
+  assert.equal(refl.getBlurRenderTarget().texture.colorSpace, THREE.LinearSRGBColorSpace);
+  assert.ok(ReflectorShader.fragmentShader.includes('reflCoverage <= 0.002'));
+
+  // 4. SSAO hides RealView floor meshes & helpers during depth/normal prepasses and computes dFdx before early return
+  const dFdxIdx = SSAO_OCCLUSION_FRAGMENT_SHADER.indexOf('dFdx(');
+  const earlyReturnIdx = SSAO_OCCLUSION_FRAGMENT_SHADER.indexOf('centerRaw >= 0.99995');
+  assert.ok(dFdxIdx > 0 && earlyReturnIdx > 0 && dFdxIdx < earlyReturnIdx, 'dFdx runs in uniform flow before early return');
+
+  const ssao = createSsaoPipeline({ store });
+  ssao.setEnabled(true);
+  const ssaoScene = new THREE.Scene();
+  const solidPart = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+  const rvFloor = new THREE.Mesh(new THREE.CircleGeometry(50, 8), new THREE.MeshBasicMaterial());
+  rvFloor.name = 'realview_floor_disc';
+  const rvShadow = new THREE.Mesh(new THREE.PlaneGeometry(50, 50), new THREE.MeshBasicMaterial());
+  rvShadow.name = 'realview_ground_shadow_plane';
+  const grid = new THREE.GridHelper(100, 10);
+  const edgeLines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial());
+  ssaoScene.add(solidPart, rvFloor, rvShadow, grid, edgeLines);
+
+  const ssaoVisLog = [];
+  mockRenderer.render = (s, c) => {
+    if (s === ssaoScene && s.overrideMaterial) {
+      ssaoVisLog.push({
+        solid: solidPart.visible,
+        rvFloor: rvFloor.visible,
+        rvShadow: rvShadow.visible,
+        grid: grid.visible,
+        edges: edgeLines.visible
+      });
+    }
+    origRender(s, c);
+  };
+
+  ssao.renderFrame(/** @type {any} */ (mockRenderer), ssaoScene, cam, { displayMode: 'shaded_edges' });
+  assert.equal(ssaoVisLog.length, 2, 'depth + normal override passes executed');
+  for (const snap of ssaoVisLog) {
+    assert.equal(snap.solid, true, 'solid CAD mesh stays visible in depth/normal prepass');
+    assert.equal(snap.rvFloor, false, 'realview_floor_disc hidden in depth/normal prepass');
+    assert.equal(snap.rvShadow, false, 'realview_ground_shadow_plane hidden in depth/normal prepass');
+    assert.equal(snap.grid, false, 'GridHelper hidden in depth/normal prepass');
+    assert.equal(snap.edges, false, 'LineSegments hidden in depth/normal prepass');
+  }
+  assert.equal(rvFloor.visible, true, 'realview_floor_disc restored after SSAO frame');
+  assert.equal(rvShadow.visible, true, 'realview_ground_shadow_plane restored after SSAO frame');
+  assert.equal(grid.visible, true, 'GridHelper restored after SSAO frame');
+  assert.equal(edgeLines.visible, true, 'LineSegments restored after SSAO frame');
+
+  refl.dispose();
+  ssao.dispose();
+  rv.dispose();
+});
+
+// =============================================================
 // Runner
 // =============================================================
 (async () => {
