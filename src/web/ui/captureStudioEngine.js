@@ -8,15 +8,26 @@
  */
 
 import * as THREE from 'three';
-import { cadStore, getUnitMeta } from '../core/cadStore.js';
+import { cadStore, convertFromMm, getUnitMeta } from '../core/cadStore.js';
 import { sanitizeFilename } from '../core/sanitize.js';
 import {
+  SHEET_LAYOUT_STYLES,
+  HUD_SCALE_TIERS,
+  SHEET_THEMES_CAPTURE,
+  PROJECTION_STANDARDS,
   resolveOverlayTheme,
+  resolveCaptureSheetTheme,
+  computeSheetLayoutSpec,
   formatBoundingEnvelope,
   computeAssemblyMassAndMaterial,
   resolveCadFormatStandard,
   computeScaleBarSpec,
   drawStudioBackdrop,
+  drawProjectionSymbol,
+  drawSheetBorderAndGrid,
+  drawOverallViewDimensions,
+  drawArchitecturalFooterBar,
+  drawVideoFrameHud,
   drawDynamicScaleBar as overlayDrawDynamicScaleBar,
   drawReviewCalloutBanner as overlayDrawReviewCalloutBanner,
   drawWatermarkOverlay,
@@ -27,12 +38,23 @@ import { createTurntableRecorder } from '../tools/turntableRecorder.js';
 import { exportClientShotPack } from '../tools/shotPackExporter.js';
 
 export {
+  SHEET_LAYOUT_STYLES,
+  HUD_SCALE_TIERS,
+  SHEET_THEMES_CAPTURE,
+  PROJECTION_STANDARDS,
   resolveOverlayTheme,
+  resolveCaptureSheetTheme,
+  computeSheetLayoutSpec,
   formatBoundingEnvelope,
   computeAssemblyMassAndMaterial,
   resolveCadFormatStandard,
   computeScaleBarSpec,
   drawStudioBackdrop,
+  drawProjectionSymbol,
+  drawSheetBorderAndGrid,
+  drawOverallViewDimensions,
+  drawArchitecturalFooterBar,
+  drawVideoFrameHud,
   drawWatermarkOverlay,
   drawQrPassportCornerBadge
 };
@@ -107,6 +129,31 @@ const RV_LIGHTING_BUTTON_IDS = Object.freeze({
   on: 'snap-rv-on',
   off: 'snap-rv-off'
 });
+const PROJ_STD_BUTTON_IDS = Object.freeze({
+  iso: 'snap-proj-iso',
+  asme: 'snap-proj-asme'
+});
+const SHEET_LAYOUT_BUTTON_IDS = Object.freeze({
+  architectural_strip: 'snap-layout-strip',
+  floating_card: 'snap-layout-card',
+  clean_studio: 'snap-layout-clean'
+});
+const HUD_SCALE_BUTTON_IDS = Object.freeze({
+  compact: 'snap-hud-compact',
+  standard: 'snap-hud-standard',
+  presentation: 'snap-hud-presentation'
+});
+const SHEET_THEME_BUTTON_IDS = Object.freeze({
+  match: 'snap-stheme-match',
+  dark_studio: 'snap-stheme-dark',
+  light_paper: 'snap-stheme-light'
+});
+const VIDEO_OVERLAY_BUTTON_IDS = Object.freeze({
+  architectural_strip: 'snap-voverlay-strip',
+  floating_card: 'snap-voverlay-card',
+  clean_studio: 'snap-voverlay-clean',
+  off: 'snap-voverlay-off'
+});
 
 const VALID_BACKDROP_MODES = new Set(['realview', 'transparent', 'dark', 'white', 'blueprint', 'custom']);
 const VALID_RV_LIGHTING = new Set(['auto', 'on', 'off']);
@@ -118,6 +165,69 @@ const VALID_RV_PRESETS = new Set([
   'warm_workshop',
   'white_cyclorama'
 ]);
+const VALID_PROJECTION_STANDARDS = new Set(['iso', 'asme']);
+const VALID_SHEET_LAYOUTS = new Set(['architectural_strip', 'floating_card', 'clean_studio']);
+const VALID_HUD_SCALES = new Set(['compact', 'standard', 'presentation']);
+const VALID_SHEET_THEMES = new Set(['match', 'dark_studio', 'light_paper']);
+const VALID_VIDEO_OVERLAYS = new Set(['architectural_strip', 'floating_card', 'clean_studio', 'off']);
+
+const ISO_5455_SCALES = [50, 20, 10, 5, 2, 1, 0.5, 0.4, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005, 0.002];
+
+/**
+ * Snap a raw ratio to a standard ISO 5455 scale string (`1:1`, `1:2`, `1:2.5`, `2:1`, etc.).
+ * @param {number} rawRatio
+ */
+function snapIso5455ScaleLabel(rawRatio) {
+  const r = isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 1;
+  let chosen = ISO_5455_SCALES[ISO_5455_SCALES.length - 1];
+  for (let i = 0; i < ISO_5455_SCALES.length; i++) {
+    if (ISO_5455_SCALES[i] <= r * 1.12) {
+      chosen = ISO_5455_SCALES[i];
+      break;
+    }
+  }
+  if (chosen >= 1) return `${chosen}:1`;
+  if (Math.abs(1 / chosen - 2.5) < 0.05) return '1:2.5';
+  return `1:${Math.round(1 / chosen)}`;
+}
+
+/**
+ * Compute world-space bounding box of model geometry excluding RealView floor/shadow/helper meshes.
+ * @param {any} sceneObj
+ * @param {any} modelGroup
+ * @param {any} physProps
+ * @param {THREE.Vector3} fallbackCenter
+ */
+function computeCleanModelBox(sceneObj, modelGroup, physProps, fallbackCenter) {
+  const excludedNames = new Set([
+    'realview_floor_reflector',
+    'realview_floor_disc',
+    'realview_ground_shadow_plane',
+    'ground_contact_shadow',
+    'grid_helper',
+    'section_gizmo',
+    'section_plane_helper'
+  ]);
+  const box = new THREE.Box3();
+  const root = modelGroup || sceneObj;
+  if (root && typeof root.traverse === 'function') {
+    root.traverse((/** @type {any} */ obj) => {
+      if (!obj || !obj.isMesh || !obj.visible || !obj.geometry) return;
+      const nm = String(obj.name || '').toLowerCase();
+      if (excludedNames.has(nm) || obj.userData?.isHelper || obj.userData?.isShadowPlane) return;
+      box.expandByObject(obj);
+    });
+  }
+  if (box.isEmpty() && physProps && physProps.bbox) {
+    const b = physProps.bbox;
+    const x = Math.abs(Number(b.x)) || 100;
+    const y = Math.abs(Number(b.y)) || 80;
+    const z = Math.abs(Number(b.z)) || 60;
+    const c = fallbackCenter || new THREE.Vector3(0, 0, 0);
+    box.setFromCenterAndSize(c, new THREE.Vector3(x, y, z));
+  }
+  return box;
+}
 
 /**
  * Compute target pixel dimensions respecting aspect ratio preset and 4096px WebGL cap.
@@ -236,6 +346,12 @@ export function createCaptureStudio(deps = {}) {
   let snapTurntableDurationSec = 6;
   let snapTurntableExplode = false;
   let snapShotPackIncludeSpec = true;
+  let snapProjectionStandard = 'iso';
+  let snapSheetLayoutStyle = 'architectural_strip';
+  let snapHudScale = 'standard';
+  let snapSheetTheme = 'match';
+  let snapAutoOverallDims = true;
+  let snapVideoOverlayMode = 'architectural_strip';
   let activePresetId = '';
   let lastPreviewDataUrl = '';
   let lastPreviewMetaText = '';
@@ -391,6 +507,10 @@ export function createCaptureStudio(deps = {}) {
       includeQR,
       includeScaleBar,
       includeMat,
+      projectionStandard: opts.projectionStandard || snapProjectionStandard,
+      layoutStyle: opts.layoutStyle || snapSheetLayoutStyle,
+      hudScale: opts.hudScale || snapHudScale,
+      sheetTheme: opts.sheetTheme || snapSheetTheme,
       qrText: opts.qrText !== undefined ? opts.qrText : snapQrNoteText,
       calloutText: opts.calloutText !== undefined ? opts.calloutText : snapReviewCalloutText || swSeeds.description,
       note: opts.note !== undefined ? opts.note : snapQrNoteText || snapReviewCalloutText,
@@ -409,7 +529,9 @@ export function createCaptureStudio(deps = {}) {
   }
 
   /**
-   * 4-Up Multi-View Contact Sheet Renderer aligned with active Up-Axis (`Y`, `Z`, `X`, or Custom).
+   * 4-Up Multi-View Engineering Sheet Renderer with Zero-Overlap ISO 7200 layout,
+   * ISO-E / ASME-A projection order, locked ISO 5455 shared orthographic scale,
+   * ortho floor/shadow suppression vs RealView Isometric preservation, and overall dims.
    * @param {CanvasRenderingContext2D} compCtx
    * @param {number} targetW
    * @param {number} targetH
@@ -418,7 +540,24 @@ export function createCaptureStudio(deps = {}) {
    * @param {any} rendererObj
    * @param {any} controlsObj
    * @param {string} mode
-   * @param {{ renderPassFn?: (w: number, h: number) => void, upAxisController?: any, theme?: any }} [extra]
+   * @param {{
+   *   renderPassFn?: (w: number, h: number, camOverride?: any) => void,
+   *   upAxisController?: any,
+   *   theme?: any,
+   *   layoutSpec?: any,
+   *   titleBlockMode?: string,
+   *   projectionStandard?: string,
+   *   layoutStyle?: string,
+   *   hudScale?: string,
+   *   sheetTheme?: string,
+   *   autoOverallDims?: boolean,
+   *   unit?: string,
+   *   physicalProps?: any,
+   *   modelGroup?: any,
+   *   realView?: any,
+   *   contactShadowMesh?: any,
+   *   realViewPresetIsLight?: boolean
+   * }} [extra]
    */
   function renderFourViewContactSheetToCanvas(
     compCtx,
@@ -432,94 +571,270 @@ export function createCaptureStudio(deps = {}) {
     extra = {}
   ) {
     if (!compCtx || !sceneObj || !cameraObj || !rendererObj) return false;
-    const halfW = Math.floor(targetW / 2);
-    const halfH = Math.floor(targetH / 2);
-    const center = controlsObj?.target ? controlsObj.target.clone() : new THREE.Vector3(0, 0, 0);
-    const dist = cameraObj.position?.distanceTo ? Math.max(cameraObj.position.distanceTo(center), 10) : 100;
+    const tbMode = String(extra.titleBlockMode || snapTitleBlockMode || 'full').toLowerCase();
+    const projStd = String(extra.projectionStandard || snapProjectionStandard || 'iso').toLowerCase() === 'asme' ? 'asme' : 'iso';
+    const hudScaleVal = extra.hudScale || snapHudScale || 'standard';
+    const sheetThemeKey = extra.sheetTheme || snapSheetTheme || 'match';
+    const autoDims = extra.autoOverallDims !== undefined ? Boolean(extra.autoOverallDims) : Boolean(snapAutoOverallDims);
+    const unitMeta = getUnitMeta(extra.unit || store.get('currentUnit') || 'mm');
+
+    const sheetThemeObj =
+      extra.theme && extra.theme.bg
+        ? extra.theme
+        : resolveCaptureSheetTheme(mode, sheetThemeKey, Boolean(extra.realViewPresetIsLight));
+
+    const layoutSpec =
+      extra.layoutSpec ||
+      computeSheetLayoutSpec(targetW, targetH, {
+        titleBlockMode: tbMode,
+        is4View: true,
+        layoutStyle: 'architectural_strip',
+        hudScale: hudScaleVal,
+        sheetTheme: sheetThemeKey
+      });
+
+    const vp = layoutSpec.viewportRect || { x: 0, y: 0, w: targetW, h: targetH };
+    const cellW = Math.max(64, Math.floor(vp.w / 2));
+    const cellH = Math.max(64, Math.floor(vp.h / 2));
 
     const upCtrl = extra.upAxisController || deps.upAxisController || store.get('upAxisController') || null;
     const std = upCtrl && typeof upCtrl.getStandardViews === 'function' ? upCtrl.getStandardViews() : null;
     const upBase = std?.up ? std.up.clone().normalize() : new THREE.Vector3(0, 1, 0);
     const frontDir = std?.front ? std.front.clone().normalize() : new THREE.Vector3(0, 0, 1);
     const rightDir = std?.right ? std.right.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    const leftDir = std?.left ? std.left.clone().normalize() : rightDir.clone().negate();
     const topDir = std?.top ? std.top.clone().normalize() : upBase.clone();
     const isoDir = std?.iso ? std.iso.clone().normalize() : new THREE.Vector3(1, 0.85, 1).normalize();
     const topUp = frontDir.clone().negate();
 
-    const views = [
-      { label: 'FRONT', x: 0, y: 0, dir: frontDir, up: upBase },
-      { label: 'RIGHT', x: halfW, y: 0, dir: rightDir, up: upBase },
-      { label: 'TOP', x: 0, y: halfH, dir: topDir, up: topUp },
-      { label: 'ISOMETRIC', x: halfW, y: halfH, dir: isoDir, up: upBase }
-    ];
+    const fallbackCenter = controlsObj?.target ? controlsObj.target.clone() : new THREE.Vector3(0, 0, 0);
+    const physProps = extra.physicalProps || store.get('modelPhysicalProps') || null;
+    const modelGroup = extra.modelGroup || deps.getModelGroup?.() || store.get('modelGroup') || null;
+    const modelBox = computeCleanModelBox(sceneObj, modelGroup, physProps, fallbackCenter);
+    const center = !modelBox.isEmpty() ? modelBox.getCenter(new THREE.Vector3()) : fallbackCenter;
+
+    const halfSize = !modelBox.isEmpty()
+      ? modelBox.getSize(new THREE.Vector3()).multiplyScalar(0.5)
+      : new THREE.Vector3(50, 40, 30);
+    const projectSpan = (/** @type {THREE.Vector3} */ axis) =>
+      2 * (Math.abs(axis.x) * halfSize.x + Math.abs(axis.y) * halfSize.y + Math.abs(axis.z) * halfSize.z);
+    const spanR = Math.max(1, projectSpan(rightDir));
+    const spanU = Math.max(1, projectSpan(upBase));
+    const spanF = Math.max(1, projectSpan(frontDir));
+
+    const cellAspect = cellW / cellH;
+    const maxOrthoW = Math.max(spanR, spanF);
+    const maxOrthoH = Math.max(spanU, spanF);
+    const fillFactor = 0.72;
+    const commonHalfH = Math.max(
+      maxOrthoH / (2 * fillFactor),
+      maxOrthoW / (2 * fillFactor * cellAspect),
+      1
+    );
+    const commonHalfW = commonHalfH * cellAspect;
+    const dist = Math.max(
+      cameraObj.position?.distanceTo ? cameraObj.position.distanceTo(center) : 100,
+      maxOrthoW * 2.2,
+      maxOrthoH * 2.2,
+      50
+    );
+    const cellHeightMmPaper = Math.max(60, cellH / 4.2);
+    const scaleLabel = snapIso5455ScaleLabel(cellHeightMmPaper / (commonHalfH * 2));
+
+    const fmtDim = (/** @type {number} */ mmVal) =>
+      `${convertFromMm(mmVal, unitMeta.id).toFixed(unitMeta.decimals)} ${unitMeta.label}`;
+
+    const views =
+      projStd === 'asme'
+        ? [
+            { label: 'TOP', x: vp.x, y: vp.y, dir: topDir, up: topUp, isOrthoView: true, spanW: spanR, spanH: spanF, showDims: false },
+            { label: 'ISOMETRIC (REALVIEW)', x: vp.x + cellW, y: vp.y, dir: isoDir, up: upBase, isOrthoView: false, spanW: spanR, spanH: spanU, showDims: false },
+            { label: 'FRONT', x: vp.x, y: vp.y + cellH, dir: frontDir, up: upBase, isOrthoView: true, spanW: spanR, spanH: spanU, showDims: true, dimVertical: true },
+            { label: 'RIGHT (ASME-A)', x: vp.x + cellW, y: vp.y + cellH, dir: rightDir, up: upBase, isOrthoView: true, spanW: spanF, spanH: spanU, showDims: true, dimVertical: false }
+          ]
+        : [
+            { label: 'FRONT', x: vp.x, y: vp.y, dir: frontDir, up: upBase, isOrthoView: true, spanW: spanR, spanH: spanU, showDims: true, dimVertical: true },
+            { label: 'LEFT (ISO-E)', x: vp.x + cellW, y: vp.y, dir: leftDir, up: upBase, isOrthoView: true, spanW: spanF, spanH: spanU, showDims: true, dimVertical: false },
+            { label: 'TOP', x: vp.x, y: vp.y + cellH, dir: topDir, up: topUp, isOrthoView: true, spanW: spanR, spanH: spanF, showDims: false },
+            { label: 'ISOMETRIC (REALVIEW)', x: vp.x + cellW, y: vp.y + cellH, dir: isoDir, up: upBase, isOrthoView: false, spanW: spanR, spanH: spanU, showDims: false }
+          ];
+
+    const floorNames = new Set([
+      'realview_floor_reflector',
+      'realview_floor_disc',
+      'realview_ground_shadow_plane',
+      'ground_contact_shadow'
+    ]);
+    /** @type {Array<{ obj: any, visible: boolean }>} */
+    const floorMeshes = [];
+    const seenFloorObjs = new Set();
+    const registerFloorObj = (/** @type {any} */ obj) => {
+      if (obj && !seenFloorObjs.has(obj)) {
+        seenFloorObjs.add(obj);
+        floorMeshes.push({ obj, visible: Boolean(obj.visible) });
+      }
+    };
+    const rvObj = extra.realView || deps.realView || null;
+    const rvFloors = rvObj?.getFloorObjects?.() || {};
+    registerFloorObj(rvFloors.realViewFloorDisc);
+    registerFloorObj(rvFloors.realViewReflector);
+    registerFloorObj(extra.contactShadowMesh || deps.getContactShadowMesh?.());
+    if (typeof sceneObj.traverse === 'function') {
+      sceneObj.traverse((/** @type {any} */ obj) => {
+        if (!obj) return;
+        const nm = String(obj.name || '').toLowerCase();
+        if (floorNames.has(nm) || obj.userData?.isShadowPlane) {
+          registerFloorObj(obj);
+        }
+      });
+    }
+    /** @type {Array<{ light: any, castShadow: boolean }>} */
+    const dirLights = [];
+    if (typeof sceneObj.traverse === 'function') {
+      sceneObj.traverse((/** @type {any} */ obj) => {
+        if (obj && obj.isDirectionalLight && typeof obj.castShadow === 'boolean') {
+          dirLights.push({ light: obj, castShadow: obj.castShadow });
+        }
+      });
+    }
+
+    const orthoNear = Math.max(0.1, dist * 0.01);
+    const orthoFar = Math.max(5000, dist * 8 + maxOrthoW * 4);
+    const orthoCam = new THREE.OrthographicCamera(
+      -commonHalfW,
+      commonHalfW,
+      commonHalfH,
+      -commonHalfH,
+      orthoNear,
+      orthoFar
+    );
+    orthoCam.zoom = 1;
 
     rendererObj.setPixelRatio?.(1);
-    rendererObj.setSize?.(halfW, halfH, false);
+    rendererObj.setSize?.(cellW, cellH, false);
     if (cameraObj.isOrthographicCamera && cameraObj.userData?.baseHalfH) {
       const hH = cameraObj.userData.baseHalfH;
-      const asp = halfW / halfH;
-      cameraObj.left = -hH * asp;
-      cameraObj.right = hH * asp;
+      cameraObj.left = -hH * cellAspect;
+      cameraObj.right = hH * cellAspect;
       cameraObj.top = hH;
       cameraObj.bottom = -hH;
     } else {
-      cameraObj.aspect = halfW / halfH;
+      cameraObj.aspect = cellAspect;
     }
     cameraObj.updateProjectionMatrix?.();
 
     const uiScale = Math.max(targetW / 1280, 1.0);
-    const theme = extra.theme || resolveOverlayTheme(mode);
 
-    for (const v of views) {
-      cameraObj.position.copy(center).add(v.dir.clone().multiplyScalar(dist));
-      cameraObj.up.copy(v.up);
-      cameraObj.lookAt(center);
-      if (controlsObj?.update) {
-        controlsObj.target.copy(center);
-        controlsObj.update();
-        // Enforce exact view direction & up even if orbit controller nudged it
+    try {
+      for (const v of views) {
+        if (v.isOrthoView) {
+          for (const f of floorMeshes) f.obj.visible = false;
+          for (const d of dirLights) d.light.castShadow = false;
+        } else {
+          for (const f of floorMeshes) f.obj.visible = f.visible;
+          for (const d of dirLights) d.light.castShadow = d.castShadow;
+        }
+
         cameraObj.position.copy(center).add(v.dir.clone().multiplyScalar(dist));
         cameraObj.up.copy(v.up);
         cameraObj.lookAt(center);
-      }
+        if (controlsObj?.update) {
+          controlsObj.target.copy(center);
+          controlsObj.update();
+          cameraObj.position.copy(center).add(v.dir.clone().multiplyScalar(dist));
+          cameraObj.up.copy(v.up);
+          cameraObj.lookAt(center);
+        }
 
-      if (typeof extra.renderPassFn === 'function') {
-        extra.renderPassFn(halfW, halfH);
-      } else {
-        rendererObj.render(sceneObj, cameraObj);
-      }
-      compCtx.drawImage(rendererObj.domElement, v.x, v.y, halfW, halfH);
+        let activeCam = cameraObj;
+        if (v.isOrthoView) {
+          orthoCam.position.copy(cameraObj.position);
+          orthoCam.up.copy(cameraObj.up);
+          orthoCam.quaternion.copy(cameraObj.quaternion);
+          orthoCam.lookAt(center);
+          orthoCam.updateProjectionMatrix();
+          activeCam = orthoCam;
+        }
 
-      compCtx.save();
-      const tagPad = Math.round(22 * uiScale);
-      const tagX = v.x + tagPad;
-      const tagY = v.y + tagPad;
-      const tw = Math.round(78 * uiScale);
-      const th = Math.round(20 * uiScale);
-      compCtx.fillStyle = theme.panelTranslucent;
-      compCtx.strokeStyle = theme.frameBorder;
-      compCtx.lineWidth = 1;
-      compCtx.fillRect(tagX, tagY, tw, th);
-      compCtx.strokeRect(tagX, tagY, tw, th);
-      compCtx.fillStyle = theme.accent;
-      compCtx.font = `700 ${Math.round(8.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-      compCtx.textAlign = 'center';
-      compCtx.textBaseline = 'middle';
-      compCtx.fillText(v.label, tagX + Math.round(tw / 2), tagY + Math.round(th / 2));
-      compCtx.restore();
+        if (typeof extra.renderPassFn === 'function') {
+          extra.renderPassFn(cellW, cellH, activeCam);
+        } else {
+          rendererObj.render(sceneObj, activeCam);
+        }
+        compCtx.drawImage(rendererObj.domElement, v.x, v.y, cellW, cellH);
+
+        if (autoDims && v.showDims) {
+          const pxW = (v.spanW / (commonHalfW * 2)) * cellW;
+          const pxH = (v.spanH / (commonHalfH * 2)) * cellH;
+          const projBounds = {
+            minX: v.x + (cellW - pxW) * 0.5,
+            maxX: v.x + (cellW + pxW) * 0.5,
+            minY: v.y + (cellH - pxH) * 0.5,
+            maxY: v.y + (cellH + pxH) * 0.5
+          };
+          drawOverallViewDimensions(
+            compCtx,
+            { x: v.x, y: v.y, w: cellW, h: cellH },
+            projBounds,
+            {
+              widthLabel: fmtDim(v.spanW),
+              heightLabel: v.dimVertical ? fmtDim(v.spanH) : undefined,
+              showHorizontal: true,
+              showVertical: Boolean(v.dimVertical)
+            },
+            sheetThemeObj,
+            uiScale
+          );
+        }
+
+        compCtx.save();
+        const tagPad = Math.round(16 * uiScale);
+        const tagX = v.x + tagPad;
+        const tagY = v.y + tagPad;
+        const tagFontPx = Math.max(8, Math.round(8.5 * uiScale));
+        compCtx.font = `700 ${tagFontPx}px "JetBrains Mono", Consolas, monospace`;
+        const measuredLabelW =
+          typeof compCtx.measureText === 'function'
+            ? compCtx.measureText(v.label).width
+            : v.label.length * tagFontPx * 0.62;
+        const tw = Math.max(Math.round(74 * uiScale), Math.round(measuredLabelW + 18 * uiScale));
+        const th = Math.round(20 * uiScale);
+        compCtx.fillStyle = sheetThemeObj.panelTranslucent;
+        compCtx.strokeStyle = sheetThemeObj.frameBorder;
+        compCtx.lineWidth = 1;
+        compCtx.fillRect(tagX, tagY, tw, th);
+        compCtx.strokeRect(tagX, tagY, tw, th);
+        compCtx.fillStyle = sheetThemeObj.accent;
+        compCtx.textAlign = 'center';
+        compCtx.textBaseline = 'middle';
+        compCtx.fillText(v.label, tagX + Math.round(tw / 2), tagY + Math.round(th / 2));
+        compCtx.restore();
+      }
+    } finally {
+      for (const f of floorMeshes) f.obj.visible = f.visible;
+      for (const d of dirLights) d.light.castShadow = d.castShadow;
     }
 
     compCtx.save();
-    compCtx.strokeStyle = theme.frameBorder;
+    compCtx.strokeStyle = sheetThemeObj.frameBorder;
     compCtx.lineWidth = Math.max(1, Math.round(1 * uiScale));
     compCtx.beginPath();
-    compCtx.moveTo(halfW + 0.5, 0);
-    compCtx.lineTo(halfW + 0.5, targetH);
-    compCtx.moveTo(0, halfH + 0.5);
-    compCtx.lineTo(targetW, halfH + 0.5);
+    compCtx.moveTo(vp.x + cellW + 0.5, vp.y);
+    compCtx.lineTo(vp.x + cellW + 0.5, vp.y + vp.h);
+    compCtx.moveTo(vp.x, vp.y + cellH + 0.5);
+    compCtx.lineTo(vp.x + vp.w, vp.y + cellH + 0.5);
     compCtx.stroke();
     compCtx.restore();
-    return true;
+
+    drawSheetBorderAndGrid(compCtx, targetW, targetH, layoutSpec, sheetThemeObj);
+
+    return {
+      ok: true,
+      scaleLabel,
+      projectionStandard: projStd,
+      layoutSpec,
+      sheetTheme: sheetThemeObj
+    };
   }
 
   /**
@@ -726,8 +1041,14 @@ export function createCaptureStudio(deps = {}) {
       }
     }
 
-    // 5. Configure WebGL scene background & clear color
-    if (effectiveBackdrop === 'transparent' || effectiveBackdrop === 'blueprint' || effectiveBackdrop === 'custom') {
+    // 5. Configure WebGL scene background & clear color (respecting light_paper white sheet override)
+    const requestedSheetTheme = String(opts.sheetTheme || snapSheetTheme || 'match').toLowerCase();
+    if (requestedSheetTheme === 'light_paper' && effectiveBackdrop !== 'transparent' && effectiveBackdrop !== 'blueprint') {
+      sceneObj.background = new THREE.Color(0xffffff);
+      rendererObj.setClearColor?.(0xffffff, 1);
+      if (rvFloorDisc) rvFloorDisc.visible = false;
+      if (rvReflector) rvReflector.visible = false;
+    } else if (effectiveBackdrop === 'transparent' || effectiveBackdrop === 'blueprint' || effectiveBackdrop === 'custom') {
       sceneObj.background = null;
       rendererObj.setClearColor?.(0x000000, 0);
     } else if (effectiveBackdrop === 'white') {
@@ -760,23 +1081,29 @@ export function createCaptureStudio(deps = {}) {
      * Render one frame at `(w, h)` through GTAO bilateral SSAO + AgX when active, else WebGLRenderer.
      * @param {number} w
      * @param {number} h
+     * @param {any} [camOverride]
      */
-    function renderPass(w, h) {
+    function renderPass(w, h, camOverride = null) {
+      const activeCam = camOverride || cameraObj;
       rendererObj.setPixelRatio?.(1);
       rendererObj.setSize?.(w, h, false);
       if (ssaoShouldRun) {
-        ssaoObj.renderOffscreen(rendererObj, sceneObj, cameraObj, null, {
+        ssaoObj.renderOffscreen(rendererObj, sceneObj, activeCam, null, {
           width: w,
           height: h,
           displayMode: activeDisplayMode
         });
       } else {
-        rendererObj.render(sceneObj, cameraObj);
+        rendererObj.render(sceneObj, activeCam);
       }
     }
 
     const realViewPresetIsLight = isRealViewPresetLight(resolvedRvPresetId, realViewObj);
-    const overlayTheme = resolveOverlayTheme(effectiveBackdrop, realViewPresetIsLight);
+    const overlayTheme = resolveCaptureSheetTheme(
+      effectiveBackdrop,
+      requestedSheetTheme,
+      realViewPresetIsLight
+    );
 
     function restore() {
       if (mutatedReflector && prevReflectorRes && typeof mutatedReflector.setResolution === 'function') {
@@ -898,6 +1225,11 @@ export function createCaptureStudio(deps = {}) {
     const exportScale = opts.scale || snapExportScale;
     const exportAspect = opts.aspectRatio || snapAspectRatio;
     const exportTbMode = opts.titleBlockMode || snapTitleBlockMode;
+    const effectiveProjectionStandard = String(opts.projectionStandard || snapProjectionStandard || 'iso').toLowerCase();
+    const effectiveLayoutStyle = String(opts.layoutStyle || snapSheetLayoutStyle || 'architectural_strip').toLowerCase();
+    const effectiveHudScale = String(opts.hudScale || snapHudScale || 'standard').toLowerCase();
+    const effectiveSheetTheme = String(opts.sheetTheme || snapSheetTheme || 'match').toLowerCase();
+    const effectiveAutoDims = opts.autoOverallDims !== undefined ? Boolean(opts.autoOverallDims) : Boolean(snapAutoOverallDims);
     const use4View =
       opts.fourView !== undefined
         ? Boolean(opts.fourView)
@@ -911,8 +1243,21 @@ export function createCaptureStudio(deps = {}) {
     let dataUrl = '';
 
     try {
-      session = acquireStudioCaptureSession(Object.assign({}, opts, { destination }));
+      session = acquireStudioCaptureSession(Object.assign({}, opts, { destination, sheetTheme: effectiveSheetTheme }));
       const { targetW, targetH } = computeTargetDimensions(session.origW, session.origH, exportScale, exportAspect);
+
+      const layout = computeSheetLayoutSpec(targetW, targetH, {
+        titleBlockMode: session.exportTbMode,
+        is4View: use4View,
+        layoutStyle: use4View ? 'architectural_strip' : effectiveLayoutStyle,
+        hudScale: effectiveHudScale,
+        sheetTheme: effectiveSheetTheme
+      });
+      const sheetThemeObj = resolveCaptureSheetTheme(
+        session.effectiveBackdrop,
+        effectiveSheetTheme,
+        session.realViewPresetIsLight
+      );
 
       const compCanvas =
         typeof opts.createCanvas === 'function' ? opts.createCanvas(targetW, targetH) : document.createElement('canvas');
@@ -922,10 +1267,21 @@ export function createCaptureStudio(deps = {}) {
 
       if (session.effectiveBackdrop === 'blueprint' || session.effectiveBackdrop === 'custom') {
         drawStudioBackdrop(ctx, targetW, targetH, session.effectiveBackdrop, session.customColor);
+      } else if (
+        effectiveSheetTheme === 'light_paper' ||
+        (effectiveSheetTheme === 'dark_studio' && session.effectiveBackdrop !== 'transparent') ||
+        (layout.footerRect && session.effectiveBackdrop !== 'transparent')
+      ) {
+        ctx.save();
+        ctx.fillStyle = sheetThemeObj.bg;
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.restore();
       }
 
+      /** @type {any} */
+      let fourViewRes = null;
       if (use4View) {
-        renderFourViewContactSheetToCanvas(
+        fourViewRes = renderFourViewContactSheetToCanvas(
           ctx,
           targetW,
           targetH,
@@ -937,11 +1293,30 @@ export function createCaptureStudio(deps = {}) {
           {
             renderPassFn: session.renderPass,
             upAxisController: session.upAxisControllerObj,
-            theme: session.overlayTheme
+            theme: sheetThemeObj,
+            layoutSpec: layout,
+            titleBlockMode: session.exportTbMode,
+            projectionStandard: effectiveProjectionStandard,
+            layoutStyle: 'architectural_strip',
+            hudScale: effectiveHudScale,
+            sheetTheme: effectiveSheetTheme,
+            autoOverallDims: effectiveAutoDims,
+            unit: opts.unit || store.get('currentUnit'),
+            physicalProps: opts.physicalProps || store.get('modelPhysicalProps'),
+            modelGroup: deps.getModelGroup?.() || store.get('modelGroup'),
+            realView: opts.realView !== undefined ? opts.realView : deps.realView,
+            contactShadowMesh: opts.contactShadowMesh !== undefined ? opts.contactShadowMesh : deps.getContactShadowMesh?.(),
+            realViewPresetIsLight: session.realViewPresetIsLight
           }
         );
       } else {
-        const targetAspect = targetW / targetH;
+        const vp = layout.viewportRect || { x: 0, y: 0, w: targetW, h: targetH };
+        const renderW = layout.footerRect ? vp.w : targetW;
+        const renderH = layout.footerRect ? vp.h : targetH;
+        const destX = layout.footerRect ? vp.x : 0;
+        const destY = layout.footerRect ? vp.y : 0;
+
+        const targetAspect = renderW / renderH;
         const cam = session.cameraObj;
         if (cam.isOrthographicCamera && cam.userData?.baseHalfH) {
           const halfH = cam.userData.baseHalfH;
@@ -952,23 +1327,55 @@ export function createCaptureStudio(deps = {}) {
         } else {
           cam.aspect = targetAspect;
         }
+
+        const shift = layout.safeCameraShift || { offsetX: 0, offsetY: 0 };
+        const appliedShift =
+          !layout.footerRect &&
+          layout.layoutStyle === 'floating_card' &&
+          (Math.abs(shift.offsetX) > 1e-5 || Math.abs(shift.offsetY) > 1e-5) &&
+          typeof cam.setViewOffset === 'function';
+
+        if (appliedShift) {
+          cam.setViewOffset(
+            renderW,
+            renderH,
+            Math.round(renderW * shift.offsetX),
+            Math.round(renderH * shift.offsetY),
+            renderW,
+            renderH
+          );
+        }
         cam.updateProjectionMatrix?.();
 
         if (session.includeDims && typeof deps.updateScreenSpaceAnnotations === 'function') {
           deps.updateScreenSpaceAnnotations();
         }
 
-        session.renderPass(targetW, targetH);
-        ctx.drawImage(session.rendererObj.domElement, 0, 0, targetW, targetH);
+        try {
+          session.renderPass(renderW, renderH);
+        } finally {
+          if (appliedShift && typeof cam.clearViewOffset === 'function') {
+            cam.clearViewOffset();
+          }
+        }
+        ctx.drawImage(session.rendererObj.domElement, destX, destY, renderW, renderH);
       }
 
       drawEngineeringTitleBlock(
         ctx,
         targetW,
         targetH,
-        session.overlayTheme,
+        sheetThemeObj,
         Object.assign({}, opts, {
           titleBlockMode: session.exportTbMode,
+          is4View: use4View,
+          skipBorderDraw: Boolean(use4View),
+          layoutSpec: layout,
+          layoutStyle: use4View ? 'architectural_strip' : effectiveLayoutStyle,
+          hudScale: effectiveHudScale,
+          sheetTheme: effectiveSheetTheme,
+          projectionStandard: effectiveProjectionStandard,
+          scaleLabel: (fourViewRes && typeof fourViewRes === 'object' && fourViewRes.scaleLabel) || opts.scaleLabel || 'NTS',
           camera: session.cameraObj,
           controls: session.controlsObj,
           realViewPresetIsLight: session.realViewPresetIsLight
@@ -1269,6 +1676,12 @@ export function createCaptureStudio(deps = {}) {
       options.includeExplode !== undefined ? Boolean(options.includeExplode) : Boolean(snapTurntableExplode);
     const width = Number(options.width || (snapExportScale >= 2 ? 1920 : 1280));
     const height = Number(options.height || (snapExportScale >= 2 ? 1080 : 720));
+    const videoOverlayMode = String(
+      options.videoOverlayMode !== undefined ? options.videoOverlayMode : snapVideoOverlayMode || 'architectural_strip'
+    ).toLowerCase();
+    const effectiveHudScale = String(options.hudScale || snapHudScale || 'standard').toLowerCase();
+    const effectiveSheetTheme = String(options.sheetTheme || snapSheetTheme || 'match').toLowerCase();
+    const effectiveProjStd = String(options.projectionStandard || snapProjectionStandard || 'iso').toLowerCase();
 
     const updateProgressDom = (/** @type {number} */ pct, /** @type {boolean} */ active) => {
       if (typeof document === 'undefined') return;
@@ -1288,27 +1701,117 @@ export function createCaptureStudio(deps = {}) {
       Object.assign({}, options, {
         destination: 'file',
         mode: options.mode || snapExportMode || 'realview',
-        scale: options.scale || snapExportScale
+        scale: options.scale || snapExportScale,
+        sheetTheme: effectiveSheetTheme
       })
     );
 
-    const frameRec = createTurntableRecorder({
-      store,
-      MediaRecorder: deps.MediaRecorder,
-      getScene: () => session.sceneObj,
-      getCamera: () => session.cameraObj,
-      getRenderer: () => session.rendererObj,
-      getControls: () => session.controlsObj,
-      getUpAxisController: () => session.upAxisControllerObj,
-      getExplodedView: () => deps.explodedView || store.get('explodedView'),
-      getBodies: () => deps.getBodies?.() || store.get('modelBodies') || [],
-      getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
-      postHostMessage: (msg) => postHost(msg),
-      showToast: toast,
-      renderFrameForCapture: (w, h) => {
-        session.renderPass(w, h);
-      }
-    });
+    const frameRec =
+      typeof deps.createTurntableRecorder === 'function'
+        ? deps.createTurntableRecorder({ session, store })
+        : createTurntableRecorder({
+            store,
+            MediaRecorder: deps.MediaRecorder,
+            getScene: () => session.sceneObj,
+            getCamera: () => session.cameraObj,
+            getRenderer: () => session.rendererObj,
+            getControls: () => session.controlsObj,
+            getUpAxisController: () => session.upAxisControllerObj,
+            getExplodedView: () => deps.explodedView || store.get('explodedView'),
+            getBodies: () => deps.getBodies?.() || store.get('modelBodies') || [],
+            getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
+            postHostMessage: (msg) => postHost(msg),
+            showToast: toast,
+            renderFrameForCapture: (w, h) => {
+              session.renderPass(w, h);
+            }
+          });
+
+    let overlayCfg;
+    if (options.overlay !== undefined) {
+      overlayCfg = options.overlay;
+    } else if (videoOverlayMode !== 'off') {
+      const swSeeds = extractSwMetadataSeeds(store.get('swMetadata'));
+      const partName =
+        swSeeds.partName ||
+        store.get('currentLoadedModelName') ||
+        deps.getModelName?.() ||
+        'CAD_Model';
+      const videoTheme = resolveCaptureSheetTheme(
+        session.effectiveBackdrop,
+        effectiveSheetTheme,
+        session.realViewPresetIsLight
+      );
+      const videoLayout = computeSheetLayoutSpec(width, height, {
+        titleBlockMode: videoOverlayMode === 'clean_studio' ? 'none' : 'full',
+        is4View: false,
+        isVideo: true,
+        layoutStyle: videoOverlayMode,
+        hudScale: effectiveHudScale,
+        sheetTheme: effectiveSheetTheme
+      });
+      const footerOpts = {
+        partName,
+        fileName: partName,
+        unit: store.get('currentUnit') || 'mm',
+        companyName: snapCompanyName || swSeeds.companyName,
+        drawnBy: snapEngineerName || swSeeds.engineerName,
+        revision: snapRevision || swSeeds.revision || 'REV 4.5',
+        logoImage: snapLogoImageObj,
+        includeQR: Boolean(snapExportIncludeQR),
+        includeMat: Boolean(snapExportIncludeMat),
+        qrText: snapQrNoteText,
+        calloutText: snapReviewCalloutText || swSeeds.description,
+        note: snapQrNoteText || snapReviewCalloutText,
+        projectionStandard: effectiveProjStd,
+        hudScale: effectiveHudScale,
+        sheetTheme: effectiveSheetTheme,
+        physicalProps: store.get('modelPhysicalProps') || null,
+        bodies: store.get('modelBodies') || []
+      };
+      const drawStaticFooter =
+        videoLayout.footerRect && videoOverlayMode === 'architectural_strip'
+          ? (/** @type {CanvasRenderingContext2D} */ compCtx) => {
+              drawArchitecturalFooterBar(compCtx, videoLayout.footerRect, videoTheme, footerOpts);
+            }
+          : videoOverlayMode === 'floating_card'
+            ? (/** @type {CanvasRenderingContext2D} */ compCtx, /** @type {number} */ w, /** @type {number} */ h) => {
+                overlayDrawEngineeringTitleBlock(
+                  compCtx,
+                  w,
+                  h,
+                  videoTheme,
+                  Object.assign({}, footerOpts, {
+                    titleBlockMode: 'full',
+                    layoutStyle: 'floating_card',
+                    layoutSpec: videoLayout,
+                    includeScaleBar: false
+                  })
+                );
+              }
+            : null;
+      const drawFrameHud = (
+        /** @type {CanvasRenderingContext2D} */ compCtx,
+        /** @type {number} */ w,
+        /** @type {number} */ h,
+        /** @type {any} */ frameMeta
+      ) => {
+        drawVideoFrameHud(compCtx, w, h, videoLayout, frameMeta, videoTheme, {
+          hudScale: effectiveHudScale,
+          partName,
+          revision: footerOpts.revision
+        });
+      };
+      overlayCfg = {
+        enabled: true,
+        layoutStyle: videoOverlayMode,
+        footerHeightPx: videoLayout.footerRect ? videoLayout.footerRect.h : 0,
+        safeCameraShift: videoLayout.safeCameraShift,
+        backdropColor: videoTheme.bg,
+        drawStaticFooter,
+        drawFrameHud
+      };
+    }
 
     activeTurntableCtrl = frameRec;
     updateProgressDom(0, true);
@@ -1320,6 +1823,7 @@ export function createCaptureStudio(deps = {}) {
         height,
         includeExplode,
         easeExplode: options.easeExplode !== false,
+        overlay: overlayCfg,
         onProgress: (pct) => {
           updateProgressDom(pct, true);
           options.onProgress?.(pct);
@@ -1374,6 +1878,12 @@ export function createCaptureStudio(deps = {}) {
           scale: options.scale || snapExportScale,
           mode: options.mode || snapExportMode,
           format: options.format || (snapExportFormat === 'webp' ? 'webp' : 'png'),
+          projectionStandard: options.projectionStandard || snapProjectionStandard,
+          layoutStyle: options.layoutStyle || snapSheetLayoutStyle,
+          hudScale: options.hudScale || snapHudScale,
+          sheetTheme: options.sheetTheme || snapSheetTheme,
+          autoOverallDims:
+            options.autoOverallDims !== undefined ? Boolean(options.autoOverallDims) : Boolean(snapAutoOverallDims),
           onProgress: (pct, info) => {
             if (statusEl) statusEl.textContent = `Packing ${info.viewKey} (${pct}%)...`;
             options.onProgress?.(pct, info);
@@ -1454,6 +1964,26 @@ export function createCaptureStudio(deps = {}) {
     const safeFrame = document.getElementById('capture-safe-frame');
     if (!safeFrame) return;
     safeFrame.classList?.toggle?.('thirds-visible', Boolean(snapShowThirds));
+
+    const stripGuide = document.getElementById('capture-strip-guide');
+    if (stripGuide) {
+      const showStripGuide =
+        snapSheetLayoutStyle === 'architectural_strip' &&
+        (snapTitleBlockMode === 'full' || snapTitleBlockMode === 'spec_sheet' || snapExport4View);
+      if (showStripGuide) {
+        const previewLayout = computeSheetLayoutSpec(dims.targetW, dims.targetH, {
+          titleBlockMode: snapTitleBlockMode,
+          is4View: snapExport4View,
+          layoutStyle: snapSheetLayoutStyle,
+          hudScale: snapHudScale
+        });
+        stripGuide.style.display = 'block';
+        stripGuide.style.height = `${(previewLayout.footerRatio * 100).toFixed(2)}%`;
+      } else {
+        stripGuide.style.display = 'none';
+      }
+    }
+
     const ratio = (/** @type {Record<string, number | null>} */ (ASPECT_RATIOS))[snapAspectRatio];
     if (!ratio) {
       safeFrame.style.width = '100%';
@@ -1529,6 +2059,35 @@ export function createCaptureStudio(deps = {}) {
     document.querySelectorAll?.('.snap-turntable-dur-btn').forEach((b) =>
       b.classList.toggle('active', parseInt(b.getAttribute('data-dur') || '6', 10) === snapTurntableDurationSec)
     );
+    const syncButtonGroupByIds = (
+      /** @type {Record<string, string>} */ idMap,
+      /** @type {string} */ activeVal,
+      /** @type {string} */ selector,
+      /** @type {string} */ attrName
+    ) => {
+      const seen = new Set();
+      for (const [keyVal, btnId] of Object.entries(idMap)) {
+        const el = document.getElementById(btnId);
+        if (el) {
+          seen.add(el);
+          const isAct = keyVal === activeVal;
+          el.classList?.toggle?.('active', isAct);
+          el.setAttribute?.('aria-pressed', isAct ? 'true' : 'false');
+        }
+      }
+      document.querySelectorAll?.(selector).forEach((btn) => {
+        if (seen.has(btn)) return;
+        const isAct = btn.getAttribute(attrName) === activeVal;
+        btn.classList.toggle('active', isAct);
+        btn.setAttribute?.('aria-pressed', isAct ? 'true' : 'false');
+      });
+    };
+
+    syncButtonGroupByIds(PROJ_STD_BUTTON_IDS, snapProjectionStandard, '.snap-proj-btn', 'data-proj');
+    syncButtonGroupByIds(SHEET_LAYOUT_BUTTON_IDS, snapSheetLayoutStyle, '.snap-layout-btn', 'data-layout');
+    syncButtonGroupByIds(HUD_SCALE_BUTTON_IDS, snapHudScale, '.snap-hud-btn', 'data-hud');
+    syncButtonGroupByIds(SHEET_THEME_BUTTON_IDS, snapSheetTheme, '.snap-stheme-btn', 'data-stheme');
+    syncButtonGroupByIds(VIDEO_OVERLAY_BUTTON_IDS, snapVideoOverlayMode, '.snap-voverlay-btn', 'data-voverlay');
 
     const setChk = (/** @type {string} */ id, /** @type {boolean} */ val) => {
       const el = /** @type {HTMLInputElement | null} */ (document.getElementById(id));
@@ -1540,6 +2099,7 @@ export function createCaptureStudio(deps = {}) {
     setChk('snap-opt-dims', snapExportIncludeDims);
     setChk('snap-opt-scalebar', snapExportIncludeScaleBar);
     setChk('snap-opt-4view', snapExport4View);
+    setChk('snap-opt-overall-dims', snapAutoOverallDims);
     setChk('snap-opt-thirds', snapShowThirds);
     setChk('snap-opt-watermark', snapWatermarkEnabled);
     setChk('snap-opt-turntable-explode', snapTurntableExplode);
@@ -1575,6 +2135,8 @@ export function createCaptureStudio(deps = {}) {
     };
     setDisp('snap-custom-color-row', snapExportMode === 'custom');
     setDisp('row-opt-4view', isSpecSheet);
+    setDisp('row-opt-overall-dims', isSpecSheet);
+    setDisp('snap-sheet-layout-group', isSpecSheet, 'flex');
     setDisp('row-opt-mat', isSpecSheet);
     setDisp('row-opt-scalebar', isReview || isSpecSheet || isBadge);
     setDisp('snap-review-callout-container', isReview || isSpecSheet, 'flex');
@@ -1619,6 +2181,18 @@ export function createCaptureStudio(deps = {}) {
         if (sWmTxt !== null) snapWatermarkText = sWmTxt;
         const sNote = localStorage.getItem('stepviewer_snap_note');
         if (sNote !== null) snapQrNoteText = sNote;
+        const sProj = localStorage.getItem('stepviewer_snap_proj_std');
+        if (sProj && VALID_PROJECTION_STANDARDS.has(sProj)) snapProjectionStandard = sProj;
+        const sLayout = localStorage.getItem('stepviewer_snap_layout_style');
+        if (sLayout && VALID_SHEET_LAYOUTS.has(sLayout)) snapSheetLayoutStyle = sLayout;
+        const sHud = localStorage.getItem('stepviewer_snap_hud_scale');
+        if (sHud && VALID_HUD_SCALES.has(sHud)) snapHudScale = sHud;
+        const sTheme = localStorage.getItem('stepviewer_snap_sheet_theme');
+        if (sTheme && VALID_SHEET_THEMES.has(sTheme)) snapSheetTheme = sTheme;
+        const sOverallDims = localStorage.getItem('stepviewer_snap_auto_overall_dims');
+        if (sOverallDims === 'true' || sOverallDims === 'false') snapAutoOverallDims = sOverallDims === 'true';
+        const sVidOverlay = localStorage.getItem('stepviewer_snap_video_overlay');
+        if (sVidOverlay && VALID_VIDEO_OVERLAYS.has(sVidOverlay)) snapVideoOverlayMode = sVidOverlay;
       }
     } catch (_) {
       // Ignore storage access failures in sandboxed contexts
@@ -1771,6 +2345,69 @@ export function createCaptureStudio(deps = {}) {
     document.getElementById('snap-opt-4view')?.addEventListener('change', (e) => {
       snapExport4View = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
       saveLocal('stepviewer_snap_4view', snapExport4View);
+      updateViewfinderOverlay();
+    });
+    document.getElementById('snap-opt-overall-dims')?.addEventListener('change', (e) => {
+      snapAutoOverallDims = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+      saveLocal('stepviewer_snap_auto_overall_dims', snapAutoOverallDims);
+    });
+    const bindSegmentedByIds = (
+      /** @type {Record<string, string>} */ idMap,
+      /** @type {string} */ selector,
+      /** @type {string} */ attrName,
+      /** @type {(val: string) => void} */ onSelect
+    ) => {
+      const seen = new Set();
+      for (const [valKey, btnId] of Object.entries(idMap)) {
+        const el = document.getElementById(btnId);
+        if (el) {
+          seen.add(el);
+          el.addEventListener?.('click', () => onSelect(valKey));
+        }
+      }
+      document.querySelectorAll?.(selector).forEach((btn) => {
+        if (seen.has(btn)) return;
+        btn.addEventListener('click', () => {
+          const val = btn.getAttribute(attrName);
+          if (val) onSelect(val);
+        });
+      });
+    };
+
+    bindSegmentedByIds(PROJ_STD_BUTTON_IDS, '.snap-proj-btn', 'data-proj', (proj) => {
+      if (VALID_PROJECTION_STANDARDS.has(proj)) {
+        snapProjectionStandard = proj;
+        saveLocal('stepviewer_snap_proj_std', proj);
+        updateSnapshotUIFromState();
+      }
+    });
+    bindSegmentedByIds(SHEET_LAYOUT_BUTTON_IDS, '.snap-layout-btn', 'data-layout', (layout) => {
+      if (VALID_SHEET_LAYOUTS.has(layout)) {
+        snapSheetLayoutStyle = layout;
+        saveLocal('stepviewer_snap_layout_style', layout);
+        updateSnapshotUIFromState();
+      }
+    });
+    bindSegmentedByIds(HUD_SCALE_BUTTON_IDS, '.snap-hud-btn', 'data-hud', (hud) => {
+      if (VALID_HUD_SCALES.has(hud)) {
+        snapHudScale = hud;
+        saveLocal('stepviewer_snap_hud_scale', hud);
+        updateSnapshotUIFromState();
+      }
+    });
+    bindSegmentedByIds(SHEET_THEME_BUTTON_IDS, '.snap-stheme-btn', 'data-stheme', (stheme) => {
+      if (VALID_SHEET_THEMES.has(stheme)) {
+        snapSheetTheme = stheme;
+        saveLocal('stepviewer_snap_sheet_theme', stheme);
+        updateSnapshotUIFromState();
+      }
+    });
+    bindSegmentedByIds(VIDEO_OVERLAY_BUTTON_IDS, '.snap-voverlay-btn', 'data-voverlay', (vo) => {
+      if (VALID_VIDEO_OVERLAYS.has(vo)) {
+        snapVideoOverlayMode = vo;
+        saveLocal('stepviewer_snap_video_overlay', vo);
+        updateSnapshotUIFromState();
+      }
     });
     document.getElementById('snap-review-callout')?.addEventListener('input', (e) => {
       snapReviewCalloutText = /** @type {HTMLInputElement} */ (e.target).value;
@@ -1923,6 +2560,12 @@ export function createCaptureStudio(deps = {}) {
       snapTurntableDurationSec,
       snapTurntableExplode,
       snapShotPackIncludeSpec,
+      snapProjectionStandard,
+      snapSheetLayoutStyle,
+      snapHudScale,
+      snapSheetTheme,
+      snapAutoOverallDims,
+      snapVideoOverlayMode,
       lastPreviewDataUrl,
       lastPreviewMetaText
     }),
@@ -1959,6 +2602,22 @@ export function createCaptureStudio(deps = {}) {
       }
       if (partial.snapTurntableExplode !== undefined) snapTurntableExplode = Boolean(partial.snapTurntableExplode);
       if (partial.snapShotPackIncludeSpec !== undefined) snapShotPackIncludeSpec = Boolean(partial.snapShotPackIncludeSpec);
+      if (partial.snapProjectionStandard !== undefined && VALID_PROJECTION_STANDARDS.has(String(partial.snapProjectionStandard))) {
+        snapProjectionStandard = String(partial.snapProjectionStandard);
+      }
+      if (partial.snapSheetLayoutStyle !== undefined && VALID_SHEET_LAYOUTS.has(String(partial.snapSheetLayoutStyle))) {
+        snapSheetLayoutStyle = String(partial.snapSheetLayoutStyle);
+      }
+      if (partial.snapHudScale !== undefined && VALID_HUD_SCALES.has(String(partial.snapHudScale))) {
+        snapHudScale = String(partial.snapHudScale);
+      }
+      if (partial.snapSheetTheme !== undefined && VALID_SHEET_THEMES.has(String(partial.snapSheetTheme))) {
+        snapSheetTheme = String(partial.snapSheetTheme);
+      }
+      if (partial.snapAutoOverallDims !== undefined) snapAutoOverallDims = Boolean(partial.snapAutoOverallDims);
+      if (partial.snapVideoOverlayMode !== undefined && VALID_VIDEO_OVERLAYS.has(String(partial.snapVideoOverlayMode))) {
+        snapVideoOverlayMode = String(partial.snapVideoOverlayMode);
+      }
       updateSnapshotUIFromState();
     }
   };

@@ -3913,6 +3913,31 @@ body.drawer-open .capture-viewfinder-overlay {
   height: 1px;
 }
 
+.capture-strip-guide {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-top: 1px dashed var(--token-accent-primary);
+  background: rgba(234, 88, 12, 0.08);
+  pointer-events: none;
+}
+
+.capture-strip-guide-label {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  padding: 2px 6px;
+  border-radius: var(--token-radius-sm);
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-border-active);
+  color: var(--token-text-accent);
+  font-family: var(--token-font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
 /* Smart Presets & 4-Mode Row */
 .snap-preset-grid {
   display: grid;
@@ -3947,11 +3972,70 @@ body.drawer-open .capture-viewfinder-overlay {
 .snap-preset-btn:focus-visible,
 .snap-rv-toggle-btn:focus-visible,
 .snap-turntable-dur-btn:focus-visible,
+.snap-seg-btn:focus-visible,
 .snap-accordion-summary:focus-visible,
 .snap-select-input:focus-visible {
   outline: none;
   border-color: var(--token-border-focus);
   box-shadow: var(--token-focus-ring);
+}
+
+.snap-sheet-layout-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+}
+
+.snap-seg-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.snap-seg-bar {
+  display: grid;
+  gap: 4px;
+}
+
+.snap-seg-bar-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.snap-seg-bar-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.snap-seg-bar-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.snap-seg-btn {
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-border-subtle);
+  color: var(--token-text-secondary);
+  padding: 5px 6px;
+  border-radius: var(--token-radius-sm);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.snap-seg-btn:hover {
+  background: var(--token-bg-item-hover);
+  border-color: var(--token-border-medium);
+  color: var(--token-text-primary);
+}
+
+.snap-seg-btn.active {
+  background: var(--token-bg-item-active);
+  border-color: var(--token-border-active);
+  color: var(--token-text-accent);
 }
 
 .snap-tb-grid-4 {

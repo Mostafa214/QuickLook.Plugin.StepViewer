@@ -19,6 +19,9 @@
           <span class="thirds-line thirds-h1"></span>
           <span class="thirds-line thirds-h2"></span>
         </div>
+        <div id="capture-strip-guide" class="capture-strip-guide" style="display: none;" aria-hidden="true">
+          <span class="capture-strip-guide-label">ISO 7200 FOOTER SAFE ZONE</span>
+        </div>
         <div class="capture-reticle-corner corner-tl"></div>
         <div class="capture-reticle-corner corner-tr"></div>
         <div class="capture-reticle-corner corner-bl"></div>
@@ -1502,14 +1505,52 @@
                   <input type="checkbox" id="snap-opt-mat" checked />
                   <span>Total Assembly Mass &amp; Material</span>
                 </label>
-                <label class="snap-checkbox-row" id="row-opt-4view" title="Composite a 2x2 multi-view contact sheet aligned to active Up-Axis">
+                <label class="snap-checkbox-row" id="row-opt-4view" title="Composite a zero-overlap 2x2 engineering sheet aligned to active Up-Axis">
                   <input type="checkbox" id="snap-opt-4view" />
-                  <span>4-View Contact Sheet (Iso/Front/Top/Right)</span>
+                  <span>4-View Engineering Sheet (ISO-E / ASME-A)</span>
+                </label>
+                <label class="snap-checkbox-row" id="row-opt-overall-dims" title="Draw calibrated overall width, height, and depth dimensions on 4-View orthographic views">
+                  <input type="checkbox" id="snap-opt-overall-dims" checked />
+                  <span>Auto Overall Dimensions (4-View)</span>
                 </label>
                 <label class="snap-checkbox-row" id="row-opt-qr" title="Embed offline ISO 18004 scannable QR passport in Title Block or Corner Badge">
                   <input type="checkbox" id="snap-opt-qr" />
                   <span>Include Scannable QR Passport</span>
                 </label>
+              </div>
+
+              <div id="snap-sheet-layout-group" class="snap-sheet-layout-group">
+                <div class="snap-seg-row">
+                  <label class="snap-label">PROJECTION STANDARD</label>
+                  <div class="snap-seg-bar snap-seg-bar-2" role="group" aria-label="Projection Standard">
+                    <button type="button" id="snap-proj-iso" class="snap-seg-btn snap-proj-btn active" data-proj="iso" aria-pressed="true" title="ISO 128-30 First-Angle Projection (Front / Left / Top)">ISO-E (1st)</button>
+                    <button type="button" id="snap-proj-asme" class="snap-seg-btn snap-proj-btn" data-proj="asme" aria-pressed="false" title="ASME Y14.3 Third-Angle Projection (Top / Front / Right)">ASME-A (3rd)</button>
+                  </div>
+                </div>
+                <div class="snap-seg-row">
+                  <label class="snap-label">SHEET LAYOUT</label>
+                  <div class="snap-seg-bar snap-seg-bar-3" role="group" aria-label="Sheet Layout Style">
+                    <button type="button" id="snap-layout-strip" class="snap-seg-btn snap-layout-btn active" data-layout="architectural_strip" aria-pressed="true" title="Dedicated bottom ISO 7200 footer bar with zero viewport overlap">Strip</button>
+                    <button type="button" id="snap-layout-card" class="snap-seg-btn snap-layout-btn" data-layout="floating_card" aria-pressed="false" title="Bottom-right floating spec card with camera safe shift">Card</button>
+                    <button type="button" id="snap-layout-clean" class="snap-seg-btn snap-layout-btn" data-layout="clean_studio" aria-pressed="false" title="Clean studio sheet without title block">Clean</button>
+                  </div>
+                </div>
+                <div class="snap-seg-row">
+                  <label class="snap-label">HUD SIZE</label>
+                  <div class="snap-seg-bar snap-seg-bar-3" role="group" aria-label="HUD Scale Tier">
+                    <button type="button" id="snap-hud-compact" class="snap-seg-btn snap-hud-btn" data-hud="compact" aria-pressed="false" title="Compact architectural title strip">Compact</button>
+                    <button type="button" id="snap-hud-standard" class="snap-seg-btn snap-hud-btn active" data-hud="standard" aria-pressed="true" title="Standard presentation scale">Standard</button>
+                    <button type="button" id="snap-hud-presentation" class="snap-seg-btn snap-hud-btn" data-hud="presentation" aria-pressed="false" title="Larger typography and logo scale for decks">Large</button>
+                  </div>
+                </div>
+                <div class="snap-seg-row">
+                  <label class="snap-label">SHEET THEME</label>
+                  <div class="snap-seg-bar snap-seg-bar-3" role="group" aria-label="Sheet Theme">
+                    <button type="button" id="snap-stheme-match" class="snap-seg-btn snap-stheme-btn active" data-stheme="match" aria-pressed="true" title="Match active studio backdrop theme">Match</button>
+                    <button type="button" id="snap-stheme-dark" class="snap-seg-btn snap-stheme-btn" data-stheme="dark_studio" aria-pressed="false" title="Deep industrial dark studio sheet (#0E1117)">Dark</button>
+                    <button type="button" id="snap-stheme-light" class="snap-seg-btn snap-stheme-btn" data-stheme="light_paper" aria-pressed="false" title="Print-ready crisp white engineering paper (#FFFFFF)">Light Paper</button>
+                  </div>
+                </div>
               </div>
 
               <div id="snap-review-callout-container" class="snap-input-group">
@@ -1564,6 +1605,15 @@
                   <button type="button" class="snap-turntable-dur-btn" data-dur="4">4s</button>
                   <button type="button" class="snap-turntable-dur-btn active" data-dur="6">6s</button>
                   <button type="button" class="snap-turntable-dur-btn" data-dur="10">10s</button>
+                </div>
+              </div>
+              <div class="snap-seg-row">
+                <label class="snap-label">VIDEO OVERLAY</label>
+                <div class="snap-seg-bar snap-seg-bar-4" role="group" aria-label="Turntable Video Overlay">
+                  <button type="button" id="snap-voverlay-strip" class="snap-seg-btn snap-voverlay-btn active" data-voverlay="architectural_strip" aria-pressed="true" title="Zero-overlap bottom ISO 7200 footer strip + top telemetry HUD">Strip</button>
+                  <button type="button" id="snap-voverlay-card" class="snap-seg-btn snap-voverlay-btn" data-voverlay="floating_card" aria-pressed="false" title="Corner engineering card + camera safe shift">Card</button>
+                  <button type="button" id="snap-voverlay-clean" class="snap-seg-btn snap-voverlay-btn" data-voverlay="clean_studio" aria-pressed="false" title="Top angle/explode telemetry HUD only">Clean</button>
+                  <button type="button" id="snap-voverlay-off" class="snap-seg-btn snap-voverlay-btn" data-voverlay="off" aria-pressed="false" title="Raw 360 WebGL capture without overlays">Off</button>
                 </div>
               </div>
               <label class="snap-checkbox-row" title="Animate smooth 0% -> 85% -> 0% assembly explode wave during 360 spin">
@@ -1905,8 +1955,8 @@
           <div class="bp-control-group" role="group" aria-label="Projection Standard">
             <span class="bp-control-label">PROJECTION</span>
             <div class="bp-seg-group">
-              <button type="button" id="btn-bp-proj-first" class="bp-seg-btn active" data-projection="first" aria-pressed="true" title="ISO 128 First-Angle Projection">1st Angle (ISO)</button>
-              <button type="button" id="btn-bp-proj-third" class="bp-seg-btn" data-projection="third" aria-pressed="false" title="ASME Y14.3 Third-Angle Projection">3rd Angle (ASME)</button>
+              <button type="button" id="btn-bp-proj-first" class="bp-seg-btn active" data-projection="first" aria-pressed="true" title="ISO 128-30 First-Angle Projection">ISO-E (1st Angle)</button>
+              <button type="button" id="btn-bp-proj-third" class="bp-seg-btn" data-projection="third" aria-pressed="false" title="ASME Y14.3 Third-Angle Projection">ASME-A (3rd Angle)</button>
             </div>
           </div>
 
