@@ -3,6 +3,7 @@
  * Run: node tests/test_v4_core_modules.js
  */
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -32,7 +33,8 @@ function boxMesh(ox = 0, oy = 0, oz = 0, sx = 1, sy = 1, sz = 1) {
 // ---------- cadStore ----------
 test('cadStore: constants and metadata', async () => {
   const s = await core('cadStore.js');
-  assert.equal(s.APP_CURRENT_VERSION, 'v4.0.0');
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.equal(s.APP_CURRENT_VERSION, `v${pkg.version}`);
   assert.deepEqual(s.SUPPORTED_UNITS, ['mm', 'cm', 'm', 'in', 'ft']);
   assert.equal(s.UNIT_META.mm.color, '#F97316');
   assert.equal(s.getUnitMeta('CM').id, 'cm');
@@ -325,11 +327,13 @@ test('blueprintCore: ASME third-angle symbol and view layout; first-angle layout
   assert.ok(first.includes('data-projection="first"') && third.includes('data-projection="third"'));
 });
 
-test('blueprintCore: title block shows v4.0, never REV 3.0', async () => {
+test('blueprintCore: title block matches APP_CURRENT_VERSION, never REV 3.0', async () => {
   const b = await core('blueprintCore.js');
+  const { APP_CURRENT_VERSION } = await core('cadStore.js');
+  const expectedVer = APP_CURRENT_VERSION.replace(/^(v?\d+\.\d+).*$/, '$1');
   const svg = b.generateBlueprintFromSerialized(await cubePayload());
-  assert.equal(b.TITLE_BLOCK_VERSION, 'v4.0');
-  assert.ok(svg.includes('2026-01-01 / v4.0'));
+  assert.equal(b.TITLE_BLOCK_VERSION, expectedVer);
+  assert.ok(svg.includes(`2026-01-01 / ${expectedVer}`));
   assert.ok(!svg.includes('REV 3.0'));
   assert.ok(svg.includes('id="iso-title-block"'));
 });

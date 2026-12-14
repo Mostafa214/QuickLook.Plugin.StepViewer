@@ -166,12 +166,12 @@ html.theme-light {
   --token-text-secondary: #334155;
   --token-text-muted: #475569;
   --token-text-faint: #64748B;
-  --token-text-accent: #EA580C;
-  --token-text-accent-strong: #C2410C;
+  --token-text-accent: #C2410C;
+  --token-text-accent-strong: #9A3412;
   --token-text-inverse: #F8FAFC;
   --token-icon-stroke: #475569;
   --token-icon-stroke-hover: #0F172A;
-  --token-icon-stroke-active: #EA580C;
+  --token-icon-stroke-active: #C2410C;
 
   --text-primary: var(--token-text-primary);
   --text-secondary: var(--token-text-secondary);
@@ -203,7 +203,7 @@ html.theme-light {
   --token-status-error-border: rgba(239, 68, 68, 0.35);
 
   --token-status-success-bg: rgba(16, 185, 129, 0.12);
-  --token-status-success-text: #059669;
+  --token-status-success-text: #047857;
   --token-status-success-border: rgba(16, 185, 129, 0.35);
 
   /* Semantic Technical CAD Node Icon Tones (Light Theme, >5:1 contrast on #FFFFFF) */
@@ -594,9 +594,9 @@ body.drawer-open .toolbar {
 }
 
 #btn-realview.active {
-  background: var(--token-accent-primary);
+  background: var(--token-accent-active);
   color: #FFFFFF;
-  border-color: var(--token-accent-hover);
+  border-color: var(--token-accent-primary);
 }
 
 #btn-realview.active svg,
@@ -2482,7 +2482,7 @@ body.drawer-resizing .hints {
   position: fixed;
   top: 56px;
   right: 16px;
-  z-index: var(--token-z-panel, 30);
+  z-index: var(--token-z-hud);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2502,7 +2502,7 @@ body.drawer-resizing .hints {
 }
 
 body.drawer-open #wall-thickness-legend {
-  right: 376px;
+  right: calc(var(--token-drawer-width, 360px) + 16px);
 }
 
 .wt-legend-head {
@@ -2979,10 +2979,14 @@ body.drawer-open #wall-thickness-legend {
 }
 
 .btn-save-custom {
-  background: var(--token-accent-primary);
+  background: var(--token-accent-active);
   color: #FFFFFF;
   border-color: var(--token-accent-primary);
   font-weight: 600;
+}
+
+.btn-save-custom:hover {
+  background: var(--token-accent-primary);
 }
 
 .mat-list-container {
@@ -4168,8 +4172,8 @@ body.drawer-open .capture-viewfinder-overlay {
 }
 
 .snap-primary-btn {
-  background: var(--token-accent-primary);
-  border: 1px solid var(--token-accent-hover);
+  background: var(--token-accent-active);
+  border: 1px solid var(--token-accent-primary);
   color: #FFFFFF;
   padding: 7px 8px;
   border-radius: var(--token-radius-md);
@@ -4184,7 +4188,7 @@ body.drawer-open .capture-viewfinder-overlay {
 }
 
 .snap-primary-btn:hover {
-  background: var(--token-accent-hover);
+  background: var(--token-accent-primary);
 }
 
 .snap-primary-btn svg,
@@ -4573,6 +4577,9 @@ body.drawer-open .capture-viewfinder-overlay {
   top: 56px;
   left: 50%;
   transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: 8px;
   background: var(--token-bg-panel);
   border: 1px solid var(--token-border-active);
   color: var(--token-text-primary);
@@ -4583,6 +4590,38 @@ body.drawer-open .capture-viewfinder-overlay {
   box-shadow: var(--token-shadow-popover);
   z-index: var(--token-z-tooltip);
   pointer-events: none;
+}
+
+.toast-notification.show {
+  display: flex;
+}
+
+.toast-notification.has-action {
+  pointer-events: auto;
+}
+
+.toast-action-btn {
+  margin-left: 4px;
+  padding: 3px 9px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-accent-primary);
+  background: var(--token-accent-active);
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color var(--token-transition-fast);
+}
+
+.toast-action-btn:hover {
+  background: var(--token-accent-primary);
+}
+
+.toast-action-btn:focus-visible {
+  outline: 2px solid var(--token-border-focus);
+  outline-offset: 1px;
+  box-shadow: var(--token-focus-ring);
 }
 
 /* Bottom Shortcuts Bar (Above Bottom-Left Dock so never colliding) */
@@ -4773,7 +4812,7 @@ body.drawer-open .bottom-hud-cluster {
 }
 
 .hud-shortcuts-btn.active .hud-shortcuts-badge {
-  background: var(--token-accent-primary);
+  background: var(--token-accent-active);
   border-color: var(--token-accent-primary);
   color: #FFFFFF;
 }
@@ -4828,8 +4867,8 @@ body.drawer-open .bottom-hud-cluster {
   min-width: 120px;
   padding: 0 10px;
   border-radius: var(--token-radius-md);
-  border: 1px solid var(--token-accent-hover);
-  background: var(--token-accent-primary);
+  border: 1px solid var(--token-accent-primary);
+  background: var(--token-accent-active);
   color: #FFFFFF;
   font-size: 11px;
   font-weight: 600;
@@ -4839,6 +4878,10 @@ body.drawer-open .bottom-hud-cluster {
   justify-content: center;
 }
 
+.btn-update-action:hover {
+  background: var(--token-accent-primary);
+}
+
 .btn-update-action.is-downloading {
   background: var(--token-bg-panel-elevated);
   border-color: var(--token-border-active);
@@ -4846,7 +4889,7 @@ body.drawer-open .bottom-hud-cluster {
 }
 
 .btn-update-action.is-completed {
-  background: #059669;
+  background: #047857;
   border-color: #34D399;
 }
 

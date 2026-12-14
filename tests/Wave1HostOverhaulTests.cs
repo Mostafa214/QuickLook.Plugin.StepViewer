@@ -613,9 +613,15 @@ namespace QuickLook.Plugin.StepViewer.Tests
         [Fact]
         public void ResolveAppVersion_MatchesMetadataConfigVersion()
         {
+            string configPath = LocateRepositoryFile("QuickLook.Plugin.Metadata.config");
+            Assert.True(File.Exists(configPath), "QuickLook.Plugin.Metadata.config must exist.");
+            string expectedRaw = System.Xml.Linq.XDocument.Load(configPath).Root?.Element("Version")?.Value?.Trim();
+            Assert.False(string.IsNullOrEmpty(expectedRaw));
+            string expected = expectedRaw.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? "v" + expectedRaw.Substring(1) : "v" + expectedRaw;
+
             string version = StepViewerControl.ResolveAppVersion();
             Assert.StartsWith("v", version, StringComparison.Ordinal);
-            Assert.Equal("v4.0.0", version);
+            Assert.Equal(expected, version);
         }
 
         [Fact]

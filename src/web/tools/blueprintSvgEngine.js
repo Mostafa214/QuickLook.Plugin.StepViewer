@@ -262,13 +262,39 @@ export function createBlueprintSvgEngine(deps = {}) {
     return Array.isArray(b) ? b : [];
   }
 
+  function _sanitizeEdgeFeaturesForBlueprint(list) {
+    if (!Array.isArray(list) || list.length === 0) return [];
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f || typeof f !== 'object' || f.type !== 'circle') continue;
+      const center = Array.isArray(f.center)
+        ? [Number(f.center[0]) || 0, Number(f.center[1]) || 0, Number(f.center[2]) || 0]
+        : (f.center && typeof f.center.x === 'number' ? [Number(f.center.x) || 0, Number(f.center.y) || 0, Number(f.center.z) || 0] : null);
+      const normal = Array.isArray(f.normal)
+        ? [Number(f.normal[0]) || 0, Number(f.normal[1]) || 0, Number(f.normal[2]) || 0]
+        : (f.normal && typeof f.normal.x === 'number' ? [Number(f.normal.x) || 0, Number(f.normal.y) || 0, Number(f.normal.z) || 0] : null);
+      if (!center || !normal) continue;
+      out.push({
+        type: 'circle',
+        isHole: f.isHole !== false,
+        diameter: Number(f.diameter) || 0,
+        radius: Number(f.radius) || 0,
+        center,
+        normal,
+        bodyId: typeof f.bodyId === 'number' || typeof f.bodyId === 'string' ? f.bodyId : undefined
+      });
+    }
+    return out;
+  }
+
   function _getEdgeFeatures() {
     if (typeof deps.getModelEdgeFeatures === 'function') {
       const f = deps.getModelEdgeFeatures();
-      if (Array.isArray(f)) return f;
+      if (Array.isArray(f)) return _sanitizeEdgeFeaturesForBlueprint(f);
     }
     const stored = store.get('modelEdgeFeatures');
-    return Array.isArray(stored) ? stored : [];
+    return _sanitizeEdgeFeaturesForBlueprint(stored);
   }
 
   function _showToast(msg) {
@@ -452,7 +478,7 @@ export function createBlueprintSvgEngine(deps = {}) {
       lineWeightPreset: opts.lineWeightPreset || studioState.lineWeightPreset,
       sheetTheme,
       sectionPlane: opts.sectionPlane !== undefined ? opts.sectionPlane : _getPrimarySectionPlaneSpec(),
-      edgeFeatures: Array.isArray(opts.edgeFeatures) ? opts.edgeFeatures : _getEdgeFeatures(),
+      edgeFeatures: Array.isArray(opts.edgeFeatures) ? _sanitizeEdgeFeaturesForBlueprint(opts.edgeFeatures) : _getEdgeFeatures(),
       companyLogoDataUrl: opts.companyLogoDataUrl !== undefined ? opts.companyLogoDataUrl : _resolveBrandingLogoDataUrl(),
       titleBlock: mergedTb
     };
@@ -697,16 +723,22 @@ export function createBlueprintSvgEngine(deps = {}) {
           resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
         }
       });
-      worker.postMessage({
-        type: 'GENERATE_BLUEPRINT',
-        id,
-        payload: {
-          modelKey,
-          bodies: needsGeometry ? serialized : undefined,
-          bodyMatrices,
-          meta
-        }
-      }, transferables);
+      try {
+        worker.postMessage({
+          type: 'GENERATE_BLUEPRINT',
+          id,
+          payload: {
+            modelKey,
+            bodies: needsGeometry ? serialized : undefined,
+            bodyMatrices,
+            meta
+          }
+        }, transferables);
+      } catch (_) {
+        bpPendingRequests.delete(id);
+        lastCachedWorkerModelKey = '';
+        resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
+      }
     });
   }
 

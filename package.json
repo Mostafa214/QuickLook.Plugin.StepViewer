@@ -1,6 +1,6 @@
 {
   "name": "stp-quicklook",
-  "version": "4.0.0",
+  "version": "4.5.0",
   "private": true,
   "type": "module",
   "description": "QuickLook CAD Studio - STEP/STL/SolidWorks viewer plugin",

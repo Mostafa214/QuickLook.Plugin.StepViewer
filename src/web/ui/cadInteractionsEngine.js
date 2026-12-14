@@ -3,7 +3,7 @@
  *
  * Wave 3 fixes (P0 #3):
  * - BOM CSV/TSV bounding envelope handles BOTH array [x, y, z] and object { x, y, z } / { min, max } / { length, width, height }
- *   with THREE.Box3 fallback — never reports 0 x 0 x 0 for array-formatted worker bboxes!
+ *   with THREE.Box3 fallback (never reports 0 x 0 x 0 for array-formatted worker bboxes).
  * - Respects ALL active planes from sectionEngine.getActiveSectionPlanes() in right-click & Alt+Hover raycasting.
  * - Routes SAVE_FILE / COPY_TEXT directly to window.chrome?.webview?.postMessage(...) (Wave 1A IPC).
  * - Right-click pointerup NEVER deselects or closes before Context Menu opens.

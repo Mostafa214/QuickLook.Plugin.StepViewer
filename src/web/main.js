@@ -71,7 +71,7 @@ export function showToast(msg, opts = null) {
       actionBtn.className = 'toast-action-btn';
       actionBtn.textContent = String(options.actionLabel);
       actionBtn.style.cssText =
-        'margin-left:10px;padding:3px 9px;border-radius:4px;border:1px solid var(--token-accent,#EA580C);background:var(--token-accent,#EA580C);color:#fff;font-size:11px;font-weight:600;cursor:pointer;pointer-events:auto;';
+        'margin-left:10px;padding:3px 9px;border-radius:4px;border:1px solid var(--token-accent-primary,#EA580C);background:var(--token-accent-active,#C2410C);color:#fff;font-size:11px;font-weight:600;cursor:pointer;pointer-events:auto;';
       actionBtn.addEventListener('click', (ev) => {
         if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
         try {

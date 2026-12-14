@@ -1,13 +1,13 @@
-# QuickLook.Plugin.StepViewer (v4.0.0)
+# QuickLook.Plugin.StepViewer (v4.5.0)
 
 > **High-Performance 3D CAD, SolidWorks & Mesh Inspection Studio directly inside Windows Explorer.**  
 > Built for [QuickLook](https://github.com/QL-Win/QuickLook): select any supported CAD or mesh file (`.step`, `.stp`, `.p21`, `.iges`, `.igs`, `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, `.gltf`) and press **Spacebar** for instant local-first inspection.
 
-[![Version: 4.0.0](https://img.shields.io/badge/Version-4.0.0-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
+[![Version: 4.5.0](https://img.shields.io/badge/Version-4.5.0-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![QuickLook Plugin](https://img.shields.io/badge/QuickLook-Plugin-2ea44f?style=flat-square&logo=windows)](https://github.com/QL-Win/QuickLook)
 [![Formats: 11 Families (14 Extensions)](https://img.shields.io/badge/Formats-11%20Families%20(14%20Ext)-0EA5E9.svg?style=flat-square)](#-supported-formats-11-families-14-extensions)
-[![Verification: 477 C# + 29 Node Suites](https://img.shields.io/badge/Tests-477%20C%23%20%2B%2029%20Node%20Suites-10B981.svg?style=flat-square&logo=githubactions)](.github/workflows/ci.yml)
+[![Verification: 525 C# + 41 Node Suites](https://img.shields.io/badge/Tests-525%20C%23%20%2B%2041%20Node%20Suites-10B981.svg?style=flat-square&logo=githubactions)](.github/workflows/ci.yml)
 [![Core: .NET 4.8 | Three.js 0.187.0 ESM](https://img.shields.io/badge/Core-.NET%204.8%20%7C%20Three.js%200.187.0%20ESM-512BD4.svg?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 
 ---
@@ -19,7 +19,17 @@
 
 ---
 
-## What's New in Version 4.0.0
+## What's New in Version 4.5.0
+
+* **Free CAD Trackball Orbit, Zoom-to-Cursor & Non-Destructive Up-Axis Frame:** Gimbal-free quaternion rotation (`Free` / `Turntable`), cursor-anchored zoom, `Normal To` (`N`) face alignment, interactive 3D ViewCube + triad, and `Auto / Y-Up / Z-Up / Flip` floor alignment preserving true raw CAD metrology.
+* **RealView Studio v3 & Kawase Blur Reflector:** 5 procedural HDR PMREM environments (`Studio`, `Showroom`, `Dark Steel`, `Warm Workshop`, `Technical White`), environment rotation, Kawase floor blur and reflectivity controls, and WebGL2 GTAO / bilateral SSAO.
+* **Dedicated 2D Blueprint Studio (`D`), True Vector PDF 1.4 & Layered R12 `.DXF`:** Fullscreen pan/zoom drawing studio supporting A4/A3/A2 sheets, circular hole `diameter` centermarks and callouts, Hybrid RealView isometric inset, editable ISO 7200 title block with offline `uqr` QR passport, Vector PDF 1.4, and layered AutoCAD R12 `.DXF`.
+* **Capture Studio Pro, 360 `.webm` Turntable & `.zip` Client Shot Pack:** Studio/Review/Spec Sheet presets, alpha shadow ground isolation, 360-degree `.webm` turntable recorder, and multi-view `.zip` Client Shot Pack exports.
+* **SolidWorks Intelligence, Wall Thickness DFM & 4-Tab Workbench:** Clean-room `.SLDPRT`/`.SLDASM` FeatureManager, mates, configurations, and custom properties; BVH Wall Thickness DFM heatmap; `[` / `]` section nudging; collapsible/resizable right drawer (`320px-480px`); and native Windows host upgrades (`SAVE_FILE` across `.dxf`/`.zip`/`.webm`/`.pdf`, remembered export folder, `"Show in Explorer"` toast action, hardened `"Reveal in Explorer"` / `"Open in CAD"`, and SolidWorks `PreviewPNG` guardrail preview).
+
+---
+
+## Architecture & Highlights (v4.0.0 - v4.5.0)
 
 ### 1. Three.js 0.187.0 ESM Architecture, AgX + MSAA SSAO & Persistent WebView2
 * **Modular ES2022 + `esbuild` Pipeline (`src/web/`):** Rebuilt the entire viewer from legacy global scripts into JSDoc-checked ES modules (`core/`, `loaders/`, `render/`, `tools/`, `ui/`, `workers/`, and `main.js`) bundled into `Assets/dist/app.bundle.js` with dynamic lazy export chunks (`Assets/dist/chunks/`) and 6 dedicated IIFE Web Workers (`Assets/dist/workers/`).
@@ -200,8 +210,8 @@ When a newer release is published on GitHub:
 npm ci
 npm run check                        # tsc --noEmit across src/web/
 node scripts/build-web.mjs --prod    # esbuild bundle + lazy chunks + 6 IIFE workers
-npm test                             # 29 Node.js test suites
-dotnet test                          # 477 C# xUnit tests (net48)
+npm test                             # 41 Node.js test suites
+dotnet test                          # 525 C# xUnit tests (net48)
 powershell -ExecutionPolicy Bypass -File .\pack-plugin.ps1 -Install -RestartQuickLook
 ```
 
@@ -209,9 +219,9 @@ powershell -ExecutionPolicy Bypass -File .\pack-plugin.ps1 -Install -RestartQuic
 
 ## Security & Verification
 
-* **100% Offline & Local-First:** All CAD parsing, geometry tessellation, HLR projection, and snapshot rendering execute locally. No CAD file bytes or telemetry leave your machine (GitHub API is queried only for version update checks).
-* **Strict CSP & Sibling Sandboxing:** `script-src` is locked to `'self' https://step-viewer.local` without `'unsafe-inline'`; sibling `.SLDASM` part streaming is strictly confined to the active assembly's directory with path-traversal rejection.
-* **Verified Test Coverage:** **477 C# xUnit tests** (`tests/QuickLook.Plugin.StepViewer.Tests.csproj`) and **29 Node.js ESM/CJS test suites** (`scripts/run-all-node-tests.mjs`), plus automated release packaging CI on `windows-latest`.
+* **100% Offline & Local-First:** All CAD parsing, geometry tessellation, HLR projection, QR generation, and snapshot rendering execute locally. No CAD file bytes or telemetry leave your machine (GitHub API is queried only for version update checks).
+* **Strict CSP, Shell Guardrails & Sibling Sandboxing:** `script-src` is locked to `'self' https://step-viewer.local` without `'unsafe-inline'`; Windows shell commands (`OPEN_SAVED_FOLDER`, `REVEAL_CURRENT_FILE`, `OPEN_IN_DEFAULT_APP`) ignore untrusted JS paths and allow only validated CAD/export targets; sibling `.SLDASM` part streaming is strictly confined to the active assembly directory.
+* **Verified Test Coverage:** **525 C# xUnit tests** (`tests/QuickLook.Plugin.StepViewer.Tests.csproj`) and **41 Node.js ESM/CJS test suites** (`scripts/run-all-node-tests.mjs`), plus automated release packaging CI on `windows-latest`.
 
 ---
 

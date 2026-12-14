@@ -484,7 +484,7 @@ test('cadAnalysisEngine: analyzeManifoldEdges uses Float64 collision-free meshTo
 // =========================================================================
 // 3. Blueprint SVG Engine & Worker Tests
 // =========================================================================
-test('blueprintSvgEngine & blueprintWorker: shared blueprintCore v4.0 integration, section clipping & BVH caching', async () => {
+test('blueprintSvgEngine & blueprintWorker: shared blueprintCore integration, section clipping & BVH caching', async () => {
   const THREE = await import('three');
   const { createBlueprintSvgEngine, TITLE_BLOCK_VERSION } = await loadEsm('src/web/tools/index.js');
   const {
@@ -492,9 +492,10 @@ test('blueprintSvgEngine & blueprintWorker: shared blueprintCore v4.0 integratio
     clearBlueprintWorkerCache,
     getBlueprintWorkerCacheStats
   } = await loadEsm('src/web/workers/blueprintWorker.js');
-  const { createCadStore } = await loadEsm('src/web/core/cadStore.js');
+  const { createCadStore, APP_CURRENT_VERSION } = await loadEsm('src/web/core/cadStore.js');
 
-  assert.equal(TITLE_BLOCK_VERSION, 'v4.0');
+  const expectedVer = APP_CURRENT_VERSION.replace(/^(v?\d+\.\d+).*$/, '$1');
+  assert.equal(TITLE_BLOCK_VERSION, expectedVer);
 
   const store = createCadStore();
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(40, 20, 10), new THREE.MeshStandardMaterial());
@@ -509,7 +510,7 @@ test('blueprintSvgEngine & blueprintWorker: shared blueprintCore v4.0 integratio
 
   const svg = bpEngine.generateBlueprintSvg({ projection: 'first', showHiddenLines: true });
   assert.ok(svg && svg.startsWith('<?xml'));
-  assert.ok(svg.includes('v4.0'), 'Title block includes v4.0');
+  assert.ok(svg.includes(expectedVer), `Title block includes ${expectedVer}`);
   assert.ok(!svg.includes('REV 3.0'), 'Legacy REV 3.0 removed');
   assert.ok(svg.includes('data-section="true"'), 'Active section plane propagated');
   assert.ok(svg.includes('Bracket&lt;&gt;&amp;&quot;'), 'Part name XML-escaped');
@@ -532,7 +533,7 @@ test('blueprintSvgEngine & blueprintWorker: shared blueprintCore v4.0 integratio
     }
   });
   assert.equal(res1.ok, true);
-  assert.ok(res1.svg && res1.svg.includes('v4.0'));
+  assert.ok(res1.svg && res1.svg.includes(expectedVer));
   const st1 = getBlueprintWorkerCacheStats();
   assert.equal(st1.bvhBuildCount, 1);
 

@@ -2,6 +2,31 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.5.0] - 2026-12-14
+
+### Added & Upgraded
+- **Free CAD Trackball Orbit, Zoom-to-Cursor & Non-Destructive Up-Axis Frame:**
+  - Replaced gimbal-locked turntable limits with quaternion Free CAD Trackball Orbit (`cadOrbitController.js`, toggleable Free / Turntable), cursor-anchored zooming, `Normal To` (`N`) surface alignment, and a 3D ViewCube + triad synchronized across Dark and Light themes.
+  - Added `upAxisFrame.js` (`Auto`, `Y-Up`, `Z-Up`, `Flip`) aligning visual floor grid and RealView reflection planes cleanly while preserving raw native CAD coordinates for Smart Measure, section cuts, and 2D blueprints.
+- **RealView Studio v3 & Kawase Blur Reflector:**
+  - Expanded `realViewEngine.js` with 5 procedural HDR PMREM studio environments (`Studio`, `Showroom`, `Dark Steel`, `Warm Workshop`, `Technical White`), adjustable environment rotation, Kawase multi-pass floor reflection blur (`reflector.js`), reflectivity slider, and GTAO / bilateral SSAO compositing (`ssaoPipeline.js`).
+- **Dedicated 2D Blueprint Studio, True Vector PDF 1.4 & Layered R12 DXF:**
+  - Launched fullscreen interactive 2D Blueprint Studio (`D`) with pan/zoom, A4/A3/A2 landscape & portrait layouts, up-axis/front-direction aware projections, circular hole detection with centermarks and diameter callouts, Hybrid RealView isometric inset, editable ISO 7200 title block with offline `uqr` QR passport, and 5 export targets (`PNG`, `Vector PDF 1.4`, `Layered R12 .DXF`, `SVG`, `Clipboard`).
+- **Capture Studio Pro, 360 Turntable WebM & Client Shot Pack ZIP:**
+  - Upgraded Capture Studio with Clean Studio / Engineering Review / ISO Spec Sheet presets, alpha shadow ground isolation, safe-frame guide overlay, offline `uqr` QR metadata cards, 360-degree `.webm` turntable recorder (`turntableRecorder.js`), and multi-view `.zip` Client Shot Pack bundler (`shotPackExporter.js`).
+- **SolidWorks FeatureManager, Mates, Configurations & Custom Properties:**
+  - Added clean-room decoders (`solidworksFeatureTree.js`, `solidworksProperties.js`) surfacing SolidWorks FeatureManager history, assembly mates, configurations, and summary/custom properties in a 4-tab inspector (`Bodies`, `SW`, `Holes`, `Props`).
+- **Wall Thickness DFM Heatmap, Section Pro, Face Measure & 4-Tab Workbench UI:**
+  - Added mesh-wide BVH inward-ray Wall Thickness DFM heatmap (`wallThicknessEngine.js`) with live HUD legend, `[` / `]` section offset nudging, section face alignment, direct face-to-face measurement, animated Exploded View play/pause, collapsible/resizable (`320px-480px`) right drawer (`#btn-drawer-edge-toggle`), and `Ctrl+K` live body search.
+- **C# .NET 4.8 Host Multi-Format `SAVE_FILE`, Shell Integration & SolidWorks Guardrail Thumbnail:**
+  - Expanded `SnapshotExportService.cs` and `IpcContracts.cs` to validate and save UTF-8 and Base64 exports across `.png`, `.jpg`, `.jpeg`, `.webp`, `.pdf`, `.svg`, `.dxf`, `.csv`, `.tsv`, `.txt`, `.stl`, `.obj`, `.glb`, `.zip` (64 MB cap), and `.webm` (128 MB cap), remembering `_lastExportDirectory` in `%LOCALAPPDATA%\QuickLook.Plugin.StepViewer\export_settings.json` and emitting `FILE_SAVED` for interactive `"Show in Explorer"` toast actions.
+  - Added host-bound Windows shell commands (`OPEN_SAVED_FOLDER`, `REVEAL_CURRENT_FILE` / `REVEAL_FILE`, `OPEN_IN_DEFAULT_APP` / `OPEN_EXTERNAL`) that strictly reject untrusted JS paths, traversal, URLs, and non-CAD extensions.
+  - Added `< 5 ms` `StepMetadataParser.TryExtractSolidWorksPreviewPng()` (`<= 4 MB`, PNG magic validated) rendering an embedded preview thumbnail inside `StepViewerControl` `GuardrailOverlay` for large `.SLDPRT`/`.SLDASM` files.
+
+### Fixed & Polished
+- **Dark/Light WCAG AA Contrast & HUD Alignment:** Calibrated Studio Light accent text (`#C2410C`), white-on-orange primary action controls (`#C2410C`, 5.18:1 contrast), completed updater badge (`#047857`, 5.48:1), interactive `#toast-notify` action button styling, and dynamic `--token-drawer-width` tracking for `#wall-thickness-legend`.
+- **Verification:** Verified with **525 C# xUnit tests** and **41 Node.js test suites** (`tsc --noEmit` 0 errors, Release `net48` build, and `.qlplugin` packaging).
+
 ## [4.0.0] - 2026-12-02
 
 ### Added & Overhauled

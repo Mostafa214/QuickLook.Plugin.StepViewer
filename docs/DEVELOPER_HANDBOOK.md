@@ -1,4 +1,4 @@
-# Developer & AI Agent Handbook (v4.0.0 Continuity & Architectural Guide)
+# Developer & AI Agent Handbook (v4.5.0 Continuity & Architectural Guide)
 
 > **FOR FUTURE AI ASSISTANTS & DEVELOPERS:**  
 > Read this document, `docs/PROJECT_SPEC.md`, `docs/PROJECT_STATUS.md`, and `GLOSSARY.md` before making architectural changes.
@@ -22,7 +22,13 @@
 
 ### Dual-Plane Stencil Bitmasks & SolidWorks Clean-Room Parsing (ADR-0008, ADR-0012)
 * `sectionEngine.js` isolates primary (`0x01`) and secondary (`0x02`) section-cap stencil passes so Quarter Cut hatch caps never interfere.
-* Native `.SLDPRT`/`.SLDASM` parsing is 100% clean-room MIT JavaScript (`src/web/loaders/solidworksLoader.js` + `src/web/workers/solidworksWorker.js`) using `fflate` and a custom OLE2/CFBF + modern block reader (no `OpenMcdf` dependency).
+* Native `.SLDPRT`/`.SLDASM` parsing is 100% clean-room MIT JavaScript (`src/web/loaders/solidworksLoader.js`, `solidworksFeatureTree.js`, `solidworksProperties.js`, `src/web/workers/solidworksWorker.js`) using `fflate` and a custom OLE2/CFBF + modern block reader (no `OpenMcdf` dependency).
+
+### Free CAD Orbit, Up-Axis Frame, RealView v3 & Drafting/Capture Pro (ADR-0013)
+* `cadOrbitController.js` + `upAxisFrame.js` provide gimbal-free quaternion CAD orbit, zoom-to-cursor, and non-destructive `Y`/`Z` floor alignment while keeping raw CAD metrology intact.
+* `realViewEngine.js` + `reflector.js` + `ssaoPipeline.js` drive 5 procedural HDR PMREM studio environments, Kawase floor blur reflections, and WebGL2 GTAO/bilateral SSAO.
+* `blueprintCore.js` + `blueprintPdfVector.js` + `blueprintDxfExporter.js` power the fullscreen 2D Blueprint Studio (`D`) with A4/A3/A2 sheets, hole callouts, Hybrid RealView insets, offline `uqr` QR blocks, Vector PDF 1.4, and layered R12 `.DXF` export.
+* `captureStudioEngine.js` + `turntableRecorder.js` + `shotPackExporter.js` provide presets, alpha shadow ground isolation, 360 `.webm` turntables, and `.zip` Client Shot Packs backed by `SnapshotExportService.cs` multi-format `SAVE_FILE` and host-bound Explorer/Open-in-CAD IPC.
 
 ---
 

@@ -581,7 +581,9 @@ await runTest('Hygiene & CSP: 0 raw OS emojis, 0 #38bdf8, strict CSP & dist/app.
   );
   assert.equal(html.includes('<script type="module" src="dist/app.bundle.js"></script>'), true, 'Assets/viewer.html must load dist/app.bundle.js');
   assert.equal(/<script\s+src="js\//i.test(html), false, 'Assets/viewer.html must NOT contain legacy <script src="js/..."> tags');
-  assert.equal(html.includes('v4.0.0'), true, 'Assets/viewer.html version badges must be updated to v4.0.0');
+  const { APP_CURRENT_VERSION } = await import(pathToFileURL(path.join(ROOT, 'src', 'web', 'core', 'cadStore.js')).href);
+  const expectedBadgeVersion = APP_CURRENT_VERSION.startsWith('v') ? APP_CURRENT_VERSION : `v${APP_CURRENT_VERSION}`;
+  assert.equal(html.includes(expectedBadgeVersion), true, `Assets/viewer.html version badges must be updated to ${expectedBadgeVersion}`);
 
   // CSS token check
   assert.equal(css.includes('--token-bg-surface:'), true, 'Assets/css/viewer.css must define --token-bg-surface');
