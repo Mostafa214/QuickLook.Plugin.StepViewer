@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Threading;
@@ -8,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Xml.Linq;
 using Microsoft.Web.WebView2.Core;
 
@@ -43,6 +45,7 @@ namespace QuickLook.Plugin.StepViewer
         private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
 
         private volatile string _activeStreamTokenId;
+        private string _currentFilePath;
         private string _guardrailFilePath;
         private StepMetadata _guardrailMetadata;
         private string _pendingFilePath;
@@ -618,6 +621,33 @@ namespace QuickLook.Plugin.StepViewer
                             exportMsg.RequestId);
                         break;
 
+                    case OpenSavedFolderMessage openSavedMsg:
+                        HandleShellIntegrationCommand(
+                            () => TryBuildOpenSavedFolderStartInfo(SnapshotExportService.LastSavedExportPath, out ProcessStartInfo psi, out string err)
+                                ? (psi, null)
+                                : (null, err),
+                            "Show in Explorer",
+                            openSavedMsg.RequestId);
+                        break;
+
+                    case RevealCurrentFileMessage revealMsg:
+                        HandleShellIntegrationCommand(
+                            () => TryBuildRevealCurrentFileStartInfo(_currentFilePath, out ProcessStartInfo psi, out string err)
+                                ? (psi, null)
+                                : (null, err),
+                            "Reveal in Explorer",
+                            revealMsg.RequestId);
+                        break;
+
+                    case OpenInDefaultAppMessage openAppMsg:
+                        HandleShellIntegrationCommand(
+                            () => TryBuildOpenInDefaultAppStartInfo(_currentFilePath, out ProcessStartInfo psi, out string err)
+                                ? (psi, null)
+                                : (null, err),
+                            "Open in CAD app",
+                            openAppMsg.RequestId);
+                        break;
+
                     case StartUpdateDownloadMessage updateMsg:
                         _ = PluginUpdateService.Instance.ExecuteAutoUpdateDownloadAsync(
                             updateMsg.DownloadUrl,
@@ -725,6 +755,7 @@ namespace QuickLook.Plugin.StepViewer
 
             _isInputFocused = false;
             ErrorOverlay.Visibility = Visibility.Collapsed;
+            _currentFilePath = filePath;
             _guardrailFilePath = filePath;
             _guardrailMetadata = metadata;
 
@@ -760,6 +791,7 @@ namespace QuickLook.Plugin.StepViewer
 
             _pendingFilePath = null;
             _pendingMetadata = null;
+            _currentFilePath = null;
             _guardrailFilePath = null;
             _guardrailMetadata = null;
             _isInputFocused = false;
@@ -770,6 +802,8 @@ namespace QuickLook.Plugin.StepViewer
                 // Drain queue cleanly
             }
 
+            GuardrailPreviewWrap.Visibility = Visibility.Collapsed;
+            ImgGuardrailPreview.Source = null;
             GuardrailOverlay.Visibility = Visibility.Collapsed;
             ErrorOverlay.Visibility = Visibility.Collapsed;
             LoadingOverlay.Visibility = Visibility.Collapsed;
@@ -805,13 +839,77 @@ namespace QuickLook.Plugin.StepViewer
             TxtMetaSchema.Text = string.IsNullOrEmpty(meta.Schema) ? "Unknown Schema" : meta.Schema;
             TxtMetaSoftware.Text = string.IsNullOrEmpty(meta.OriginatingSystem) ? "Unknown Authoring System" : meta.OriginatingSystem;
 
+            GuardrailPreviewWrap.Visibility = Visibility.Collapsed;
+            ImgGuardrailPreview.Source = null;
+            if (ext == ".sldprt" || ext == ".sldasm")
+            {
+                LoadSolidWorksGuardrailPreviewAsync(filePath);
+            }
+
             GuardrailOverlay.Visibility = Visibility.Visible;
             LoadingOverlay.Visibility = Visibility.Collapsed;
             OnModelLoaded?.Invoke(this, EventArgs.Empty);
         }
 
+        private void LoadSolidWorksGuardrailPreviewAsync(string targetFilePath)
+        {
+            var token = _disposeCts.Token;
+            _ = Task.Run(() =>
+            {
+                if (token.IsCancellationRequested)
+                    return null;
+
+                return StepMetadataParser.TryExtractSolidWorksPreviewPng(targetFilePath, out byte[] pngBytes)
+                    ? pngBytes
+                    : null;
+            }, token).ContinueWith(t =>
+            {
+                if (t.IsCanceled || t.IsFaulted || _isDisposed)
+                    return;
+
+                byte[] pngBytes = t.Result;
+                if (pngBytes == null || pngBytes.Length == 0)
+                    return;
+
+                _ = Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isDisposed ||
+                        GuardrailOverlay.Visibility != Visibility.Visible ||
+                        !string.Equals(_guardrailFilePath, targetFilePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        using (var ms = new MemoryStream(pngBytes))
+                        {
+                            var bmp = new BitmapImage();
+                            bmp.BeginInit();
+                            bmp.CacheOption = BitmapCacheOption.OnLoad;
+                            bmp.CreateOptions = BitmapCreateOptions.PreservePixelFormat;
+                            bmp.StreamSource = ms;
+                            bmp.EndInit();
+                            bmp.Freeze();
+
+                            ImgGuardrailPreview.Source = bmp;
+                            GuardrailPreviewWrap.Visibility = Visibility.Visible;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"SolidWorks Guardrail PreviewPNG decode skipped: {ex.Message}");
+                        GuardrailPreviewWrap.Visibility = Visibility.Collapsed;
+                        ImgGuardrailPreview.Source = null;
+                    }
+                }));
+            }, TaskScheduler.Default);
+        }
+
         private void BtnRenderLargeModel_Click(object sender, RoutedEventArgs e)
         {
+            GuardrailPreviewWrap.Visibility = Visibility.Collapsed;
+            ImgGuardrailPreview.Source = null;
             GuardrailOverlay.Visibility = Visibility.Collapsed;
             if (!string.IsNullOrEmpty(_guardrailFilePath))
             {
@@ -896,10 +994,184 @@ namespace QuickLook.Plugin.StepViewer
             _attachedCoreWebView2 = null;
         }
 
+        private void HandleShellIntegrationCommand(
+            Func<(ProcessStartInfo StartInfo, string Error)> buildStartInfo,
+            string operationLabel,
+            string requestId)
+        {
+            _ = Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_isDisposed)
+                    return;
+
+                var core = _attachedCoreWebView2 ?? WebViewControl?.CoreWebView2;
+                try
+                {
+                    var (psi, err) = buildStartInfo();
+                    if (psi == null)
+                    {
+                        Log($"[Security] {operationLabel} rejected: {err}");
+                        IpcMessenger.TryPost(core, HostToastMessage.Create(err ?? $"{operationLabel} unavailable.", "error", requestId));
+                        return;
+                    }
+
+                    Process.Start(psi);
+                }
+                catch (Exception ex)
+                {
+                    Log($"{operationLabel} failed: {ex.Message}");
+                    IpcMessenger.TryPost(core, HostToastMessage.Create($"{operationLabel} failed: {ex.Message}", "error", requestId));
+                }
+            }));
+        }
+
+        internal static bool TryBuildOpenSavedFolderStartInfo(
+            string hostRecordedSavedPath,
+            out ProcessStartInfo startInfo,
+            out string error)
+        {
+            return TryBuildExplorerSelectStartInfo(
+                hostRecordedSavedPath,
+                path => SnapshotExportService.AllowedSaveFileExtensions.Contains(Path.GetExtension(path) ?? string.Empty),
+                out startInfo,
+                out error);
+        }
+
+        internal static bool TryBuildRevealCurrentFileStartInfo(
+            string hostRecordedCurrentPath,
+            out ProcessStartInfo startInfo,
+            out string error)
+        {
+            return TryBuildExplorerSelectStartInfo(
+                hostRecordedCurrentPath,
+                Plugin.IsSupportedExtension,
+                out startInfo,
+                out error);
+        }
+
+        internal static bool TryBuildExplorerSelectStartInfo(
+            string candidatePath,
+            Func<string, bool> isAllowedExtension,
+            out ProcessStartInfo startInfo,
+            out string error)
+        {
+            startInfo = null;
+            if (!TryValidateHostExecutablePath(candidatePath, isAllowedExtension, out string safeFullPath, out error))
+                return false;
+
+            startInfo = new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                Arguments = $"/select,\"{safeFullPath}\"",
+                UseShellExecute = true
+            };
+            return true;
+        }
+
+        internal static bool TryBuildOpenInDefaultAppStartInfo(
+            string hostRecordedCurrentPath,
+            out ProcessStartInfo startInfo,
+            out string error)
+        {
+            startInfo = null;
+            if (!TryValidateHostExecutablePath(hostRecordedCurrentPath, Plugin.IsSupportedExtension, out string safeFullPath, out error))
+                return false;
+
+            startInfo = new ProcessStartInfo
+            {
+                FileName = safeFullPath,
+                UseShellExecute = true
+            };
+            return true;
+        }
+
+        private static bool TryValidateHostExecutablePath(
+            string candidatePath,
+            Func<string, bool> isAllowedExtension,
+            out string safeFullPath,
+            out string error)
+        {
+            safeFullPath = null;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(candidatePath))
+            {
+                error = "No target file is available for this action.";
+                return false;
+            }
+
+            string trimmed = candidatePath.Trim();
+            if (trimmed.IndexOf('"') >= 0 || trimmed.IndexOf('\0') >= 0 ||
+                trimmed.IndexOf('\r') >= 0 || trimmed.IndexOf('\n') >= 0)
+            {
+                error = "Rejected unsafe characters in file path.";
+                return false;
+            }
+
+            if (trimmed.Contains(".."))
+            {
+                error = "Path traversal segments are rejected.";
+                return false;
+            }
+
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri parsedUri) && !parsedUri.IsFile)
+            {
+                error = "Non-file URIs are rejected.";
+                return false;
+            }
+
+            if (!Path.IsPathRooted(trimmed))
+            {
+                error = "Relative paths are rejected.";
+                return false;
+            }
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(trimmed);
+            }
+            catch (Exception)
+            {
+                error = "Invalid file path format.";
+                return false;
+            }
+
+            string ext = Path.GetExtension(fullPath);
+            if (string.IsNullOrEmpty(ext) || SnapshotExportService.DangerousFileExtensions.Contains(ext))
+            {
+                error = "Executable or dangerous file type rejected.";
+                return false;
+            }
+
+            if (isAllowedExtension != null && !isAllowedExtension(fullPath))
+            {
+                error = $"File extension '{ext}' is not allowlisted for this action.";
+                return false;
+            }
+
+            string fileName = Path.GetFileName(fullPath);
+            if (string.IsNullOrWhiteSpace(fileName) || SnapshotExportService.IsDosDeviceName(fileName))
+            {
+                error = "Reserved Windows device name rejected.";
+                return false;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                error = "Target file no longer exists on disk.";
+                return false;
+            }
+
+            safeFullPath = fullPath;
+            return true;
+        }
+
         public void Dispose()
         {
             if (_isDisposed) return;
             _isDisposed = true;
+            _currentFilePath = null;
 
             try
             {

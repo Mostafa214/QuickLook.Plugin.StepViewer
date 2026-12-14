@@ -569,12 +569,16 @@ test('rendererCore: ColorManagement, BVH raycast, unified IPC requestId echo & r
   };
 
   let drawerOpenOrder = [];
+  const fileSavedEvents = [];
   const core = createRendererCore({
     store,
     webview: mockWebview,
     onMultiBodyDrawerOpen: () => {
       drawerOpenOrder.push('drawer_open');
       return 360;
+    },
+    onFileSaved: (info) => {
+      fileSavedEvents.push(info);
     }
   });
 
@@ -582,6 +586,13 @@ test('rendererCore: ColorManagement, BVH raycast, unified IPC requestId echo & r
   core.attachIpcRouter();
   core.attachIpcRouter();
   assert.equal(listeners.length, 1, 'must never register duplicate chrome.webview listeners');
+
+  // Test FILE_SAVED inbound IPC routing
+  listeners[0]({ data: { type: 'FILE_SAVED', requestId: 'save-7', fileName: 'housing_A4.dxf', format: 'dxf' } });
+  assert.equal(fileSavedEvents.length, 1);
+  assert.equal(fileSavedEvents[0].fileName, 'housing_A4.dxf');
+  assert.equal(fileSavedEvents[0].format, 'dxf');
+  assert.equal(fileSavedEvents[0].requestId, 'save-7');
 
   // Test SET_THEME & LOAD_URL requestId correlation
   listeners[0]({ data: { type: 'SET_THEME', payload: { theme: 'light' } } });
@@ -1685,6 +1696,80 @@ test('B3: explodedView mode switching while exploded keeps floorMinY & RealView 
 
   ex.resetExplodedView();
   rv.dispose();
+});
+
+test('main.showToast: renders clickable Show in Explorer action button with 4500ms timeout', async () => {
+  const { showToast } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'main.js')).href);
+  const prevDoc = globalThis.document;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const scheduled = [];
+  const makeNode = (tag) => {
+    const classes = new Set();
+    const listeners = {};
+    return {
+      tagName: tag,
+      type: '',
+      className: '',
+      textContent: '',
+      children: [],
+      style: { cssText: '' },
+      classList: {
+        add: (...c) => c.forEach((k) => classes.add(k)),
+        remove: (...c) => c.forEach((k) => classes.delete(k)),
+        contains: (k) => classes.has(k)
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      addEventListener(ev, fn) {
+        listeners[ev] = listeners[ev] || [];
+        listeners[ev].push(fn);
+      },
+      click() {
+        (listeners.click || []).forEach((fn) => fn({ stopPropagation() {} }));
+      }
+    };
+  };
+  const toastEl = makeNode('div');
+  globalThis.document = {
+    getElementById: (id) => (id === 'toast-notify' ? toastEl : null),
+    createElement: (tag) => makeNode(tag)
+  };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = scheduled.length + 1;
+    scheduled.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const rec = scheduled.find((r) => r.id === id);
+    if (rec) rec.cleared = true;
+  };
+
+  try {
+    let clicked = 0;
+    showToast('Saved: pump.dxf', {
+      actionLabel: 'Show in Explorer',
+      onAction: () => { clicked++; }
+    });
+    assert.equal(toastEl.style.display, 'flex');
+    assert.equal(toastEl.style.pointerEvents, 'auto');
+    assert.equal(toastEl.classList.contains('show'), true);
+    assert.equal(toastEl.classList.contains('has-action'), true);
+    assert.equal(scheduled[0].ms, 4500);
+    const btn = toastEl.children.find((c) => c.className === 'toast-action-btn');
+    assert.ok(btn, 'inline action button must be appended');
+    assert.equal(btn.textContent, 'Show in Explorer');
+    btn.click();
+    assert.equal(clicked, 1);
+    assert.equal(toastEl.style.display, 'none');
+    assert.equal(scheduled[0].cleared, true);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+  }
 });
 
 // =============================================================

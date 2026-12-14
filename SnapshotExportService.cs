@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -26,6 +27,11 @@ namespace QuickLook.Plugin.StepViewer
         public const long MaxBase64PayloadBytes = 64L * 1024 * 1024;
 
         /// <summary>
+        /// Maximum decoded WebM turntable video payload accepted by SAVE_FILE (128 MB).
+        /// </summary>
+        public const long MaxWebmPayloadBytes = 128L * 1024 * 1024;
+
+        /// <summary>
         /// Maximum text artifact payload accepted by SAVE_FILE (16 MB).
         /// </summary>
         public const long MaxTextFilePayloadBytes = 16L * 1024 * 1024;
@@ -34,6 +40,72 @@ namespace QuickLook.Plugin.StepViewer
         /// Maximum plain-text clipboard payload accepted by COPY_TEXT (4 MB).
         /// </summary>
         public const int MaxClipboardTextChars = 4 * 1024 * 1024;
+
+        private sealed class ExportSessionState
+        {
+            public readonly object SyncRoot = new object();
+            public string LastExportDirectory;
+            public string LastSavedExportPath;
+            public string SettingsFilePathOverride;
+        }
+
+        private sealed class IsolatedExportStateScope : IDisposable
+        {
+            private readonly ExportSessionState _previous;
+            private bool _disposed;
+
+            public IsolatedExportStateScope(ExportSessionState next)
+            {
+                _previous = s_isolatedStateForTests.Value;
+                s_isolatedStateForTests.Value = next;
+            }
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                s_isolatedStateForTests.Value = _previous;
+            }
+        }
+
+        private static readonly ExportSessionState s_defaultExportState = new ExportSessionState();
+        private static readonly AsyncLocal<ExportSessionState> s_isolatedStateForTests = new AsyncLocal<ExportSessionState>();
+
+        private static ExportSessionState ActiveExportState => s_isolatedStateForTests.Value ?? s_defaultExportState;
+
+        /// <summary>
+        /// Isolates export directory / last-saved-path tracking per async test execution flow
+        /// so parallel xUnit test classes never overwrite each other's state.
+        /// </summary>
+        internal static IDisposable BeginIsolatedExportStateScopeForTests(string settingsFilePathOverride = null)
+        {
+            return new IsolatedExportStateScope(new ExportSessionState
+            {
+                SettingsFilePathOverride = settingsFilePathOverride
+            });
+        }
+
+        internal static string LastSavedExportPath
+        {
+            get
+            {
+                var state = ActiveExportState;
+                lock (state.SyncRoot)
+                {
+                    return state.LastSavedExportPath;
+                }
+            }
+        }
+
+        internal static void ClearExportStateForTests()
+        {
+            var state = ActiveExportState;
+            lock (state.SyncRoot)
+            {
+                state.LastExportDirectory = null;
+                state.LastSavedExportPath = null;
+            }
+        }
 
         public static readonly HashSet<string> AllowedSnapshotExtensions =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -58,8 +130,43 @@ namespace QuickLook.Plugin.StepViewer
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             {
                 ".csv",
+                ".tsv",
                 ".txt",
-                ".svg"
+                ".svg",
+                ".dxf"
+            };
+
+        public static readonly HashSet<string> BinaryOnlySaveFileExtensions =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".webp",
+                ".pdf",
+                ".glb",
+                ".zip",
+                ".webm"
+            };
+
+        public static readonly HashSet<string> AllowedSaveFileExtensions =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ".png",
+                ".jpg",
+                ".jpeg",
+                ".webp",
+                ".pdf",
+                ".svg",
+                ".dxf",
+                ".csv",
+                ".tsv",
+                ".txt",
+                ".stl",
+                ".obj",
+                ".glb",
+                ".zip",
+                ".webm"
             };
 
         public static readonly HashSet<string> DangerousFileExtensions =
@@ -238,8 +345,152 @@ namespace QuickLook.Plugin.StepViewer
 
         public static string SanitizeTextFileDefaultName(string rawName, string fallbackExtension = ".csv")
         {
-            string ext = AllowedTextFileExtensions.Contains(fallbackExtension) ? fallbackExtension.ToLowerInvariant() : ".csv";
-            return SanitizeDefaultFileName(rawName, $"CAD_Export{ext}", AllowedTextFileExtensions, ext);
+            return SanitizeSaveFileDefaultName(rawName, fallbackExtension);
+        }
+
+        public static string SanitizeSaveFileDefaultName(string rawName, string fallbackExtension = ".csv")
+        {
+            string ext = AllowedSaveFileExtensions.Contains(fallbackExtension) ? fallbackExtension.ToLowerInvariant() : ".csv";
+            return SanitizeDefaultFileName(rawName, $"CAD_Export{ext}", AllowedSaveFileExtensions, ext);
+        }
+
+        internal static long GetMaxSaveFilePayloadBytes(string extension)
+        {
+            string ext = (extension ?? string.Empty).Trim().ToLowerInvariant();
+            if (ext == ".webm")
+                return MaxWebmPayloadBytes;
+            if (ext == ".csv" || ext == ".tsv" || ext == ".txt" || ext == ".svg")
+                return MaxTextFilePayloadBytes;
+            return MaxBase64PayloadBytes;
+        }
+
+        private static string GetExportSettingsFilePath(ExportSessionState state)
+        {
+            if (!string.IsNullOrWhiteSpace(state?.SettingsFilePathOverride))
+                return state.SettingsFilePathOverride;
+
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrWhiteSpace(localAppData))
+                return null;
+
+            return Path.Combine(localAppData, "QuickLook.Plugin.StepViewer", "export_settings.json");
+        }
+
+        internal static string GetLastExportDirectory()
+        {
+            var state = ActiveExportState;
+            lock (state.SyncRoot)
+            {
+                if (!string.IsNullOrWhiteSpace(state.LastExportDirectory) && Directory.Exists(state.LastExportDirectory))
+                    return state.LastExportDirectory;
+
+                string settingsPath = GetExportSettingsFilePath(state);
+                if (!string.IsNullOrWhiteSpace(settingsPath) && File.Exists(settingsPath))
+                {
+                    try
+                    {
+                        string json = File.ReadAllText(settingsPath, Encoding.UTF8);
+                        using (var doc = JsonDocument.Parse(json))
+                        {
+                            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                                doc.RootElement.TryGetProperty("lastExportDirectory", out var dirProp) &&
+                                dirProp.ValueKind == JsonValueKind.String)
+                            {
+                                string candidate = dirProp.GetString();
+                                if (!string.IsNullOrWhiteSpace(candidate) &&
+                                    Path.IsPathRooted(candidate) &&
+                                    Directory.Exists(candidate))
+                                {
+                                    state.LastExportDirectory = Path.GetFullPath(candidate);
+                                    return state.LastExportDirectory;
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException)
+                    {
+                        StepViewerControl.Log($"Export settings read skipped: {ex.Message}");
+                    }
+                }
+
+                return null;
+            }
+        }
+
+        private static void PersistLastExportDirectoryLocked(ExportSessionState state, string directoryPath)
+        {
+            string settingsPath = GetExportSettingsFilePath(state);
+            if (string.IsNullOrWhiteSpace(settingsPath) || string.IsNullOrWhiteSpace(directoryPath))
+                return;
+
+            try
+            {
+                string parent = Path.GetDirectoryName(settingsPath);
+                if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
+                {
+                    Directory.CreateDirectory(parent);
+                }
+
+                string json = JsonSerializer.Serialize(new { lastExportDirectory = directoryPath }, IpcJsonOptions.Default);
+                File.WriteAllText(settingsPath, json, Encoding.UTF8);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException)
+            {
+                StepViewerControl.Log($"Export settings persist skipped: {ex.Message}");
+            }
+        }
+
+        internal static void RecordSuccessfulExport(
+            string savedPath,
+            string extension,
+            CoreWebView2 webView,
+            string requestId = null,
+            bool persistDirectorySettings = true)
+        {
+            if (string.IsNullOrWhiteSpace(savedPath))
+                return;
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(savedPath);
+            }
+            catch (Exception)
+            {
+                return;
+            }
+
+            var state = ActiveExportState;
+            lock (state.SyncRoot)
+            {
+                state.LastSavedExportPath = fullPath;
+                string dir = Path.GetDirectoryName(fullPath);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    state.LastExportDirectory = dir;
+                    if (persistDirectorySettings || !string.IsNullOrWhiteSpace(state.SettingsFilePathOverride))
+                    {
+                        PersistLastExportDirectoryLocked(state, dir);
+                    }
+                }
+            }
+
+            string normalizedExt = !string.IsNullOrWhiteSpace(extension)
+                ? extension
+                : Path.GetExtension(fullPath);
+            IpcMessenger.TryPost(webView, FileSavedMessage.Create(Path.GetFileName(fullPath), normalizedExt, requestId));
+        }
+
+        private static void ApplyInitialExportDirectory(Microsoft.Win32.SaveFileDialog sfd)
+        {
+            if (sfd == null)
+                return;
+
+            string lastDir = GetLastExportDirectory();
+            if (!string.IsNullOrWhiteSpace(lastDir) && Directory.Exists(lastDir))
+            {
+                sfd.InitialDirectory = lastDir;
+            }
         }
 
         private static string ResolveSnapshotExtension(string defaultName, string format)
@@ -461,15 +712,56 @@ namespace QuickLook.Plugin.StepViewer
 
         internal static (string Title, string Filter, string DefaultExt) GetLockedTextFileDialogConfig(string extension)
         {
-            switch ((extension ?? string.Empty).ToLowerInvariant())
+            return GetLockedSaveFileDialogConfig(extension);
+        }
+
+        internal static (string Title, string Filter, string DefaultExt) GetLockedSaveFileDialogConfig(string extension)
+        {
+            switch ((extension ?? string.Empty).Trim().ToLowerInvariant())
             {
+                case ".dxf":
+                    return ("Save CAD Drawing (DXF)", "AutoCAD DXF Drawing (*.dxf)|*.dxf", ".dxf");
+                case ".zip":
+                    return ("Save Client Shot Pack (ZIP)", "ZIP Shot Pack (*.zip)|*.zip", ".zip");
+                case ".webm":
+                    return ("Save 360 Turntable Video (WebM)", "WebM Turntable Video (*.webm)|*.webm", ".webm");
+                case ".pdf":
+                    return ("Save CAD Engineering Drawing (PDF)", "PDF Document (*.pdf)|*.pdf", ".pdf");
                 case ".svg":
                     return ("Save CAD Vector Drawing (SVG)", "Scalable Vector Graphics (*.svg)|*.svg", ".svg");
+                case ".png":
+                    return ("Save CAD Image (PNG)", "PNG Image (*.png)|*.png", ".png");
+                case ".jpg":
+                case ".jpeg":
+                    return ("Save CAD Image (JPEG)", "JPEG Image (*.jpg;*.jpeg)|*.jpg;*.jpeg", ".jpg");
+                case ".webp":
+                    return ("Save CAD Image (WebP)", "WebP Image (*.webp)|*.webp", ".webp");
+                case ".tsv":
+                    return ("Save Tab-Separated Data (TSV)", "Tab-Separated Values (*.tsv)|*.tsv", ".tsv");
                 case ".txt":
                     return ("Save Engineering Report (TXT)", "Text Document (*.txt)|*.txt", ".txt");
+                case ".stl":
+                    return ("Export 3D Model as STL", "STL 3D Mesh (*.stl)|*.stl", ".stl");
+                case ".obj":
+                    return ("Export 3D Model as OBJ", "Wavefront OBJ (*.obj)|*.obj", ".obj");
+                case ".glb":
+                    return ("Export 3D Model as GLB", "glTF 2.0 Binary (*.glb)|*.glb", ".glb");
                 default:
                     return ("Save Bill of Materials (CSV)", "Comma-Separated Values (*.csv)|*.csv", ".csv");
             }
+        }
+
+        private static bool IsMatchingSaveFileExtension(string chosenExt, string expectedExt)
+        {
+            if (string.IsNullOrWhiteSpace(chosenExt) || string.IsNullOrWhiteSpace(expectedExt))
+                return false;
+
+            string normChosen = chosenExt.Trim().ToLowerInvariant();
+            string normExpected = expectedExt.Trim().ToLowerInvariant();
+            if ((normExpected == ".jpg" || normExpected == ".jpeg") && (normChosen == ".jpg" || normChosen == ".jpeg"))
+                return true;
+
+            return string.Equals(normChosen, normExpected, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsExtensionValidForSnapshotFormat(string ext, string detectedFormat)
@@ -628,7 +920,7 @@ namespace QuickLook.Plugin.StepViewer
                             return false;
                         }
 
-                        IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(safeTargetPath)}", "success", snap.RequestId));
+                        RecordSuccessfulExport(safeTargetPath, Path.GetExtension(safeTargetPath), webView, snap.RequestId, persistDirectorySettings: false);
                         return true;
                     }
                     else
@@ -658,6 +950,7 @@ namespace QuickLook.Plugin.StepViewer
                     AddExtension = true,
                     OverwritePrompt = true
                 };
+                ApplyInitialExportDirectory(sfd);
 
                 bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
@@ -681,7 +974,7 @@ namespace QuickLook.Plugin.StepViewer
                         File.WriteAllBytes(savePath, imageBytes);
                     }
 
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(savePath)}", "success", snap.RequestId));
+                    RecordSuccessfulExport(savePath, chosenExt, webView, snap.RequestId);
                     return true;
                 }
 
@@ -696,8 +989,9 @@ namespace QuickLook.Plugin.StepViewer
         }
 
         /// <summary>
-        /// Saves a text-based artifact (.csv, .txt, .svg) via a format-locked SaveFileDialog.
-        /// Validates extension whitelist, DOS device names, payload size cap, and SVG root tag.
+        /// Saves an allowlisted exported artifact (.png, .jpg, .webp, .pdf, .svg, .dxf, .csv, .tsv, .txt,
+        /// .stl, .obj, .glb, .zip, .webm) via a format-locked SaveFileDialog.
+        /// Validates extension whitelist, DOS device names, per-format size caps, and payload signatures.
         /// </summary>
         public static async Task<bool> HandleSaveFileAsync(Window ownerWindow, CoreWebView2 webView, SaveFileMessage msg)
         {
@@ -708,7 +1002,7 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
             }
 
-            if (!TryPrepareTextFilePayload(msg, out string safeDefaultName, out string ext, out byte[] fileBytes, out string error))
+            if (!TryPrepareSaveFilePayload(msg, out string safeDefaultName, out string ext, out byte[] fileBytes, out string error))
             {
                 StepViewerControl.Log($"[Security] SAVE_FILE rejected: {error}");
                 IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: {error}", "error", msg.RequestId));
@@ -717,7 +1011,7 @@ namespace QuickLook.Plugin.StepViewer
 
             try
             {
-                var dialogConfig = GetLockedTextFileDialogConfig(ext);
+                var dialogConfig = GetLockedSaveFileDialogConfig(ext);
                 var sfd = new Microsoft.Win32.SaveFileDialog
                 {
                     Title = dialogConfig.Title,
@@ -728,13 +1022,14 @@ namespace QuickLook.Plugin.StepViewer
                     AddExtension = true,
                     OverwritePrompt = true
                 };
+                ApplyInitialExportDirectory(sfd);
 
                 bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
                 {
                     string savePath = sfd.FileName;
                     string chosenExt = Path.GetExtension(savePath);
-                    if (!string.Equals(chosenExt, ext, StringComparison.OrdinalIgnoreCase) || IsDosDeviceName(Path.GetFileName(savePath)))
+                    if (!IsMatchingSaveFileExtension(chosenExt, ext) || IsDosDeviceName(Path.GetFileName(savePath)))
                     {
                         StepViewerControl.Log($"[Security] SAVE_FILE rejected mismatched/reserved path: {savePath}");
                         IpcMessenger.TryPost(webView, HostToastMessage.Create($"Error: File extension must be {ext}.", "error", msg.RequestId));
@@ -742,7 +1037,7 @@ namespace QuickLook.Plugin.StepViewer
                     }
 
                     await Task.Run(() => File.WriteAllBytes(savePath, fileBytes));
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Saved: {Path.GetFileName(savePath)}", "success", msg.RequestId));
+                    RecordSuccessfulExport(savePath, chosenExt, webView, msg.RequestId);
                     return true;
                 }
 
@@ -757,9 +1052,22 @@ namespace QuickLook.Plugin.StepViewer
         }
 
         /// <summary>
-        /// Pure validation helper for SAVE_FILE messages (unit-testable without invoking SaveFileDialog).
+        /// Backward-compatible wrapper for SAVE_FILE validation tests.
         /// </summary>
         internal static bool TryPrepareTextFilePayload(
+            SaveFileMessage msg,
+            out string safeDefaultName,
+            out string validatedExtension,
+            out byte[] payloadBytes,
+            out string error)
+        {
+            return TryPrepareSaveFilePayload(msg, out safeDefaultName, out validatedExtension, out payloadBytes, out error);
+        }
+
+        /// <summary>
+        /// Pure validation helper for multi-format SAVE_FILE messages (unit-testable without invoking SaveFileDialog).
+        /// </summary>
+        internal static bool TryPrepareSaveFilePayload(
             SaveFileMessage msg,
             out string safeDefaultName,
             out string validatedExtension,
@@ -777,7 +1085,7 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
             }
 
-            if (msg.Data == null)
+            if (string.IsNullOrEmpty(msg.Data))
             {
                 error = "File content is required.";
                 return false;
@@ -791,9 +1099,9 @@ namespace QuickLook.Plugin.StepViewer
             }
 
             string ext = Path.GetExtension(rawName)?.ToLowerInvariant();
-            if (string.IsNullOrEmpty(ext) || !AllowedTextFileExtensions.Contains(ext))
+            if (string.IsNullOrEmpty(ext) || !AllowedSaveFileExtensions.Contains(ext))
             {
-                error = $"Unsupported file extension '{ext ?? "(none)"}'. Allowed: .csv, .txt, .svg.";
+                error = $"Unsupported file extension '{ext ?? "(none)"}'.";
                 return false;
             }
 
@@ -811,35 +1119,95 @@ namespace QuickLook.Plugin.StepViewer
                 return false;
             }
 
-            bool isBase64 = string.Equals(msg.Encoding, "base64", StringComparison.OrdinalIgnoreCase);
-            if (isBase64)
+            long maxAllowedBytes = GetMaxSaveFilePayloadBytes(ext);
+            bool isBinaryOnly = BinaryOnlySaveFileExtensions.Contains(ext);
+            bool isExplicitBase64 = string.Equals(msg.Encoding, "base64", StringComparison.OrdinalIgnoreCase);
+            bool isExplicitUtf8 = string.Equals(msg.Encoding, "utf8", StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(msg.Encoding, "utf-8", StringComparison.OrdinalIgnoreCase);
+            bool looksLikeBase64DataUrl = msg.Data.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
+                                          msg.Data.IndexOf(";base64,", StringComparison.OrdinalIgnoreCase) >= 0;
+
+            if (isBinaryOnly && isExplicitUtf8)
             {
-                if (!TryDecodeBase64DataUrl(msg.Data, MaxTextFilePayloadBytes, out payloadBytes, out error))
+                error = $"Binary format '{ext}' requires base64 encoding.";
+                return false;
+            }
+
+            if (isExplicitBase64 || isBinaryOnly || (!isExplicitUtf8 && looksLikeBase64DataUrl))
+            {
+                if (!TryDecodeBase64DataUrl(msg.Data, maxAllowedBytes, out payloadBytes, out error))
                     return false;
+            }
+            else if (!string.IsNullOrWhiteSpace(msg.Encoding) && !isExplicitUtf8)
+            {
+                error = $"Unsupported payload encoding '{msg.Encoding}'.";
+                return false;
             }
             else
             {
-                if (msg.Data.Length > MaxTextFilePayloadBytes)
+                if (msg.Data.Length > maxAllowedBytes)
                 {
-                    error = $"Text payload exceeds maximum allowed size ({MaxTextFilePayloadBytes / (1024 * 1024)} MB).";
+                    error = $"Text payload exceeds maximum allowed size ({maxAllowedBytes / (1024 * 1024)} MB).";
                     return false;
                 }
 
                 payloadBytes = Encoding.UTF8.GetBytes(msg.Data);
-                if (payloadBytes.LongLength > MaxTextFilePayloadBytes)
+                if (payloadBytes.LongLength > maxAllowedBytes)
                 {
-                    error = $"Text payload exceeds maximum allowed size ({MaxTextFilePayloadBytes / (1024 * 1024)} MB).";
+                    error = $"Text payload exceeds maximum allowed size ({maxAllowedBytes / (1024 * 1024)} MB).";
                     return false;
                 }
             }
 
-            if (ext == ".svg" && !IsValidSvgPayload(payloadBytes))
+            if (payloadBytes == null || payloadBytes.Length == 0)
             {
-                error = "Invalid SVG payload (missing <svg root element).";
+                error = "Empty payload.";
                 return false;
             }
 
-            safeDefaultName = SanitizeTextFileDefaultName(rawName, ext);
+            if (ext == ".svg")
+            {
+                if (!IsValidSvgPayload(payloadBytes))
+                {
+                    error = "Invalid SVG payload (missing <svg root element).";
+                    return false;
+                }
+            }
+            else if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".pdf")
+            {
+                string detected = DetectSnapshotFormat(payloadBytes);
+                if (!IsExtensionValidForSnapshotFormat(ext, detected))
+                {
+                    error = $"Invalid {ext.TrimStart('.').ToUpperInvariant()} payload signature.";
+                    return false;
+                }
+            }
+            else if (ext == ".stl" || ext == ".obj" || ext == ".glb")
+            {
+                if (!IsValidModelExportPayload(ext, payloadBytes))
+                {
+                    error = $"Invalid {ext.TrimStart('.').ToUpperInvariant()} payload signature.";
+                    return false;
+                }
+            }
+            else if (ext == ".zip")
+            {
+                if (payloadBytes.Length < 4 || payloadBytes[0] != 0x50 || payloadBytes[1] != 0x4B)
+                {
+                    error = "Invalid ZIP payload signature (missing PK header).";
+                    return false;
+                }
+            }
+            else if (ext == ".webm")
+            {
+                if (payloadBytes.Length < 4 || payloadBytes[0] != 0x1A || payloadBytes[1] != 0x45 || payloadBytes[2] != 0xDF || payloadBytes[3] != 0xA3)
+                {
+                    error = "Invalid WebM payload signature (missing EBML header).";
+                    return false;
+                }
+            }
+
+            safeDefaultName = SanitizeSaveFileDefaultName(rawName, ext);
             validatedExtension = ext;
             return true;
         }
@@ -1334,7 +1702,7 @@ namespace QuickLook.Plugin.StepViewer
                         return false;
                     }
 
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Exported: {Path.GetFileName(safeTargetPath)}", "success", msg.RequestId));
+                    RecordSuccessfulExport(safeTargetPath, Path.GetExtension(safeTargetPath), webView, msg.RequestId, persistDirectorySettings: false);
                     return true;
                 }
 
@@ -1356,6 +1724,7 @@ namespace QuickLook.Plugin.StepViewer
                     AddExtension = true,
                     OverwritePrompt = true
                 };
+                ApplyInitialExportDirectory(sfd);
 
                 bool? dialogResult = ShowSaveDialogSafe(sfd, ownerWindow);
                 if (dialogResult == true)
@@ -1379,7 +1748,7 @@ namespace QuickLook.Plugin.StepViewer
                         File.WriteAllBytes(savePath, modelBytes);
                     }
 
-                    IpcMessenger.TryPost(webView, HostToastMessage.Create($"Exported: {Path.GetFileName(savePath)}", "success", msg.RequestId));
+                    RecordSuccessfulExport(savePath, chosenExt, webView, msg.RequestId);
                     return true;
                 }
 

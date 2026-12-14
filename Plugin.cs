@@ -12,12 +12,34 @@ namespace QuickLook.Plugin.StepViewer
 {
     public class Plugin : IViewer
     {
-        private static readonly string[] SupportedExtensions =
+        internal static readonly string[] SupportedExtensions =
         {
             ".step", ".stp", ".p21", ".iges", ".igs", ".brep",
             ".sldprt", ".sldasm",
             ".stl", ".3mf", ".obj", ".ply", ".glb", ".gltf"
         };
+
+        internal static bool IsSupportedExtension(string pathOrExtension)
+        {
+            if (string.IsNullOrWhiteSpace(pathOrExtension))
+                return false;
+
+            string trimmed = pathOrExtension.Trim();
+            string ext = trimmed.StartsWith(".", StringComparison.Ordinal) && trimmed.IndexOfAny(new[] { '/', '\\' }) < 0
+                ? trimmed
+                : Path.GetExtension(trimmed);
+
+            if (string.IsNullOrEmpty(ext))
+                return false;
+
+            foreach (var supported in SupportedExtensions)
+            {
+                if (string.Equals(ext, supported, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
 
         private static readonly object s_shutdownHookLock = new object();
         private static bool s_shutdownHookRegistered;

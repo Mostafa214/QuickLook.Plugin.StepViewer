@@ -219,7 +219,8 @@ export function buildIntactCachePayload(data, activeFormat, fileName) {
  *   webview?: { postMessage: (msg: any) => void, addEventListener: (ev: string, fn: Function) => void, removeEventListener?: (ev: string, fn: Function) => void } | null,
  *   onLoadUrl?: (payload: { url: string, fileName: string, requestId: string | null, raw: any }) => void,
  *   onMultiBodyDrawerOpen?: (meshCount: number) => number | void,
- *   onAppVersion?: (version: string) => void
+ *   onAppVersion?: (version: string) => void,
+ *   onFileSaved?: (payload: { fileName: string, format: string, requestId: string | null, raw: any }) => void
  * }} [options]
  */
 export function createRendererCore(options = {}) {
@@ -875,6 +876,20 @@ export function createRendererCore(options = {}) {
     if (cmd === 'APP_VERSION') {
       const ver = String(payload.version || msg.version || '');
       if (ver && options.onAppVersion) options.onAppVersion(ver);
+      return true;
+    }
+
+    if (cmd === 'FILE_SAVED') {
+      const fileName = String(payload.fileName || msg.fileName || '').trim();
+      const format = String(payload.format || msg.format || '').trim();
+      if (typeof options.onFileSaved === 'function') {
+        options.onFileSaved({
+          fileName,
+          format,
+          requestId: inboundReqId ? String(inboundReqId) : null,
+          raw: msg
+        });
+      }
       return true;
     }
 

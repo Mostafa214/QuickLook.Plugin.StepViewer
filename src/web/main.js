@@ -42,23 +42,82 @@ const STEP_WORKER_IDLE_TIMEOUT_MS = 45000;
 let toastTimer = null;
 
 /**
- * Show a transient non-blocking HUD toast notification.
+ * Show a transient non-blocking HUD toast notification, optionally with an inline action button.
  * @param {string} msg
+ * @param {{ level?: string, actionLabel?: string, onAction?: () => void, timeoutMs?: number } | string | null} [opts]
  */
-export function showToast(msg) {
+export function showToast(msg, opts = null) {
+  const options = typeof opts === 'string'
+    ? { level: opts }
+    : (opts && typeof opts === 'object' ? opts : {});
   if (typeof window !== 'undefined' && typeof (/** @type {any} */ (window)).onToastMessage === 'function') {
-    (/** @type {any} */ (window)).onToastMessage(msg);
+    (/** @type {any} */ (window)).onToastMessage(msg, options);
   }
   if (typeof document === 'undefined') return;
   const toastEl = document.getElementById('toast-notify');
   if (!toastEl) return;
-  toastEl.textContent = String(msg || '');
-  toastEl.classList.add('show');
+
+  const hasAction = Boolean(options.actionLabel && typeof options.onAction === 'function');
+  const canCreateDom = typeof document.createElement === 'function' && typeof toastEl.appendChild === 'function';
+  if (canCreateDom) {
+    toastEl.textContent = '';
+    const textSpan = document.createElement('span');
+    textSpan.textContent = String(msg || '');
+    toastEl.appendChild(textSpan);
+
+    if (hasAction) {
+      const actionBtn = document.createElement('button');
+      actionBtn.type = 'button';
+      actionBtn.className = 'toast-action-btn';
+      actionBtn.textContent = String(options.actionLabel);
+      actionBtn.style.cssText =
+        'margin-left:10px;padding:3px 9px;border-radius:4px;border:1px solid var(--token-accent,#EA580C);background:var(--token-accent,#EA580C);color:#fff;font-size:11px;font-weight:600;cursor:pointer;pointer-events:auto;';
+      actionBtn.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        try {
+          options.onAction?.();
+        } finally {
+          toastEl.classList?.remove('show', 'has-action');
+          if (toastEl.style) {
+            toastEl.style.display = 'none';
+            toastEl.style.pointerEvents = 'none';
+          }
+          if (toastTimer) {
+            clearTimeout(toastTimer);
+            toastTimer = null;
+          }
+        }
+      });
+      toastEl.appendChild(actionBtn);
+      toastEl.classList?.add('has-action');
+    } else {
+      toastEl.classList?.remove('has-action');
+    }
+  } else {
+    toastEl.textContent = String(msg || '');
+  }
+
+  if (toastEl.style) {
+    toastEl.style.display = 'flex';
+    toastEl.style.alignItems = 'center';
+    toastEl.style.gap = '6px';
+    toastEl.style.pointerEvents = hasAction ? 'auto' : 'none';
+  }
+  toastEl.classList?.add('show');
+
+  const requestedTimeout = Number(options.timeoutMs);
+  const durationMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+    ? requestedTimeout
+    : (hasAction ? 4500 : 2600);
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
-    toastEl.classList.remove('show');
+    toastEl.classList?.remove('show', 'has-action');
+    if (toastEl.style) {
+      toastEl.style.display = 'none';
+      toastEl.style.pointerEvents = 'none';
+    }
     toastTimer = null;
-  }, 2600);
+  }, durationMs);
 }
 
 /**
@@ -235,6 +294,17 @@ export function bootstrapCadStudio() {
       if (autoUpdater && typeof autoUpdater.setCurrentVersion === 'function') {
         autoUpdater.setCurrentVersion(version);
       }
+    },
+    onFileSaved: ({ fileName, format }) => {
+      const label = fileName || (format ? `Export (${format.toUpperCase()})` : 'File');
+      showToast(`Saved: ${label}`, {
+        level: 'success',
+        actionLabel: 'Show in Explorer',
+        timeoutMs: 4500,
+        onAction: () => {
+          rendererCore.notifyHost({ type: 'OPEN_SAVED_FOLDER', action: 'OPEN_SAVED_FOLDER' });
+        }
+      });
     }
   });
 

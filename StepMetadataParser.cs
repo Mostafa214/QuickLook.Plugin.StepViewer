@@ -40,6 +40,9 @@ namespace QuickLook.Plugin.StepViewer
         private const int GltfAssetWindow = 1024;
         private const int StepTailScanSize = 1024 * 1024;
         private const int Ole2ScanRegionSize = 4 * 1024 * 1024;
+        internal const int MaxSolidWorksPreviewPngBytes = 4 * 1024 * 1024;
+        private const int SolidWorksPreviewScanWindowBytes = 4 * 1024 * 1024;
+        private const int SolidWorksBlockHeaderSize = 26;
 
         private static readonly UTF8Encoding StepTextEncoding = new UTF8Encoding(false);
         private static readonly Encoding IgesTextEncoding = Encoding.GetEncoding(28591);
@@ -787,6 +790,475 @@ namespace QuickLook.Plugin.StepViewer
 
                 if (k == marker.Length)
                     return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Fast (&lt; 5 ms) extractor for embedded SolidWorks PreviewPNG thumbnails from both
+        /// Gen 2 (2015+ flat container) and Gen 1 (OLE2 &lt;= 2014) files, enforcing a strict 4 MB
+        /// size limit and PNG magic signature (89 50 4E 47) validation.
+        /// </summary>
+        public static bool TryExtractSolidWorksPreviewPng(string filePath, out byte[] pngBytes)
+        {
+            pngBytes = null;
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+                return false;
+
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (fi.Length < 8)
+                    return false;
+
+                using (var stream = OpenReadStream(filePath))
+                {
+                    byte[] magic = ReadRegion(stream, 0, 8);
+                    if (magic.Length < 8)
+                        return false;
+
+                    // Gen 1 (OLE2 <= 2014): D0 CF 11 E0 A1 B1 1A E1
+                    if (magic[0] == 0xD0 && magic[1] == 0xCF && magic[2] == 0x11 && magic[3] == 0xE0 &&
+                        magic[4] == 0xA1 && magic[5] == 0xB1 && magic[6] == 0x1A && magic[7] == 0xE1)
+                    {
+                        return TryExtractSolidWorksOle2PreviewPng(stream, fi.Length, out pngBytes);
+                    }
+
+                    // Gen 2 (Modern 2015+): length >= 64, bytes 4..7 == 00 00 00 04
+                    if (fi.Length >= 64 && magic[4] == 0x00 && magic[5] == 0x00 && magic[6] == 0x00 && magic[7] == 0x04)
+                    {
+                        return TryExtractSolidWorks2015PreviewPng(stream, fi.Length, out pngBytes);
+                    }
+
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                StepViewerControl.Log($"TryExtractSolidWorksPreviewPng error ({filePath}): {ex.Message}");
+                pngBytes = null;
+                return false;
+            }
+        }
+
+        private static bool IsValidPngMagic(byte[] bytes)
+        {
+            return bytes != null &&
+                   bytes.Length >= 8 &&
+                   bytes.Length <= MaxSolidWorksPreviewPngBytes &&
+                   bytes[0] == 0x89 &&
+                   bytes[1] == 0x50 &&
+                   bytes[2] == 0x4E &&
+                   bytes[3] == 0x47;
+        }
+
+        private static uint ReadUInt32LE(byte[] data, int offset)
+        {
+            return (uint)(data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16) | (data[offset + 3] << 24));
+        }
+
+        private static ushort ReadUInt16LE(byte[] data, int offset)
+        {
+            return (ushort)(data[offset] | (data[offset + 1] << 8));
+        }
+
+        private static bool TryExtractSolidWorks2015PreviewPng(Stream stream, long fileLength, out byte[] pngBytes)
+        {
+            pngBytes = null;
+            int headLen = (int)Math.Min(fileLength, SolidWorksPreviewScanWindowBytes);
+            if (headLen > 8)
+            {
+                byte[] head = ReadRegion(stream, 0, headLen);
+                if (TryFindPreviewPngIn2015Window(stream, fileLength, head, 0, out pngBytes))
+                    return true;
+            }
+
+            if (fileLength > headLen)
+            {
+                long tailStart = Math.Max(8, fileLength - SolidWorksPreviewScanWindowBytes);
+                int tailLen = (int)(fileLength - tailStart);
+                byte[] tail = ReadRegion(stream, tailStart, tailLen);
+                if (TryFindPreviewPngIn2015Window(stream, fileLength, tail, tailStart, out pngBytes))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryFindPreviewPngIn2015Window(
+            Stream stream,
+            long fileLength,
+            byte[] window,
+            long windowFileOffset,
+            out byte[] pngBytes)
+        {
+            pngBytes = null;
+            int limit = window.Length - SolidWorksBlockHeaderSize;
+            for (int at = 0; at <= limit; at++)
+            {
+                if (window[at] != 0x14 || window[at + 1] != 0x00 ||
+                    window[at + 2] != 0x06 || window[at + 3] != 0x00 ||
+                    window[at + 4] != 0x08 || window[at + 5] != 0x00)
+                {
+                    continue;
+                }
+
+                uint checksum = ReadUInt32LE(window, at + 10);
+                uint compressed = ReadUInt32LE(window, at + 14);
+                uint expanded = ReadUInt32LE(window, at + 18);
+                uint nameLen = ReadUInt32LE(window, at + 22);
+
+                if (checksum == unchecked(expanded * 2) && compressed == (expanded >> 1))
+                    continue;
+
+                if (compressed == 0 || compressed > MaxSolidWorksPreviewPngBytes ||
+                    expanded > MaxSolidWorksPreviewPngBytes || nameLen < 1 || nameLen > 1024)
+                {
+                    continue;
+                }
+
+                long blockFileOffset = windowFileOffset + at;
+                long dataFileOffset = blockFileOffset + SolidWorksBlockHeaderSize + nameLen;
+                if (dataFileOffset + compressed > fileLength)
+                    continue;
+
+                byte[] nameBytes;
+                if (at + SolidWorksBlockHeaderSize + (int)nameLen <= window.Length)
+                {
+                    nameBytes = new byte[nameLen];
+                    Buffer.BlockCopy(window, at + SolidWorksBlockHeaderSize, nameBytes, 0, (int)nameLen);
+                }
+                else
+                {
+                    nameBytes = ReadRegion(stream, blockFileOffset + SolidWorksBlockHeaderSize, (int)nameLen);
+                    if (nameBytes.Length != nameLen)
+                        continue;
+                }
+
+                if (!TryDecodeSolidWorksBlockName(nameBytes, out string blockName))
+                    continue;
+
+                if (!string.Equals(blockName, "PreviewPNG", StringComparison.OrdinalIgnoreCase) &&
+                    !blockName.EndsWith("/PreviewPNG", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                byte[] rawPayload = ReadRegion(stream, dataFileOffset, (int)compressed);
+                if (rawPayload.Length != compressed)
+                    continue;
+
+                if (TryDecompressPreviewPngPayload(rawPayload, (int)expanded, out pngBytes))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryDecodeSolidWorksBlockName(byte[] nameBytes, out string blockName)
+        {
+            blockName = null;
+            if (nameBytes == null || nameBytes.Length == 0)
+                return false;
+
+            char[] chars = new char[nameBytes.Length];
+            for (int i = 0; i < nameBytes.Length; i++)
+            {
+                byte b = nameBytes[i];
+                int ch = ((b & 0x0F) << 4) | ((b & 0xF0) >> 4);
+                if (ch < 0x20 || ch > 0x7E)
+                    return false;
+                chars[i] = (char)ch;
+            }
+
+            blockName = new string(chars);
+            return true;
+        }
+
+        private static bool TryDecompressPreviewPngPayload(byte[] raw, int expectedSize, out byte[] pngBytes)
+        {
+            pngBytes = null;
+            if (raw == null || raw.Length == 0 || raw.Length > MaxSolidWorksPreviewPngBytes || expectedSize > MaxSolidWorksPreviewPngBytes)
+                return false;
+
+            // Uncompressed raw PNG (when stored directly)
+            if ((expectedSize == 0 || expectedSize == raw.Length) && IsValidPngMagic(raw))
+            {
+                pngBytes = raw;
+                return true;
+            }
+
+            // Raw Deflate stream (standard SolidWorks 2015+ block compression)
+            if (TryInflateBounded(raw, 0, raw.Length, out byte[] rawDeflated) && IsValidPngMagic(rawDeflated))
+            {
+                pngBytes = rawDeflated;
+                return true;
+            }
+
+            // Zlib-wrapped stream (2-byte CMF/FLG header + deflate payload)
+            if (raw.Length > 6 && (raw[0] & 0x0F) == 8 && (((raw[0] << 8) | raw[1]) % 31 == 0))
+            {
+                if (TryInflateBounded(raw, 2, raw.Length - 2, out byte[] zlibDeflated) && IsValidPngMagic(zlibDeflated))
+                {
+                    pngBytes = zlibDeflated;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryInflateBounded(byte[] buffer, int offset, int count, out byte[] output)
+        {
+            output = null;
+            if (buffer == null || offset < 0 || count <= 0 || offset + count > buffer.Length)
+                return false;
+
+            try
+            {
+                using (var inputMs = new MemoryStream(buffer, offset, count, writable: false))
+                using (var deflate = new DeflateStream(inputMs, CompressionMode.Decompress))
+                using (var outMs = new MemoryStream())
+                {
+                    byte[] chunk = new byte[16384];
+                    int total = 0;
+                    int read;
+                    while ((read = deflate.Read(chunk, 0, chunk.Length)) > 0)
+                    {
+                        total += read;
+                        if (total > MaxSolidWorksPreviewPngBytes)
+                            return false;
+                        outMs.Write(chunk, 0, read);
+                    }
+
+                    output = outMs.ToArray();
+                    return output.Length > 0;
+                }
+            }
+            catch (InvalidDataException)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        }
+
+        private static bool TryExtractSolidWorksOle2PreviewPng(Stream stream, long fileLength, out byte[] pngBytes)
+        {
+            pngBytes = null;
+            if (fileLength < 512)
+                return false;
+
+            byte[] hdr = ReadRegion(stream, 0, 512);
+            if (hdr.Length < 512)
+                return false;
+
+            ushort majorVersion = ReadUInt16LE(hdr, 0x1A);
+            ushort sectorShift = ReadUInt16LE(hdr, 0x1E);
+            ushort miniSectorShift = ReadUInt16LE(hdr, 0x20);
+            if (sectorShift < 7 || sectorShift > 16 || miniSectorShift < 4 || miniSectorShift > sectorShift)
+                return false;
+
+            int sectorSize = 1 << sectorShift;
+            int miniSectorSize = 1 << miniSectorShift;
+            if (fileLength < sectorSize)
+                return false;
+
+            uint totalFatSectorsRaw = ReadUInt32LE(hdr, 0x2C);
+            uint firstDirSector = ReadUInt32LE(hdr, 0x30);
+            uint miniStreamCutoff = ReadUInt32LE(hdr, 0x38);
+            uint firstMiniFatSector = ReadUInt32LE(hdr, 0x3C);
+            uint numMiniFatSectors = ReadUInt32LE(hdr, 0x40);
+            uint firstDifatSector = ReadUInt32LE(hdr, 0x44);
+            uint numDifatSectors = ReadUInt32LE(hdr, 0x48);
+
+            const uint EndOfChain = 0xFFFFFFFE;
+            const uint MaxRegSect = 0xFFFFFFFA;
+
+            long maxPossibleSectors = (fileLength + sectorSize - 1) / sectorSize + 1;
+            int totalFatSectors = (int)Math.Min(totalFatSectorsRaw, Math.Min(maxPossibleSectors, 65536));
+            if (totalFatSectors <= 0)
+                return false;
+
+            var fatSectorIds = new List<uint>(Math.Min(totalFatSectors, 4096));
+            for (int i = 0; i < 109 && fatSectorIds.Count < totalFatSectors; i++)
+            {
+                uint sid = ReadUInt32LE(hdr, 0x4C + i * 4);
+                if (sid <= MaxRegSect)
+                    fatSectorIds.Add(sid);
+            }
+
+            uint difatSect = firstDifatSector;
+            int difatCount = 0;
+            int maxDifat = (int)Math.Min(numDifatSectors, maxPossibleSectors);
+            int entriesPerDifat = (sectorSize / 4) - 1;
+            while (difatSect <= MaxRegSect && difatCount < maxDifat && fatSectorIds.Count < totalFatSectors)
+            {
+                long off = ((long)difatSect + 1) * sectorSize;
+                if (off < 0 || off + sectorSize > fileLength)
+                    break;
+                byte[] difatBuf = ReadRegion(stream, off, sectorSize);
+                if (difatBuf.Length < sectorSize)
+                    break;
+
+                for (int j = 0; j < entriesPerDifat && fatSectorIds.Count < totalFatSectors; j++)
+                {
+                    uint fsid = ReadUInt32LE(difatBuf, j * 4);
+                    if (fsid <= MaxRegSect)
+                        fatSectorIds.Add(fsid);
+                }
+                difatSect = ReadUInt32LE(difatBuf, entriesPerDifat * 4);
+                difatCount++;
+            }
+
+            int fatEntriesPerSector = sectorSize / 4;
+            uint[] fat = new uint[fatSectorIds.Count * fatEntriesPerSector];
+            for (int fsIdx = 0; fsIdx < fatSectorIds.Count; fsIdx++)
+            {
+                long fOff = ((long)fatSectorIds[fsIdx] + 1) * sectorSize;
+                if (fOff < 0 || fOff + sectorSize > fileLength)
+                    break;
+                byte[] fatBuf = ReadRegion(stream, fOff, sectorSize);
+                int count = Math.Min(fatEntriesPerSector, fatBuf.Length / 4);
+                for (int k = 0; k < count; k++)
+                {
+                    fat[fsIdx * fatEntriesPerSector + k] = ReadUInt32LE(fatBuf, k * 4);
+                }
+            }
+
+            byte[] ReadOleChain(uint startSect, int maxBytes)
+            {
+                using (var ms = new MemoryStream())
+                {
+                    uint cur = startSect;
+                    int visited = 0;
+                    int limit = Math.Min((int)maxPossibleSectors + 16, (maxBytes / sectorSize) + 32);
+                    while (cur <= MaxRegSect && visited < limit && ms.Length < maxBytes)
+                    {
+                        long sOff = ((long)cur + 1) * sectorSize;
+                        if (sOff < 0 || sOff >= fileLength)
+                            break;
+                        int take = (int)Math.Min(sectorSize, Math.Min(fileLength - sOff, maxBytes - ms.Length));
+                        if (take <= 0)
+                            break;
+                        byte[] chunk = ReadRegion(stream, sOff, take);
+                        if (chunk.Length == 0)
+                            break;
+                        ms.Write(chunk, 0, chunk.Length);
+                        cur = cur < fat.Length ? fat[cur] : EndOfChain;
+                        visited++;
+                    }
+                    return ms.ToArray();
+                }
+            }
+
+            byte[] dirBytes = ReadOleChain(firstDirSector, MaxSolidWorksPreviewPngBytes);
+            int numDirEntries = dirBytes.Length / 128;
+            if (numDirEntries == 0)
+                return false;
+
+            uint rootStartSector = ReadUInt32LE(dirBytes, 0x74);
+            long rootSize = ReadUInt32LE(dirBytes, 0x78);
+
+            for (int d = 0; d < numDirEntries; d++)
+            {
+                int baseOff = d * 128;
+                ushort nameByteLen = ReadUInt16LE(dirBytes, baseOff + 0x40);
+                byte objType = dirBytes[baseOff + 0x42];
+                if (objType != 2 || nameByteLen < 2 || nameByteLen > 64)
+                    continue;
+
+                string entryName = Encoding.Unicode.GetString(dirBytes, baseOff, nameByteLen - 2);
+                if (!string.Equals(entryName, "PreviewPNG", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                uint startSector = ReadUInt32LE(dirBytes, baseOff + 0x74);
+                uint sizeLow = ReadUInt32LE(dirBytes, baseOff + 0x78);
+                uint sizeHigh = majorVersion >= 4 ? ReadUInt32LE(dirBytes, baseOff + 0x7C) : 0;
+                ulong fullSize = sizeLow + ((ulong)sizeHigh << 32);
+                if (fullSize < 8 || fullSize > MaxSolidWorksPreviewPngBytes)
+                    return false;
+
+                int streamSize = (int)fullSize;
+                byte[] rawStream;
+                if (streamSize < miniStreamCutoff)
+                {
+                    if (rootStartSector > MaxRegSect || rootSize <= 0 || numMiniFatSectors == 0 || firstMiniFatSector > MaxRegSect)
+                        return false;
+
+                    int cappedRootSize = (int)Math.Min(rootSize, 16 * 1024 * 1024);
+                    byte[] miniStream = ReadOleChain(rootStartSector, cappedRootSize);
+                    byte[] miniFatBytes = ReadOleChain(firstMiniFatSector, Math.Min((int)numMiniFatSectors * sectorSize, 4 * 1024 * 1024));
+                    uint[] miniFat = new uint[miniFatBytes.Length / 4];
+                    for (int m = 0; m < miniFat.Length; m++)
+                        miniFat[m] = ReadUInt32LE(miniFatBytes, m * 4);
+
+                    using (var miniMs = new MemoryStream(streamSize))
+                    {
+                        uint curMini = startSector;
+                        int visitedMini = 0;
+                        int miniLimit = miniFat.Length + 16;
+                        while (curMini <= MaxRegSect && miniMs.Length < streamSize && visitedMini < miniLimit)
+                        {
+                            long mOff = (long)curMini * miniSectorSize;
+                            if (mOff < 0 || mOff >= miniStream.Length)
+                                break;
+                            int take = (int)Math.Min(miniSectorSize, Math.Min(streamSize - miniMs.Length, miniStream.Length - mOff));
+                            if (take <= 0)
+                                break;
+                            miniMs.Write(miniStream, (int)mOff, take);
+                            curMini = curMini < miniFat.Length ? miniFat[curMini] : EndOfChain;
+                            visitedMini++;
+                        }
+                        rawStream = miniMs.ToArray();
+                    }
+                }
+                else
+                {
+                    rawStream = ReadOleChain(startSector, streamSize);
+                }
+
+                if (rawStream.Length < 8)
+                    return false;
+
+                if (IsValidPngMagic(rawStream))
+                {
+                    pngBytes = rawStream;
+                    return true;
+                }
+
+                // Handle zlib or __ZLB wrapped OLE2 PreviewPNG stream
+                if (TryDecompressOlePreviewPayload(rawStream, out pngBytes))
+                    return true;
+
+                return false;
+            }
+
+            return false;
+        }
+
+        private static bool TryDecompressOlePreviewPayload(byte[] raw, out byte[] pngBytes)
+        {
+            pngBytes = null;
+            if (raw == null || raw.Length < 6 || raw.Length > MaxSolidWorksPreviewPngBytes)
+                return false;
+
+            bool hasZlbPrefix = raw.Length > 6 && raw[0] == 0x5F && raw[1] == 0x5F && raw[2] == 0x5A && raw[3] == 0x4C && raw[4] == 0x42;
+            int startScan = hasZlbPrefix ? 5 : 0;
+            int maxScan = Math.Min(raw.Length - 2, 64);
+            for (int zOff = startScan; zOff < maxScan; zOff++)
+            {
+                if (raw[zOff] == 0x78 && (raw[zOff + 1] == 0x9C || raw[zOff + 1] == 0xDA || raw[zOff + 1] == 0x01 || raw[zOff + 1] == 0x5E))
+                {
+                    if (TryInflateBounded(raw, zOff + 2, raw.Length - (zOff + 2), out byte[] inflated) && IsValidPngMagic(inflated))
+                    {
+                        pngBytes = inflated;
+                        return true;
+                    }
+                }
             }
 
             return false;

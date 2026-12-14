@@ -157,12 +157,13 @@ namespace QuickLook.Plugin.StepViewer
     }
 
     /// <summary>
-    /// Sent when requesting the host to save a text-based artifact (BOM CSV, TXT report, SVG drawing)
-    /// through a native SaveFileDialog. The extension is validated against a strict whitelist.
+    /// Sent when requesting the host to save an exported file (.png, .jpg, .webp, .pdf, .svg,
+    /// .dxf, .csv, .tsv, .txt, .stl, .obj, .glb, .zip, .webm) through a native SaveFileDialog.
+    /// The extension and payload are validated against a strict allowlist.
     /// </summary>
     public sealed class SaveFileMessage : InboundMessageBase
     {
-        /// <summary>Suggested file name including extension (.csv, .txt or .svg).</summary>
+        /// <summary>Suggested file name including extension.</summary>
         [JsonPropertyName("fileName")]
         public string FileName { get; set; }
 
@@ -175,6 +176,33 @@ namespace QuickLook.Plugin.StepViewer
 
         [JsonPropertyName("mimeType")]
         public string MimeType { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
+    }
+
+    /// <summary>
+    /// Sent by JS when clicking "Show in Explorer" after an export succeeds.
+    /// The host strictly uses its own recorded _lastSavedExportPath and ignores any JS path fields.
+    /// </summary>
+    public sealed class OpenSavedFolderMessage : InboundMessageBase
+    {
+    }
+
+    /// <summary>
+    /// Sent by JS when clicking "Reveal in File Explorer" for the currently previewed CAD file.
+    /// The host strictly uses its own recorded _currentFilePath and ignores any JS path fields.
+    /// </summary>
+    public sealed class RevealCurrentFileMessage : InboundMessageBase
+    {
+    }
+
+    /// <summary>
+    /// Sent by JS when clicking "Open in Default CAD App" for the currently previewed CAD file.
+    /// The host strictly launches its own validated _currentFilePath (Plugin.SupportedExtensions only).
+    /// </summary>
+    public sealed class OpenInDefaultAppMessage : InboundMessageBase
+    {
     }
 
     /// <summary>
@@ -462,6 +490,54 @@ namespace QuickLook.Plugin.StepViewer
                 Type = "UPDATE_ERROR",
                 RequestId = requestId,
                 Payload = new UpdateErrorPayload { Error = error ?? "Unknown update error" }
+            };
+        }
+    }
+
+    public sealed class FileSavedPayload
+    {
+        [JsonPropertyName("fileName")]
+        public string FileName { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
+    }
+
+    /// <summary>
+    /// Dispatched via PostWebMessageAsJson after a file export is written to disk so the UI
+    /// can offer an interactive "Show in Explorer" toast action.
+    /// </summary>
+    public sealed class FileSavedMessage : OutboundMessageBase
+    {
+        public FileSavedMessage()
+        {
+            Type = "FILE_SAVED";
+        }
+
+        [JsonPropertyName("fileName")]
+        public string FileName { get; set; }
+
+        [JsonPropertyName("format")]
+        public string Format { get; set; }
+
+        [JsonPropertyName("payload")]
+        public FileSavedPayload Payload { get; set; }
+
+        public static FileSavedMessage Create(string fileName, string format, string requestId = null)
+        {
+            string safeFileName = fileName ?? string.Empty;
+            string normalizedFormat = (format ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
+            return new FileSavedMessage
+            {
+                Type = "FILE_SAVED",
+                RequestId = requestId,
+                FileName = safeFileName,
+                Format = normalizedFormat,
+                Payload = new FileSavedPayload
+                {
+                    FileName = safeFileName,
+                    Format = normalizedFormat
+                }
             };
         }
     }
@@ -759,12 +835,36 @@ namespace QuickLook.Plugin.StepViewer
                                     if (string.IsNullOrEmpty(msg.Data) && (TryGetString(payload, "data", out string data) || TryGetString(payload, "content", out data))) msg.Data = data;
                                     if (string.IsNullOrEmpty(msg.Encoding) && TryGetString(payload, "encoding", out string encoding)) msg.Encoding = encoding;
                                     if (string.IsNullOrEmpty(msg.MimeType) && TryGetString(payload, "mimeType", out string mime)) msg.MimeType = mime;
+                                    if (string.IsNullOrEmpty(msg.Format) && TryGetString(payload, "format", out string fmt)) msg.Format = fmt;
                                 }
                                 if (string.IsNullOrEmpty(msg.FileName) && TryGetString(root, "defaultName", out string rootDefaultName))
                                 {
                                     msg.FileName = rootDefaultName;
                                 }
                             }
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
+                            return msg;
+                        }
+
+                        case "OPEN_SAVED_FOLDER":
+                        {
+                            var msg = JsonSerializer.Deserialize<OpenSavedFolderMessage>(json, IpcJsonOptions.Default);
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
+                            return msg;
+                        }
+
+                        case "REVEAL_CURRENT_FILE":
+                        case "REVEAL_FILE":
+                        {
+                            var msg = JsonSerializer.Deserialize<RevealCurrentFileMessage>(json, IpcJsonOptions.Default);
+                            ApplyPayloadRequestId(msg, payload, hasObjectPayload);
+                            return msg;
+                        }
+
+                        case "OPEN_IN_DEFAULT_APP":
+                        case "OPEN_EXTERNAL":
+                        {
+                            var msg = JsonSerializer.Deserialize<OpenInDefaultAppMessage>(json, IpcJsonOptions.Default);
                             ApplyPayloadRequestId(msg, payload, hasObjectPayload);
                             return msg;
                         }
