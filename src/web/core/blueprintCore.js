@@ -8,7 +8,7 @@ import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
 import { weldMeshVertices, buildEdgeTable } from './meshTopology.js';
 import { escapeXml } from './sanitize.js';
-import { APP_CURRENT_VERSION } from './cadStore.js';
+import { APP_CURRENT_VERSION, formatMass } from './cadStore.js';
 import { buildPartPassportPayload, getQrRectangles, renderQrToSvgGroup } from './qrEncoder.js';
 
 export const A3_WIDTH_MM = 420.0;
@@ -1128,7 +1128,19 @@ ${calloutSvg.join('')}    </g>
   const rawTolerance = tbInput.tolerance || 'ISO 2768-mK';
   const rawNotes = tbInput.notes || '';
   const rawStatus = tbInput.status || (clip ? 'SECTIONED CAD' : 'VERIFIED CAD');
-  const rawMassText = meta.totalMassText || '0.000 kg';
+  let rawMassText = typeof meta.totalMassText === 'string' && meta.totalMassText.trim()
+    ? meta.totalMassText.trim()
+    : '';
+  if (!rawMassText) {
+    const massG = typeof meta.massGrams === 'number' && Number.isFinite(meta.massGrams)
+      ? meta.massGrams
+      : (typeof meta.massKg === 'number' && Number.isFinite(meta.massKg)
+          ? meta.massKg * 1000
+          : (typeof meta.totalMassKg === 'number' && Number.isFinite(meta.totalMassKg)
+              ? meta.totalMassKg * 1000
+              : 0));
+    rawMassText = formatMass(Math.max(0, massG), unitMeta.id);
+  }
   const rawDateStr = meta.dateStr || new Date().toISOString().split('T')[0];
 
   const f = (/** @type {number} */ mm) => (mm * unitMeta.factor).toFixed(unitMeta.decimals);
@@ -1142,7 +1154,7 @@ ${calloutSvg.join('')}    </g>
   const contentW = tbW - qrColW;
   const hasLogo = typeof meta.companyLogoDataUrl === 'string' && meta.companyLogoDataUrl.startsWith('data:image/');
   const colSplit = Math.round(contentW * 0.54);
-  const scaleSplit = Math.min(contentW - 76, colSplit + 90);
+  const scaleSplit = Math.min(contentW - 64, colSplit + 112);
   const symX = Math.max(colSplit + 106, contentW - 44);
   const botCol1 = Math.round(contentW * 0.36);
   const botCol2 = Math.round(contentW * 0.68);
@@ -1167,12 +1179,41 @@ ${calloutSvg.join('')}    </g>
     layers.texts.push({ x: tbX + lx, y: tbY + ly, text, size: fontSize, bold, align, color, layer: 'titleblock' });
   };
 
+  const isContrastSheet = theme.id === 'dark' || theme.id === 'blueprint';
+  const logoX = 6;
+  const logoY = 3;
+  const logoW = 36;
+  const logoH = 28;
   let logoSvg = '';
-  const companyX = hasLogo ? 42 : 12;
+  const companyX = hasLogo ? (logoX + logoW + 8) : 12;
   if (hasLogo) {
-    layers.images.push({ x: tbX + 8, y: tbY + 5, w: 26, h: 24, dataUrl: meta.companyLogoDataUrl, role: 'logo' });
-    logoSvg = `<image x="8" y="5" width="26" height="24" preserveAspectRatio="xMidYMid meet" href="${escapeXml(meta.companyLogoDataUrl)}"/>`;
+    if (isContrastSheet) {
+      const padX = 2;
+      const padY = 1;
+      const backX = logoX - padX;
+      const backY = logoY - padY;
+      const backW = logoW + padX * 2;
+      const backH = logoH + padY * 2;
+      layers.rects.push({ x: tbX + backX, y: tbY + backY, w: backW, h: backH, fill: 'none', stroke: theme.borderInner, strokeWidth: 0.6, layer: 'titleblock' });
+      logoSvg += `<rect class="bp-logo-backing" x="${backX}" y="${backY}" width="${backW}" height="${backH}" rx="3" fill="#ffffff" fill-opacity="0.96" stroke="${theme.borderInner}" stroke-width="0.6" />`;
+    }
+    layers.images.push({ x: tbX + logoX, y: tbY + logoY, w: logoW, h: logoH, dataUrl: meta.companyLogoDataUrl, role: 'logo' });
+    logoSvg += `<image x="${logoX}" y="${logoY}" width="${logoW}" height="${logoH}" preserveAspectRatio="xMidYMid meet" href="${escapeXml(meta.companyLogoDataUrl)}"/>`;
   }
+
+  /**
+   * Auto-fit font size inside a title-block cell width so text never clips borders or truncates.
+   * @param {string} text
+   * @param {number} availPx
+   * @param {number} baseSize
+   * @param {number} [minSize]
+   */
+  const fitTbFontSize = (text, availPx, baseSize, minSize = 6.2) => {
+    const len = Math.max(1, String(text || '').length);
+    const estWidth = len * baseSize * 0.62;
+    if (estWidth <= availPx) return baseSize;
+    return Math.max(minSize, Number((availPx / (len * 0.62)).toFixed(2)));
+  };
 
   const projText = `PROJECTION: ${isThird ? '3rd ANGLE' : '1st ANGLE'}`;
   const dwgNoText = `DWG NO: ${rawDrawingNo}`;
@@ -1180,32 +1221,47 @@ ${calloutSvg.join('')}    </g>
   const drawnChkText = `${rawDrawnBy} / ${rawCheckedBy}`;
   const finishTolText = `${rawFinishRa} | ${rawTolerance}`;
   const notesDisplay = rawNotes ? rawNotes : 'ISO 2768-mK | DO NOT SCALE';
+  const unitsText = unitMeta.fullName || 'MILLIMETERS';
 
-  pushTbText(companyX, 22, rawCompany, 12, true, theme.fg);
-  pushTbText(colSplit + 8, 14, dwgNoText, 8.2, true, theme.muted);
-  pushTbText(colSplit + 8, 26, projText, 8.2, true, theme.muted);
+  const companyFontSize = fitTbFontSize(rawCompany, colSplit - companyX - 6, 12, 8);
+  const dwgNoFontSize = fitTbFontSize(dwgNoText, symX - (colSplit + 8) - 4, 8.2, 6.2);
+  const projFontSize = fitTbFontSize(projText, symX - (colSplit + 8) - 4, 8.2, 6.2);
+  const titleFontSize = fitTbFontSize(rawTitle, colSplit - 18, 10.5, 6.8);
+  const boundsFontSize = fitTbFontSize(boundsText, contentW - (colSplit + 8) - 6, 9.5, 6.0);
+  const matFontSize = fitTbFontSize(rawMaterial, colSplit - 18, 9.5, 6.5);
+  const massFontSize = fitTbFontSize(rawMassText, scaleSplit - (colSplit + 8) - 6, 9.5, 6.5);
+  const scaleFontSize = fitTbFontSize(scaleStr, contentW - (scaleSplit + 8) - 6, 9.5, 6.5);
+  const dateRevFontSize = fitTbFontSize(dateRevText, botCol1 - 18, 8.8, 6.2);
+  const drawnChkFontSize = fitTbFontSize(drawnChkText, botCol2 - (botCol1 + 8) - 6, 8.5, 6.2);
+  const finishTolFontSize = fitTbFontSize(finishTolText, contentW - (botCol2 + 8) - 6, 8.2, 6.2);
+  const notesFontSize = fitTbFontSize(notesDisplay, botCol2 - (botCol1 + 42) - 6, 8, 6.0);
+  const unitsFontSize = fitTbFontSize(unitsText, contentW - (botCol2 + 40) - 6, 8.2, 6.2);
+
+  pushTbText(companyX, 22, rawCompany, companyFontSize, true, theme.fg);
+  pushTbText(colSplit + 8, 14, dwgNoText, dwgNoFontSize, true, theme.muted);
+  pushTbText(colSplit + 8, 26, projText, projFontSize, true, theme.muted);
   pushTbText(12, 48, 'PART TITLE / DESIGNATION:', 8, true, theme.muted);
-  pushTbText(12, 61, rawTitle, 10.5, true, theme.accent);
+  pushTbText(12, 61, rawTitle, titleFontSize, true, theme.accent);
   pushTbText(colSplit + 8, 48, 'BOUNDS (X × Y × Z):', 8, true, theme.muted);
-  pushTbText(colSplit + 8, 61, boundsText, 9.5, true, theme.fg);
+  pushTbText(colSplit + 8, 61, boundsText, boundsFontSize, true, theme.fg);
   pushTbText(12, 82, 'MATERIAL / SPECIFICATION:', 8, true, theme.muted);
-  pushTbText(12, 95, rawMaterial, 9.5, true, theme.fg);
+  pushTbText(12, 95, rawMaterial, matFontSize, true, theme.fg);
   pushTbText(colSplit + 8, 82, 'EST. MASS:', 8, true, theme.muted);
-  pushTbText(colSplit + 8, 95, rawMassText, 9.5, true, theme.fg);
+  pushTbText(colSplit + 8, 95, rawMassText, massFontSize, true, theme.fg);
   pushTbText(scaleSplit + 8, 82, 'SCALE:', 8, true, theme.muted);
-  pushTbText(scaleSplit + 8, 95, scaleStr, 9.5, true, theme.fg);
+  pushTbText(scaleSplit + 8, 95, scaleStr, scaleFontSize, true, theme.fg);
   pushTbText(12, 113, 'DATE / REVISION:', 7.5, true, theme.muted);
-  pushTbText(12, 123, dateRevText, 8.8, true, theme.fg);
+  pushTbText(12, 123, dateRevText, dateRevFontSize, true, theme.fg);
   pushTbText(botCol1 + 8, 113, 'DRAWN / CHECKED:', 7.5, true, theme.muted);
-  pushTbText(botCol1 + 8, 123, drawnChkText, 8.5, false, theme.fg);
+  pushTbText(botCol1 + 8, 123, drawnChkText, drawnChkFontSize, false, theme.fg);
   pushTbText(botCol2 + 8, 113, 'FINISH / TOLERANCE:', 7.5, true, theme.muted);
-  pushTbText(botCol2 + 8, 123, finishTolText, 8.2, false, theme.fg);
+  pushTbText(botCol2 + 8, 123, finishTolText, finishTolFontSize, false, theme.fg);
   pushTbText(12, 138, 'STATUS:', 7.5, true, theme.muted);
   pushTbText(52, 138, rawStatus, 8.5, true, theme.statusOk);
   pushTbText(botCol1 + 8, 138, 'NOTES:', 7.5, true, theme.muted);
-  pushTbText(botCol1 + 42, 138, notesDisplay, 8, false, theme.fg);
+  pushTbText(botCol1 + 42, 138, notesDisplay, notesFontSize, false, theme.fg);
   pushTbText(botCol2 + 8, 138, 'UNITS:', 7.5, true, theme.muted);
-  pushTbText(botCol2 + 40, 138, unitMeta.fullName || 'MILLIMETERS', 8.2, true, theme.fg);
+  pushTbText(botCol2 + 40, 138, unitsText, unitsFontSize, true, theme.fg);
 
   // Projection symbol circles & centerlines into Vector IR
   if (isThird) {
@@ -1258,32 +1314,32 @@ ${calloutSvg.join('')}    </g>
     <line x1="${botCol1}" y1="102" x2="${botCol1}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
     <line x1="${botCol2}" y1="102" x2="${botCol2}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
     ${logoSvg}
-    <text x="${companyX}" y="22" font-size="12" font-weight="800" fill="${theme.fg}" letter-spacing="0.4">${escapeXml(rawCompany)}</text>
-    <text x="${colSplit + 8}" y="14" font-size="8.2" font-weight="600" fill="${theme.muted}">${escapeXml(dwgNoText)}</text>
-    <text x="${colSplit + 8}" y="26" font-size="8.2" font-weight="600" fill="${theme.muted}">${escapeXml(projText)}</text>
+    <text x="${companyX}" y="22" font-size="${companyFontSize}" font-weight="800" fill="${theme.fg}" letter-spacing="0.4">${escapeXml(rawCompany)}</text>
+    <text x="${colSplit + 8}" y="14" font-size="${dwgNoFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(dwgNoText)}</text>
+    <text x="${colSplit + 8}" y="26" font-size="${projFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(projText)}</text>
     ${buildProjectionSymbolSvg(isThird, symX, 4, theme)}
     <text x="12" y="48" font-size="8" font-weight="700" fill="${theme.muted}">PART TITLE / DESIGNATION:</text>
-    <text x="12" y="61" font-size="10.5" font-weight="700" fill="${theme.accent}">${escapeXml(rawTitle)}</text>
+    <text x="12" y="61" font-size="${titleFontSize}" font-weight="700" fill="${theme.accent}">${escapeXml(rawTitle)}</text>
     <text x="${colSplit + 8}" y="48" font-size="8" font-weight="700" fill="${theme.muted}">BOUNDS (X × Y × Z):</text>
-    <text x="${colSplit + 8}" y="61" font-size="9.5" font-weight="700" fill="${theme.fg}">${escapeXml(boundsText)}</text>
+    <text x="${colSplit + 8}" y="61" font-size="${boundsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(boundsText)}</text>
     <text x="12" y="82" font-size="8" font-weight="700" fill="${theme.muted}">MATERIAL / SPECIFICATION:</text>
-    <text x="12" y="95" font-size="9.5" font-weight="700" fill="${theme.fg}">${escapeXml(rawMaterial)}</text>
+    <text x="12" y="95" font-size="${matFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMaterial)}</text>
     <text x="${colSplit + 8}" y="82" font-size="8" font-weight="700" fill="${theme.muted}">EST. MASS:</text>
-    <text x="${colSplit + 8}" y="95" font-size="9.5" font-weight="700" fill="${theme.fg}">${escapeXml(rawMassText)}</text>
+    <text x="${colSplit + 8}" y="95" font-size="${massFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMassText)}</text>
     <text x="${scaleSplit + 8}" y="82" font-size="8" font-weight="700" fill="${theme.muted}">SCALE:</text>
-    <text x="${scaleSplit + 8}" y="95" font-size="9.5" font-weight="700" fill="${theme.fg}">${escapeXml(scaleStr)}</text>
+    <text x="${scaleSplit + 8}" y="95" font-size="${scaleFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(scaleStr)}</text>
     <text x="12" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">DATE / REVISION:</text>
-    <text x="12" y="123" font-size="8.8" font-weight="600" fill="${theme.fg}">${escapeXml(dateRevText)}</text>
+    <text x="12" y="123" font-size="${dateRevFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(dateRevText)}</text>
     <text x="${botCol1 + 8}" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">DRAWN / CHECKED:</text>
-    <text x="${botCol1 + 8}" y="123" font-size="8.5" font-weight="600" fill="${theme.fg}">${escapeXml(drawnChkText)}</text>
+    <text x="${botCol1 + 8}" y="123" font-size="${drawnChkFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(drawnChkText)}</text>
     <text x="${botCol2 + 8}" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">FINISH / TOLERANCE:</text>
-    <text x="${botCol2 + 8}" y="123" font-size="8.2" font-weight="600" fill="${theme.fg}">${escapeXml(finishTolText)}</text>
+    <text x="${botCol2 + 8}" y="123" font-size="${finishTolFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(finishTolText)}</text>
     <text x="12" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">STATUS:</text>
     <text x="52" y="138" font-size="8.5" font-weight="800" fill="${theme.statusOk}">${escapeXml(rawStatus)}</text>
     <text x="${botCol1 + 8}" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">NOTES:</text>
-    <text x="${botCol1 + 42}" y="138" font-size="8" font-weight="600" fill="${theme.fg}">${escapeXml(notesDisplay)}</text>
+    <text x="${botCol1 + 42}" y="138" font-size="${notesFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(notesDisplay)}</text>
     <text x="${botCol2 + 8}" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">UNITS:</text>
-    <text x="${botCol2 + 40}" y="138" font-size="8.2" font-weight="700" fill="${theme.fg}">${escapeXml(unitMeta.fullName || 'MILLIMETERS')}</text>
+    <text x="${botCol2 + 40}" y="138" font-size="${unitsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(unitsText)}</text>
     ${qrSvg}
   </g>
 </svg>

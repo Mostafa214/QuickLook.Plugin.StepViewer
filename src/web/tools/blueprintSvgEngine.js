@@ -18,7 +18,7 @@ import {
 } from '../core/blueprintCore.js';
 import { buildVectorPdfDataUrl } from './blueprintPdfVector.js';
 import { buildBlueprintDxf } from './blueprintDxfExporter.js';
-import { cadStore, getUnitMeta } from '../core/cadStore.js';
+import { cadStore, formatMass, getUnitMeta } from '../core/cadStore.js';
 import { escapeXml, sanitizeFilename } from '../core/sanitize.js';
 
 export { TITLE_BLOCK_VERSION, escapeXml };
@@ -29,7 +29,8 @@ const BRAND_KEYS = Object.freeze({
   company: 'stepviewer_snap_company',
   engineer: 'stepviewer_snap_engineer',
   revision: 'stepviewer_snap_revision',
-  logo: 'stepviewer_snap_logo'
+  logo: 'stepviewer_snap_logo',
+  projection: 'stepviewer_bp_projection'
 });
 
 /**
@@ -188,8 +189,10 @@ export function createBlueprintSvgEngine(deps = {}) {
   const store = deps.store || cadStore;
   const workerUrl = deps.workerUrl || 'dist/workers/blueprintWorker.js';
 
+  const initialProjection = readLocalPref(BRAND_KEYS.projection) === 'third' ? 'third' : 'first';
+
   const studioState = {
-    projection: /** @type {'first'|'third'} */ ('first'),
+    projection: /** @type {'first'|'third'} */ (initialProjection),
     showHiddenLines: true,
     showCenterlines: true,
     showDimensions: true,
@@ -403,20 +406,21 @@ export function createBlueprintSvgEngine(deps = {}) {
       else rawPartName = 'CAD Component';
     }
 
-    let rawMassText = '0.000 kg';
+    const unit = explicitUnit || store.get('currentUnit') || 'mm';
+    let massGrams = 0;
     if (deps.materialsEngine && typeof deps.materialsEngine.getTotalMassKg === 'function') {
       const massVal = deps.materialsEngine.getTotalMassKg();
-      if (typeof massVal === 'number' && !Number.isNaN(massVal) && massVal > 0) {
-        rawMassText = `${massVal.toFixed(3)} kg`;
+      if (typeof massVal === 'number' && Number.isFinite(massVal) && massVal > 0) {
+        massGrams = massVal * 1000;
       }
     }
+    const rawMassText = formatMass(massGrams, unit);
 
     let rawMatName = 'Structural Steel / As-Machined';
     if (deps.materialsEngine && typeof deps.materialsEngine.getSelectedMaterialName === 'function') {
       rawMatName = deps.materialsEngine.getSelectedMaterialName();
     }
 
-    const unit = explicitUnit || store.get('currentUnit') || 'mm';
     return {
       partName: rawPartName,
       totalMassText: rawMassText,
@@ -460,7 +464,9 @@ export function createBlueprintSvgEngine(deps = {}) {
 
     return {
       ...baseMeta,
-      projection: opts.projection === 'third' ? 'third' : (opts.projection === 'first' ? 'first' : studioState.projection),
+      projection: opts.projection === 'third'
+        ? 'third'
+        : (opts.projection === 'first' ? 'first' : (studioState.projection === 'third' ? 'third' : 'first')),
       showHiddenLines: opts.showHiddenLines !== undefined ? Boolean(opts.showHiddenLines) : studioState.showHiddenLines,
       showCenterlines: opts.showCenterlines !== undefined ? Boolean(opts.showCenterlines) : studioState.showCenterlines,
       showDimensions: opts.showDimensions !== undefined ? Boolean(opts.showDimensions) : studioState.showDimensions,

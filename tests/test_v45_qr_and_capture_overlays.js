@@ -295,6 +295,232 @@ test('drawEngineeringTitleBlock supports compact QR passport badge in studio/rev
   assert.ok(ops.texts.some((t) => t.text === 'SCAN SPEC'));
 });
 
+test('computeSheetLayoutSpec guarantees zero overlap between viewportRect and footerRect across all tiers', async () => {
+  const {
+    computeSheetLayoutSpec,
+    SHEET_LAYOUT_STYLES,
+    HUD_SCALE_TIERS,
+    SHEET_THEMES_CAPTURE,
+    PROJECTION_STANDARDS
+  } = await uiMod('captureOverlays.js');
+
+  assert.equal(SHEET_LAYOUT_STYLES.architectural_strip, 'architectural_strip');
+  assert.equal(HUD_SCALE_TIERS.compact, 0.86);
+  assert.equal(HUD_SCALE_TIERS.standard, 1.0);
+  assert.equal(HUD_SCALE_TIERS.presentation, 1.18);
+  assert.equal(SHEET_THEMES_CAPTURE.light_paper, 'light_paper');
+  assert.equal(PROJECTION_STANDARDS.iso.code, 'E');
+  assert.equal(PROJECTION_STANDARDS.asme.code, 'A');
+
+  const compact4v = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'full',
+    is4View: true,
+    layoutStyle: 'architectural_strip',
+    hudScale: 'compact'
+  });
+  const std4v = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'full',
+    is4View: true,
+    layoutStyle: 'architectural_strip',
+    hudScale: 'standard'
+  });
+  const pres4v = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'full',
+    is4View: true,
+    layoutStyle: 'architectural_strip',
+    hudScale: 'presentation'
+  });
+
+  for (const spec of [compact4v, std4v, pres4v]) {
+    assert.ok(spec.borderInset >= 24, '4-View must include ISO border inset');
+    assert.ok(spec.footerRect && spec.viewportRect);
+    assert.ok(
+      spec.viewportRect.y + spec.viewportRect.h <= spec.footerRect.y,
+      `Viewport (${spec.viewportRect.y + spec.viewportRect.h}) must never overlap footer (${spec.footerRect.y})`
+    );
+  }
+  assert.ok(compact4v.footerRect.h < std4v.footerRect.h);
+  assert.ok(std4v.footerRect.h < pres4v.footerRect.h);
+
+  const heroStrip = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'full',
+    is4View: false,
+    layoutStyle: 'architectural_strip',
+    hudScale: 'standard'
+  });
+  assert.ok(heroStrip.footerRect);
+  assert.ok(heroStrip.footerRect.h >= 140 && heroStrip.footerRect.h <= 152);
+  assert.equal(heroStrip.viewportRect.y + heroStrip.viewportRect.h, heroStrip.footerRect.y);
+
+  const floating = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'full',
+    layoutStyle: 'floating_card'
+  });
+  assert.equal(floating.footerRect, null);
+  assert.ok(floating.cardRect && floating.cardRect.w >= 1920 * 0.44 - 2);
+  assert.ok(floating.safeCameraShift.offsetX > 0 && floating.safeCameraShift.offsetY > 0);
+
+  const clean = computeSheetLayoutSpec(1920, 1080, {
+    titleBlockMode: 'none',
+    layoutStyle: 'architectural_strip'
+  });
+  assert.equal(clean.footerRect, null);
+  assert.equal(clean.viewportRect.w, 1920);
+  assert.equal(clean.viewportRect.h, 1080);
+});
+
+test('drawArchitecturalFooterBar renders untruncated mass/material/envelope, prominent logo, ISO-E & ASME-A symbols, and absorbs missing QR width', async () => {
+  const {
+    drawArchitecturalFooterBar,
+    computeSheetLayoutSpec,
+    resolveCaptureSheetTheme,
+    formatSmartMassDisplay
+  } = await uiMod('captureOverlays.js');
+
+  assert.equal(formatSmartMassDisplay(8020), '8.02 kg');
+  assert.equal(formatSmartMassDisplay(157), '157.0 g');
+  assert.equal(formatSmartMassDisplay(4.25), '4.25 g');
+
+  const spec = computeSheetLayoutSpec(1920, 1080, { titleBlockMode: 'full', is4View: true });
+  const darkTheme = resolveCaptureSheetTheme('dark', 'dark_studio');
+  assert.equal(darkTheme.bg, '#0E1117');
+  assert.equal(darkTheme.panelBg, '#141820');
+
+  const { ctx, ops } = createCanvasCtxSpy();
+  const resIso = drawArchitecturalFooterBar(ctx, spec.footerRect, darkTheme, {
+    partName: 'Planetary_Gearbox_Housing_Assembly.stp',
+    format: 'STEP',
+    unit: 'mm',
+    projectionStandard: 'iso',
+    scaleLabel: '1:2',
+    physicalProps: { bbox: { x: 245.5, y: 180.0, z: 92.4 }, triangles: 64500 },
+    bodies: [{ volumeMm3: 2970370.37, materialDensity: 2.7, materialPreset: 'Aluminum 6061-T6' }],
+    companyName: 'Aerospace Drive Lab',
+    drawnBy: 'A. Designer',
+    revision: 'REV D',
+    note: 'Check flange bore concentricity',
+    includeQR: true,
+    logoImage: { width: 320, height: 160 }
+  });
+
+  assert.equal(resIso.smartMass, '8.02 kg');
+  assert.equal(resIso.projectionStandard, 'iso');
+  assert.equal(resIso.hasLogo, true);
+  assert.ok(ops.drawImages[0].h >= 36, `Expected prominent logo >= 36px at 1080p, got ${ops.drawImages[0].h}`);
+
+  const texts = ops.texts.map((t) => t.text);
+  assert.ok(texts.includes('8.02 kg'), 'Mass must never be truncated');
+  assert.ok(!texts.some((t) => t.includes('8.02..')), 'Mass must never show ellipsis truncation');
+  assert.ok(texts.some((t) => t.includes('Aluminum 6061-T6')), 'Material must be rendered intact');
+  assert.ok(texts.some((t) => t.includes('245.50 × 180.00 × 92.40 mm')), 'Envelope must be rendered intact');
+  assert.ok(texts.some((t) => t.includes('ISO-E')), 'ISO-E symbol tag must render');
+  assert.ok(texts.some((t) => t.includes('SCALE: 1:2')), 'Scale label must render');
+  assert.ok(texts.some((t) => t.includes('Check flange bore')), 'Revision note must live inside footer bar');
+
+  // Verify ASME-A without QR expands smoothly with zero QR modules
+  const noQr = createCanvasCtxSpy();
+  const resAsme = drawArchitecturalFooterBar(noQr.ctx, spec.footerRect, 'light_paper', {
+    partName: 'Valve_Mount.sldprt',
+    projectionStandard: 'asme',
+    includeQR: false,
+    bodies: [{ volumeMm3: 100000, materialDensity: 7.85, materialPreset: 'Steel 316L' }],
+    physicalProps: { bbox: { x: 80, y: 60, z: 40 }, triangles: 9000 }
+  });
+  assert.equal(resAsme.projectionStandard, 'asme');
+  assert.equal(resAsme.hasQR, false);
+  const asmeTexts = noQr.ops.texts.map((t) => t.text);
+  assert.ok(asmeTexts.some((t) => t.includes('ASME-A')));
+  assert.ok(!asmeTexts.includes('SCAN SPEC'));
+});
+
+test('drawEngineeringTitleBlock 4-view zero collision, light_paper theme, border grid, overall dims, and video HUD 0..360', async () => {
+  const {
+    drawEngineeringTitleBlock,
+    drawSheetBorderAndGrid,
+    drawOverallViewDimensions,
+    drawVideoFrameHud,
+    computeSheetLayoutSpec,
+    resolveCaptureSheetTheme
+  } = await uiMod('captureOverlays.js');
+
+  const lightTheme = resolveCaptureSheetTheme('dark', 'light_paper');
+  assert.equal(lightTheme.bg, '#FFFFFF');
+  assert.equal(lightTheme.textPrimary, '#0F172A');
+
+  const { ctx, ops } = createCanvasCtxSpy();
+  const tbRes = drawEngineeringTitleBlock(ctx, 1920, 1080, 'dark', {
+    titleBlockMode: 'full',
+    is4View: true,
+    sheetTheme: 'light_paper',
+    layoutStyle: 'architectural_strip',
+    partName: 'Bracket_Main.stp',
+    calloutText: 'Check mounting boss',
+    includeQR: false,
+    physicalProps: { bbox: { x: 100, y: 50, z: 25 }, triangles: 12000 },
+    bodies: [{ volumeMm3: 45000, materialDensity: 2.7, materialPreset: 'Aluminum' }]
+  });
+
+  assert.ok(tbRes && tbRes.footerRect && tbRes.viewportRect);
+  assert.ok(tbRes.viewportRect.y + tbRes.viewportRect.h <= tbRes.footerRect.y);
+  // Ensure REV NOTE pill does not collide with top-left FRONT view cell
+  const revPillTopLeft = ops.texts.some((t) => t.text === 'REV NOTE' && t.y < tbRes.footerRect.y);
+  assert.equal(revPillTopLeft, false, 'REV NOTE must live inside footer bar on architectural_strip');
+
+  // Verify floating_card and clean_studio modes
+  const floatSpy = createCanvasCtxSpy();
+  const floatRes = drawEngineeringTitleBlock(floatSpy.ctx, 1920, 1080, 'dark', {
+    titleBlockMode: 'full',
+    layoutStyle: 'floating_card',
+    partName: 'Floating_Test.stp',
+    includeQR: true
+  });
+  assert.equal(floatRes.footerRect, null);
+  assert.ok(floatRes.bounds && floatRes.bounds.w >= 1920 * 0.44 - 2);
+
+  const cleanSpy = createCanvasCtxSpy();
+  const cleanRes = drawEngineeringTitleBlock(cleanSpy.ctx, 1920, 1080, 'dark', {
+    titleBlockMode: 'full',
+    layoutStyle: 'clean_studio'
+  });
+  assert.equal(cleanRes.footerRect, null);
+
+  // Verify border grid + overall dimensions + video HUD 0..360
+  const gridSpy = createCanvasCtxSpy();
+  const gridSpec = computeSheetLayoutSpec(1920, 1080, { is4View: true });
+  drawSheetBorderAndGrid(gridSpy.ctx, 1920, 1080, gridSpec, lightTheme);
+  for (const label of ['1', '6', 'A', 'D']) {
+    assert.ok(gridSpy.ops.texts.some((t) => t.text === label));
+  }
+
+  const dimSpy = createCanvasCtxSpy();
+  const drewDims = drawOverallViewDimensions(
+    dimSpy.ctx,
+    { x: 50, y: 50, w: 800, h: 400 },
+    { minX: 200, minY: 120, maxX: 600, maxY: 320 },
+    { widthLabel: '140.00 mm', heightLabel: '62.00 mm' },
+    lightTheme,
+    1.2
+  );
+  assert.equal(drewDims, true);
+  assert.ok(dimSpy.ops.texts.some((t) => t.text === '140.00 mm'));
+  assert.ok(dimSpy.ops.texts.some((t) => t.text === '62.00 mm'));
+
+  for (const angle of [0, 90, 180, 270, 359]) {
+    const hudSpy = createCanvasCtxSpy();
+    const hudRes = drawVideoFrameHud(
+      hudSpy.ctx,
+      1920,
+      1080,
+      gridSpec,
+      { frameIndex: angle, totalFrames: 360, t: angle / 360, angleDeg: angle, explodePercent: angle === 180 ? 62 : 0 },
+      'dark_studio',
+      { partName: 'Turntable_Part.stp', revision: 'REV 4.5' }
+    );
+    assert.equal(hudRes.angleDeg, angle);
+    assert.ok(hudSpy.ops.texts.some((t) => t.text.includes(String(angle).padStart(3, '0'))));
+  }
+});
+
 (async () => {
   for (const item of pending) {
     try {

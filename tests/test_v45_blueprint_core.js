@@ -265,6 +265,98 @@ test('T08-8: blueprintWorker handleBlueprintMessage returns { ok: true, svg, doc
   worker.clearBlueprintWorkerCache();
 });
 
+test('T17: Default ISO first-angle projection, localStorage fallback, prominent logo with contrast backing & zero-truncation mass/bounds', async () => {
+  const bp = await loadCore();
+  const { createBlueprintSvgEngine } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'tools', 'blueprintSvgEngine.js')).href);
+  const { createCadStore } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'web', 'core', 'cadStore.js')).href);
+
+  // 1. blueprintCore defaults strictly to 'first' (ISO) and switches cleanly to 'third' (ASME)
+  const box = makeSerializedBox(12345.67, 23456.78, 34567.89);
+  const fakeLogo = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+  const resDefault = bp.generateBlueprintDocumentFromSerialized({
+    bodies: [box],
+    meta: {
+      sheetTheme: 'dark',
+      companyLogoDataUrl: fakeLogo,
+      massGrams: 420
+    }
+  });
+  assert.ok(resDefault && resDefault.svg && resDefault.doc);
+  assert.equal(resDefault.doc.projection, 'first');
+  assert.ok(resDefault.svg.includes('data-projection="first"'));
+  assert.ok(resDefault.svg.includes('PROJECTION: 1st ANGLE'));
+  assert.ok(resDefault.svg.includes('id="projection-symbol-first"'));
+
+  // Prominent logo height (>= 24) + white rounded contrast backing on dark/blueprint themes
+  const logoLayer = resDefault.doc.layers.images.find((im) => im.role === 'logo');
+  assert.ok(logoLayer && logoLayer.h >= 24, `Expected logo height >= 24, got ${logoLayer?.h}`);
+  assert.ok(resDefault.svg.includes(`height="${logoLayer.h}"`));
+  assert.ok(resDefault.svg.includes('class="bp-logo-backing"') && resDefault.svg.includes('fill="#ffffff"'), 'Dark theme must render white contrast backing behind logo');
+
+  // Smart g / kg mass display + full untrimmed BOUNDS string without '..' truncation
+  assert.ok(resDefault.svg.includes('420.00 g'), 'Sub-kg mass must format cleanly in grams');
+  const expectedBounds = '12345.67 × 23456.78 × 34567.89 mm';
+  assert.ok(resDefault.svg.includes(expectedBounds), 'Long bounds string must appear intact without truncation');
+  assert.ok(!resDefault.svg.includes('..'), 'Title block must not truncate text with ..');
+  const boundsTextObj = resDefault.doc.layers.texts.find((t) => t.layer === 'titleblock' && t.text === expectedBounds);
+  assert.ok(boundsTextObj && boundsTextObj.size < 9.5 && boundsTextObj.size >= 6.0, `Long bounds font size should auto-fit cleanly, got ${boundsTextObj?.size}`);
+
+  // Blueprint theme also gets logo contrast backing + kg display for >= 1000 g
+  const resBlueprint = bp.generateBlueprintDocumentFromSerialized({
+    bodies: [makeSerializedBox(40, 30, 20)],
+    meta: {
+      projection: 'third',
+      sheetTheme: 'blueprint',
+      companyLogoDataUrl: fakeLogo,
+      massGrams: 2450
+    }
+  });
+  assert.ok(resBlueprint && resBlueprint.svg && resBlueprint.doc);
+  assert.equal(resBlueprint.doc.projection, 'third');
+  assert.ok(resBlueprint.svg.includes('data-projection="third"'));
+  assert.ok(resBlueprint.svg.includes('PROJECTION: 3rd ANGLE'));
+  assert.ok(resBlueprint.svg.includes('id="projection-symbol-third"'));
+  assert.ok(resBlueprint.svg.includes('class="bp-logo-backing"'));
+  assert.ok(resBlueprint.svg.includes('2.450 kg'));
+
+  // 2. blueprintSvgEngine defaults strictly to 'first' even with missing/corrupt localStorage projection, and formats smart g/kg mass
+  const prevStorage = global.localStorage;
+  try {
+    const storageMap = new Map([['stepviewer_bp_projection', 'invalid_val']]);
+    global.localStorage = /** @type {any} */ ({
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v))
+    });
+    const geom = new THREE.BoxGeometry(30, 20, 10);
+    const mesh = new THREE.Mesh(geom);
+    mesh.updateMatrixWorld(true);
+
+    const engineDefault = createBlueprintSvgEngine({
+      store: createCadStore(),
+      modelBodies: [{ id: 1, name: 'TestBracket', mesh }],
+      materialsEngine: { getTotalMassKg: () => 0.42, getSelectedMaterialName: () => 'Aluminum 6061-T6' }
+    });
+    assert.equal(engineDefault.getStudioState().projection, 'first');
+    const docDefault = engineDefault.generateDocument();
+    assert.ok(docDefault && docDefault.doc.projection === 'first');
+    assert.ok(docDefault.svg.includes('420.00 g'));
+    engineDefault.dispose();
+
+    storageMap.set('stepviewer_bp_projection', 'third');
+    const engineThird = createBlueprintSvgEngine({
+      store: createCadStore(),
+      modelBodies: [{ id: 1, name: 'TestBracket', mesh }]
+    });
+    assert.equal(engineThird.getStudioState().projection, 'third');
+    engineThird.dispose();
+    geom.dispose();
+  } finally {
+    if (prevStorage === undefined) delete global.localStorage;
+    else global.localStorage = prevStorage;
+  }
+});
+
 (async () => {
   for (const { name, fn } of tests) {
     try {

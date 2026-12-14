@@ -27,8 +27,11 @@ export const SHOT_PACK_VIEW_FILENAMES = Object.freeze({
   front: '02_Front',
   top: '03_Top',
   right: '04_Right',
+  left: '04_Left_ISO_E',
   back: '05_Back',
-  spec_sheet: '06_ISO_SpecSheet'
+  spec_sheet: '06_ISO_SpecSheet',
+  four_view: '07_4View_ContactSheet',
+  '4view': '07_4View_ContactSheet'
 });
 
 /**
@@ -282,22 +285,26 @@ export function buildShotPackSpecsReadme(meta = {}) {
   const includedViews = Array.isArray(m.views) && m.views.length > 0
     ? m.views.join(', ')
     : CLIENT_SHOT_PACK_VIEWS.join(', ');
+  const projectionStandardLabel = String(m.projectionStandard || 'iso').trim().toLowerCase() === 'asme'
+    ? 'ASME Y14.3 Third-Angle (A)'
+    : 'ISO 128-30 First-Angle (E)';
 
   const lines = [
     'QuickLook CAD Studio - Client Shot Pack Specification',
     '====================================================',
-    `Part Name:         ${partName}`,
-    `Format:            ${format}`,
-    `Export Date:       ${dateStr}`,
-    `Up-Axis:           ${upAxis}`,
-    `Active Unit:       ${unitMeta.fullName} (${unitMeta.label})`,
-    `Bounding Envelope: ${envelopeStr}`,
-    `Volume:            ${phys.volumeLabel}`,
-    `Mass:              ${phys.massLabel}`,
-    `Material:          ${phys.materialLabel}`,
-    `Solids / Bodies:   ${phys.bodyCount}`,
-    `Triangles:         ${phys.triangleCount}`,
-    `Included Views:    ${includedViews}`
+    `Part Name:           ${partName}`,
+    `Format:              ${format}`,
+    `Export Date:         ${dateStr}`,
+    `Up-Axis:             ${upAxis}`,
+    `Projection Standard: ${projectionStandardLabel}`,
+    `Active Unit:         ${unitMeta.fullName} (${unitMeta.label})`,
+    `Bounding Envelope:   ${envelopeStr}`,
+    `Volume:              ${phys.volumeLabel}`,
+    `Mass:                ${phys.massLabel}`,
+    `Material:            ${phys.materialLabel}`,
+    `Solids / Bodies:     ${phys.bodyCount}`,
+    `Triangles:           ${phys.triangleCount}`,
+    `Included Views:      ${includedViews}`
   ];
 
   if (typeof m.notes === 'string' && m.notes.trim()) {
@@ -441,6 +448,17 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
   if (options.includeSpecSheet === true && !viewList.includes('spec_sheet')) {
     viewList.push('spec_sheet');
   }
+  if (options.includeFourView === true && !viewList.includes('4view') && !viewList.includes('four_view')) {
+    viewList.push('four_view');
+  }
+
+  const projectionStandard = String(options.projectionStandard || 'iso').trim().toLowerCase() === 'asme'
+    ? 'asme'
+    : 'iso';
+  const layoutStyle = options.layoutStyle !== undefined ? options.layoutStyle : undefined;
+  const hudScale = options.hudScale !== undefined ? options.hudScale : undefined;
+  const sheetTheme = options.sheetTheme !== undefined ? options.sheetTheme : undefined;
+  const autoOverallDims = options.autoOverallDims !== undefined ? Boolean(options.autoOverallDims) : undefined;
 
   const rawFormat = String(options.imageFormat || options.format || 'png').toLowerCase();
   const ext = rawFormat === 'jpeg' || rawFormat === 'jpg' ? 'jpg' : (rawFormat === 'webp' ? 'webp' : 'png');
@@ -529,8 +547,12 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
 
     for (let i = 0; i < totalViews; i++) {
       const viewKey = viewList[i];
-      const dirKey = viewKey === 'spec_sheet' ? 'iso' : viewKey;
-      const rawDir = views[dirKey] || views.iso || new THREE.Vector3(1, 0.85, 1);
+      const isFourViewKey = viewKey === '4view' || viewKey === 'four_view';
+      const isSpecOrFourView = viewKey === 'spec_sheet' || isFourViewKey;
+      const dirKey = isSpecOrFourView ? 'iso' : viewKey;
+      const rawDir = (dirKey === 'right' && projectionStandard === 'iso')
+        ? (views.left || (views.right ? views.right.clone().negate() : new THREE.Vector3(-1, 0, 0)))
+        : (views[dirKey] || views.iso || new THREE.Vector3(1, 0.85, 1));
       const dir = rawDir.clone().normalize();
       const targetUp = dirKey === 'top'
         ? (views.front ? views.front.clone().negate() : new THREE.Vector3(0, 0, -1))
@@ -549,15 +571,30 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
       camera.up.copy(targetUp);
       camera.lookAt(center);
 
-      const dataUrl = await deps.renderSingleCapture({
+      const useFourView = isSpecOrFourView
+        ? (options.fourView !== undefined ? Boolean(options.fourView) : true)
+        : (options.fourView !== undefined ? Boolean(options.fourView) : false);
+      const captureOpts = /** @type {Record<string, any>} */ ({
         ...options,
         format: ext,
         destination: 'memory',
         viewKey,
-        titleBlockMode: viewKey === 'spec_sheet' ? 'full' : (options.viewTitleBlockMode || 'none'),
+        titleBlockMode: isSpecOrFourView ? 'full' : (options.viewTitleBlockMode || 'none'),
+        projectionStandard,
+        fourView: useFourView,
         camera,
         controls
       });
+      if (layoutStyle !== undefined) captureOpts.layoutStyle = layoutStyle;
+      if (hudScale !== undefined) captureOpts.hudScale = hudScale;
+      if (sheetTheme !== undefined) captureOpts.sheetTheme = sheetTheme;
+      if (autoOverallDims !== undefined) {
+        captureOpts.autoOverallDims = autoOverallDims;
+      } else if (useFourView) {
+        captureOpts.autoOverallDims = true;
+      }
+
+      const dataUrl = await deps.renderSingleCapture(captureOpts);
       if (typeof dataUrl !== 'string' || !dataUrl) {
         throw new Error(`renderSingleCapture returned empty result for view "${viewKey}"`);
       }
@@ -588,6 +625,7 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
       format: options.cadFormat || store.get('activeCadFormat') || 'STEP',
       date: dateStr,
       upAxis: options.upAxis || activeUpAxis,
+      projectionStandard,
       unit: options.unit || store.get('currentUnit') || 'mm',
       bbox: options.bbox || store.get('modelPhysicalProps')?.bbox || (boxSize ? { x: boxSize.x, y: boxSize.y, z: boxSize.z } : null),
       physicalProps: options.physicalProps || store.get('modelPhysicalProps') || null,

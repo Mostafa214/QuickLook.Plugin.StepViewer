@@ -756,6 +756,350 @@ test('turntableRecorder: Y-Up & Z-Up 360 rotation, 0->85->0 explode wave, progre
 });
 
 // =============================================================
+// 4. T17: Zero-Overlap Turntable Composite Overlay + Shot Pack ISO-E/ASME-A Sync
+// =============================================================
+test('T17 turntableRecorder: architectural_strip zero-overlap viewport, cached static footer, frame HUD, floating_card shift & fallback', async () => {
+  const THREE = await import('three');
+  const { createTurntableRecorder } = await toolsMod('turntableRecorder.js');
+  const { createUpAxisController } = await renderMod('upAxisFrame.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const EBML_SAMPLE = new Uint8Array([0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0xF7, 0x81, 0x01]);
+  class MockMediaRecorder {
+    static isTypeSupported(mime) {
+      return mime === 'video/webm;codecs=vp9' || mime === 'video/webm';
+    }
+    constructor(stream, opts = {}) {
+      this.stream = stream;
+      this.mimeType = opts.mimeType || 'video/webm';
+      this.state = 'inactive';
+      this.ondataavailable = null;
+      this.onstop = null;
+    }
+    start() { this.state = 'recording'; }
+    stop() {
+      if (this.state === 'inactive') return;
+      this.state = 'inactive';
+      this.ondataavailable?.({ data: new Blob([EBML_SAMPLE], { type: 'video/webm' }) });
+      this.onstop?.();
+    }
+  }
+
+  function makeMockCanvas(w, h, withCaptureStream = true) {
+    const ops = {
+      fillRectCalls: [],
+      clearRectCalls: [],
+      drawImageCalls: [],
+      fillStyles: []
+    };
+    let currentFillStyle = '';
+    const ctx = {
+      set fillStyle(v) {
+        currentFillStyle = v;
+        ops.fillStyles.push(v);
+      },
+      get fillStyle() { return currentFillStyle; },
+      fillRect(x, y, rw, rh) { ops.fillRectCalls.push({ x, y, w: rw, h: rh, fillStyle: currentFillStyle }); },
+      clearRect(x, y, rw, rh) { ops.clearRectCalls.push({ x, y, w: rw, h: rh }); },
+      drawImage(img, dx, dy, dw, dh) { ops.drawImageCalls.push({ img, dx, dy, dw, dh }); }
+    };
+    const canvas = {
+      width: w,
+      height: h,
+      _ops: ops,
+      getContext(kind) { return kind === '2d' ? ctx : null; }
+    };
+    if (withCaptureStream) {
+      canvas.captureStreamCalls = [];
+      canvas.captureStream = (fps) => {
+        canvas.captureStreamCalls.push(fps);
+        const track = { requestFrameCalls: 0, stopCalls: 0, requestFrame() { this.requestFrameCalls++; }, stop() { this.stopCalls++; } };
+        canvas._track = track;
+        return { getVideoTracks: () => [track], getTracks: () => [track] };
+      };
+    }
+    return canvas;
+  }
+
+  const store = createCadStore();
+  store.set('currentLoadedModelName', 'Composite_Turntable_Part.step', { silent: true });
+  const upAxisCtrl = createUpAxisController(store);
+  upAxisCtrl.setMode('Y');
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(45, 1024 / 768, 0.1, 5000);
+  camera.position.set(100, 40, 0);
+  camera.up.set(0, 1, 0);
+  camera.lookAt(0, 0, 0);
+  camera.updateProjectionMatrix();
+  const initPos = camera.position.clone();
+  const initAspect = camera.aspect;
+
+  const controls = { target: new THREE.Vector3(0, 0, 0), autoRotate: true, update() {} };
+  const renderer = createMockRenderer(1024, 768, 2);
+  let domCaptureCalls = 0;
+  renderer.domElement.captureStream = () => {
+    domCaptureCalls++;
+    const t = { requestFrame() {}, stop() {} };
+    return { getVideoTracks: () => [t], getTracks: () => [t] };
+  };
+
+  let explodePct = 10;
+  const explodedView = {
+    getExplodePercent: () => explodePct,
+    setExplodeProgress: (pct) => { explodePct = pct; }
+  };
+
+  // 4a. architectural_strip safe-zone rendering (1280 x 574) + cached static footer + frame HUD
+  const createdCanvases = [];
+  let staticFooterCalls = 0;
+  const hudFrames = [];
+  const renderCalls = [];
+
+  const recArch = createTurntableRecorder({
+    store,
+    MediaRecorder: MockMediaRecorder,
+    requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    scene,
+    camera,
+    renderer,
+    controls,
+    upAxisController: upAxisCtrl,
+    explodedView,
+    bodies: [{ id: 1 }, { id: 2 }],
+    renderFrameForCapture: async (rw, rh, meta) => {
+      renderCalls.push({ rw, rh, aspect: camera.aspect, meta });
+    },
+    postHostMessage: () => true
+  });
+
+  const resArch = await recArch.recordTurntableVideo({
+    durationSec: 0.3,
+    fps: 30,
+    width: 1280,
+    height: 720,
+    includeExplode: true,
+    overlay: {
+      enabled: true,
+      layoutStyle: 'architectural_strip',
+      footerHeightPx: 146,
+      backdropColor: '#0E1117',
+      createCanvas: (w, h) => {
+        const c = makeMockCanvas(w, h, true);
+        createdCanvases.push(c);
+        return c;
+      },
+      drawStaticFooter: (ctx, w, h) => {
+        staticFooterCalls++;
+        ctx.fillStyle = '#15181E';
+        ctx.fillRect(0, h - 146, w, 146);
+      },
+      drawFrameHud: (_ctx, w, h, frameMeta) => {
+        hudFrames.push({ w, h, ...frameMeta });
+      }
+    }
+  });
+
+  assert.equal(resArch.overlayApplied, true);
+  assert.equal(resArch.viewportHeight, 574);
+  assert.equal(domCaptureCalls, 0, 'must record from composite canvas instead of raw renderer.domElement');
+  assert.equal(createdCanvases.length, 2, 'compCanvas + cached staticFooterCanvas');
+  assert.equal(createdCanvases[0].captureStreamCalls.length, 1);
+  assert.equal(createdCanvases[0].captureStreamCalls[0], 30);
+  assert.equal(staticFooterCalls, 1, 'drawStaticFooter must be pre-rendered ONCE before frame loop');
+  assert.equal(renderCalls.length, 9);
+  assert.equal(hudFrames.length, 9);
+
+  for (const rc of renderCalls) {
+    assert.equal(rc.rw, 1280);
+    assert.equal(rc.rh, 574);
+    near(rc.aspect, 1280 / 574);
+  }
+  assert.equal(hudFrames[0].angleDeg, 0);
+  assert.equal(hudFrames[4].angleDeg, 180);
+  assert.ok(hudFrames[3].angleDeg > hudFrames[1].angleDeg && hudFrames[6].angleDeg > hudFrames[4].angleDeg);
+  near(hudFrames[4].explodePercent, 85);
+
+  const compOps = createdCanvases[0]._ops;
+  assert.equal(compOps.fillRectCalls.length, 9);
+  assert.equal(compOps.fillRectCalls[0].fillStyle, '#0E1117');
+  assert.equal(compOps.drawImageCalls.length, 18, '9 3D blits + 9 static footer blits');
+  assert.equal(compOps.drawImageCalls[0].img, renderer.domElement);
+  assert.equal(compOps.drawImageCalls[0].dw, 1280);
+  assert.equal(compOps.drawImageCalls[0].dh, 574);
+  assert.equal(compOps.drawImageCalls[1].img, createdCanvases[1]);
+
+  // Verify full restoration
+  near(camera.position.distanceTo(initPos), 0);
+  near(camera.aspect, initAspect);
+  near(explodePct, 10);
+  assert.equal(renderer._getState().width, 1024);
+  assert.equal(renderer._getState().height, 768);
+  assert.equal(renderer._getState().pixelRatio, 2);
+
+  // 4b. floating_card safeCameraShift applies setViewOffset & restores cleanly + fallback when compCanvas lacks captureStream
+  const viewDuringFrames = [];
+  const recFloat = createTurntableRecorder({
+    store,
+    MediaRecorder: MockMediaRecorder,
+    requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    scene,
+    camera,
+    renderer,
+    controls,
+    upAxisController: upAxisCtrl,
+    renderFrameForCapture: async (rw, rh) => {
+      viewDuringFrames.push({
+        rw,
+        rh,
+        enabled: Boolean(camera.view?.enabled),
+        offsetX: camera.view?.offsetX,
+        offsetY: camera.view?.offsetY
+      });
+    },
+    postHostMessage: () => true
+  });
+
+  const resFloat = await recFloat.recordTurntableVideo({
+    durationSec: 0.1,
+    fps: 20,
+    width: 1280,
+    height: 720,
+    overlay: {
+      enabled: true,
+      layoutStyle: 'floating_card',
+      safeCameraShift: { offsetX: 0.1, offsetY: -0.05 },
+      createCanvas: (w, h) => makeMockCanvas(w, h, false)
+    }
+  });
+  assert.equal(resFloat.overlayApplied, true);
+  assert.equal(resFloat.viewportHeight, 720);
+  assert.equal(domCaptureCalls, 1, 'fallback gracefully to renderer.domElement when compCanvas lacks captureStream');
+  assert.equal(viewDuringFrames[0].enabled, true);
+  assert.equal(viewDuringFrames[0].offsetX, 128);
+  assert.equal(viewDuringFrames[0].offsetY, -36);
+  assert.equal(camera.view.enabled, false, 'floating_card view offset must be cleared in finally');
+
+  // 4c. Disabled overlay preserves raw path & overlayApplied: false
+  const resOff = await recFloat.recordTurntableVideo({
+    durationSec: 0.1,
+    fps: 20,
+    width: 1280,
+    height: 720,
+    overlay: { enabled: false, layoutStyle: 'off' }
+  });
+  assert.equal(resOff.overlayApplied, false);
+  assert.equal(resOff.viewportHeight, 720);
+});
+
+test('T17 shotPackExporter: forwards projectionStandard (iso default vs asme), fourView, overlay opts & logs standard in README_Specs.txt', async () => {
+  const THREE = await import('three');
+  const { unzipSync, strFromU8 } = await import('fflate');
+  const { exportClientShotPack, uint8ArrayToBase64 } = await toolsMod('shotPackExporter.js');
+  const { createUpAxisController } = await renderMod('upAxisFrame.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const store = createCadStore();
+  store.set('currentLoadedModelName', 'ISO_Housing.step', { silent: true });
+  const upAxisCtrl = createUpAxisController(store);
+  upAxisCtrl.setMode('Y');
+
+  const modelGroup = new THREE.Group();
+  modelGroup.add(new THREE.Mesh(new THREE.BoxGeometry(50, 30, 20), new THREE.MeshStandardMaterial()));
+  modelGroup.updateMatrixWorld(true);
+
+  const camera = new THREE.PerspectiveCamera(45, 16 / 9, 0.1, 5000);
+  camera.position.set(120, 80, 120);
+  camera.lookAt(0, 0, 0);
+  const controls = { target: new THREE.Vector3(0, 0, 0), autoRotate: false, update() {} };
+
+  // 1. Default ISO-E ('iso')
+  const isoCalls = [];
+  const resIso = await exportClientShotPack({
+    store,
+    camera,
+    controls,
+    modelGroup,
+    upAxisController: upAxisCtrl,
+    postHostMessage: () => true,
+    renderSingleCapture: async (opts) => {
+      isoCalls.push({
+        viewKey: opts.viewKey,
+        projectionStandard: opts.projectionStandard,
+        layoutStyle: opts.layoutStyle,
+        hudScale: opts.hudScale,
+        sheetTheme: opts.sheetTheme,
+        autoOverallDims: opts.autoOverallDims,
+        fourView: opts.fourView,
+        titleBlockMode: opts.titleBlockMode,
+        posX: camera.position.x
+      });
+      return 'data:image/png;base64,' + uint8ArrayToBase64(VALID_PNG_BYTES);
+    }
+  }, {
+    includeSpecSheet: true,
+    layoutStyle: 'architectural_strip',
+    hudScale: 1.25,
+    sheetTheme: 'blueprint',
+    autoOverallDims: true,
+    date: '2026-12-14'
+  });
+
+  const isoZip = unzipSync(resIso.zipBytes);
+  assert.ok(isoZip['04_Right.png']);
+  assert.ok(isoZip['06_ISO_SpecSheet.png']);
+  const isoSpecs = strFromU8(isoZip['README_Specs.txt']);
+  assert.ok(isoSpecs.includes('Projection Standard: ISO 128-30 First-Angle (E)'));
+  for (const call of isoCalls) {
+    assert.equal(call.projectionStandard, 'iso');
+    assert.equal(call.layoutStyle, 'architectural_strip');
+    assert.equal(call.hudScale, 1.25);
+    assert.equal(call.sheetTheme, 'blueprint');
+    assert.equal(call.autoOverallDims, true);
+  }
+  const isoRightCall = isoCalls.find((c) => c.viewKey === 'right');
+  assert.ok(isoRightCall && isoRightCall.posX < -10, 'ISO-E right view must shoot from left side (-rightDir)');
+  const isoSpecCall = isoCalls.find((c) => c.viewKey === 'spec_sheet');
+  assert.ok(isoSpecCall && isoSpecCall.fourView === true && isoSpecCall.autoOverallDims === true);
+
+  // 2. Explicit ASME-A ('asme')
+  const asmeCalls = [];
+  const resAsme = await exportClientShotPack({
+    store,
+    camera,
+    controls,
+    modelGroup,
+    upAxisController: upAxisCtrl,
+    postHostMessage: () => true,
+    renderSingleCapture: async (opts) => {
+      asmeCalls.push({
+        viewKey: opts.viewKey,
+        projectionStandard: opts.projectionStandard,
+        fourView: opts.fourView,
+        autoOverallDims: opts.autoOverallDims,
+        posX: camera.position.x
+      });
+      return 'data:image/png;base64,' + uint8ArrayToBase64(VALID_PNG_BYTES);
+    }
+  }, {
+    projectionStandard: 'asme',
+    includeSpecSheet: true,
+    autoOverallDims: false,
+    date: '2026-12-14'
+  });
+
+  const asmeZip = unzipSync(resAsme.zipBytes);
+  const asmeSpecs = strFromU8(asmeZip['README_Specs.txt']);
+  assert.ok(asmeSpecs.includes('Projection Standard: ASME Y14.3 Third-Angle (A)'));
+  const asmeRightCall = asmeCalls.find((c) => c.viewKey === 'right');
+  assert.ok(asmeRightCall && asmeRightCall.posX > 10, 'ASME-A right view must shoot from right side (+rightDir)');
+  const asmeSpecCall = asmeCalls.find((c) => c.viewKey === 'spec_sheet');
+  assert.ok(asmeSpecCall && asmeSpecCall.fourView === true && asmeSpecCall.projectionStandard === 'asme' && asmeSpecCall.autoOverallDims === false);
+});
+
+// =============================================================
 // Runner
 // =============================================================
 (async () => {

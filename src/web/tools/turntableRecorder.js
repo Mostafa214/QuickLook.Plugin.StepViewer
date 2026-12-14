@@ -161,6 +161,18 @@ function stopStreamTracks(streamObj) {
 }
 
 /**
+ * @typedef {Object} TurntableOverlayConfig
+ * @property {boolean} [enabled]
+ * @property {'architectural_strip'|'floating_card'|'clean_studio'|'off'} [layoutStyle]
+ * @property {number} [footerHeightPx]
+ * @property {{ offsetX: number, offsetY: number }} [safeCameraShift]
+ * @property {string} [backdropColor]
+ * @property {(ctx: any, w: number, h: number) => void} [drawStaticFooter]
+ * @property {(ctx: any, w: number, h: number, frameMeta: { frameIndex: number, totalFrames: number, t: number, angleDeg: number, explodePercent: number }) => void} [drawFrameHud]
+ * @property {(w: number, h: number) => any} [createCanvas]
+ */
+
+/**
  * Create a 360-degree RealView Turntable WebM video recorder controller.
  *
  * @param {{
@@ -279,7 +291,8 @@ export function createTurntableRecorder(deps = {}) {
    *   onProgress?: (percent: number) => void,
    *   fileName?: string,
    *   modelName?: string,
-   *   date?: string
+   *   date?: string,
+   *   overlay?: TurntableOverlayConfig
    * }} [options]
    */
   async function recordTurntableVideo(options = {}) {
@@ -310,14 +323,6 @@ export function createTurntableRecorder(deps = {}) {
       throw new Error('Viewport scene or renderer is not initialized for turntable recording');
     }
 
-    const captureCanvas = (typeof deps.getCaptureCanvas === 'function' ? deps.getCaptureCanvas() : null)
-      || renderer?.domElement
-      || null;
-    const captureCanvasAny = /** @type {any} */ (captureCanvas);
-    if (!captureCanvasAny || typeof captureCanvasAny.captureStream !== 'function') {
-      throw new Error('Canvas captureStream() is unavailable for turntable recording');
-    }
-
     const durationSec = (typeof options.durationSec === 'number' && Number.isFinite(options.durationSec) && options.durationSec > 0)
       ? options.durationSec
       : 6;
@@ -333,6 +338,58 @@ export function createTurntableRecorder(deps = {}) {
     const includeExplode = Boolean(options.includeExplode);
     const easeExplode = options.easeExplode !== false;
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+
+    const overlay = options.overlay && typeof options.overlay === 'object' ? options.overlay : null;
+    const rawLayoutStyle = overlay?.layoutStyle ? String(overlay.layoutStyle).trim().toLowerCase() : '';
+    const layoutStyle = rawLayoutStyle
+      || (overlay && Number(overlay.footerHeightPx) > 0 ? 'architectural_strip' : 'clean_studio');
+    const overlayRequested = Boolean(overlay && overlay.enabled && layoutStyle !== 'off');
+
+    /** @param {number} w @param {number} h @returns {any} */
+    const makeOffscreenCanvas = (w, h) => {
+      if (overlay && typeof overlay.createCanvas === 'function') {
+        const c = overlay.createCanvas(w, h);
+        if (c) {
+          if (typeof c.width === 'number' && c.width !== w) c.width = w;
+          if (typeof c.height === 'number' && c.height !== h) c.height = h;
+        }
+        return c;
+      }
+      if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        return c;
+      }
+      return null;
+    };
+
+    const baseCaptureCanvas = (typeof deps.getCaptureCanvas === 'function' ? deps.getCaptureCanvas() : null)
+      || renderer?.domElement
+      || null;
+
+    /** @type {any} */
+    let compCanvas = null;
+    /** @type {any} */
+    let compCtx = null;
+    if (overlayRequested) {
+      compCanvas = makeOffscreenCanvas(width, height);
+      compCtx = compCanvas && typeof compCanvas.getContext === 'function' ? compCanvas.getContext('2d') : null;
+    }
+    const usedCompositeCanvas = Boolean(overlayRequested && compCanvas && compCtx);
+    const streamSourceCanvas = /** @type {any} */ (
+      (usedCompositeCanvas && compCanvas && typeof compCanvas.captureStream === 'function')
+        ? compCanvas
+        : baseCaptureCanvas
+    );
+    if (!streamSourceCanvas || typeof streamSourceCanvas.captureStream !== 'function') {
+      throw new Error('Canvas captureStream() is unavailable for turntable recording');
+    }
+
+    const renderW = width;
+    const renderH = (usedCompositeCanvas && layoutStyle === 'architectural_strip')
+      ? Math.max(64, height - Math.round(Number(overlay?.footerHeightPx) || 0))
+      : height;
 
     const mimeType = selectSupportedWebmMimeType(RecorderCtor);
 
@@ -384,7 +441,7 @@ export function createTurntableRecorder(deps = {}) {
         camAny.view.enabled = false;
       }
 
-      const targetAspect = width / height;
+      const targetAspect = renderW / renderH;
       if (camAny.isOrthographicCamera) {
         const baseHalfH = (camAny.userData && typeof camAny.userData.baseHalfH === 'number' && camAny.userData.baseHalfH > 0)
           ? camAny.userData.baseHalfH
@@ -396,14 +453,33 @@ export function createTurntableRecorder(deps = {}) {
       } else {
         camAny.aspect = targetAspect;
       }
+
+      if (usedCompositeCanvas && layoutStyle === 'floating_card' && overlay?.safeCameraShift) {
+        const shiftX = Math.round(width * (Number(overlay.safeCameraShift.offsetX) || 0));
+        const shiftY = Math.round(height * (Number(overlay.safeCameraShift.offsetY) || 0));
+        if (shiftX !== 0 || shiftY !== 0) {
+          if (typeof camAny.setViewOffset === 'function') {
+            camAny.setViewOffset(width, height, shiftX, shiftY, width, height);
+          } else if (camAny.view) {
+            camAny.view.enabled = true;
+            camAny.view.fullWidth = width;
+            camAny.view.fullHeight = height;
+            camAny.view.offsetX = shiftX;
+            camAny.view.offsetY = shiftY;
+            camAny.view.width = width;
+            camAny.view.height = height;
+          }
+        }
+      }
+
       camera.updateProjectionMatrix?.();
 
       if (!renderFrameForCapture && renderer) {
         renderer.setPixelRatio?.(1);
-        renderer.setSize?.(width, height, false);
+        renderer.setSize?.(renderW, renderH, false);
       }
 
-      const stream = captureCanvasAny.captureStream(fps);
+      const stream = streamSourceCanvas.captureStream(fps);
       activeStream = stream;
       const videoTracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
 
@@ -465,6 +541,22 @@ export function createTurntableRecorder(deps = {}) {
       }
       const initialUp = (prevCamUp && prevCamUp.lengthSq() > 1e-10) ? prevCamUp.clone() : upVec.clone();
 
+      // Pre-render static footer ONCE onto an offscreen canvas so frame loop only blits
+      /** @type {any} */
+      let staticFooterCanvas = null;
+      let staticFooterNeedsDirectDraw = false;
+      if (usedCompositeCanvas && overlay && typeof overlay.drawStaticFooter === 'function') {
+        const footerCanvas = makeOffscreenCanvas(width, height);
+        const footerCtx = footerCanvas && typeof footerCanvas.getContext === 'function' ? footerCanvas.getContext('2d') : null;
+        if (footerCanvas && footerCtx && footerCanvas !== compCanvas) {
+          footerCtx.clearRect?.(0, 0, width, height);
+          overlay.drawStaticFooter(footerCtx, width, height);
+          staticFooterCanvas = footerCanvas;
+        } else {
+          staticFooterNeedsDirectDraw = true;
+        }
+      }
+
       onProgress?.(0);
 
       for (let i = 0; i < totalFrames; i++) {
@@ -472,6 +564,7 @@ export function createTurntableRecorder(deps = {}) {
 
         const t = totalFrames <= 1 ? 1 : i / (totalFrames - 1);
         const angle = t * Math.PI * 2;
+        const angleDeg = Math.round(t * 360) % 360;
         const rotQuat = new THREE.Quaternion().setFromAxisAngle(upVec, angle);
         const rotatedOffset = initialOffset.clone().applyQuaternion(rotQuat);
         const rotatedUp = initialUp.clone().applyQuaternion(rotQuat).normalize();
@@ -484,20 +577,56 @@ export function createTurntableRecorder(deps = {}) {
         }
         controls?.update?.();
 
+        let frameExplodePercent = prevExplodePct;
         if (includeExplode === true && bodies.length > 1 && explodedView && typeof explodedView.setExplodeProgress === 'function') {
           const s = Math.sin(Math.PI * t);
           const wave = easeExplode !== false ? s * s * (3 - 2 * s) : s;
           const pct = Math.max(0, Math.min(85, 85 * wave));
           explodedView.setExplodeProgress(pct, false);
           didMutateExplode = true;
+          frameExplodePercent = pct;
         }
 
         if (renderFrameForCapture) {
-          await renderFrameForCapture(width, height, { frameIndex: i, totalFrames, t, angle });
+          await renderFrameForCapture(renderW, renderH, {
+            frameIndex: i,
+            totalFrames,
+            t,
+            angle,
+            angleDeg,
+            explodePercent: frameExplodePercent
+          });
         } else {
           renderer.setPixelRatio?.(1);
-          renderer.setSize?.(width, height, false);
+          renderer.setSize?.(renderW, renderH, false);
           renderer.render(scene, camera);
+        }
+
+        if (usedCompositeCanvas && compCtx) {
+          if (overlay?.backdropColor) {
+            compCtx.fillStyle = overlay.backdropColor;
+            compCtx.fillRect?.(0, 0, width, height);
+          } else {
+            compCtx.clearRect?.(0, 0, width, height);
+          }
+          const source3d = baseCaptureCanvas || renderer?.domElement || null;
+          if (source3d && typeof compCtx.drawImage === 'function') {
+            compCtx.drawImage(source3d, 0, 0, renderW, renderH);
+          }
+          if (staticFooterCanvas && typeof compCtx.drawImage === 'function') {
+            compCtx.drawImage(staticFooterCanvas, 0, 0);
+          } else if (staticFooterNeedsDirectDraw && overlay && typeof overlay.drawStaticFooter === 'function') {
+            overlay.drawStaticFooter(compCtx, width, height);
+          }
+          if (overlay && typeof overlay.drawFrameHud === 'function') {
+            overlay.drawFrameHud(compCtx, width, height, {
+              frameIndex: i,
+              totalFrames,
+              t,
+              angleDeg,
+              explodePercent: frameExplodePercent
+            });
+          }
         }
 
         for (let vt = 0; vt < videoTracks.length; vt++) {
@@ -533,7 +662,9 @@ export function createTurntableRecorder(deps = {}) {
           cancelled: true,
           saved: false,
           mimeType,
-          frameCount: renderedFrames
+          frameCount: renderedFrames,
+          viewportHeight: renderH,
+          overlayApplied: Boolean(usedCompositeCanvas)
         };
       }
 
@@ -583,7 +714,9 @@ export function createTurntableRecorder(deps = {}) {
         frameCount: renderedFrames,
         durationSec,
         width,
-        height
+        height,
+        viewportHeight: renderH,
+        overlayApplied: Boolean(usedCompositeCanvas)
       };
     } finally {
       clearPendingFrameWait();
