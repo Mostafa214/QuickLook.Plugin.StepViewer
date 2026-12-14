@@ -1668,6 +1668,585 @@ body.drawer-resizing .hints {
   border-left-color: var(--token-accent-primary);
 }
 
+/* Tree Node SVG Icons & Selection Focus */
+.tree-node-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  color: var(--token-text-secondary);
+}
+
+.tree-node-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-row-selected {
+  background: var(--token-bg-item-active);
+  border-color: var(--token-accent-primary);
+}
+
+.tree-node-row:focus-visible,
+.tree-subtab-btn:focus-visible,
+.tree-icon-btn:focus-visible,
+.tree-filter-pill:focus-visible,
+.tree-multi-btn:focus-visible,
+.tree-context-item:focus-visible,
+.hole-instance-btn:focus-visible,
+.sec-cap-style-btn:focus-visible,
+.sec-quick-ratio-btn:focus-visible,
+.measure-pin-focus-btn:focus-visible {
+  outline: 2px solid var(--token-accent-primary);
+  outline-offset: 1px;
+}
+
+/* Pro 4-Tab Tree Sub-Header & Controls */
+.tree-subtab-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+  margin-bottom: 8px;
+}
+
+.tree-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--token-radius-sm, 4px);
+  background: transparent;
+  color: var(--token-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tree-subtab-btn:hover {
+  background: var(--token-bg-item-hover);
+  color: var(--token-text-primary);
+}
+
+.tree-subtab-btn.active,
+.tree-subtab-btn[aria-selected="true"] {
+  background: var(--token-bg-item-active);
+  color: var(--token-accent-primary);
+  border-color: var(--token-accent-primary);
+  font-weight: 600;
+}
+
+.tree-subtab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(234, 88, 12, 0.14);
+  color: var(--token-accent-primary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.tree-subpane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.tree-visible-counter {
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--token-text-secondary);
+  white-space: nowrap;
+}
+
+.tree-node-type-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--token-text-secondary);
+}
+
+.tree-cad-icon,
+.sw-feature-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.tree-search-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tree-search-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tree-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tree-icon-btn:hover {
+  background: var(--token-bg-item-hover);
+  color: var(--token-text-primary);
+  border-color: var(--token-border-strong, var(--token-border-subtle));
+}
+
+.tree-icon-btn.active {
+  background: var(--token-bg-item-active);
+  color: var(--token-accent-primary);
+  border-color: var(--token-accent-primary);
+}
+
+.tree-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.tree-filter-pill {
+  padding: 3px 8px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: 999px;
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.tree-filter-pill:hover {
+  background: var(--token-bg-item-hover);
+  color: var(--token-text-primary);
+}
+
+.tree-filter-pill.active,
+.tree-filter-pill[aria-pressed="true"] {
+  background: var(--token-bg-item-active);
+  color: var(--token-accent-primary);
+  border-color: var(--token-accent-primary);
+  font-weight: 600;
+}
+
+.tree-multiselect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-accent-primary);
+  border-radius: var(--token-radius-md);
+  font-size: 11px;
+}
+
+.tree-multiselect-summary {
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--token-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tree-multiselect-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tree-node.selected,
+.tree-node.multi-selected {
+  border-color: var(--token-accent-primary);
+  background: var(--token-bg-item-active);
+}
+
+/* Right-Click Context Menu for Assembly Tree Nodes */
+.tree-context-menu {
+  position: fixed;
+  z-index: var(--token-z-popover, 55);
+  min-width: 188px;
+  max-width: 244px;
+  padding: 4px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-strong, var(--token-border-subtle));
+  border-radius: var(--token-radius-md);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tree-context-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--token-radius-sm, 4px);
+  background: transparent;
+  color: var(--token-text-primary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-context-menu-item:hover {
+  background: var(--token-bg-item-hover);
+  color: var(--token-accent-primary);
+}
+
+.tree-context-menu-item:focus-visible {
+  outline: 2px solid var(--token-accent-primary);
+  outline-offset: 1px;
+}
+
+.tree-context-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--token-border-subtle);
+}
+
+/* Tab 1B: SolidWorks FeatureManager Tree */
+.sw-feature-node-wrap,
+.sw-feature-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sw-feature-children {
+  padding-left: 14px;
+  border-left: 1px solid var(--token-border-subtle);
+  margin-left: 7px;
+}
+
+.sw-feature-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: var(--token-radius-sm, 4px);
+  font-size: 11.5px;
+  color: var(--token-text-primary);
+  border: 1px solid transparent;
+  cursor: default;
+}
+
+.sw-feature-folder {
+  cursor: pointer;
+}
+
+.sw-feature-row:hover {
+  background: var(--token-bg-item-hover);
+}
+
+.sw-feature-chevron,
+.sw-feature-spacer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--token-text-secondary);
+}
+
+.sw-feature-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--token-text-secondary);
+}
+
+.sw-feature-row.sw-feature-suppressed {
+  opacity: 0.58;
+  color: var(--token-text-muted, var(--token-text-secondary));
+}
+
+.sw-feature-row.sw-feature-suppressed .sw-feature-name {
+  text-decoration: line-through;
+}
+
+.sw-feature-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-feature-count {
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: 10px;
+  color: var(--token-text-secondary);
+  flex-shrink: 0;
+}
+
+.sw-suppressed-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-size: 9.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+/* Tab 1C: Holes & Cylindrical Faces */
+.hole-group-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+}
+
+.hole-group-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--token-text-primary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hole-group-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hole-group-kind {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--token-text-secondary);
+  flex-shrink: 0;
+}
+
+.hole-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hole-instance-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: transparent;
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hole-instance-btn:hover {
+  background: var(--token-bg-item-hover);
+  border-color: var(--token-accent-primary);
+  color: var(--token-text-primary);
+}
+
+.hole-instance-btn.active {
+  background: var(--token-bg-item-active);
+  border-color: var(--token-accent-primary);
+  color: var(--token-accent-primary);
+  font-weight: 600;
+}
+
+/* Tab 1D: SolidWorks & CAD Properties */
+.tree-props-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.sw-props-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+}
+
+.sw-props-heading {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--token-text-secondary);
+}
+
+.sw-props-table {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.sw-prop-row {
+  display: grid;
+  grid-template-columns: minmax(76px, 102px) minmax(0, 1fr) auto;
+  gap: 4px 6px;
+  align-items: baseline;
+}
+
+.sw-prop-key {
+  color: var(--token-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-prop-val {
+  color: var(--token-text-primary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+  word-break: break-word;
+}
+
+.sw-prop-scope {
+  font-size: 9.5px;
+  color: var(--token-text-muted, var(--token-text-secondary));
+  white-space: nowrap;
+}
+
+.sw-configs-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sw-config-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--token-border-subtle);
+  background: var(--token-bg-panel, transparent);
+  color: var(--token-text-secondary);
+  font-size: 10.5px;
+}
+
+.sw-config-row.active {
+  border-color: var(--token-accent-primary);
+  color: var(--token-accent-primary);
+  font-weight: 600;
+}
+
+.sw-config-active-pill {
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(234, 88, 12, 0.14);
+  color: var(--token-accent-primary);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.sw-mass-compare-grid {
+  display: grid;
+  grid-template-columns: 58px repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+  font-size: 11px;
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+.sw-mass-hdr {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--token-text-secondary);
+  border-bottom: 1px solid var(--token-border-subtle);
+  padding-bottom: 2px;
+}
+
+.sw-mass-lbl {
+  color: var(--token-text-secondary);
+}
+
+.sw-mass-val {
+  color: var(--token-text-primary);
+}
+
+.tree-subtab-empty {
+  padding: 12px 10px;
+  border: 1px dashed var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+  color: var(--token-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-align: center;
+}
+
 /* ==========================================================================
    Tab 2: Smart Measure & Tab 4: Physical Properties / Mass
    ========================================================================== */
@@ -1754,6 +2333,260 @@ body.drawer-resizing .hints {
   gap: 8px;
 }
 
+.measure-pins-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Section Pro: Align to Face, Cut Area, Quick Ratios & Cap Style */
+.sec-quick-ratios {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.sec-cap-style-row {
+  display: grid;
+  grid-template-columns: auto repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 4px;
+}
+
+.sec-quick-ratio-btn,
+.sec-cap-style-btn {
+  padding: 4px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.sec-quick-ratio-btn:hover,
+.sec-cap-style-btn:hover {
+  background: var(--token-bg-item-hover);
+  color: var(--token-text-primary);
+}
+
+.sec-quick-ratio-btn.active,
+.sec-cap-style-btn.active,
+.sec-cap-style-btn[aria-pressed="true"] {
+  background: var(--token-bg-item-active);
+  color: var(--token-accent-primary);
+  border-color: var(--token-accent-primary);
+  font-weight: 600;
+}
+
+.sec-area-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: var(--token-bg-panel-elevated);
+  font-size: 11px;
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
+/* Mass Breakdown & Print Cost Extensions */
+.infill-price-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--token-text-secondary);
+}
+
+.infill-price-row input[type="number"] {
+  width: 78px;
+  padding: 3px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-primary);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  text-align: right;
+}
+
+.mass-breakdown-details {
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+  background: var(--token-bg-panel-elevated);
+  padding: 6px 8px;
+}
+
+.mass-breakdown-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--token-text-primary);
+  cursor: pointer;
+}
+
+.mass-breakdown-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.mass-breakdown-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px;
+  align-items: center;
+  font-size: 10.5px;
+  padding: 3px 4px;
+  border-radius: 3px;
+}
+
+.mass-breakdown-row:hover {
+  background: var(--token-bg-item-hover);
+}
+
+.mass-breakdown-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--token-text-primary);
+}
+
+.mass-breakdown-val,
+.mass-breakdown-pct {
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+  color: var(--token-text-secondary);
+}
+
+/* Wall Thickness HUD Legend & Analysis Action Rows */
+#wall-thickness-legend {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  z-index: var(--token-z-panel, 30);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 196px;
+  padding: 8px 10px;
+  background: var(--token-bg-panel-elevated);
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-md);
+  color: var(--token-text-primary);
+  font-size: 11px;
+  pointer-events: auto;
+  transition: right 180ms ease;
+}
+
+#wall-thickness-legend[hidden] {
+  display: none !important;
+}
+
+body.drawer-open #wall-thickness-legend {
+  right: 376px;
+}
+
+.wt-legend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+}
+
+.wt-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--token-text-secondary);
+}
+
+.wt-dot,
+.dot-wt-thin,
+.dot-wt-warn,
+.dot-wt-safe {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dot-wt-thin {
+  background: #ef4444;
+}
+
+.dot-wt-warn {
+  background: #f59e0b;
+}
+
+.dot-wt-safe {
+  background: #22c55e;
+}
+
+.analysis-row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.collision-pair-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: transparent;
+  color: var(--token-text-primary);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.collision-pair-row:hover {
+  background: var(--token-bg-item-hover);
+  border-color: var(--token-accent-primary);
+  color: var(--token-accent-primary);
+}
+
+.wall-thickness-probe-readout {
+  padding: 4px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 4px);
+  background: var(--token-bg-panel-elevated);
+  font-family: var(--token-font-mono, 'JetBrains Mono', ui-monospace, monospace);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--token-text-primary);
+  user-select: text;
+}
+
 .measure-pins-title {
   font-size: 10px;
   font-weight: 700;
@@ -1792,6 +2625,26 @@ body.drawer-resizing .hints {
   border-radius: var(--token-radius-md);
   font-size: 11px;
   color: var(--token-text-primary);
+}
+
+.measure-pin-focus-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.measure-pin-focus-btn:hover {
+  color: var(--token-accent-primary);
 }
 
 #btn-clear-measure {
@@ -3821,6 +4674,8 @@ body.clean-hud #btn-drawer-edge-toggle,
 body.clean-hud #inspector-drawer,
 body.clean-hud #update-compact-container,
 body.clean-hud #draft-angle-legend,
+body.clean-hud #wall-thickness-legend,
+body.clean-hud #tree-context-menu,
 body.clean-hud #isolate-banner {
   display: none !important;
 }

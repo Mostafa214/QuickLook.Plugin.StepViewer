@@ -99,6 +99,34 @@
         </div>
       </div>
     </div>
+
+    <!-- Wall Thickness DFM Legend Overlay -->
+    <div id="wall-thickness-legend" class="draft-angle-legend wall-thickness-legend" style="display: none;" aria-hidden="true" role="region" aria-label="Wall Thickness DFM Legend">
+      <div class="legend-header">
+        <div class="legend-title-row">
+          <svg class="legend-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="1"/>
+            <path d="M9 4v16M15 4v16"/>
+          </svg>
+          <span class="legend-title">Wall DFM</span>
+        </div>
+        <span id="wt-legend-threshold-badge" class="legend-threshold-badge">1.5 / 3.0 mm</span>
+      </div>
+      <div class="legend-zones">
+        <div class="legend-zone-item zone-undercut" title="Thin wall below minimum threshold">
+          <span class="legend-zone-dot dot-wt-thin"></span>
+          <span class="legend-zone-text" id="wt-legend-thin-label">&lt; 1.5 mm (Thin)</span>
+        </div>
+        <div class="legend-zone-item zone-warning" title="Caution zone between min and target">
+          <span class="legend-zone-dot dot-wt-warn"></span>
+          <span class="legend-zone-text" id="wt-legend-warn-label">1.5-3.0 mm (Warn)</span>
+        </div>
+        <div class="legend-zone-item zone-safe" title="Safe wall thickness at or above target">
+          <span class="legend-zone-dot dot-wt-safe"></span>
+          <span class="legend-zone-text" id="wt-legend-safe-label">&gt;= 3.0 mm (Safe)</span>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Compact In-App 1-Click Auto-Updater Widget -->
@@ -665,78 +693,142 @@
               <span class="tree-title">Model Tree</span>
               <span id="tree-body-count" class="tree-count-badge">0 Bodies</span>
             </div>
+            <span id="tree-visible-counter" class="tree-visible-counter selectable-text">0 / 0 Visible</span>
           </div>
 
-          <!-- Batch Control Bar -->
-          <div class="tree-batch-bar">
-            <button id="btn-tree-showall" class="tree-batch-btn" title="Show all bodies">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
-              <span>Show All</span>
+          <!-- 4-Sub-Tab Segmented Navigation -->
+          <div id="tree-subtab-bar" class="tree-subtab-bar" role="tablist" aria-label="Model Tree Sub-Tabs">
+            <button type="button" id="btn-tree-tab-bodies" class="tree-subtab-btn active" role="tab" aria-selected="true" data-tree-tab="bodies">Bodies</button>
+            <button type="button" id="btn-tree-tab-sw" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="sw">
+              <span>SW Features</span>
+              <span id="tree-sw-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
-            <button id="btn-tree-solidall" class="tree-batch-btn" title="Make all bodies solid">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/></svg>
-              <span>Solid All</span>
+            <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes">
+              <span>Holes &amp; Faces</span>
+              <span id="tree-holes-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
-            <button id="btn-tree-autocolor" class="tree-batch-btn" title="Auto-colorize all assembly bodies">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z"/></svg>
-              <span>Colors</span>
-            </button>
-            <button id="btn-tree-resetiso" class="tree-batch-btn" title="Reset isolation">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
-              <span>All</span>
-            </button>
+            <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props">Properties</button>
           </div>
 
-          <!-- Assembly BOM Export Bar -->
-          <div class="tree-bom-bar">
-            <button type="button" id="btn-export-bom-csv" class="tree-batch-btn tree-bom-btn" title="Download Assembly Bill of Materials as CSV">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                <polyline points="14 2 14 8 20 8"/>
-                <line x1="8" y1="13" x2="16" y2="13"/>
-                <line x1="8" y1="17" x2="16" y2="17"/>
-              </svg>
-              <span>Export BOM CSV</span>
-            </button>
-            <button type="button" id="btn-copy-bom" class="tree-batch-btn tree-bom-btn" title="Copy Assembly Bill of Materials table to clipboard (Excel/Sheets TSV)">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-              </svg>
-              <span>Copy BOM</span>
-            </button>
-          </div>
-
-          <!-- Interactive Exploded View Section -->
-          <div id="tree-explode-section" class="tree-explode-section" style="display: none;">
-            <div class="tree-explode-header">
-              <span class="tree-explode-title">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8l4 4-4 4M20 8l-4 4 4 4M12 4v4M12 16v4M8 12h8"/></svg>
-                <span>Exploded View</span>
-              </span>
-              <span id="explode-percent-label" class="explode-percent-label">0%</span>
+          <!-- Sub-Pane 1: Bodies & Assemblies -->
+          <div id="tree-subpane-bodies" class="tree-subpane" style="display: flex;">
+            <div class="tree-search-row">
+              <input type="search" id="tree-search-input" class="tree-search-input" placeholder="Filter parts &amp; assemblies..." aria-label="Filter parts and assemblies" />
+              <button type="button" id="btn-tree-expand-all" class="tree-icon-btn" title="Expand All Sub-Assemblies" aria-label="Expand All">+</button>
+              <button type="button" id="btn-tree-collapse-all" class="tree-icon-btn" title="Collapse All Sub-Assemblies" aria-label="Collapse All">-</button>
             </div>
-            <div class="tree-explode-controls">
-              <input type="range" id="explode-slider" min="0" max="100" value="0" class="explode-slider" title="Drag to explode assembly">
-              <div class="tree-explode-btns">
-                <button id="btn-explode-toggle" class="btn-explode-action" title="Toggle Auto-Explode / Collapse [X]">Explode</button>
-                <label class="explode-trail-toggle" title="Show SolidWorks-style dashed assembly trails">
-                  <input type="checkbox" id="chk-explode-trails" checked>
-                  <span>Trails</span>
-                </label>
-                <button id="btn-explode-reset" class="btn-explode-action" title="Reset assembly to 0%">Reset</button>
-              </div>
-              <div class="explode-mode-group" role="group" aria-label="Explode Trajectory Axis">
-                <button type="button" class="btn-xs explode-mode-btn active" id="btn-explode-radial" data-explode-mode="radial" title="Radial 3D Explosion">Radial</button>
-                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-x" data-explode-mode="axial_x" title="Axial X Explosion">Axial X</button>
-                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-y" data-explode-mode="axial_y" title="Axial Y Explosion">Axial Y</button>
-                <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-z" data-explode-mode="axial_z" title="Axial Z Explosion">Axial Z</button>
+
+            <div class="tree-filter-pills" role="group" aria-label="Visibility Filter">
+              <button type="button" id="tree-filter-all" class="tree-filter-pill active" data-tree-filter="all" aria-pressed="true">All</button>
+              <button type="button" id="tree-filter-visible" class="tree-filter-pill" data-tree-filter="visible" aria-pressed="false">Visible</button>
+              <button type="button" id="tree-filter-hidden" class="tree-filter-pill" data-tree-filter="hidden" aria-pressed="false">Hidden</button>
+            </div>
+
+            <!-- Batch Control Bar -->
+            <div class="tree-batch-bar">
+              <button type="button" id="btn-tree-showall" class="tree-batch-btn" title="Show all bodies">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                <span>Show All</span>
+              </button>
+              <button type="button" id="btn-tree-solidall" class="tree-batch-btn" title="Make all bodies solid">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/></svg>
+                <span>Solid</span>
+              </button>
+              <button type="button" id="btn-tree-invert" class="tree-batch-btn" title="Invert visibility of all bodies">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" fill-opacity="0.25"/></svg>
+                <span>Invert</span>
+              </button>
+              <button type="button" id="btn-tree-autocolor" class="tree-batch-btn" title="Auto-colorize all assembly bodies">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z"/></svg>
+                <span>Colors</span>
+              </button>
+              <button type="button" id="btn-tree-resetiso" class="tree-batch-btn" title="Reset isolation">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
+                <span>All</span>
+              </button>
+            </div>
+
+            <!-- Contextual Multi-Select Batch Action Bar -->
+            <div id="tree-multiselect-bar" class="tree-multiselect-bar" style="display: none;">
+              <div id="tree-multiselect-summary" class="tree-multiselect-summary selectable-text">0 Selected</div>
+              <div class="tree-multiselect-actions">
+                <button type="button" id="btn-tree-multi-hide" class="btn-xs">Hide</button>
+                <button type="button" id="btn-tree-multi-ghost" class="btn-xs">Ghost</button>
+                <button type="button" id="btn-tree-multi-isolate" class="btn-xs">Isolate</button>
+                <button type="button" id="btn-tree-multi-clear" class="btn-xs">Clear</button>
               </div>
             </div>
+
+            <!-- Assembly BOM Export Bar -->
+            <div class="tree-bom-bar">
+              <button type="button" id="btn-export-bom-csv" class="tree-batch-btn tree-bom-btn" title="Download Assembly Bill of Materials as CSV">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                  <polyline points="14 2 14 8 20 8"/>
+                  <line x1="8" y1="13" x2="16" y2="13"/>
+                  <line x1="8" y1="17" x2="16" y2="17"/>
+                </svg>
+                <span>Export BOM CSV</span>
+              </button>
+              <button type="button" id="btn-copy-bom" class="tree-batch-btn tree-bom-btn" title="Copy Assembly Bill of Materials table to clipboard (Excel/Sheets TSV)">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+                </svg>
+                <span>Copy BOM</span>
+              </button>
+            </div>
+
+            <!-- Interactive Exploded View Section -->
+            <div id="tree-explode-section" class="tree-explode-section" style="display: none;">
+              <div class="tree-explode-header">
+                <span class="tree-explode-title">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l4 4-4 4M20 8l-4 4 4 4M12 4v4M12 16v4M8 12h8"/></svg>
+                  <span>Exploded View</span>
+                </span>
+                <span id="explode-percent-label" class="explode-percent-label">0%</span>
+              </div>
+              <div class="tree-explode-controls">
+                <input type="range" id="explode-slider" min="0" max="100" value="0" class="explode-slider" title="Drag to explode assembly" aria-label="Explode percentage">
+                <div class="tree-explode-btns">
+                  <button type="button" id="btn-explode-toggle" class="btn-explode-action" title="Toggle Auto-Explode / Collapse [X]">Explode</button>
+                  <button type="button" id="btn-explode-play" class="btn-explode-action" title="Play or Pause smooth explode animation" aria-pressed="false">Play</button>
+                  <label class="explode-trail-toggle" title="Show SolidWorks-style dashed assembly trails">
+                    <input type="checkbox" id="chk-explode-trails" checked>
+                    <span>Trails</span>
+                  </label>
+                  <button type="button" id="btn-explode-reset" class="btn-explode-action" title="Reset assembly to 0%">Reset</button>
+                </div>
+                <div class="explode-mode-group" role="group" aria-label="Explode Trajectory Axis">
+                  <button type="button" class="btn-xs explode-mode-btn active" id="btn-explode-radial" data-explode-mode="radial" title="Radial 3D Explosion">Radial</button>
+                  <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-x" data-explode-mode="axial_x" title="Axial X Explosion">Axial X</button>
+                  <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-y" data-explode-mode="axial_y" title="Axial Y Explosion">Axial Y</button>
+                  <button type="button" class="btn-xs explode-mode-btn" id="btn-explode-axial-z" data-explode-mode="axial_z" title="Axial Z Explosion">Axial Z</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tree Node Scroll List -->
+            <div id="tree-content" class="tree-content"></div>
           </div>
 
-          <!-- Tree Node Scroll List -->
-          <div id="tree-content" class="tree-content"></div>
+          <!-- Sub-Pane 2: SolidWorks FeatureManager Tree -->
+          <div id="tree-subpane-sw" class="tree-subpane" style="display: none;">
+            <div id="tree-sw-content" class="tree-content tree-sw-content"></div>
+          </div>
+
+          <!-- Sub-Pane 3: Universal Holes & Cylindrical Faces -->
+          <div id="tree-subpane-holes" class="tree-subpane" style="display: none;">
+            <div id="tree-holes-content" class="tree-content tree-holes-content"></div>
+          </div>
+
+          <!-- Sub-Pane 4: Custom Properties, Configs & Mass Comparison -->
+          <div id="tree-subpane-props" class="tree-subpane" style="display: none;">
+            <div class="tree-props-toolbar">
+              <button type="button" id="btn-copy-sw-properties" class="tree-batch-btn tree-bom-btn" title="Copy properties summary as Markdown">Copy Properties (Markdown)</button>
+            </div>
+            <div id="tree-props-content" class="tree-content tree-props-content"></div>
+          </div>
         </div>
       </div>
 
@@ -783,7 +875,11 @@
           <div class="measure-pins-section">
             <div class="measure-pins-header">
               <span class="measure-pins-title">Pinned Dimensions</span>
-              <button id="btn-clear-pins" class="btn-xs" title="Clear all pinned measurements">Clear All</button>
+              <div class="measure-pins-actions">
+                <button type="button" id="btn-export-pins" class="btn-xs" title="Copy pinned dimensions as Markdown table">Export Pins</button>
+                <button type="button" id="btn-export-pins-csv" class="btn-xs" title="Copy pinned dimensions as CSV">CSV</button>
+                <button type="button" id="btn-clear-pins" class="btn-xs" title="Clear all pinned measurements">Clear All</button>
+              </div>
             </div>
             <div id="measure-pins-list" class="measure-pins-list selectable-text">
               <div class="measure-pins-empty">No pinned measurements yet.</div>
@@ -805,9 +901,10 @@
             <button class="btn-sm" id="btn-sec-y" title="Cut along Y Plane">Y</button>
             <button class="btn-sm" id="btn-sec-z" title="Cut along Z Plane">Z</button>
             <button class="btn-sm" id="btn-sec-flip" title="Flip Cut Direction">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
               <span>Flip</span>
             </button>
+            <button type="button" class="btn-sm" id="btn-sec-align-face" title="Click any planar face to align section plane parallel to it">Align to Face</button>
           </div>
 
           <div class="sec-divider"></div>
@@ -815,10 +912,17 @@
           <div class="sec-pos-wrap">
             <button class="btn-sm sec-btn-center" id="btn-sec-center" title="Snap to Part Center (0 mm)">Center</button>
             <span id="sec-offset-val" class="sec-offset-badge selectable-text" title="Physical offset from center">X: +0.00 mm</span>
+            <span id="sec-area-readout" class="sec-offset-badge sec-area-badge selectable-text" title="Approximate primary cross-section area">Area: -</span>
+          </div>
+
+          <div class="sec-quick-ratios" role="group" aria-label="Quick Section Slice Ratios">
+            <button type="button" class="btn-xs sec-quick-ratio-btn" id="btn-sec-ratio-25" data-sec-ratio="0.25">25%</button>
+            <button type="button" class="btn-xs sec-quick-ratio-btn active" id="btn-sec-ratio-50" data-sec-ratio="0.5">50%</button>
+            <button type="button" class="btn-xs sec-quick-ratio-btn" id="btn-sec-ratio-75" data-sec-ratio="0.75">75%</button>
           </div>
 
           <div class="sec-slider-row">
-            <input type="range" id="sec-slider" min="0" max="100" step="0.1" value="50" class="sec-slider" title="Slice Position (0% to 100%)" />
+            <input type="range" id="sec-slider" min="0" max="100" step="0.1" value="50" class="sec-slider" title="Slice Position (0% to 100%, [ / ] to nudge 0.5 mm)" />
             <div class="sec-offset-input-wrap">
               <input type="number" id="sec-offset-input" class="sec-offset-input" step="0.5" value="0.00" aria-label="Section plane offset" title="Exact offset along active axis" />
               <span id="sec-offset-unit" class="sec-offset-unit">mm</span>
@@ -829,13 +933,19 @@
 
           <div class="tool-group">
             <button class="btn-sm active" id="btn-sec-cap" title="Toggle SolidWorks Solid Capping Fill">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
               <span>Cap</span>
             </button>
             <button class="btn-sm active" id="btn-sec-plane" title="Toggle 3D Glass Cutting Plane Helper">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
               <span>Plane</span>
             </button>
+          </div>
+          <div class="sec-cap-style-row" role="group" aria-label="Section Cap Style">
+            <span class="sec-axis-caption">Cap Style</span>
+            <button type="button" class="btn-xs sec-cap-style-btn active" id="btn-sec-cap-hatch" data-cap-style="hatch">Hatch</button>
+            <button type="button" class="btn-xs sec-cap-style-btn" id="btn-sec-cap-solid" data-cap-style="solid">Solid</button>
+            <button type="button" class="btn-xs sec-cap-style-btn" id="btn-sec-cap-per-body" data-cap-style="per_body">Per-Body</button>
           </div>
 
           <div class="sec-divider"></div>
@@ -921,17 +1031,25 @@
             </div>
           </div>
 
+          <details id="mass-breakdown-details" class="mass-breakdown-card">
+            <summary class="mass-breakdown-summary">
+              <span>Per-Body Mass Breakdown</span>
+              <button type="button" id="btn-copy-mass-report" class="btn-xs" title="Copy Per-Body Mass Breakdown as Markdown">Copy Mass Report</button>
+            </summary>
+            <div id="mass-breakdown-list" class="mass-breakdown-list selectable-text"></div>
+          </details>
+
           <div id="section-infill" class="infill-section-card">
             <div class="infill-header">
               <span class="infill-title">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12l2 6H4l2-6z"/><path d="M10 9v6l2 3 2-3V9"/><line x1="4" y1="21" x2="20" y2="21"/></svg>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12l2 6H4l2-6z"/><path d="M10 9v6l2 3 2-3V9"/><line x1="4" y1="21" x2="20" y2="21"/></svg>
                 <span>3D Print &amp; Infill Estimator</span>
               </span>
               <span id="infill-val" class="infill-val-badge">20%</span>
             </div>
 
             <div class="infill-slider-wrap">
-              <input type="range" id="infill-slider" class="infill-slider" min="5" max="100" value="20" step="1" title="Adjust Infill Density (5% to 100%)" />
+              <input type="range" id="infill-slider" class="infill-slider" min="5" max="100" value="20" step="1" title="Adjust Infill Density (5% to 100%)" aria-label="Infill percentage" />
             </div>
 
             <div class="infill-presets-row">
@@ -939,6 +1057,11 @@
               <button type="button" class="btn-preset-infill btn-copy active" data-infill="20">20%</button>
               <button type="button" class="btn-preset-infill btn-copy" data-infill="50">50%</button>
               <button type="button" class="btn-preset-infill btn-copy" data-infill="100">100%</button>
+            </div>
+
+            <div class="infill-price-row">
+              <label for="print-price-per-kg" class="infill-metric-label">Price / kg ($)</label>
+              <input type="number" id="print-price-per-kg" class="sec-offset-input print-price-input" min="0" step="0.5" value="25.00" aria-label="Material Price per kg" />
             </div>
 
             <div class="infill-metrics-grid selectable-text">
@@ -950,9 +1073,13 @@
                 <span class="infill-metric-label">1.75mm Filament</span>
                 <strong id="print-est-length" class="infill-metric-val selectable-text">-</strong>
               </div>
-              <div class="infill-metric-spool-row">
+              <div>
                 <span class="infill-metric-label">1kg Spool Usage</span>
                 <strong id="print-est-spool" class="infill-metric-val selectable-text">-</strong>
+              </div>
+              <div>
+                <span class="infill-metric-label">Est. Cost</span>
+                <strong id="print-est-cost" class="infill-metric-val selectable-text">$0.00</strong>
               </div>
             </div>
           </div>
@@ -992,9 +1119,32 @@
           <div class="analysis-card">
             <div class="analysis-row">
               <span class="analysis-label">Center of Mass (3D Gizmo)</span>
-              <button id="btn-toggle-com" class="btn-xs">Show CoM</button>
+              <div class="analysis-row-actions">
+                <button type="button" id="btn-copy-com" class="btn-xs" title="Copy Center of Mass coordinates">Copy CoM</button>
+                <button id="btn-toggle-com" class="btn-xs">Show CoM</button>
+              </div>
             </div>
             <div id="com-coords-readout" class="analysis-readout-accent selectable-text">X: 0.0, Y: 0.0, Z: 0.0 mm</div>
+          </div>
+          <div class="analysis-card" id="card-wall-thickness">
+            <div class="analysis-row">
+              <span class="analysis-label">Wall Thickness DFM Heatmap</span>
+              <button type="button" id="btn-toggle-wall-thickness" class="btn-xs" title="Inspect thin walls and thickness heatmap">Inspect Walls</button>
+            </div>
+            <div class="printability-controls">
+              <div class="printability-control-row">
+                <label class="draft-section-label" for="wt-min-slider">MIN WALL (THIN):</label>
+                <span id="wt-min-val" class="draft-val-badge">1.5 mm</span>
+              </div>
+              <input type="range" id="wt-min-slider" min="0.5" max="5.0" step="0.1" value="1.5" class="sec-slider" title="Minimum wall thickness threshold (0.5 to 5.0 mm)" />
+              <div class="printability-control-row">
+                <label class="draft-section-label" for="wt-target-slider">TARGET WALL (SAFE):</label>
+                <span id="wt-target-val" class="draft-val-badge">3.0 mm</span>
+              </div>
+              <input type="range" id="wt-target-slider" min="1.0" max="10.0" step="0.1" value="3.0" class="sec-slider" title="Target safe wall thickness (1.0 to 10.0 mm)" />
+            </div>
+            <div id="wall-thickness-stats" class="analysis-readout-muted selectable-text">Off</div>
+            <div id="wall-thickness-probe-readout" class="analysis-readout-accent selectable-text">Hover Thickness: -</div>
           </div>
           <div class="analysis-card" id="card-draft-analysis">
             <div class="analysis-row">

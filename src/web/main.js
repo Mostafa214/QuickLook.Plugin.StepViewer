@@ -4,7 +4,8 @@
  * and 6 standalone IIFE workers in `Assets/dist/workers/`.
  */
 
-import { cadStore, APP_CURRENT_VERSION, formatLength } from './core/cadStore.js';
+import * as THREE from 'three';
+import { cadStore, APP_CURRENT_VERSION, formatLength, formatMass } from './core/cadStore.js';
 import {
   ModelCache,
   computeCacheKey,
@@ -93,6 +94,8 @@ export function bootstrapCadStudio() {
   let activeFileName = '';
   let activeFormat = 'STEP';
   let activeLoadId = 0;
+  /** @type {{ swMetadata?: any, featureTree?: any[] | null }} */
+  let pendingSwCacheExtras = {};
 
   /** @type {Worker | null} */
   let stepWorker = null;
@@ -235,9 +238,19 @@ export function bootstrapCadStudio() {
     }
   });
 
-  // Connect ModelCache_v8 adapter so rendererCore saves intact { normal, vertexColors } before GPU stripping
+  // Connect ModelCache_v8 adapter so rendererCore saves intact { normal, vertexColors } and SW extras before GPU stripping
   rendererCore.setModelCacheAdapter({
-    saveModel: ModelCache.saveCachedModel,
+    saveModel: (cacheKey, payload, buffer) => {
+      const hasExtras = Boolean(pendingSwCacheExtras.swMetadata || pendingSwCacheExtras.featureTree);
+      const mergedPayload = hasExtras
+        ? {
+            ...payload,
+            swMetadata: pendingSwCacheExtras.swMetadata || payload?.swMetadata || null,
+            featureTree: pendingSwCacheExtras.featureTree || payload?.featureTree || null
+          }
+        : payload;
+      return ModelCache.saveCachedModel(cacheKey, mergedPayload, buffer);
+    },
     loadModel: ModelCache.getCachedModel,
     generateCacheKey: ModelCache.computeCacheKey
   });
@@ -254,6 +267,7 @@ export function bootstrapCadStudio() {
     getModelEdgeFeatures: () => (/** @type {any} */ (rendererCore)).getModelEdgeFeatures?.() || cadStore.get('modelEdgeFeatures') || [],
     getModelBodies: () => rendererCore.getModelBodies(),
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
+    cameraFraming: rendererCore.cameraFraming,
     sectionEngine: rendererCore.sectionEngine,
     postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n = 2) => rendererCore.requestRender(n),
@@ -264,11 +278,14 @@ export function bootstrapCadStudio() {
     store: cadStore,
     getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
+    getControls: () => rendererCore.getControls(),
     getModelGroup: () => rendererCore.getModelGroup(),
     getModelBodies: () => rendererCore.getModelBodies(),
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
+    cameraFraming: rendererCore.cameraFraming,
     materialsEngine: rendererCore.materialsEngine,
     sectionEngine: rendererCore.sectionEngine,
+    postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n = 2) => rendererCore.requestRender(n),
     showToast
   });
@@ -365,6 +382,7 @@ export function bootstrapCadStudio() {
     explodedView: rendererCore.explodedView,
     appearancePopover,
     cadAnalysis: cadAnalysisEngine,
+    postHostMessage: (msg) => rendererCore.notifyHost(msg),
     requestRender: (n) => rendererCore.requestRender(n),
     showToast
   });
@@ -514,6 +532,13 @@ export function bootstrapCadStudio() {
       return;
     }
 
+    const swMetadata = data?.swMetadata || null;
+    const rawFeatureTree = data?.featureTree || swMetadata?.featureTree || null;
+    const featureTree = Array.isArray(rawFeatureTree)
+      ? { nodes: rawFeatureTree }
+      : (rawFeatureTree && typeof rawFeatureTree === 'object' ? rawFeatureTree : null);
+    pendingSwCacheExtras = { swMetadata, featureTree };
+
     workbenchUi.resetUiForNewModel();
     const summary = rendererCore.ingestTessellatedModel(data, {
       cacheKey: opts.cacheKey,
@@ -526,7 +551,12 @@ export function bootstrapCadStudio() {
     if (data.assemblyTree) {
       cadStore.set('assemblyTree', data.assemblyTree, { silent: true });
     }
-    const metaDesc = String(data?.meta?.description || data?.metadata?.description || data?.description || '').trim();
+    const swProps = swMetadata?.customProperties;
+    const swCustomDesc = Array.isArray(swProps)
+      ? (swProps.find((p) => /^(description|title|partno|part number)$/i.test(String(p?.name || '')))?.value || '')
+      : (swProps?.Description || swProps?.Title || swProps?.PartNo || swProps?.['Part Number'] || '');
+    const swDesc = String(swMetadata?.description || swMetadata?.partNo || swCustomDesc || '').trim();
+    const metaDesc = String(data?.meta?.description || data?.metadata?.description || data?.description || swDesc || '').trim();
     const metaHint = data?.upAxisHint || data?.meta?.upAxisHint || data?.metadata?.upAxisHint;
     if (cadStore.get('upAxisMode') === 'auto' && metaHint && !data?.upAxisHint) {
       const prevEffAxis = rendererCore.upAxisController.getEffectiveAxisId();
@@ -539,15 +569,24 @@ export function bootstrapCadStudio() {
       {
         modelName: activeFileName,
         activeCadFormat: activeFormat,
-        modelDescription: metaDesc
+        modelDescription: metaDesc,
+        swMetadata,
+        featureTree
       },
       { silent: true }
     );
 
-    assemblyTree.buildModelTree(bodies, data.assemblyTree || null);
+    (/** @type {any} */ (assemblyTree)).buildModelTree(bodies, data.assemblyTree || null, {
+      swMetadata,
+      featureTree
+    });
     appearancePopover.updatePropsBodySelect();
     (/** @type {any} */ (rendererCore.materialsEngine)).updatePhysicalPropertiesCard?.();
+    renderMassBreakdownUi();
     (/** @type {any} */ (rendererCore.sectionEngine)).syncDomFromState?.();
+    syncSectionProUi();
+    syncWallThicknessUi();
+    syncExplodePlayUi(false);
     workbenchUi.syncInfoBadgeMetadata?.({
       fileName: activeFileName,
       format: activeFormat,
@@ -752,6 +791,357 @@ export function bootstrapCadStudio() {
   cadAnalysisEngine.bindCanvasListeners?.(rendererCore.getRenderer()?.domElement || container);
   rendererCore.viewCubeEngine.init();
   measureEngine.initMeasureEngine();
+  /** @param {string} text */
+  function sendCopyTextWithFallback(text) {
+    const sentIpc = rendererCore.notifyHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text });
+    if (!sentIpc && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
+
+  let isSectionFacePickPending = false;
+  let lastHoverProbeAtMs = 0;
+  const hoverRaycaster = new THREE.Raycaster();
+  const hoverNdc = new THREE.Vector2();
+  const hoverNormalMatrix = new THREE.Matrix3();
+  const hoverWorldNormal = new THREE.Vector3();
+
+  /** @param {HTMLElement | null} viewportEl @param {PointerEvent} e */
+  function raycastVisibleModelSurface(viewportEl, e) {
+    if (!viewportEl || !e) return null;
+    const cam = rendererCore.getCamera();
+    if (!cam) return null;
+    const rect = viewportEl.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    hoverNdc.set(
+      ((e.clientX - rect.left) / rect.width) * 2 - 1,
+      -((e.clientY - rect.top) / rect.height) * 2 + 1
+    );
+    hoverRaycaster.setFromCamera(hoverNdc, cam);
+    const meshes = rendererCore
+      .getModelBodies()
+      .map((b) => b?.mesh)
+      .filter((m) => m && m.visible);
+    if (meshes.length === 0) return null;
+    const hits = hoverRaycaster.intersectObjects(meshes, false);
+    if (!hits || hits.length === 0) return null;
+    const hit = hits[0];
+    if (!hit.face) return null;
+    hoverNormalMatrix.getNormalMatrix(hit.object.matrixWorld);
+    hoverWorldNormal.copy(hit.face.normal).applyMatrix3(hoverNormalMatrix).normalize();
+    return {
+      point: hit.point.clone(),
+      worldNormal: hoverWorldNormal.clone(),
+      mesh: /** @type {THREE.Mesh} */ (hit.object)
+    };
+  }
+
+  function syncWallThicknessUi() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const analysis = /** @type {any} */ (cadAnalysisEngine);
+    const isActive = Boolean(analysis.isWallThicknessActive?.());
+    const minSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('wt-min-slider'));
+    const targetSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('wt-target-slider'));
+    const minValEl = document.getElementById('wt-min-val');
+    const targetValEl = document.getElementById('wt-target-val');
+    const badgeEl = document.getElementById('wt-legend-threshold-badge');
+    const legendEl = document.getElementById('wall-thickness-legend');
+    const btnToggle = document.getElementById('btn-toggle-wall-thickness');
+
+    const minMm = minSlider ? Number(minSlider.value) || 1.5 : 1.5;
+    const targetMm = targetSlider ? Math.max(minMm + 0.1, Number(targetSlider.value) || 3.0) : 3.0;
+    if (minValEl) minValEl.textContent = `${minMm.toFixed(1)} mm`;
+    if (targetValEl) targetValEl.textContent = `${targetMm.toFixed(1)} mm`;
+    if (badgeEl) badgeEl.textContent = `${minMm.toFixed(1)} / ${targetMm.toFixed(1)} mm`;
+    if (btnToggle) {
+      btnToggle.classList?.toggle('active', isActive);
+      btnToggle.setAttribute?.('aria-pressed', String(isActive));
+    }
+    if (legendEl) {
+      legendEl.style.display = isActive ? 'flex' : 'none';
+      legendEl.setAttribute?.('aria-hidden', String(!isActive));
+    }
+  }
+
+  /** @param {boolean} playing */
+  function syncExplodePlayUi(playing) {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const btnPlay = document.getElementById('btn-explode-play');
+    if (!btnPlay) return;
+    btnPlay.classList?.toggle('active', Boolean(playing));
+    btnPlay.setAttribute?.('aria-pressed', String(Boolean(playing)));
+    btnPlay.textContent = playing ? 'Pause' : 'Play';
+  }
+
+  const QUICK_SECTION_RATIOS = [
+    ['btn-sec-ratio-25', 0.25],
+    ['btn-sec-ratio-50', 0.5],
+    ['btn-sec-ratio-75', 0.75]
+  ];
+  const SECTION_CAP_STYLE_IDS = [
+    ['btn-sec-cap-hatch', 'hatch'],
+    ['btn-sec-cap-solid', 'solid'],
+    ['btn-sec-cap-per-body', 'per_body']
+  ];
+
+  /** @param {any} [state] */
+  function syncSectionProUi(state) {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const st = state || (/** @type {any} */ (rendererCore.sectionEngine)).getState?.() || {};
+    const ratio = typeof st.sectionRatio === 'number' ? st.sectionRatio : 0.5;
+    for (const [id, val] of QUICK_SECTION_RATIOS) {
+      const btn = document.getElementById(/** @type {string} */ (id));
+      const isMatch = Math.abs(Number(val) - ratio) < 0.015;
+      btn?.classList?.toggle('active', isMatch);
+    }
+    for (const [id, capVal] of SECTION_CAP_STYLE_IDS) {
+      const btn = document.getElementById(id);
+      const isMatch = Boolean(st.capStyle && capVal === st.capStyle);
+      btn?.classList?.toggle('active', isMatch);
+      btn?.setAttribute?.('aria-pressed', String(isMatch));
+    }
+    const alignBtn = document.getElementById('btn-sec-align-face');
+    if (alignBtn) {
+      alignBtn.classList?.toggle('active', isSectionFacePickPending);
+      alignBtn.textContent = isSectionFacePickPending ? 'Pick Face...' : 'Align to Face';
+    }
+  }
+
+  function renderMassBreakdownUi() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const matEng = /** @type {any} */ (rendererCore.materialsEngine);
+    const listEl = document.getElementById('mass-breakdown-list');
+    const unit = cadStore.get('currentUnit') || 'mm';
+    if (listEl) {
+      const rows = typeof matEng.getAssemblyMassBreakdown === 'function' ? matEng.getAssemblyMassBreakdown() : [];
+      listEl.textContent = '';
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'analysis-readout-muted';
+        emptyEl.textContent = 'No solid volume breakdown available.';
+        listEl.appendChild(emptyEl);
+      } else {
+        for (const row of rows) {
+          const itemEl = document.createElement('div');
+          itemEl.className = 'mass-breakdown-row';
+
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'mass-breakdown-name';
+          nameSpan.title = `${row.name} (${row.materialName})`;
+          nameSpan.textContent = row.visible ? row.name : `${row.name} (Hidden)`;
+
+          const massSpan = document.createElement('span');
+          massSpan.className = 'mass-breakdown-val';
+          massSpan.textContent = formatMass(row.massGrams, unit);
+
+          const pctSpan = document.createElement('span');
+          pctSpan.className = 'mass-breakdown-pct';
+          pctSpan.textContent = `${row.percentOfTotal.toFixed(1)}%`;
+
+          itemEl.appendChild(nameSpan);
+          itemEl.appendChild(massSpan);
+          itemEl.appendChild(pctSpan);
+          listEl.appendChild(itemEl);
+        }
+      }
+    }
+
+    const priceInput = /** @type {HTMLInputElement | null} */ (document.getElementById('print-price-per-kg'));
+    if (priceInput && document.activeElement !== priceInput && typeof matEng.getFilamentPricePerKg === 'function') {
+      priceInput.value = Number(matEng.getFilamentPricePerKg()).toFixed(2);
+    }
+  }
+
+  /** @param {HTMLElement | null} viewportEl */
+  function wireWave4ProControls(viewportEl) {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+
+    const btnCopyCom = document.getElementById('btn-copy-com');
+    btnCopyCom?.addEventListener('click', () => {
+      (/** @type {any} */ (cadAnalysisEngine)).copyComCoordinates?.();
+    });
+
+    const minSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('wt-min-slider'));
+    const targetSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('wt-target-slider'));
+    const btnWall = document.getElementById('btn-toggle-wall-thickness');
+
+    btnWall?.addEventListener('click', () => {
+      const minMm = minSlider ? Number(minSlider.value) || 1.5 : 1.5;
+      const targetMm = targetSlider ? Math.max(minMm + 0.1, Number(targetSlider.value) || 3.0) : 3.0;
+      (/** @type {any} */ (cadAnalysisEngine)).toggleWallThicknessHeatmap?.(undefined, { minMm, targetMm });
+      syncWallThicknessUi();
+    });
+
+    const onThresholdInput = () => {
+      if (!minSlider || !targetSlider) return;
+      const minVal = Number(minSlider.value) || 1.5;
+      let targetVal = Number(targetSlider.value) || 3.0;
+      if (targetVal < minVal + 0.1) {
+        targetVal = Math.min(Number(targetSlider.max) || 10, minVal + 0.2);
+        targetSlider.value = targetVal.toFixed(1);
+      }
+      (/** @type {any} */ (cadAnalysisEngine)).setWallThicknessThresholds?.(minVal, targetVal);
+      syncWallThicknessUi();
+    };
+    minSlider?.addEventListener('input', onThresholdInput);
+    targetSlider?.addEventListener('input', onThresholdInput);
+
+    if (viewportEl) {
+      viewportEl.addEventListener('pointermove', (e) => {
+        const analysis = /** @type {any} */ (cadAnalysisEngine);
+        if (!analysis.isWallThicknessActive?.()) return;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastHoverProbeAtMs < 45) return;
+        lastHoverProbeAtMs = now;
+        const hit = raycastVisibleModelSurface(viewportEl, /** @type {PointerEvent} */ (e));
+        if (hit) {
+          analysis.probeWallThicknessAtPointer?.(hit.point, hit.worldNormal, hit.mesh);
+        } else {
+          const probeEl = document.getElementById('wall-thickness-probe-readout');
+          if (probeEl) probeEl.textContent = 'Hover Thickness: -';
+        }
+      });
+
+      viewportEl.addEventListener(
+        'click',
+        (e) => {
+          if (!isSectionFacePickPending) return;
+          const hit = raycastVisibleModelSurface(viewportEl, /** @type {MouseEvent & PointerEvent} */ (e));
+          isSectionFacePickPending = false;
+          syncSectionProUi();
+          if (hit) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            (/** @type {any} */ (rendererCore.sectionEngine)).alignToFace?.(hit.worldNormal, hit.point);
+            showToast('Section plane aligned to picked face');
+          } else {
+            showToast('No planar surface picked for section alignment');
+          }
+        },
+        true
+      );
+    }
+
+    const btnAlignFace = document.getElementById('btn-sec-align-face');
+    btnAlignFace?.addEventListener('click', () => {
+      const selectedFace = cadStore.get('selectedFaceInfo');
+      if (selectedFace && selectedFace.worldNormal) {
+        isSectionFacePickPending = false;
+        (/** @type {any} */ (rendererCore.sectionEngine)).alignToFace?.(selectedFace.worldNormal, selectedFace.hitPoint || null);
+        syncSectionProUi();
+        showToast('Section plane aligned to selected face');
+        return;
+      }
+      isSectionFacePickPending = !isSectionFacePickPending;
+      syncSectionProUi();
+      if (isSectionFacePickPending) {
+        showToast('Click any surface on the model to align the section plane');
+      }
+    });
+
+    for (const [id, ratioVal] of QUICK_SECTION_RATIOS) {
+      document.getElementById(/** @type {string} */ (id))?.addEventListener('click', () => {
+        const ratio = Number(ratioVal);
+        const secEng = /** @type {any} */ (rendererCore.sectionEngine);
+        if (!secEng.getState?.().isSectionActive && typeof secEng.toggleSectionView === 'function') {
+          secEng.toggleSectionView(true);
+        }
+        secEng.setOffsetRatio?.(ratio);
+      });
+    }
+
+    for (const [id, style] of SECTION_CAP_STYLE_IDS) {
+      document.getElementById(id)?.addEventListener('click', () => {
+        (/** @type {any} */ (rendererCore.sectionEngine)).setCapStyle?.(style);
+      });
+    }
+
+    document.getElementById('btn-export-pins')?.addEventListener('click', () => {
+      (/** @type {any} */ (measureEngine)).exportPinnedDimensions?.('markdown');
+    });
+    document.getElementById('btn-export-pins-csv')?.addEventListener('click', () => {
+      (/** @type {any} */ (measureEngine)).exportPinnedDimensions?.('csv');
+    });
+
+    document.getElementById('btn-explode-play')?.addEventListener('click', () => {
+      const playing = Boolean((/** @type {any} */ (rendererCore.explodedView)).togglePlayExplode?.());
+      syncExplodePlayUi(playing);
+    });
+
+    const priceInput = /** @type {HTMLInputElement | null} */ (document.getElementById('print-price-per-kg'));
+    if (priceInput) {
+      const matEng = /** @type {any} */ (rendererCore.materialsEngine);
+      if (typeof matEng.getFilamentPricePerKg === 'function') {
+        priceInput.value = Number(matEng.getFilamentPricePerKg()).toFixed(2);
+      }
+      const onPriceChange = () => {
+        const parsed = parseFloat(priceInput.value);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          matEng.setFilamentPricePerKg?.(parsed);
+        }
+      };
+      priceInput.addEventListener('input', onPriceChange);
+      priceInput.addEventListener('change', onPriceChange);
+    }
+
+    document.getElementById('btn-copy-mass-report')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const matEng = /** @type {any} */ (rendererCore.materialsEngine);
+      const rows = typeof matEng.getAssemblyMassBreakdown === 'function' ? matEng.getAssemblyMassBreakdown() : [];
+      if (!Array.isArray(rows) || rows.length === 0) {
+        showToast('No mass breakdown rows to copy');
+        return;
+      }
+      const unit = cadStore.get('currentUnit') || 'mm';
+      const lines = [
+        '| Body | Material | Mass | Share |',
+        '| --- | --- | --- | --- |',
+        ...rows.map((r) => `| ${String(r.name).replace(/\|/g, '\\|')} | ${String(r.materialName).replace(/\|/g, '\\|')} | ${formatMass(r.massGrams, unit)} | ${r.percentOfTotal.toFixed(1)}% |`)
+      ];
+      sendCopyTextWithFallback(lines.join('\n'));
+      showToast(`Copied Mass Breakdown (${rows.length} bodies)`);
+    });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener(
+        'keydown',
+        (e) => {
+          if (!e) return;
+          if (e.key === 'Escape') {
+            if (isSectionFacePickPending) {
+              isSectionFacePickPending = false;
+              syncSectionProUi();
+            }
+            (/** @type {any} */ (assemblyTree)).closeTreeContextMenu?.();
+            return;
+          }
+          if (e.ctrlKey || e.metaKey || e.altKey || cadStore.get('isInputFocused')) return;
+          const target = /** @type {HTMLElement | null} */ (e.target);
+          const tag = target?.tagName ? String(target.tagName).toUpperCase() : '';
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+          if (!cadStore.get('isSectionActive')) return;
+
+          if (e.code === 'BracketLeft' || e.key === '[') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            (/** @type {any} */ (rendererCore.sectionEngine)).nudgeOffsetMm?.(-0.5);
+          } else if (e.code === 'BracketRight' || e.key === ']') {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            (/** @type {any} */ (rendererCore.sectionEngine)).nudgeOffsetMm?.(0.5);
+          }
+        },
+        true
+      );
+    }
+
+    syncWallThicknessUi();
+    syncExplodePlayUi(Boolean((/** @type {any} */ (rendererCore.explodedView)).isPlaying?.()));
+    syncSectionProUi();
+    renderMassBreakdownUi();
+  }
+
   appearancePopover.setupListeners();
   assemblyTree.bindBatchButtons();
   captureStudio.init();
@@ -759,14 +1149,28 @@ export function bootstrapCadStudio() {
   (/** @type {any} */ (rendererCore.sectionEngine)).bindDomAndGizmo?.(rendererCore.getRenderer()?.domElement || container);
   (/** @type {any} */ (rendererCore.materialsEngine)).initMassPanel?.({
     showToast,
-    onMaterialApplied: () => assemblyTree.updateAllTreeNodes()
+    onMaterialApplied: () => {
+      assemblyTree.updateAllTreeNodes();
+      renderMassBreakdownUi();
+    }
   });
   workbenchUi.init();
   setupCachePurgeButton();
+  wireWave4ProControls(rendererCore.getRenderer()?.domElement || container);
 
   cadStore.on('unitChanged', () => {
     updateHudDimensions();
     measureEngine.refreshPinnedUnits();
+    renderMassBreakdownUi();
+    (/** @type {any} */ (assemblyTree)).renderHolesAndFacesTab?.();
+    (/** @type {any} */ (assemblyTree)).renderPropertiesTab?.();
+  });
+  cadStore.on('analysisModeChanged', () => syncWallThicknessUi());
+  cadStore.on('sectionChanged', (st) => syncSectionProUi(st));
+  cadStore.on('explodeChanged', (payload) => syncExplodePlayUi(Boolean(payload?.playing)));
+  cadStore.on('visibilityChanged', () => {
+    assemblyTree.updateAllTreeNodes();
+    renderMassBreakdownUi();
   });
 
   if (typeof window !== 'undefined') {
@@ -789,7 +1193,9 @@ export function bootstrapCadStudio() {
       cadInteractions,
       autoUpdater,
       loadModelFromUrl,
-      terminateAllWorkers
+      terminateAllWorkers,
+      renderMassBreakdownUi,
+      syncWallThicknessUi
     };
 
     window.addEventListener('beforeunload', () => {
@@ -818,7 +1224,9 @@ export function bootstrapCadStudio() {
     cadInteractions,
     autoUpdater,
     loadModelFromUrl,
-    terminateAllWorkers
+    terminateAllWorkers,
+    renderMassBreakdownUi,
+    syncWallThicknessUi
   };
 }
 

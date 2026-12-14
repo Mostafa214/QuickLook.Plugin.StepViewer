@@ -12,15 +12,18 @@
  */
 
 import * as THREE from 'three';
-import { cadStore, formatArea } from '../core/cadStore.js';
+import { cadStore, formatArea, formatLength, formatMass, formatVolume, getUnitMeta } from '../core/cadStore.js';
 import { escapeHtml } from '../core/sanitize.js';
+import { renderCadIcon } from './cadIcons.js';
 
 const TREE_ICONS = Object.freeze({
   eye: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
   eyeOff: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
   hideOthers: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>',
   ghost: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="12" height="12" rx="1.5"/><rect x="9" y="9" width="12" height="12" rx="1.5" stroke-dasharray="3 2"/></svg>',
-  isolate: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>'
+  isolate: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/></svg>',
+  chevronRight: '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 4 10 8 6 12"/></svg>',
+  chevronDown: '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg>'
 });
 
 /**
@@ -209,8 +212,54 @@ export function buildFaceHighlightGroupFromBody(body, face, isPersistent) {
 export function createAssemblyTree(deps = {}) {
   const store = deps.store || cadStore;
 
+  /** @type {'bodies' | 'sw' | 'holes' | 'props'} */
+  let activeTreeSubTab = 'bodies';
+  /** @type {'all' | 'visible' | 'hidden'} */
+  let visibilityFilter = 'all';
+  /** @type {Set<string | number>} */
+  const selectedBodyIds = new Set();
+  /** @type {string | number | null} */
+  let lastClickedBodyId = null;
+  /** @type {any} */
+  let cachedFeatureTree = null;
+  /** @type {any} */
+  let cachedSwMetadata = null;
+  /** @type {any[]} */
+  let cachedHoleGroups = [];
+  /** @type {THREE.Group | null} */
+  let holeHighlightGroup = null;
+  /** @type {string | null} */
+  let activeHoleId = null;
+  /** @type {HTMLElement | null} */
+  let treeContextMenuEl = null;
+  /** @type {(() => void) | null} */
+  let treeContextDocCleanup = null;
+
   function toast(/** @type {string} */ msg) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
+  }
+
+  /** @param {Record<string, any>} payload */
+  function postHost(payload) {
+    if (typeof deps.postHostMessage === 'function') {
+      return deps.postHostMessage(payload) !== false;
+    }
+    const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
+    if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
+      win.chrome.webview.postMessage(payload);
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {string} text */
+  function copyTextHostFirst(text) {
+    if (!text) return false;
+    const sent = postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text });
+    if (!sent && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(() => {});
+    }
+    return true;
   }
 
   /** @param {string} reason @param {boolean} [updateShadows=true] */
@@ -345,8 +394,35 @@ export function createAssemblyTree(deps = {}) {
     bind('btn-tree-showall', () => showAllBodies());
     bind('btn-tree-solidall', () => solidAllBodies());
     bind('btn-tree-resetiso', () => resetBodyIsolation());
+    bind('btn-tree-invert', () => invertBodyVisibility());
     bind('btn-tree-autocolor', () => deps.appearancePopover?.autoColorizeAssembly?.());
     bind('btn-exit-isolate', () => resetBodyIsolation());
+    bind('btn-tree-expand-all', () => expandAllSubAssemblies());
+    bind('btn-tree-collapse-all', () => collapseAllSubAssemblies());
+    bind('btn-tree-multi-hide', () => hideSelectedBodies());
+    bind('btn-tree-multi-ghost', () => ghostSelectedBodies());
+    bind('btn-tree-multi-isolate', () => isolateSelectedBodies());
+    bind('btn-tree-multi-clear', () => clearMultiSelection());
+    bind('btn-copy-sw-properties', () => copyPropertiesMarkdown());
+
+    const subTabIds = [
+      { id: 'btn-tree-tab-bodies', tab: /** @type {const} */ ('bodies') },
+      { id: 'btn-tree-tab-sw', tab: /** @type {const} */ ('sw') },
+      { id: 'btn-tree-tab-holes', tab: /** @type {const} */ ('holes') },
+      { id: 'btn-tree-tab-props', tab: /** @type {const} */ ('props') }
+    ];
+    for (const item of subTabIds) {
+      bind(item.id, () => setActiveTreeSubTab(item.tab));
+    }
+
+    const filterIds = [
+      { id: 'tree-filter-all', mode: /** @type {const} */ ('all') },
+      { id: 'tree-filter-visible', mode: /** @type {const} */ ('visible') },
+      { id: 'tree-filter-hidden', mode: /** @type {const} */ ('hidden') }
+    ];
+    for (const f of filterIds) {
+      bind(f.id, () => setVisibilityFilter(f.mode));
+    }
 
     const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'));
     if (searchInput && !searchInput.dataset.boundTreeSearch) {
@@ -359,8 +435,13 @@ export function createAssemblyTree(deps = {}) {
   function createBodyNodeElement(b) {
     const isolatedBodyId = store.get('isolatedBodyId');
     const isEffectivelyVisible = b.mesh ? Boolean(b.mesh.visible) : !b.isHidden;
+    const isMultiSelected = selectedBodyIds.has(b.id);
     const node = document.createElement('div');
-    node.className = 'tree-node' + (isEffectivelyVisible ? '' : ' hidden-body') + (isolatedBodyId === b.id ? ' isolated' : '');
+    node.className =
+      'tree-node' +
+      (isEffectivelyVisible ? '' : ' hidden-body') +
+      (isolatedBodyId === b.id ? ' isolated' : '') +
+      (isMultiSelected ? ' multi-selected' : '');
     node.id = 'tree-node-' + b.id;
     node.dataset.bodyId = String(b.id);
     node.dataset.bodyName = String(b.name || '').toLowerCase();
@@ -374,6 +455,8 @@ export function createAssemblyTree(deps = {}) {
         ? Math.round(b.data.position.length / 9).toLocaleString()
         : '0';
     const safeName = escapeHtml(b.name);
+    const isSurfaceBody = Boolean(b.data && b.data.isWatertight === false && (!b.data.volumeMm3 || b.data.volumeMm3 <= 1e-6));
+    const bodyGlyph = renderCadIcon(isSurfaceBody ? 'surfaceBody' : 'solidBody', { size: 14, className: 'tree-cad-icon' });
     const instanceBadge =
       b.data && (b.data.isInstanced || b.data.sharedGeometryId !== undefined)
         ? '<span class="tree-instance-badge" title="Instanced / Shared Geometry">×Inst</span>'
@@ -381,20 +464,21 @@ export function createAssemblyTree(deps = {}) {
 
     node.innerHTML =
       '<div class="tree-node-top">' +
-      '<div class="tree-node-info" title="Click to Highlight & Focus">' +
+      '<div class="tree-node-info" title="Click to Highlight & Focus (Ctrl/Shift for Multi-Select)">' +
+      `<span class="tree-node-type-icon">${bodyGlyph}</span>` +
       `<span class="tree-color-swatch" style="background-color: ${colorHex};" title="Click to Change Body Color & Material"></span>` +
       `<span class="tree-node-name" title="${safeName}">${safeName}</span>` +
       instanceBadge +
       '</div>' +
       '<div class="tree-node-actions">' +
-      `<button class="btn-tree-action btn-tree-vis ${isEffectivelyVisible ? 'active' : ''}" title="Toggle Visibility" aria-label="Toggle Visibility" data-id="${b.id}">${isEffectivelyVisible ? TREE_ICONS.eye : TREE_ICONS.eyeOff}</button>` +
-      `<button class="btn-tree-action btn-tree-hide-others" title="Hide Others" aria-label="Hide Others" data-id="${b.id}">${TREE_ICONS.hideOthers}</button>` +
-      `<button class="btn-tree-action btn-tree-ghost ${b.isGhosted ? 'active' : ''}" title="Toggle Transparent X-Ray" aria-label="Toggle Transparent X-Ray" data-id="${b.id}">${TREE_ICONS.ghost}</button>` +
-      `<button class="btn-tree-action btn-tree-isolate ${isolatedBodyId === b.id ? 'active' : ''}" title="Isolate Body" aria-label="Isolate Body" data-id="${b.id}">${TREE_ICONS.isolate}</button>` +
+      `<button type="button" class="btn-tree-action btn-tree-vis ${isEffectivelyVisible ? 'active' : ''}" title="Toggle Visibility" aria-label="Toggle Visibility" data-id="${b.id}">${isEffectivelyVisible ? TREE_ICONS.eye : TREE_ICONS.eyeOff}</button>` +
+      `<button type="button" class="btn-tree-action btn-tree-hide-others" title="Hide Others" aria-label="Hide Others" data-id="${b.id}">${TREE_ICONS.hideOthers}</button>` +
+      `<button type="button" class="btn-tree-action btn-tree-ghost ${b.isGhosted ? 'active' : ''}" title="Toggle Transparent X-Ray" aria-label="Toggle Transparent X-Ray" data-id="${b.id}">${TREE_ICONS.ghost}</button>` +
+      `<button type="button" class="btn-tree-action btn-tree-isolate ${isolatedBodyId === b.id ? 'active' : ''}" title="Isolate Body" aria-label="Isolate Body" data-id="${b.id}">${TREE_ICONS.isolate}</button>` +
       '</div></div>' +
       `<div class="tree-node-meta"><span>${volCm3} cm³</span><span>•</span><span>${facesCount} Faces</span><span>•</span><span>${triCount} Tri</span></div>` +
       (facesCount > 0
-        ? `<div class="tree-faces-toggle" data-id="${b.id}"><span class="tree-chevron">▶</span> <span>B-Rep Faces (${facesCount})</span></div><div class="tree-faces-list" id="tree-faces-${b.id}" style="display: none;"></div>`
+        ? `<div class="tree-faces-toggle" data-id="${b.id}"><span class="tree-chevron">${TREE_ICONS.chevronRight}</span> <span>B-Rep Faces (${facesCount})</span></div><div class="tree-faces-list" id="tree-faces-${b.id}" style="display: none;"></div>`
         : '');
 
     const nameSpan = /** @type {HTMLElement | null} */ (node.querySelector('.tree-node-name'));
@@ -410,7 +494,22 @@ export function createAssemblyTree(deps = {}) {
       const t = /** @type {HTMLElement | null} */ (e.target);
       if (t?.closest?.('.tree-node-actions') || t?.closest?.('.tree-color-swatch') || t?.closest?.('button')) return;
       e.stopPropagation?.();
-      selectAndFocusBody(b.id);
+      const mouseEv = /** @type {MouseEvent} */ (e);
+      if (mouseEv.ctrlKey || mouseEv.metaKey || mouseEv.shiftKey) {
+        selectBodyWithModifiers(b.id, {
+          ctrlKey: Boolean(mouseEv.ctrlKey || mouseEv.metaKey),
+          shiftKey: Boolean(mouseEv.shiftKey)
+        });
+      } else {
+        selectBodyWithModifiers(b.id, { ctrlKey: false, shiftKey: false });
+        selectAndFocusBody(b.id);
+      }
+    });
+    node.addEventListener('contextmenu', (e) => {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const mouseEv = /** @type {MouseEvent} */ (e);
+      openTreeContextMenu(b.id, mouseEv.clientX || 0, mouseEv.clientY || 0, node);
     });
 
     const swatch = node.querySelector('.tree-color-swatch');
@@ -445,10 +544,10 @@ export function createAssemblyTree(deps = {}) {
       const isExp = facesList.style.display !== 'none';
       if (isExp) {
         facesList.style.display = 'none';
-        if (chevron) chevron.textContent = '▶';
+        if (chevron) chevron.innerHTML = TREE_ICONS.chevronRight;
       } else {
         facesList.style.display = 'flex';
-        if (chevron) chevron.textContent = '▼';
+        if (chevron) chevron.innerHTML = TREE_ICONS.chevronDown;
         if (facesList.children.length === 0) renderFacesSubList(b.id, facesList);
       }
     });
@@ -499,9 +598,11 @@ export function createAssemblyTree(deps = {}) {
       return b && (b.mesh ? Boolean(b.mesh.visible) : !b.isHidden);
     });
     const safeGroupName = escapeHtml(treeNode.name || 'Sub-Assembly');
+    const subAsmGlyph = renderCadIcon(depth === 0 ? 'assembly' : 'subassembly', { size: 14, className: 'tree-cad-icon' });
     headerEl.innerHTML =
       '<div class="tree-subassembly-title" style="display:flex; align-items:center; gap:5px; min-width:0;">' +
-      '<span class="tree-subassembly-chevron">▼</span>' +
+      `<span class="tree-subassembly-chevron">${TREE_ICONS.chevronDown}</span>` +
+      `<span class="tree-node-type-icon">${subAsmGlyph}</span>` +
       `<span class="tree-subassembly-name" title="${safeGroupName}" style="font-weight:600; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeGroupName}</span>` +
       `<span class="tree-subassembly-count" style="opacity:0.65; font-size:10px;">(${descendantIds.length})</span>` +
       '</div>' +
@@ -544,7 +645,7 @@ export function createAssemblyTree(deps = {}) {
       if (/** @type {HTMLElement | null} */ (e.target)?.closest?.('.btn-subasm-vis')) return;
       const collapsed = childrenContainer.style.display === 'none';
       childrenContainer.style.display = collapsed ? 'flex' : 'none';
-      if (chevronEl) chevronEl.textContent = collapsed ? '▼' : '▶';
+      if (chevronEl) chevronEl.innerHTML = collapsed ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
     });
 
     headerEl.querySelector('.btn-subasm-vis')?.addEventListener('click', (e) => {
@@ -577,17 +678,117 @@ export function createAssemblyTree(deps = {}) {
     return groupEl;
   }
 
-  /** @param {string} query */
-  function filterTreeNodes(query) {
+  /** Update visible count badge (`8 / 12 Visible`). */
+  function updateVisibleCounter() {
+    if (typeof document === 'undefined') return;
+    const bodies = getBodies();
+    const total = bodies.length;
+    let visible = 0;
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (b && (b.mesh ? Boolean(b.mesh.visible) : !b.isHidden)) visible++;
+    }
+    const counterEl = document.getElementById('tree-visible-counter');
+    if (counterEl) counterEl.textContent = `${visible} / ${total} Visible`;
+    const countBadge = document.getElementById('tree-body-count');
+    if (countBadge) countBadge.textContent = `${total} ${total === 1 ? 'Solid' : 'Bodies'}`;
+  }
+
+  /** @param {'bodies' | 'sw' | 'holes' | 'props'} tabId */
+  function setActiveTreeSubTab(tabId) {
+    const valid = tabId === 'sw' || tabId === 'holes' || tabId === 'props' ? tabId : 'bodies';
+    activeTreeSubTab = valid;
+    if (typeof document === 'undefined') return valid;
+
+    const tabs = ['bodies', 'sw', 'holes', 'props'];
+    for (const id of tabs) {
+      const btn = document.getElementById(`btn-tree-tab-${id}`);
+      const pane = document.getElementById(`tree-subpane-${id}`);
+      const isAct = id === valid;
+      if (btn) {
+        btn.classList?.toggle('active', isAct);
+        btn.setAttribute?.('aria-selected', isAct ? 'true' : 'false');
+      }
+      if (pane && pane.style) {
+        pane.style.display = isAct ? 'flex' : 'none';
+      }
+    }
+    if (valid === 'holes') renderHolesAndFacesTab();
+    else if (valid === 'sw') renderSwFeaturesTab(cachedFeatureTree);
+    else if (valid === 'props') renderPropertiesTab(cachedSwMetadata);
+    return valid;
+  }
+
+  /** @param {'all' | 'visible' | 'hidden'} mode */
+  function setVisibilityFilter(mode) {
+    const normalized = mode === 'visible' || mode === 'hidden' ? mode : 'all';
+    visibilityFilter = normalized;
+    if (typeof document !== 'undefined') {
+      const pills = [
+        { id: 'tree-filter-all', key: 'all' },
+        { id: 'tree-filter-visible', key: 'visible' },
+        { id: 'tree-filter-hidden', key: 'hidden' }
+      ];
+      for (const p of pills) {
+        const el = document.getElementById(p.id);
+        el?.classList?.toggle('active', p.key === normalized);
+        el?.setAttribute?.('aria-pressed', p.key === normalized ? 'true' : 'false');
+      }
+      const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'));
+      filterTreeNodes(searchInput ? searchInput.value : '', normalized);
+    }
+    return normalized;
+  }
+
+  function expandAllSubAssemblies() {
+    if (typeof document === 'undefined') return;
+    const container = document.getElementById('tree-content');
+    if (!container) return;
+    container.querySelectorAll('.tree-subassembly-children').forEach((ch) => {
+      const el = /** @type {HTMLElement} */ (ch);
+      if (el.style) el.style.display = 'flex';
+    });
+    container.querySelectorAll('.tree-subassembly-chevron').forEach((chev) => {
+      chev.innerHTML = TREE_ICONS.chevronDown;
+    });
+  }
+
+  function collapseAllSubAssemblies() {
+    if (typeof document === 'undefined') return;
+    const container = document.getElementById('tree-content');
+    if (!container) return;
+    container.querySelectorAll('.tree-subassembly-children').forEach((ch) => {
+      const el = /** @type {HTMLElement} */ (ch);
+      if (el.style) el.style.display = 'none';
+    });
+    container.querySelectorAll('.tree-subassembly-chevron').forEach((chev) => {
+      chev.innerHTML = TREE_ICONS.chevronRight;
+    });
+  }
+
+  /** @param {string} query @param {'all' | 'visible' | 'hidden'} [visFilterOverride] */
+  function filterTreeNodes(query, visFilterOverride) {
     if (typeof document === 'undefined') return;
     const container = document.getElementById('tree-content');
     if (!container) return;
     const q = String(query || '').trim().toLowerCase();
+    const filterMode = visFilterOverride || visibilityFilter;
+    const bodyById = new Map();
+    for (const b of getBodies()) {
+      if (b) bodyById.set(String(b.id), b);
+    }
 
     container.querySelectorAll('.tree-node').forEach((leaf) => {
       const el = /** @type {HTMLElement} */ (leaf);
       const name = el.dataset?.bodyName || (el.textContent || '').toLowerCase();
-      el.style.display = !q || name.includes(q) ? '' : 'none';
+      const b = bodyById.get(String(el.dataset?.bodyId || ''));
+      const isVis = b ? (b.mesh ? Boolean(b.mesh.visible) : !b.isHidden) : !el.classList?.contains?.('hidden-body');
+      const matchesQuery = !q || name.includes(q);
+      const matchesVis =
+        filterMode === 'all' ||
+        (filterMode === 'visible' && isVis) ||
+        (filterMode === 'hidden' && !isVis);
+      el.style.display = matchesQuery && matchesVis ? '' : 'none';
     });
 
     const groups = Array.from(container.querySelectorAll('.tree-subassembly'));
@@ -598,28 +799,871 @@ export function createAssemblyTree(deps = {}) {
       let anyVisibleLeaf = false;
       for (const l of childLeaves) {
         const leafEl = /** @type {HTMLElement} */ (l);
-        if (gMatches) {
+        if (gMatches && filterMode === 'all') {
           leafEl.style.display = '';
           anyVisibleLeaf = true;
         } else if (leafEl.style.display !== 'none') {
           anyVisibleLeaf = true;
         }
       }
-      grp.style.display = !q || gMatches || anyVisibleLeaf ? '' : 'none';
+      grp.style.display = (!q && filterMode === 'all') || (gMatches && filterMode === 'all') || anyVisibleLeaf ? '' : 'none';
     }
   }
 
-  /** @param {any} [_meshes] @param {any} [assemblyTreeArg] */
-  function buildModelTree(_meshes, assemblyTreeArg) {
+  /** Compute canonical mass in grams for a single body using active material or Aluminum 6061-T6 fallback. */
+  function getBodyMassGrams(b) {
+    if (!b) return 0;
+    const volMm3 = Math.abs(Number(b.data?.volumeMm3 || b.volumeMm3 || 0)) || 0;
+    if (volMm3 <= 0) return 0;
+    const density = (typeof b.materialDensity === 'number' && Number.isFinite(b.materialDensity) && b.materialDensity > 0)
+      ? b.materialDensity
+      : (Number(store.get('selectedMaterialDensity')) || 2.70);
+    return (volMm3 / 1000.0) * density;
+  }
+
+  function getSelectedCombinedMassGrams() {
+    let total = 0;
+    for (const id of selectedBodyIds) {
+      const b = findBodyById(id);
+      if (b) total += getBodyMassGrams(b);
+    }
+    return total;
+  }
+
+  function syncMultiSelectUi() {
+    if (typeof document === 'undefined') return;
+    const bodies = getBodies();
+    for (const b of bodies) {
+      if (!b) continue;
+      const node = document.getElementById('tree-node-' + b.id);
+      node?.classList?.toggle('multi-selected', selectedBodyIds.has(b.id));
+    }
+    const bar = document.getElementById('tree-multiselect-bar');
+    const summary = document.getElementById('tree-multiselect-summary');
+    if (bar && bar.style) {
+      bar.style.display = selectedBodyIds.size > 1 ? 'flex' : 'none';
+    }
+    if (summary) {
+      const massText = formatMass(getSelectedCombinedMassGrams(), store.get('currentUnit') || 'mm');
+      summary.textContent = `${selectedBodyIds.size} Selected | Combined Mass: ${massText}`;
+    }
+  }
+
+  /**
+   * Handle plain, Ctrl+Click, or Shift+Click body selection inside the tree.
+   * @param {string | number} bodyId
+   * @param {{ ctrlKey?: boolean, shiftKey?: boolean }} [mods]
+   */
+  function selectBodyWithModifiers(bodyId, mods = {}) {
+    const bodies = getBodies();
+    const exists = bodies.some((b) => b && b.id === bodyId);
+    if (!exists) return [];
+
+    if (mods.shiftKey && lastClickedBodyId !== null) {
+      const idxA = bodies.findIndex((b) => b && b.id === lastClickedBodyId);
+      const idxB = bodies.findIndex((b) => b && b.id === bodyId);
+      if (idxA >= 0 && idxB >= 0) {
+        const lo = Math.min(idxA, idxB);
+        const hi = Math.max(idxA, idxB);
+        if (!mods.ctrlKey) selectedBodyIds.clear();
+        for (let i = lo; i <= hi; i++) {
+          if (bodies[i]) selectedBodyIds.add(bodies[i].id);
+        }
+      } else {
+        selectedBodyIds.add(bodyId);
+      }
+    } else if (mods.ctrlKey) {
+      if (selectedBodyIds.has(bodyId)) selectedBodyIds.delete(bodyId);
+      else selectedBodyIds.add(bodyId);
+      lastClickedBodyId = bodyId;
+    } else {
+      selectedBodyIds.clear();
+      selectedBodyIds.add(bodyId);
+      lastClickedBodyId = bodyId;
+    }
+
+    syncMultiSelectUi();
+    return Array.from(selectedBodyIds);
+  }
+
+  function clearMultiSelection() {
+    selectedBodyIds.clear();
+    lastClickedBodyId = null;
+    syncMultiSelectUi();
+  }
+
+  function hideSelectedBodies() {
+    if (selectedBodyIds.size === 0) return;
+    if (store.get('isolatedBodyId') !== null) {
+      store.set('isolatedBodyId', null);
+      hideIsolateBanner();
+    }
+    const ids = Array.from(selectedBodyIds);
+    for (const id of ids) {
+      const b = findBodyById(id);
+      if (!b) continue;
+      b.isHidden = true;
+      if (b.mesh) b.mesh.visible = false;
+      syncBodyMeshUserData(b);
+      syncBodyTrailVisibility(b);
+      updateTreeItemState(b.id);
+    }
+    syncAllSubAssemblyEyeIcons();
+    updateVisibleCounter();
+    filterTreeNodes(/** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'))?.value || '');
+    store.emit('visibilityChanged', { action: 'hideSelected', bodyIds: ids });
+    requestTreeRender('hideSelectedBodies', true);
+  }
+
+  function ghostSelectedBodies() {
+    if (selectedBodyIds.size === 0) return;
+    const ids = Array.from(selectedBodyIds);
+    for (const id of ids) {
+      setBodyGhostMode(id, true);
+    }
+  }
+
+  function isolateSelectedBodies() {
+    if (selectedBodyIds.size === 0) return;
+    if (selectedBodyIds.size === 1) {
+      const only = Array.from(selectedBodyIds)[0];
+      isolateBody(only);
+      return;
+    }
+    store.set('isolatedBodyId', null);
+    hideIsolateBanner();
+    const ids = new Set(selectedBodyIds);
+    for (const b of getBodies()) {
+      if (!b) continue;
+      const vis = ids.has(b.id);
+      b.isHidden = !vis;
+      if (b.mesh) b.mesh.visible = vis;
+      syncBodyMeshUserData(b);
+      syncBodyTrailVisibility(b);
+    }
+    updateAllTreeNodes();
+    store.emit('visibilityChanged', { action: 'isolateSelected', bodyIds: Array.from(ids) });
+    requestTreeRender('isolateSelectedBodies', true);
+  }
+
+  /** Flip visibility of every body in the scene. */
+  function invertBodyVisibility() {
+    if (store.get('isolatedBodyId') !== null) {
+      store.set('isolatedBodyId', null);
+      hideIsolateBanner();
+    }
+    const bodies = getBodies();
+    for (const b of bodies) {
+      if (!b) continue;
+      const curVis = b.mesh ? Boolean(b.mesh.visible) : !b.isHidden;
+      const nextVis = !curVis;
+      b.isHidden = !nextVis;
+      if (b.mesh) b.mesh.visible = nextVis;
+      syncBodyMeshUserData(b);
+      syncBodyTrailVisibility(b);
+    }
+    updateAllTreeNodes();
+    filterTreeNodes(/** @type {HTMLInputElement | null} */ (typeof document !== 'undefined' ? document.getElementById('tree-search-input') : null)?.value || '');
+    store.emit('visibilityChanged', { action: 'invertVisibility', isolatedBodyId: null });
+    requestTreeRender('invertVisibility', true);
+  }
+
+  function closeTreeContextMenu() {
+    if (treeContextMenuEl && treeContextMenuEl.parentNode) {
+      treeContextMenuEl.parentNode.removeChild(treeContextMenuEl);
+    }
+    treeContextMenuEl = null;
+    if (treeContextDocCleanup) {
+      treeContextDocCleanup();
+      treeContextDocCleanup = null;
+    }
+  }
+
+  /**
+   * Open floating context menu on a tree body row.
+   * @param {string | number} bodyId
+   * @param {number} clientX
+   * @param {number} clientY
+   * @param {HTMLElement | null} [anchorEl]
+   */
+  function openTreeContextMenu(bodyId, clientX, clientY, anchorEl = null) {
+    if (typeof document === 'undefined' || !document.body) return null;
+    const b = findBodyById(bodyId);
+    if (!b) return null;
+    closeTreeContextMenu();
+
+    const menu = document.createElement('div');
+    menu.id = 'tree-row-context-menu';
+    menu.className = 'tree-context-menu';
+    menu.setAttribute('role', 'menu');
+    const winW = typeof window !== 'undefined' ? window.innerWidth || 1024 : 1024;
+    const winH = typeof window !== 'undefined' ? window.innerHeight || 768 : 768;
+    const left = Math.max(8, Math.min(clientX, winW - 210));
+    const top = Math.max(8, Math.min(clientY, winH - 250));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+
+    const isVis = b.mesh ? Boolean(b.mesh.visible) : !b.isHidden;
+    const isIso = store.get('isolatedBodyId') === b.id;
+    const actions = [
+      { label: isVis ? 'Hide Body' : 'Show Body', fn: () => setBodyVisibility(b.id, !isVis) },
+      { label: isIso ? 'Exit Isolate' : 'Isolate Body', fn: () => isolateBody(b.id) },
+      { label: b.isGhosted ? 'Make Solid' : 'Ghost (X-Ray)', fn: () => setBodyGhostMode(b.id) },
+      { label: 'Zoom to Fit', fn: () => zoomToBody(b.id) },
+      { label: 'Appearance...', fn: () => deps.appearancePopover?.openColorPickerPopover?.(b.id, anchorEl || menu) },
+      {
+        label: 'Set as Explode Anchor',
+        fn: () => {
+          deps.explodedView?.setAnchorBody?.(b.id);
+          toast(`Explode anchor: ${b.name}`);
+        }
+      },
+      {
+        label: 'Copy Name',
+        fn: () => {
+          copyTextHostFirst(String(b.name || ''));
+          toast(`Copied name: ${b.name}`);
+        }
+      }
+    ];
+
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tree-context-menu-item';
+      btn.setAttribute('role', 'menuitem');
+      btn.textContent = act.label;
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation?.();
+        closeTreeContextMenu();
+        act.fn();
+      });
+      menu.appendChild(btn);
+    }
+
+    document.body.appendChild(menu);
+    treeContextMenuEl = menu;
+
+    const onDocPointer = (/** @type {any} */ ev) => {
+      if (treeContextMenuEl && !treeContextMenuEl.contains?.(ev?.target)) {
+        closeTreeContextMenu();
+      }
+    };
+    const onDocKey = (/** @type {KeyboardEvent} */ ev) => {
+      if (ev.key === 'Escape') closeTreeContextMenu();
+    };
+    document.addEventListener('pointerdown', onDocPointer, true);
+    document.addEventListener('keydown', onDocKey, true);
+    treeContextDocCleanup = () => {
+      document.removeEventListener('pointerdown', onDocPointer, true);
+      document.removeEventListener('keydown', onDocKey, true);
+    };
+    return menu;
+  }
+
+  /**
+   * Render SolidWorks FeatureManager tree inside `#tree-sw-content`.
+   * @param {any} [featureTreeArg]
+   */
+  function renderSwFeaturesTab(featureTreeArg) {
+    if (featureTreeArg !== undefined) {
+      cachedFeatureTree = featureTreeArg;
+      store.set('featureTree', featureTreeArg, { silent: true });
+    }
+    const ft = featureTreeArg !== undefined ? featureTreeArg : (cachedFeatureTree || store.get('featureTree') || null);
+    if (typeof document === 'undefined') return;
+
+    const badge = document.getElementById('tree-sw-badge');
+    const tabBtn = document.getElementById('btn-tree-tab-sw');
+    const container = document.getElementById('tree-sw-content');
+
+    const nodes = Array.isArray(ft) ? ft : (ft && Array.isArray(ft.nodes) ? ft.nodes : []);
+    const totalCount = nodes.reduce((acc, n) => acc + 1 + (Array.isArray(n?.children) ? n.children.length : 0), 0);
+
+    if (badge) {
+      badge.textContent = String(totalCount);
+      if (badge.style) badge.style.display = totalCount > 0 ? 'inline-flex' : 'none';
+    }
+    tabBtn?.classList?.toggle('has-sw-data', totalCount > 0);
+
+    if (!container) return;
+    container.innerHTML = '';
+
+    if (nodes.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tree-subtab-empty';
+      empty.textContent = 'Native FeatureManager tree is available for SolidWorks (.SLDPRT / .SLDASM) files.';
+      container.appendChild(empty);
+      return;
+    }
+
+    const renderFeatureNode = (/** @type {any} */ node, /** @type {number} */ depth) => {
+      const rowWrap = document.createElement('div');
+      rowWrap.className = 'sw-feature-node-wrap';
+      if (depth > 0 && rowWrap.style) rowWrap.style.paddingLeft = `${Math.min(depth * 14, 42)}px`;
+
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const isSuppressed = Boolean(node.suppressed);
+      const row = document.createElement('div');
+      row.className = 'sw-feature-row' + (isSuppressed ? ' sw-feature-suppressed' : '') + (hasChildren ? ' sw-feature-folder' : '');
+      row.dataset.featureKind = String(node.kind || '');
+
+      const iconName = node.icon || node.kind || 'part';
+      const iconHtml = renderCadIcon(iconName, { size: 15, className: 'sw-feature-svg', fallback: 'part' });
+      const chevHtml = hasChildren
+        ? `<span class="sw-feature-chevron">${TREE_ICONS.chevronDown}</span>`
+        : '<span class="sw-feature-spacer"></span>';
+      const suppressedHtml = isSuppressed
+        ? `<span class="sw-suppressed-badge" title="Suppressed">${renderCadIcon('suppressed', { size: 12 })} Suppressed</span>`
+        : '';
+
+      row.innerHTML =
+        `${chevHtml}` +
+        `<span class="sw-feature-icon">${iconHtml}</span>` +
+        `<span class="sw-feature-name" title="${escapeHtml(node.name || '')}">${escapeHtml(node.name || '')}</span>` +
+        (hasChildren ? `<span class="sw-feature-count">(${node.children.length})</span>` : '') +
+        suppressedHtml;
+
+      rowWrap.appendChild(row);
+
+      if (hasChildren) {
+        const kidsEl = document.createElement('div');
+        kidsEl.className = 'sw-feature-children';
+        for (const ch of node.children) {
+          if (ch) kidsEl.appendChild(renderFeatureNode(ch, depth + 1));
+        }
+        row.addEventListener('click', () => {
+          const isHidden = kidsEl.style.display === 'none';
+          kidsEl.style.display = isHidden ? 'flex' : 'none';
+          const chev = row.querySelector('.sw-feature-chevron');
+          if (chev) chev.innerHTML = isHidden ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+        });
+        rowWrap.appendChild(kidsEl);
+      }
+
+      return rowWrap;
+    };
+
+    for (const node of nodes) {
+      if (node) container.appendChild(renderFeatureNode(node, 0));
+    }
+  }
+
+  /**
+   * Detect and group circular holes & cylindrical faces across STEP, IGES, SolidWorks, and STL.
+   * @param {any[]} [bodiesArg]
+   */
+  function detectHolesAndCylinders(bodiesArg) {
+    const bodies = Array.isArray(bodiesArg) ? bodiesArg : getBodies();
+    /** @type {any[]} */
+    const rawItems = [];
+
+    for (let bIdx = 0; bIdx < bodies.length; bIdx++) {
+      const b = bodies[bIdx];
+      if (!b) continue;
+      const matWorld = b.mesh?.matrixWorld || null;
+      if (b.mesh && typeof b.mesh.updateMatrixWorld === 'function') {
+        b.mesh.updateMatrixWorld(true);
+      }
+      let scale = 1;
+      if (matWorld) {
+        const e = matWorld.elements;
+        const sx = Math.hypot(e[0], e[1], e[2]);
+        const sy = Math.hypot(e[4], e[5], e[6]);
+        const sz = Math.hypot(e[8], e[9], e[10]);
+        const avg = (sx + sy + sz) / 3;
+        if (Number.isFinite(avg) && avg > 1e-6) scale = avg;
+      }
+
+      const faces = b.data?.brepFaces || b.mesh?.userData?.brepFaces || [];
+      for (let f = 0; f < faces.length; f++) {
+        const bf = faces[f];
+        if (!bf || bf.surfaceType !== 'cylinder' || !bf.cylinder) continue;
+        const cyl = bf.cylinder;
+        const rawDiam = Number(cyl.diameter || (cyl.radius ? cyl.radius * 2 : 0));
+        if (!Number.isFinite(rawDiam) || rawDiam <= 1e-4) continue;
+        const cArr = Array.isArray(cyl.center) ? cyl.center : [0, 0, 0];
+        const aArr = Array.isArray(cyl.axis) ? cyl.axis : [0, 0, 1];
+        const centerVec = new THREE.Vector3(cArr[0] || 0, cArr[1] || 0, cArr[2] || 0);
+        const axisVec = new THREE.Vector3(aArr[0] || 0, aArr[1] || 0, aArr[2] || 0);
+        if (matWorld) {
+          centerVec.applyMatrix4(matWorld);
+          axisVec.transformDirection(matWorld);
+        }
+        if (axisVec.lengthSq() < 1e-10) axisVec.set(0, 0, 1);
+        axisVec.normalize();
+
+        rawItems.push({
+          id: `hole-${rawItems.length + 1}`,
+          bodyId: b.id,
+          bodyName: b.name || `Body ${bIdx + 1}`,
+          diameterMm: rawDiam * scale,
+          radiusMm: (rawDiam * 0.5) * scale,
+          depthMm: (Number(cyl.depth) || 0) * scale,
+          isHole: cyl.isHole !== false,
+          center: centerVec,
+          axis: axisVec,
+          brepFace: bf,
+          edgeFeature: null
+        });
+      }
+
+      const edgeFeats = b.data?.edgeFeatures || [];
+      for (let eIdx = 0; eIdx < edgeFeats.length; eIdx++) {
+        const ef = edgeFeats[eIdx];
+        if (!ef || ef.type !== 'circle') continue;
+        const rawDiam = Number(ef.diameter || (ef.radius ? ef.radius * 2 : 0));
+        if (!Number.isFinite(rawDiam) || rawDiam <= 1e-4) continue;
+        const cArr = Array.isArray(ef.center) ? ef.center : [0, 0, 0];
+        const nArr = Array.isArray(ef.normal) ? ef.normal : [0, 0, 1];
+        const centerVec = new THREE.Vector3(cArr[0] || 0, cArr[1] || 0, cArr[2] || 0);
+        const axisVec = new THREE.Vector3(nArr[0] || 0, nArr[1] || 0, nArr[2] || 0);
+        if (matWorld) {
+          centerVec.applyMatrix4(matWorld);
+          axisVec.transformDirection(matWorld);
+        }
+        if (axisVec.lengthSq() < 1e-10) axisVec.set(0, 0, 1);
+        axisVec.normalize();
+
+        const diamMm = rawDiam * scale;
+        const dup = rawItems.some((existing) => {
+          if (existing.bodyId !== b.id) return false;
+          if (Math.abs(existing.diameterMm - diamMm) > Math.max(0.15, diamMm * 0.03)) return false;
+          if (existing.brepFace) {
+            const diff = centerVec.clone().sub(existing.center);
+            const axial = Math.abs(diff.dot(existing.axis));
+            const radial = diff.sub(existing.axis.clone().multiplyScalar(diff.dot(existing.axis))).length();
+            return radial < Math.max(0.25, diamMm * 0.1) && axial <= existing.depthMm + 0.5;
+          }
+          return existing.center.distanceTo(centerVec) < 0.05;
+        });
+        if (dup) continue;
+
+        rawItems.push({
+          id: `hole-${rawItems.length + 1}`,
+          bodyId: b.id,
+          bodyName: b.name || `Body ${bIdx + 1}`,
+          diameterMm: diamMm,
+          radiusMm: diamMm * 0.5,
+          depthMm: Number(ef.depth || 0) * scale,
+          isHole: ef.isHole !== false,
+          center: centerVec,
+          axis: axisVec,
+          brepFace: null,
+          edgeFeature: ef
+        });
+      }
+    }
+
+    // Also include top-level modelEdgeFeatures circles if bodies had no per-body edgeFeatures
+    const globalEdges = store.get('modelEdgeFeatures') || [];
+    for (let i = 0; i < globalEdges.length; i++) {
+      const ef = globalEdges[i];
+      if (!ef || ef.type !== 'circle') continue;
+      const rawDiam = Number(ef.diameter || (ef.radius ? ef.radius * 2 : 0));
+      if (!Number.isFinite(rawDiam) || rawDiam <= 1e-4) continue;
+      const cArr = Array.isArray(ef.center) ? ef.center : [0, 0, 0];
+      const nArr = Array.isArray(ef.normal) ? ef.normal : [0, 0, 1];
+      const centerVec = new THREE.Vector3(cArr[0] || 0, cArr[1] || 0, cArr[2] || 0);
+      const axisVec = new THREE.Vector3(nArr[0] || 0, nArr[1] || 0, nArr[2] || 0).normalize();
+      if (axisVec.lengthSq() < 1e-10) axisVec.set(0, 0, 1);
+
+      const dup = rawItems.some((existing) =>
+        Math.abs(existing.diameterMm - rawDiam) <= Math.max(0.15, rawDiam * 0.03) &&
+        existing.center.distanceTo(centerVec) < 0.05
+      );
+      if (dup) continue;
+      const ownerBody = (typeof ef.bodyIndex === 'number' && bodies[ef.bodyIndex]) ? bodies[ef.bodyIndex] : bodies[0];
+      rawItems.push({
+        id: `hole-${rawItems.length + 1}`,
+        bodyId: ownerBody ? ownerBody.id : 0,
+        bodyName: ownerBody ? ownerBody.name : 'Model',
+        diameterMm: rawDiam,
+        radiusMm: rawDiam * 0.5,
+        depthMm: Number(ef.depth || 0),
+        isHole: ef.isHole !== false,
+        center: centerVec,
+        axis: axisVec,
+        brepFace: null,
+        edgeFeature: ef
+      });
+    }
+
+    /** @type {Map<string, { diameterKey: number, diameterMm: number, isHole: boolean, items: any[] }>} */
+    const groupsMap = new Map();
+    for (const item of rawItems) {
+      const roundedKey = Math.round(item.diameterMm * 100) / 100;
+      const key = `${item.isHole ? 'H' : 'C'}:${roundedKey.toFixed(2)}`;
+      let g = groupsMap.get(key);
+      if (!g) {
+        g = { diameterKey: roundedKey, diameterMm: roundedKey, isHole: item.isHole, items: [] };
+        groupsMap.set(key, g);
+      }
+      g.items.push(item);
+    }
+
+    const groups = Array.from(groupsMap.values()).sort((a, b) => a.diameterMm - b.diameterMm);
+    cachedHoleGroups = groups;
+    return groups;
+  }
+
+  function clearHoleHighlight() {
+    if (holeHighlightGroup) {
+      disposeHighlightGroup(holeHighlightGroup);
+      holeHighlightGroup = null;
+    }
+    activeHoleId = null;
+  }
+
+  /**
+   * Highlight a hole/cylinder in crisp Engineering Orange and zoom camera smoothly to it.
+   * @param {any} holeItemOrId
+   */
+  function focusHoleFeature(holeItemOrId) {
+    let holeItem = holeItemOrId;
+    if (typeof holeItemOrId === 'string') {
+      const targetId = holeItemOrId;
+      holeItem = null;
+      for (const g of cachedHoleGroups) {
+        const hit = g && Array.isArray(g.items) ? g.items.find((it) => it && it.id === targetId) : null;
+        if (hit) {
+          holeItem = hit;
+          break;
+        }
+      }
+    }
+    if (!holeItem || !holeItem.center) return false;
+    clearHoleHighlight();
+    activeHoleId = holeItem.id;
+
+    if (holeItem.brepFace) {
+      selectAndFocusFace(holeItem.bodyId, holeItem.brepFace);
+    }
+
+    const scene = deps.getScene?.() || store.get('scene');
+    const grp = new THREE.Group();
+    grp.name = 'hole_feature_highlight';
+
+    const r = Math.max(holeItem.radiusMm || 1, 0.25);
+    const axis = (holeItem.axis ? holeItem.axis.clone() : new THREE.Vector3(0, 0, 1)).normalize();
+    const uVec = (Math.abs(axis.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(axis).normalize();
+    const vVec = new THREE.Vector3().crossVectors(axis, uVec).normalize();
+
+    const segs = 48;
+    const pts = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      pts.push(
+        holeItem.center.clone()
+          .addScaledVector(uVec, Math.cos(a) * r)
+          .addScaledVector(vVec, Math.sin(a) * r)
+      );
+    }
+    const ringGeom = new THREE.BufferGeometry().setFromPoints(pts);
+    const ringMat = new THREE.LineBasicMaterial({ color: 0xea580c, depthTest: false });
+    const ringLine = new THREE.Line(ringGeom, ringMat);
+    ringLine.renderOrder = 1002;
+    grp.add(ringLine);
+
+    const halfAxis = Math.max((holeItem.depthMm || r * 2) * 0.5, r * 0.75);
+    const axisGeom = new THREE.BufferGeometry().setFromPoints([
+      holeItem.center.clone().addScaledVector(axis, -halfAxis),
+      holeItem.center.clone().addScaledVector(axis, halfAxis)
+    ]);
+    const axisLine = new THREE.Line(axisGeom, new THREE.LineBasicMaterial({ color: 0xf97316, depthTest: false }));
+    axisLine.renderOrder = 1002;
+    grp.add(axisLine);
+
+    if (scene) scene.add(grp);
+    holeHighlightGroup = grp;
+
+    const camera = deps.getCamera?.() || store.get('camera');
+    const controls = deps.getControls?.() || store.get('controls');
+    if (camera && controls) {
+      const box = new THREE.Box3().setFromCenterAndSize(
+        holeItem.center,
+        new THREE.Vector3(r * 4, r * 4, Math.max(r * 4, holeItem.depthMm * 1.4))
+      );
+      const dist = (deps.cameraFraming && typeof deps.cameraFraming.computeSafeCameraDistance === 'function')
+        ? deps.cameraFraming.computeSafeCameraDistance(box, 1.8)
+        : Math.max(r * 8, holeItem.depthMm * 2.5, 20);
+      const dir = camera.position.clone().sub(controls.target);
+      if (dir.lengthSq() < 1e-6) dir.set(1, 0.85, 1);
+      dir.normalize();
+      const targetPos = holeItem.center.clone().addScaledVector(dir, dist);
+      if (deps.cameraFraming && typeof deps.cameraFraming.tweenCamera === 'function') {
+        deps.cameraFraming.tweenCamera(targetPos, holeItem.center.clone(), camera.up.clone(), 350);
+      } else {
+        camera.position.copy(targetPos);
+        controls.target.copy(holeItem.center);
+        controls.update?.();
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('.hole-instance-btn').forEach((el) => {
+        el.classList.toggle('active', el.getAttribute('data-hole-id') === holeItem.id);
+      });
+    }
+    const unit = store.get('currentUnit') || 'mm';
+    toast(`${holeItem.isHole ? 'Hole' : 'Cylinder'} Ø ${formatLength(holeItem.diameterMm, unit)}`);
+    requestTreeRender('focusHoleFeature', true);
+    return true;
+  }
+
+  function renderHolesAndFacesTab() {
+    const groups = detectHolesAndCylinders();
+    if (typeof document === 'undefined') return groups;
+
+    const totalHoles = groups.reduce((s, g) => s + g.items.length, 0);
+    const badge = document.getElementById('tree-holes-badge');
+    if (badge) {
+      badge.textContent = String(totalHoles);
+      if (badge.style) badge.style.display = totalHoles > 0 ? 'inline-flex' : 'none';
+    }
+
+    const container = document.getElementById('tree-holes-content');
+    if (!container) return groups;
+    container.innerHTML = '';
+
+    if (groups.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tree-subtab-empty';
+      empty.textContent = 'No cylindrical holes or circular features detected in this model.';
+      container.appendChild(empty);
+      return groups;
+    }
+
+    const unit = store.get('currentUnit') || 'mm';
+    for (const g of groups) {
+      const groupWrap = document.createElement('div');
+      groupWrap.className = 'hole-group-wrap';
+
+      const headerBtn = document.createElement('button');
+      headerBtn.type = 'button';
+      headerBtn.className = 'hole-group-header';
+      const iconHtml = renderCadIcon(g.isHole ? 'holeFeature' : 'cylinderFeature', { size: 15 });
+      const dimLabel = formatLength(g.diameterMm, unit);
+      headerBtn.innerHTML =
+        `<span class="hole-group-chevron">${TREE_ICONS.chevronDown}</span>` +
+        `<span class="hole-group-icon">${iconHtml}</span>` +
+        `<span class="hole-group-title selectable-text">Ø${escapeHtml(dimLabel)} (×${g.items.length})</span>` +
+        `<span class="hole-group-kind">${g.isHole ? 'Hole' : 'Cylinder'}</span>`;
+
+      const listEl = document.createElement('div');
+      listEl.className = 'hole-group-items';
+      for (let i = 0; i < g.items.length; i++) {
+        const item = g.items[i];
+        const itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.className = 'hole-instance-btn' + (activeHoleId === item.id ? ' active' : '');
+        itemBtn.dataset.holeId = item.id;
+        const depthPart = item.depthMm > 0.05 ? ` · D ${formatLength(item.depthMm, unit)}` : '';
+        itemBtn.innerHTML =
+          `<span class="hole-inst-name">${escapeHtml(item.bodyName)} #${i + 1}</span>` +
+          `<span class="hole-inst-meta selectable-text">(${item.center.x.toFixed(1)}, ${item.center.y.toFixed(1)}, ${item.center.z.toFixed(1)})${escapeHtml(depthPart)}</span>`;
+        itemBtn.addEventListener('click', () => focusHoleFeature(item));
+        listEl.appendChild(itemBtn);
+      }
+
+      headerBtn.addEventListener('click', () => {
+        const collapsed = listEl.style.display === 'none';
+        listEl.style.display = collapsed ? 'flex' : 'none';
+        const chev = headerBtn.querySelector('.hole-group-chevron');
+        if (chev) chev.innerHTML = collapsed ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+      });
+
+      groupWrap.appendChild(headerBtn);
+      groupWrap.appendChild(listEl);
+      container.appendChild(groupWrap);
+    }
+
+    return groups;
+  }
+
+  /**
+   * Format Properties & Mass Comparison as Markdown table.
+   */
+  function buildPropertiesMarkdown() {
+    const meta = cachedSwMetadata || store.get('swMetadata') || {};
+    const phys = store.get('modelPhysicalProps') || {};
+    const unit = store.get('currentUnit') || 'mm';
+    const lines = ['# CAD Document Properties', ''];
+
+    const summaryRows = [
+      ['File', store.get('modelName') || '-'],
+      ['Format', store.get('activeCadFormat') || '-'],
+      ['SW Version', meta.solidWorksVersion || '-'],
+      ['Part No', meta.partNo || '-'],
+      ['Description', meta.description || '-'],
+      ['Material', meta.material || '-'],
+      ['Revision', meta.revision || '-'],
+      ['Author', meta.author || '-']
+    ];
+    lines.push('| Field | Value |', '| --- | --- |');
+    for (const [k, v] of summaryRows) {
+      lines.push(`| ${k} | ${String(v).replace(/\|/g, '\\|')} |`);
+    }
+
+    if (Array.isArray(meta.customProperties) && meta.customProperties.length > 0) {
+      lines.push('', '## Custom Properties', '', '| Property | Value | Scope |', '| --- | --- | --- |');
+      for (const cp of meta.customProperties) {
+        lines.push(`| ${String(cp.name || '').replace(/\|/g, '\\|')} | ${String(cp.value || '').replace(/\|/g, '\\|')} | ${cp.scope || 'document'} |`);
+      }
+    }
+
+    if (Array.isArray(meta.configurations) && meta.configurations.length > 0) {
+      lines.push('', '## Configurations', '');
+      for (const cfg of meta.configurations) {
+        lines.push(`- ${cfg.name}${cfg.isActive ? ' (Active)' : ''}`);
+      }
+    }
+
+    const saved = meta.savedMassProperties;
+    const compVol = Number(phys.volumeMm3 || 0);
+    const compArea = Number(phys.areaMm2 || 0);
+    if (saved || compVol > 0) {
+      lines.push('', '## Mass & Geometry Comparison', '', '| Metric | Saved (SW) | Computed |', '| --- | --- | --- |');
+      const savedMassStr = saved && typeof saved.massGrams === 'number' ? formatMass(saved.massGrams, unit) : '-';
+      const compDensity = Number(store.get('selectedMaterialDensity')) || 2.70;
+      const compMassGrams = compVol > 0 ? (compVol / 1000) * compDensity : 0;
+      const compMassStr = compMassGrams > 0 ? formatMass(compMassGrams, unit) : '-';
+      lines.push(`| Mass | ${savedMassStr} | ${compMassStr} |`);
+      lines.push(`| Volume | ${saved && typeof saved.volumeMm3 === 'number' ? formatVolume(saved.volumeMm3, unit) : '-'} | ${compVol > 0 ? formatVolume(compVol, unit) : '-'} |`);
+      lines.push(`| Surface Area | ${saved && typeof saved.areaMm2 === 'number' ? formatArea(saved.areaMm2, unit) : '-'} | ${compArea > 0 ? formatArea(compArea, unit) : '-'} |`);
+    }
+    return lines.join('\n');
+  }
+
+  function copyPropertiesMarkdown() {
+    const md = buildPropertiesMarkdown();
+    copyTextHostFirst(md);
+    toast('Copied properties report (Markdown)');
+    return md;
+  }
+
+  /**
+   * Render SolidWorks Custom Properties, Configurations, and Saved vs Computed Mass card.
+   * @param {any} [swMetadataArg]
+   */
+  function renderPropertiesTab(swMetadataArg) {
+    if (swMetadataArg !== undefined) {
+      cachedSwMetadata = swMetadataArg;
+      store.set('swMetadata', swMetadataArg, { silent: true });
+    }
+    const meta = swMetadataArg !== undefined ? swMetadataArg : (cachedSwMetadata || store.get('swMetadata') || null);
+    if (typeof document === 'undefined') return;
+
+    const container = document.getElementById('tree-props-content');
+    if (!container) return;
+    container.innerHTML = '';
+
+    const unit = store.get('currentUnit') || 'mm';
+    const phys = store.get('modelPhysicalProps') || {};
+    const compVol = Number(phys.volumeMm3 || 0);
+    const compArea = Number(phys.areaMm2 || 0);
+    const compDensity = Number(store.get('selectedMaterialDensity')) || 2.70;
+    const compMassG = compVol > 0 ? (compVol / 1000) * compDensity : 0;
+
+    // 1. Custom Properties Table
+    const propsSection = document.createElement('div');
+    propsSection.className = 'sw-props-card';
+    const stdEntries = [];
+    if (meta) {
+      if (meta.solidWorksVersion) stdEntries.push(['SW Version', meta.solidWorksVersion, 'document']);
+      if (meta.partNo) stdEntries.push(['PartNo', meta.partNo, 'document']);
+      if (meta.description) stdEntries.push(['Description', meta.description, 'document']);
+      if (meta.material) stdEntries.push(['Material', meta.material, 'document']);
+      if (meta.revision) stdEntries.push(['Revision', meta.revision, 'document']);
+      if (meta.author) stdEntries.push(['Author', meta.author, 'document']);
+      if (Array.isArray(meta.customProperties)) {
+        const seen = new Set(stdEntries.map((r) => `${r[0].toLowerCase()}|${r[2]}`));
+        for (const cp of meta.customProperties) {
+          if (!cp || !cp.name) continue;
+          const k = `${String(cp.name).toLowerCase()}|${cp.scope || 'document'}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          stdEntries.push([cp.name, cp.value, cp.scope || 'document']);
+        }
+      }
+    }
+
+    let propsRowsHtml = '';
+    if (stdEntries.length > 0) {
+      propsRowsHtml = stdEntries.map(([name, val, scope]) =>
+        `<div class="sw-prop-row">` +
+        `<span class="sw-prop-key">${escapeHtml(name)}</span>` +
+        `<span class="sw-prop-val selectable-text">${escapeHtml(val)}</span>` +
+        `<span class="sw-prop-scope">${escapeHtml(scope)}</span>` +
+        `</div>`
+      ).join('');
+    } else {
+      propsRowsHtml = '<div class="tree-subtab-empty">No embedded custom properties in this file.</div>';
+    }
+    propsSection.innerHTML = `<div class="sw-props-heading">Custom Properties</div><div class="sw-props-table">${propsRowsHtml}</div>`;
+    container.appendChild(propsSection);
+
+    // 2. Configurations List
+    const configs = meta && Array.isArray(meta.configurations) ? meta.configurations : [];
+    if (configs.length > 0) {
+      const cfgSection = document.createElement('div');
+      cfgSection.className = 'sw-props-card';
+      const cfgHtml = configs.map((c) =>
+        `<div class="sw-config-row${c.isActive ? ' active' : ''}">` +
+        `<span class="sw-config-icon">${renderCadIcon('config', { size: 13 })}</span>` +
+        `<span class="sw-config-name selectable-text">${escapeHtml(c.name)}</span>` +
+        (c.isActive ? '<span class="sw-config-active-pill">Active</span>' : '') +
+        `</div>`
+      ).join('');
+      cfgSection.innerHTML = `<div class="sw-props-heading">Configurations (${configs.length})</div><div class="sw-configs-list">${cfgHtml}</div>`;
+      container.appendChild(cfgSection);
+    }
+
+    // 3. Saved vs Computed Mass Comparison
+    const saved = meta && meta.savedMassProperties ? meta.savedMassProperties : null;
+    const massSection = document.createElement('div');
+    massSection.className = 'sw-props-card';
+    const savedMassStr = saved && typeof saved.massGrams === 'number' ? formatMass(saved.massGrams, unit) : '-';
+    const compMassStr = compMassG > 0 ? formatMass(compMassG, unit) : '-';
+    const savedVolStr = saved && typeof saved.volumeMm3 === 'number' ? formatVolume(saved.volumeMm3, unit) : '-';
+    const compVolStr = compVol > 0 ? formatVolume(compVol, unit) : '-';
+    const savedAreaStr = saved && typeof saved.areaMm2 === 'number' ? formatArea(saved.areaMm2, unit) : '-';
+    const compAreaStr = compArea > 0 ? formatArea(compArea, unit) : '-';
+
+    massSection.innerHTML =
+      `<div class="sw-props-heading">SW Saved vs Computed Mass</div>` +
+      `<div class="sw-mass-compare-grid">` +
+      `<div class="sw-mass-hdr">Metric</div><div class="sw-mass-hdr">Saved (SW)</div><div class="sw-mass-hdr">Computed</div>` +
+      `<div class="sw-mass-lbl">Mass</div><div class="sw-mass-val selectable-text">${escapeHtml(savedMassStr)}</div><div class="sw-mass-val selectable-text">${escapeHtml(compMassStr)}</div>` +
+      `<div class="sw-mass-lbl">Volume</div><div class="sw-mass-val selectable-text">${escapeHtml(savedVolStr)}</div><div class="sw-mass-val selectable-text">${escapeHtml(compVolStr)}</div>` +
+      `<div class="sw-mass-lbl">Area</div><div class="sw-mass-val selectable-text">${escapeHtml(savedAreaStr)}</div><div class="sw-mass-val selectable-text">${escapeHtml(compAreaStr)}</div>` +
+      `</div>`;
+    container.appendChild(massSection);
+  }
+
+  /** @param {any} [_meshes] @param {any} [assemblyTreeArg] @param {{ swMetadata?: any, featureTree?: any }} [extraMeta] */
+  function buildModelTree(_meshes, assemblyTreeArg, extraMeta = {}) {
+    clearHoleHighlight();
+    closeTreeContextMenu();
+    selectedBodyIds.clear();
+    lastClickedBodyId = null;
+
+    if (extraMeta && extraMeta.featureTree !== undefined) {
+      cachedFeatureTree = extraMeta.featureTree;
+      store.set('featureTree', extraMeta.featureTree, { silent: true });
+    }
+    if (extraMeta && extraMeta.swMetadata !== undefined) {
+      cachedSwMetadata = extraMeta.swMetadata;
+      store.set('swMetadata', extraMeta.swMetadata, { silent: true });
+    }
+
     if (typeof document === 'undefined') return;
     const container = document.getElementById('tree-content');
-    const countBadge = document.getElementById('tree-body-count');
     if (!container) return;
     container.innerHTML = '';
 
     const bodies = getBodies();
     const bodyCount = bodies.length;
-    if (countBadge) countBadge.textContent = `${bodyCount} ${bodyCount === 1 ? 'Solid' : 'Bodies'}`;
 
     for (const body of bodies) {
       if (body?.data?.isHidden && !body.isHidden) {
@@ -628,6 +1672,9 @@ export function createAssemblyTree(deps = {}) {
       }
       syncBodyMeshUserData(body);
     }
+
+    updateVisibleCounter();
+    syncMultiSelectUi();
 
     deps.explodedView?.initExplodeVectors?.();
     const explodeSec = document.getElementById('tree-explode-section');
@@ -638,27 +1685,32 @@ export function createAssemblyTree(deps = {}) {
 
     if (bodyCount === 0) {
       container.innerHTML = '<div style="color:#64748b; font-size:11px; text-align:center; padding:16px;">No 3D solids in model</div>';
-      return;
-    }
-
-    const assemblyTree = assemblyTreeArg || store.get('assemblyTree') || null;
-    if (assemblyTreeArg) store.set('assemblyTree', assemblyTreeArg);
-
-    const bodyById = new Map();
-    for (const b of bodies) bodyById.set(b.id, b);
-
-    if (assemblyTree && hasHierarchyDepth(assemblyTree)) {
-      const renderedBodyIds = new Set();
-      container.appendChild(renderSubAssemblyNode(assemblyTree, bodyById, renderedBodyIds, 0));
-      for (const b of bodies) {
-        if (!renderedBodyIds.has(b.id)) container.appendChild(createBodyNodeElement(b));
-      }
     } else {
-      for (const b of bodies) container.appendChild(createBodyNodeElement(b));
+      const assemblyTree = assemblyTreeArg || store.get('assemblyTree') || null;
+      if (assemblyTreeArg) store.set('assemblyTree', assemblyTreeArg);
+
+      const bodyById = new Map();
+      for (const b of bodies) bodyById.set(b.id, b);
+
+      if (assemblyTree && hasHierarchyDepth(assemblyTree)) {
+        const renderedBodyIds = new Set();
+        container.appendChild(renderSubAssemblyNode(assemblyTree, bodyById, renderedBodyIds, 0));
+        for (const b of bodies) {
+          if (!renderedBodyIds.has(b.id)) container.appendChild(createBodyNodeElement(b));
+        }
+      } else {
+        for (const b of bodies) container.appendChild(createBodyNodeElement(b));
+      }
+
+      const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'));
+      if ((searchInput && searchInput.value) || visibilityFilter !== 'all') {
+        filterTreeNodes(searchInput ? searchInput.value : '', visibilityFilter);
+      }
     }
 
-    const searchInput = /** @type {HTMLInputElement | null} */ (document.getElementById('tree-search-input'));
-    if (searchInput && searchInput.value) filterTreeNodes(searchInput.value);
+    renderSwFeaturesTab(cachedFeatureTree);
+    renderHolesAndFacesTab();
+    renderPropertiesTab(cachedSwMetadata);
   }
 
   /** @param {any} bodyId @param {HTMLElement} container */
@@ -738,6 +1790,7 @@ export function createAssemblyTree(deps = {}) {
       syncBodyTrailVisibility(b);
       updateTreeItemState(bodyId);
       syncAllSubAssemblyEyeIcons();
+      updateVisibleCounter();
     }
 
     store.emit('visibilityChanged', { bodyId, visible: targetVisible, isolatedBodyId: store.get('isolatedBodyId') });
@@ -946,7 +1999,13 @@ export function createAssemblyTree(deps = {}) {
 
     if (typeof document !== 'undefined') {
       document.querySelectorAll('.tree-node.active-body').forEach((el) => el.classList.remove('active-body'));
-      document.getElementById('tree-node-' + bodyId)?.classList.add('active-body');
+      const nodeEl = document.getElementById('tree-node-' + bodyId);
+      if (nodeEl) {
+        nodeEl.classList?.add('active-body');
+        if (typeof nodeEl.scrollIntoView === 'function') {
+          nodeEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
     }
 
     const volCm3 = (((b.data && b.data.volumeMm3) || 0) / 1000.0).toFixed(1);
@@ -1111,6 +2170,8 @@ export function createAssemblyTree(deps = {}) {
       if (b) updateTreeItemState(b.id);
     }
     syncAllSubAssemblyEyeIcons();
+    updateVisibleCounter();
+    syncMultiSelectUi();
   }
 
   /** @param {any} bodyId */
@@ -1135,6 +2196,31 @@ export function createAssemblyTree(deps = {}) {
     bindBatchButtons,
     buildModelTree,
     filterTreeNodes,
+    setActiveTreeSubTab,
+    getActiveTreeSubTab: () => activeTreeSubTab,
+    setVisibilityFilter,
+    getVisibilityFilter: () => visibilityFilter,
+    expandAllSubAssemblies,
+    collapseAllSubAssemblies,
+    invertBodyVisibility,
+    selectBodyWithModifiers,
+    getSelectedBodyIds: () => Array.from(selectedBodyIds),
+    clearMultiSelection,
+    getSelectedCombinedMassGrams,
+    hideSelectedBodies,
+    ghostSelectedBodies,
+    isolateSelectedBodies,
+    openTreeContextMenu,
+    closeTreeContextMenu,
+    isTreeContextMenuOpen: () => Boolean(treeContextMenuEl),
+    renderSwFeaturesTab,
+    detectHolesAndCylinders,
+    renderHolesAndFacesTab,
+    focusHoleFeature,
+    clearHoleHighlight,
+    renderPropertiesTab,
+    buildPropertiesMarkdown,
+    copyPropertiesMarkdown,
     renderFacesSubList,
     setBodyVisibility,
     showAllBodies,
@@ -1156,6 +2242,7 @@ export function createAssemblyTree(deps = {}) {
     selectAndFocusFace,
     updateTreeItemState,
     updateAllTreeNodes,
+    updateVisibleCounter,
     syncAllSubAssemblyEyeIcons,
     showIsolateBanner,
     hideIsolateBanner
