@@ -13,6 +13,12 @@
     <!-- Live WYSIWYG Capture Studio Safe-Frame Viewfinder Overlay -->
     <div id="capture-viewfinder-overlay" class="capture-viewfinder-overlay" style="display: none;" aria-hidden="true">
       <div id="capture-safe-frame" class="capture-safe-frame capture-viewfinder-box">
+        <div id="capture-thirds-grid" class="capture-thirds-grid" aria-hidden="true">
+          <span class="thirds-line thirds-v1"></span>
+          <span class="thirds-line thirds-v2"></span>
+          <span class="thirds-line thirds-h1"></span>
+          <span class="thirds-line thirds-h2"></span>
+        </div>
         <div class="capture-reticle-corner corner-tl"></div>
         <div class="capture-reticle-corner corner-tr"></div>
         <div class="capture-reticle-corner corner-bl"></div>
@@ -1085,7 +1091,7 @@
         </div>
       </div>
 
-      <!-- Tab 6: 3-Mode Capture Studio & CAD Export -->
+      <!-- Tab 6: Capture Studio Pro & CAD Export -->
       <div id="drawer-tab-export" class="drawer-tab-content drawer-tab-pane" data-tab="export" style="display: none;">
         <div id="snapshot-panel" class="snapshot-panel" style="display: flex;">
           <div class="snap-panel-header">
@@ -1094,208 +1100,355 @@
                 <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
                 <circle cx="12" cy="13" r="4"/>
               </svg>
-              <span>Capture Studio</span>
+              <span>Capture Studio Pro</span>
             </div>
             <span id="snap-live-res-readout" class="snap-res-pill">2560 × 1440 px</span>
           </div>
 
-          <!-- 1. 3-Mode Capture Studio Selector -->
+          <!-- 1. One-Click Smart Presets -->
           <div class="snap-section">
-            <label class="snap-label">CAPTURE MODE</label>
-            <div class="snap-btn-group">
-              <button class="snap-tb-btn" id="snap-tb-none" data-tb="none" data-studio-mode="studio" title="Mode 1: Pure zero-clutter high-resolution 3D studio render">
-                <span>Studio Render</span>
+            <label class="snap-label">SMART STUDIO PRESETS</label>
+            <div class="snap-preset-grid">
+              <button type="button" id="snap-preset-studio" class="snap-preset-btn" data-preset="client_studio" title="RealView Studio render at 2x HD with zero overlays">
+                <span>Client Studio</span>
               </button>
-              <button class="snap-tb-btn" id="snap-tb-review" data-tb="review" data-studio-mode="review" title="Mode 2: Engineering review shot with dynamic calibrated scale bar &amp; callout note">
+              <button type="button" id="snap-preset-cutout" class="snap-preset-btn" data-preset="cutout_png" title="Transparent PNG cutout with RealView PBR and Alpha Shadow-Catcher">
+                <span>Cutout PNG</span>
+              </button>
+              <button type="button" id="snap-preset-review" class="snap-preset-btn" data-preset="review_shot" title="RealView engineering review shot with scale bar and active 3D dimensions">
                 <span>Review Shot</span>
               </button>
-              <button class="snap-tb-btn active" id="snap-tb-full" data-tb="full" data-studio-mode="spec_sheet" title="Mode 3: ISO 7200 technical spec sheet with structured title block &amp; 4-view option">
-                <span>ISO Spec Sheet</span>
+              <button type="button" id="snap-preset-spec" class="snap-preset-btn" data-preset="spec_sheet" title="ISO 7200 technical specification sheet with mass summary and QR passport">
+                <span>Spec Sheet</span>
               </button>
             </div>
-            <button class="snap-tb-btn" id="snap-tb-badge" data-tb="badge" data-studio-mode="badge" style="display:none;" title="QR Passport Badge">
-              <span>QR Badge</span>
-            </button>
           </div>
 
-          <!-- 2. Aspect Ratio Viewfinder (Safe Frame) -->
+          <!-- 2. 4-Mode Capture Selector -->
           <div class="snap-section">
-            <div class="snap-label-row">
-              <label class="snap-label">VIEWFINDER ASPECT RATIO</label>
-              <button type="button" id="snap-btn-autoframe" class="btn-xs snap-autoframe-btn" title="Auto-Frame model inside safe frame with 15% margin">
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-                <span>Auto-Frame 15%</span>
+            <label class="snap-label">CAPTURE MODE</label>
+            <div class="snap-btn-group snap-tb-grid-4">
+              <button type="button" class="snap-tb-btn" id="snap-tb-none" data-tb="none" data-studio-mode="studio" title="Mode 1: Pure zero-clutter high-resolution 3D studio render">
+                <span>Studio</span>
               </button>
-            </div>
-            <div class="snap-aspect-grid">
-              <button type="button" class="snap-aspect-btn active" data-aspect="free" title="Free Viewport Aspect Ratio">Free</button>
-              <button type="button" class="snap-aspect-btn" data-aspect="16:9" title="16:9 Widescreen Presentation">16:9</button>
-              <button type="button" class="snap-aspect-btn" data-aspect="4:3" title="4:3 Technical Documentation">4:3</button>
-              <button type="button" class="snap-aspect-btn" data-aspect="1:1" title="1:1 Square Catalog Shot">1:1</button>
-              <button type="button" class="snap-aspect-btn" data-aspect="a3" title="ISO A4/A3 Landscape Drawing Ratio (1.414:1)">A3/A4</button>
-            </div>
-          </div>
-
-          <!-- 3. Backdrop Environment -->
-          <div class="snap-section">
-            <label class="snap-label">BACKDROP ENVIRONMENT</label>
-            <div class="snap-btn-group snap-backdrop-grid">
-              <button class="snap-mode-btn active" id="snap-mode-trans" data-mode="transparent" title="Pure geometry cutout with transparent alpha channel">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                  <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/>
-                  <path d="M7 17l4-5 3 3 4-6"/>
-                </svg>
-                <span>Transparent</span>
+              <button type="button" class="snap-tb-btn" id="snap-tb-review" data-tb="review" data-studio-mode="review" title="Mode 2: Engineering review shot with dynamic calibrated scale bar and callout note">
+                <span>Review</span>
               </button>
-              <button class="snap-mode-btn" id="snap-mode-dark" data-mode="dark" title="Industrial Dark Matte Slate Studio (#111317)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                  <rect x="3" y="3" width="18" height="18" rx="2"/>
-                  <circle cx="12" cy="12" r="4"/>
-                </svg>
-                <span>Studio Dark</span>
+              <button type="button" class="snap-tb-btn active" id="snap-tb-full" data-tb="full" data-studio-mode="spec_sheet" title="Mode 3: ISO 7200 technical spec sheet with structured title block and 4-view option">
+                <span>ISO Spec</span>
               </button>
-              <button class="snap-mode-btn" id="snap-mode-white" data-mode="white" title="Technical White Paper Backdrop (#FFFFFF)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                  <rect x="4" y="2" width="16" height="20" rx="2"/>
-                  <line x1="8" y1="6" x2="16" y2="6"/>
-                  <line x1="8" y1="10" x2="16" y2="10"/>
-                  <line x1="8" y1="14" x2="12" y2="14"/>
-                </svg>
-                <span>Tech White</span>
-              </button>
-              <button class="snap-mode-btn" id="snap-mode-blueprint" data-mode="blueprint" title="Engineering Blueprint Grid Backdrop">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                  <rect x="3" y="3" width="18" height="18" rx="2"/>
-                  <line x1="3" y1="9" x2="21" y2="9"/>
-                  <line x1="3" y1="15" x2="21" y2="15"/>
-                  <line x1="9" y1="3" x2="9" y2="21"/>
-                  <line x1="15" y1="3" x2="15" y2="21"/>
-                </svg>
-                <span>Blueprint</span>
+              <button type="button" class="snap-tb-btn" id="snap-tb-badge" data-tb="badge" data-studio-mode="badge" title="Mode 4: Studio render with compact bottom-right QR Part Passport badge">
+                <span>QR Badge</span>
               </button>
             </div>
           </div>
 
-          <!-- 4. Output Resolution & Format -->
-          <div class="snap-section">
-            <div class="snap-label-row">
-              <label class="snap-label">RESOLUTION &amp; FORMAT</label>
-              <div class="snap-format-pills" role="group" aria-label="Image Format">
-                <button type="button" class="snap-format-btn active" data-format="png" title="Lossless PNG Image">PNG</button>
-                <button type="button" class="snap-format-btn" data-format="jpeg" title="High-Quality JPEG Image">JPEG</button>
-                <button type="button" class="snap-format-btn" data-format="webp" title="Modern WebP Image">WebP</button>
-              </div>
-            </div>
-            <div class="snap-btn-group">
-              <button class="snap-res-btn" id="snap-res-1x" data-scale="1" title="Current viewport pixel size">
-                <span class="snap-res-tag">1× Native</span>
-                <span class="snap-res-desc">Standard</span>
-              </button>
-              <button class="snap-res-btn active" id="snap-res-2x" data-scale="2" title="Double display resolution (~2K) - Razor sharp">
-                <span class="snap-res-tag">2× HD</span>
-                <span class="snap-res-desc">Sharp</span>
-              </button>
-              <button class="snap-res-btn" id="snap-res-4k" data-scale="4" title="4K Ultra HD (up to 4096px) - Print &amp; Design Review">
-                <span class="snap-res-tag">4K Ultra</span>
-                <span class="snap-res-desc">Print / Deck</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 5. Camera Orientation Quick Framing (Zero Emojis, Crisp 1.5px Technical SVGs) -->
-          <div class="snap-section">
-            <label class="snap-label">CAMERA ORIENTATION</label>
-            <div class="snap-angle-grid">
-              <button class="snap-angle-btn active" id="snap-angle-iso" data-angle="iso" title="Standard Isometric View">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-                  <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/>
-                </svg>
-                <span>Iso</span>
-              </button>
-              <button class="snap-angle-btn" id="snap-angle-front" data-angle="front" title="Front Elevation View">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-                  <rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="3"/>
-                </svg>
-                <span>Front</span>
-              </button>
-              <button class="snap-angle-btn" id="snap-angle-top" data-angle="top" title="Top Plan View">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-                  <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/>
-                </svg>
-                <span>Top</span>
-              </button>
-              <button class="snap-angle-btn" id="snap-angle-right" data-angle="right" title="Right Profile View">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round">
-                  <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>
-                </svg>
-                <span>Right</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- 6. Engineering Overlays & ISO 7200 Spec Sheet Options -->
-          <div class="snap-section">
-            <label class="snap-label">TECHNICAL OVERLAYS &amp; SPEC SHEET</label>
-            <div class="snap-options-grid">
-              <label class="snap-checkbox-row" title="Render soft studio ground contact shadow under model">
-                <input type="checkbox" id="snap-opt-shadow" checked />
-                <span>Studio Ground Contact Shadow</span>
-              </label>
-              <label class="snap-checkbox-row" title="Composite active 3D measurement labels and leader lines onto image">
-                <input type="checkbox" id="snap-opt-dims" checked />
-                <span>Include Active 3D Measurements</span>
-              </label>
-              <label class="snap-checkbox-row" id="row-opt-scalebar" title="Draw calibrated real-world scale bar calculated from camera frustum">
-                <input type="checkbox" id="snap-opt-scalebar" checked />
-                <span>Dynamic Real-World Scale Bar</span>
-              </label>
-              <label class="snap-checkbox-row" id="row-opt-mat" title="Sum total mass and material across all visible assembly bodies in ISO title block">
-                <input type="checkbox" id="snap-opt-mat" checked />
-                <span>Total Assembly Mass &amp; Material</span>
-              </label>
-              <label class="snap-checkbox-row" id="row-opt-4view" title="Composite a 2×2 multi-view contact sheet (Isometric + Front + Top + Right)">
-                <input type="checkbox" id="snap-opt-4view" />
-                <span>4-View Contact Sheet (Iso/Front/Top/Right)</span>
-              </label>
-              <label class="snap-checkbox-row" id="row-opt-qr" title="Optional: Embed monochrome PLM/Web QR cell inside ISO 7200 Title Block">
-                <input type="checkbox" id="snap-opt-qr" />
-                <span>Include PLM/Web QR in Title Block</span>
-              </label>
-            </div>
-
-            <!-- 2D Review Callout / Revision Note Input -->
-            <div id="snap-review-callout-container" class="snap-input-group">
-              <span class="snap-sub-label">2D REVIEW CALLOUT / ENGINEERING NOTE:</span>
-              <input type="text" id="snap-review-callout" class="snap-text-input" placeholder="e.g. CRITICAL DATUM A - CHECK CLEARANCE 0.25mm" maxlength="120" />
-            </div>
-
-            <!-- Optional QR PLM Link Input (Shown only when QR is opted in) -->
-            <div id="snap-qr-custom-container" class="snap-input-group" style="display: none;">
-              <span class="snap-sub-label">PLM / DRAWING URL OR PASSPORT NOTE (QR):</span>
-              <input type="text" id="snap-qr-note" class="snap-text-input" placeholder="e.g. https://plm.company.com/part/1042 or Rev 3.0" maxlength="120" />
-            </div>
-          </div>
-
-          <!-- 7. Capture Actions -->
-          <div class="snap-actions">
-            <button id="snap-btn-copy" class="snap-primary-btn" title="Render and copy image directly to clipboard [Ctrl+Shift+C]">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <!-- 3. Primary Capture & Quick Preview Actions -->
+          <div class="snap-actions snap-actions-pro">
+            <button type="button" id="snap-btn-copy" class="snap-primary-btn" title="Render and copy image directly to clipboard [Ctrl+Shift+C]">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
               </svg>
               <span id="snap-copy-label">Copy Image</span>
             </button>
-            <button id="snap-btn-save" class="snap-secondary-btn" title="Render and save image file">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <button type="button" id="snap-btn-save" class="snap-secondary-btn" title="Render and save image file">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                 <polyline points="7 10 12 15 17 10"/>
                 <line x1="12" y1="15" x2="12" y2="3"/>
               </svg>
               <span>Save File...</span>
             </button>
+            <button type="button" id="snap-btn-preview" class="snap-secondary-btn snap-preview-trigger" title="Render a fast 1x preview thumbnail and inspect output size">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+              <span>Preview</span>
+            </button>
           </div>
 
-          <!-- 8. 3D Format Conversion & Export -->
+          <div id="snap-preview-box" class="snap-preview-box" style="display: none;">
+            <div class="snap-preview-header">
+              <span id="snap-preview-meta" class="snap-preview-meta">Preview ready</span>
+              <button type="button" id="snap-btn-preview-clear" class="btn-xs" title="Dismiss preview thumbnail">Clear</button>
+            </div>
+            <img id="snap-preview-img" class="snap-preview-img" width="320" height="180" alt="Capture studio live preview" />
+          </div>
+
+          <!-- 4. Progressive Accordions -->
+          <details id="snap-acc-lighting" class="snap-accordion" open>
+            <summary class="snap-accordion-summary">Studio Lighting &amp; Backdrop</summary>
+            <div class="snap-accordion-body">
+              <label class="snap-label">BACKDROP ENVIRONMENT</label>
+              <div class="snap-btn-group snap-backdrop-grid snap-backdrop-grid-6">
+                <button type="button" class="snap-mode-btn active" id="snap-mode-realview" data-mode="realview" title="Preserve RealView studio gradient backdrop and glossy floor reflector">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <circle cx="12" cy="12" r="4"/>
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2"/>
+                  </svg>
+                  <span>RealView</span>
+                </button>
+                <button type="button" class="snap-mode-btn" id="snap-mode-trans" data-mode="transparent" title="Pure geometry cutout with transparent alpha channel and optional shadow-catcher">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 3"/>
+                    <path d="M7 17l4-5 3 3 4-6"/>
+                  </svg>
+                  <span>Transparent</span>
+                </button>
+                <button type="button" class="snap-mode-btn" id="snap-mode-dark" data-mode="dark" title="Industrial Dark Matte Slate Studio (#111317)">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2"/>
+                    <circle cx="12" cy="12" r="4"/>
+                  </svg>
+                  <span>Studio Dark</span>
+                </button>
+                <button type="button" class="snap-mode-btn" id="snap-mode-white" data-mode="white" title="Technical White Paper Backdrop (#FFFFFF)">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="4" y="2" width="16" height="20" rx="2"/>
+                    <line x1="8" y1="6" x2="16" y2="6"/>
+                    <line x1="8" y1="10" x2="16" y2="10"/>
+                  </svg>
+                  <span>Tech White</span>
+                </button>
+                <button type="button" class="snap-mode-btn" id="snap-mode-blueprint" data-mode="blueprint" title="Engineering Blueprint Grid Backdrop">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2"/>
+                    <line x1="3" y1="9" x2="21" y2="9"/>
+                    <line x1="9" y1="3" x2="9" y2="21"/>
+                  </svg>
+                  <span>Blueprint</span>
+                </button>
+                <button type="button" class="snap-mode-btn" id="snap-mode-custom" data-mode="custom" title="Custom Solid Color Studio Backdrop">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                    <path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/>
+                  </svg>
+                  <span>Custom</span>
+                </button>
+              </div>
+
+              <div id="snap-custom-color-row" class="snap-custom-color-row" style="display: none;">
+                <label class="snap-sub-label" for="snap-custom-color">BACKDROP COLOR</label>
+                <div class="snap-color-picker-wrap">
+                  <input type="color" id="snap-custom-color" value="#1A1E26" title="Pick custom studio backdrop color" />
+                  <span id="snap-custom-color-hex" class="snap-color-hex">#1A1E26</span>
+                </div>
+              </div>
+
+              <div class="snap-rv-controls">
+                <div class="snap-label-row">
+                  <label class="snap-label">REALVIEW V3 LIGHTING</label>
+                  <div class="snap-format-pills" role="group" aria-label="RealView Lighting Mode">
+                    <button type="button" id="snap-rv-auto" class="snap-rv-toggle-btn active" data-rv="auto" title="Match active viewport RealView state">Auto</button>
+                    <button type="button" id="snap-rv-on" class="snap-rv-toggle-btn" data-rv="on" title="Force RealView v3 + 2K reflector during capture">On</button>
+                    <button type="button" id="snap-rv-off" class="snap-rv-toggle-btn" data-rv="off" title="Force standard CAD lighting during capture">Off</button>
+                  </div>
+                </div>
+                <select id="snap-rv-preset" class="snap-select-input" aria-label="RealView Studio Preset Override">
+                  <option value="match">Studio Preset: Match Viewport</option>
+                  <option value="sw_studio_light">SolidWorks Studio Light</option>
+                  <option value="industrial_dark">Industrial Graphite Dark</option>
+                  <option value="showroom">Showroom Dual-Strip</option>
+                  <option value="warm_workshop">CNC Warm Workshop</option>
+                  <option value="white_cyclorama">White Cyclorama</option>
+                </select>
+              </div>
+
+              <div class="snap-label-row">
+                <label class="snap-label">RESOLUTION &amp; FORMAT</label>
+                <div class="snap-format-pills" role="group" aria-label="Image Format">
+                  <button type="button" class="snap-format-btn active" data-format="png" title="Lossless PNG Image">PNG</button>
+                  <button type="button" class="snap-format-btn" data-format="jpeg" title="High-Quality JPEG Image">JPEG</button>
+                  <button type="button" class="snap-format-btn" data-format="webp" title="Modern WebP Image">WebP</button>
+                </div>
+              </div>
+              <div class="snap-btn-group">
+                <button type="button" class="snap-res-btn" id="snap-res-1x" data-scale="1" title="Current viewport pixel size">
+                  <span class="snap-res-tag">1× Native</span>
+                  <span class="snap-res-desc">Standard</span>
+                </button>
+                <button type="button" class="snap-res-btn active" id="snap-res-2x" data-scale="2" title="Double display resolution (~2K) with 2K Reflector">
+                  <span class="snap-res-tag">2× HD</span>
+                  <span class="snap-res-desc">Sharp</span>
+                </button>
+                <button type="button" class="snap-res-btn" id="snap-res-4k" data-scale="4" title="4K Ultra HD (up to 4096px) for Print and Design Review">
+                  <span class="snap-res-tag">4K Ultra</span>
+                  <span class="snap-res-desc">Print / Deck</span>
+                </button>
+              </div>
+            </div>
+          </details>
+
+          <details id="snap-acc-framing" class="snap-accordion">
+            <summary class="snap-accordion-summary">Framing &amp; Aspect</summary>
+            <div class="snap-accordion-body">
+              <div class="snap-label-row">
+                <label class="snap-label">VIEWFINDER ASPECT RATIO</label>
+                <button type="button" id="snap-btn-autoframe" class="btn-xs snap-autoframe-btn" title="Auto-Frame model inside safe frame with 15% margin">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+                  <span>Auto-Frame 15%</span>
+                </button>
+              </div>
+              <div class="snap-aspect-grid">
+                <button type="button" class="snap-aspect-btn active" data-aspect="free" title="Free Viewport Aspect Ratio">Free</button>
+                <button type="button" class="snap-aspect-btn" data-aspect="16:9" title="16:9 Widescreen Presentation">16:9</button>
+                <button type="button" class="snap-aspect-btn" data-aspect="4:3" title="4:3 Technical Documentation">4:3</button>
+                <button type="button" class="snap-aspect-btn" data-aspect="1:1" title="1:1 Square Catalog Shot">1:1</button>
+                <button type="button" class="snap-aspect-btn" data-aspect="a3" title="ISO A4/A3 Landscape Drawing Ratio (1.414:1)">A3/A4</button>
+              </div>
+              <label class="snap-checkbox-row" title="Toggle Rule-of-Thirds composition guide inside safe frame">
+                <input type="checkbox" id="snap-opt-thirds" />
+                <span>Rule-of-Thirds Viewfinder Grid</span>
+              </label>
+
+              <label class="snap-label">CAMERA ORIENTATION</label>
+              <div class="snap-angle-grid">
+                <button type="button" class="snap-angle-btn active" id="snap-angle-iso" data-angle="iso" title="Standard Isometric View">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+                    <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/><path d="M12 22V12"/><path d="M21 7l-9 5-9-5"/>
+                  </svg>
+                  <span>Iso</span>
+                </button>
+                <button type="button" class="snap-angle-btn" id="snap-angle-front" data-angle="front" title="Front Elevation View">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="12" cy="12" r="3"/>
+                  </svg>
+                  <span>Front</span>
+                </button>
+                <button type="button" class="snap-angle-btn" id="snap-angle-top" data-angle="top" title="Top Plan View">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/>
+                  </svg>
+                  <span>Top</span>
+                </button>
+                <button type="button" class="snap-angle-btn" id="snap-angle-right" data-angle="right" title="Right Profile View">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="2"/><line x1="15" y1="4" x2="15" y2="20"/>
+                  </svg>
+                  <span>Right</span>
+                </button>
+              </div>
+            </div>
+          </details>
+
+          <details id="snap-acc-overlays" class="snap-accordion">
+            <summary class="snap-accordion-summary">Overlays, QR &amp; Client Branding</summary>
+            <div class="snap-accordion-body">
+              <div class="snap-options-grid">
+                <label class="snap-checkbox-row" title="Render soft studio ground contact shadow or transparent Alpha Shadow-Catcher">
+                  <input type="checkbox" id="snap-opt-shadow" checked />
+                  <span>Ground Contact Shadow / Alpha Catcher</span>
+                </label>
+                <label class="snap-checkbox-row" title="Composite active 3D measurement labels and leader lines onto image">
+                  <input type="checkbox" id="snap-opt-dims" checked />
+                  <span>Include Active 3D Measurements</span>
+                </label>
+                <label class="snap-checkbox-row" id="row-opt-scalebar" title="Draw calibrated real-world scale bar calculated from camera frustum">
+                  <input type="checkbox" id="snap-opt-scalebar" checked />
+                  <span>Dynamic Real-World Scale Bar</span>
+                </label>
+                <label class="snap-checkbox-row" id="row-opt-mat" title="Sum total mass and material across all visible assembly bodies in ISO title block">
+                  <input type="checkbox" id="snap-opt-mat" checked />
+                  <span>Total Assembly Mass &amp; Material</span>
+                </label>
+                <label class="snap-checkbox-row" id="row-opt-4view" title="Composite a 2x2 multi-view contact sheet aligned to active Up-Axis">
+                  <input type="checkbox" id="snap-opt-4view" />
+                  <span>4-View Contact Sheet (Iso/Front/Top/Right)</span>
+                </label>
+                <label class="snap-checkbox-row" id="row-opt-qr" title="Embed offline ISO 18004 scannable QR passport in Title Block or Corner Badge">
+                  <input type="checkbox" id="snap-opt-qr" />
+                  <span>Include Scannable QR Passport</span>
+                </label>
+              </div>
+
+              <div id="snap-review-callout-container" class="snap-input-group">
+                <label class="snap-sub-label" for="snap-review-callout">2D REVIEW CALLOUT / ENGINEERING NOTE:</label>
+                <input type="text" id="snap-review-callout" class="snap-text-input" placeholder="e.g. CRITICAL DATUM A: CHECK CLEARANCE 0.25mm" maxlength="120" />
+              </div>
+
+              <div id="snap-qr-custom-container" class="snap-input-group" style="display: none;">
+                <label class="snap-sub-label" for="snap-qr-note">PLM / DRAWING URL OR PASSPORT NOTE (QR):</label>
+                <input type="text" id="snap-qr-note" class="snap-text-input" placeholder="Leave blank for auto Part Passport, or paste URL" maxlength="256" />
+              </div>
+
+              <div class="snap-brand-grid">
+                <div class="snap-input-group">
+                  <label class="snap-sub-label" for="snap-brand-company">COMPANY / CLIENT</label>
+                  <input type="text" id="snap-brand-company" class="snap-text-input" placeholder="Organization name" maxlength="80" />
+                </div>
+                <div class="snap-input-group">
+                  <label class="snap-sub-label" for="snap-brand-engineer">ENGINEER / DRAWN BY</label>
+                  <input type="text" id="snap-brand-engineer" class="snap-text-input" placeholder="Engineer name" maxlength="60" />
+                </div>
+                <div class="snap-input-group">
+                  <label class="snap-sub-label" for="snap-brand-revision">REVISION</label>
+                  <input type="text" id="snap-brand-revision" class="snap-text-input" value="REV 4.5" maxlength="24" />
+                </div>
+              </div>
+
+              <div class="snap-logo-row">
+                <input type="file" id="snap-brand-logo-input" accept="image/png,image/jpeg,image/webp" style="display: none;" />
+                <button type="button" id="snap-btn-logo-upload" class="btn-xs" title="Upload company logo for ISO 7200 Title Block (max 256px)">Upload Logo</button>
+                <button type="button" id="snap-btn-logo-clear" class="btn-xs" style="display: none;" title="Remove company logo">Remove</button>
+                <span id="snap-brand-logo-status" class="snap-brand-logo-status">No logo</span>
+              </div>
+
+              <label class="snap-checkbox-row" title="Overlay subtle 8% opacity client review watermark">
+                <input type="checkbox" id="snap-opt-watermark" />
+                <span>Client Watermark Overlay</span>
+              </label>
+              <div id="snap-watermark-input-row" class="snap-input-group" style="display: none;">
+                <label class="snap-sub-label" for="snap-watermark-text">WATERMARK TEXT</label>
+                <input type="text" id="snap-watermark-text" class="snap-text-input" value="CONFIDENTIAL" placeholder="CONFIDENTIAL / FOR CLIENT REVIEW" maxlength="60" />
+              </div>
+            </div>
+          </details>
+
+          <details id="snap-acc-motion" class="snap-accordion">
+            <summary class="snap-accordion-summary">360° Turntable Video &amp; Shot Pack</summary>
+            <div class="snap-accordion-body">
+              <div class="snap-label-row">
+                <label class="snap-label">TURNTABLE DURATION</label>
+                <div class="snap-format-pills" role="group" aria-label="Turntable Duration">
+                  <button type="button" class="snap-turntable-dur-btn" data-dur="4">4s</button>
+                  <button type="button" class="snap-turntable-dur-btn active" data-dur="6">6s</button>
+                  <button type="button" class="snap-turntable-dur-btn" data-dur="10">10s</button>
+                </div>
+              </div>
+              <label class="snap-checkbox-row" title="Animate smooth 0% -> 85% -> 0% assembly explode wave during 360 spin">
+                <input type="checkbox" id="snap-opt-turntable-explode" />
+                <span>Include Assembly Explode Wave</span>
+              </label>
+              <div class="snap-motion-actions">
+                <button type="button" id="snap-btn-turntable" class="snap-secondary-btn snap-full-btn" title="Record 360-degree RealView turntable video around active Up-Axis (.webm)">
+                  <span>Record 360° Video (.webm)</span>
+                </button>
+                <button type="button" id="snap-btn-turntable-cancel" class="btn-xs snap-cancel-btn" style="display: none;" title="Cancel active recording and restore viewport">Cancel</button>
+              </div>
+              <div id="snap-turntable-progress-wrap" class="snap-turntable-progress-wrap" style="display: none;">
+                <div class="snap-progress-track">
+                  <div id="snap-turntable-bar" class="snap-progress-fill" style="width: 0%;"></div>
+                </div>
+                <span id="snap-turntable-status" class="snap-progress-status">Idle</span>
+              </div>
+
+              <div class="sec-divider"></div>
+
+              <label class="snap-checkbox-row" title="Include ISO 7200 Spec Sheet as 06_ISO_SpecSheet.png inside ZIP pack">
+                <input type="checkbox" id="snap-opt-shotpack-spec" checked />
+                <span>Include ISO Spec Sheet in Pack</span>
+              </label>
+              <div class="snap-shotpack-row">
+                <button type="button" id="snap-btn-shotpack" class="snap-secondary-btn snap-full-btn" title="Export 5 calibrated standard angle renders plus README_Specs.txt (.zip)">
+                  <span>Export 5-Angle Shot Pack (.zip)</span>
+                </button>
+                <span id="snap-shotpack-status" class="snap-brand-logo-status"></span>
+              </div>
+            </div>
+          </details>
+
+          <!-- 5. 3D Format Conversion & Export -->
           <div class="snap-section model-export-section">
             <label class="snap-label">CONVERT &amp; EXPORT 3D MODEL</label>
             <div class="model-export-grid">

@@ -1,26 +1,43 @@
 /**
- * QuickLook CAD Studio v4 - 3-Mode Capture Studio & High-DPI Engineering Export Engine (ES module)
+ * QuickLook CAD Studio v4.5 - Capture Studio Pro Engine (ES module)
  *
- * Wave 3 fixes:
- * - Saves & clears camera.view (setViewOffset) before rendering snapshots & 4-View Contact Sheets,
- *   restoring it in finally (eliminates ~180px left shift when inspector drawer is open).
- * - Hides realViewFloorDisc & realViewReflector on Transparent/White backdrops and hides section plane helpers.
- * - Routes ALL multi-unit envelope, mass & density formatting through cadStore (convertFromMm, getUnitMeta,
- *   formatMass, formatDensity) — fixes cm/m/ft lies and the 27.6x mass under-reporting bug.
- * - Sends COPY_PNG / SAVE_PNG via C# WebView2 IPC without racing navigator.clipboard.write.
+ * Native RealView v3 + GTAO bilateral SSAO + 2048px Reflector + Alpha Shadow-Catcher,
+ * decoupled Backdrop/Lighting controls, 4 One-Click Smart Presets, offline ISO 18004 QR
+ * passport & client branding overlays (captureOverlays.js), live quick preview,
+ * 360-degree RealView turntable video (.webm), and 5-angle client shot pack (.zip).
  */
 
 import * as THREE from 'three';
-import {
-  cadStore,
-  convertFromMm,
-  formatDensity,
-  formatMass,
-  getUnitMeta
-} from '../core/cadStore.js';
+import { cadStore, getUnitMeta } from '../core/cadStore.js';
 import { sanitizeFilename } from '../core/sanitize.js';
+import {
+  resolveOverlayTheme,
+  formatBoundingEnvelope,
+  computeAssemblyMassAndMaterial,
+  resolveCadFormatStandard,
+  computeScaleBarSpec,
+  drawStudioBackdrop,
+  drawDynamicScaleBar as overlayDrawDynamicScaleBar,
+  drawReviewCalloutBanner as overlayDrawReviewCalloutBanner,
+  drawWatermarkOverlay,
+  drawQrPassportCornerBadge,
+  drawEngineeringTitleBlock as overlayDrawEngineeringTitleBlock
+} from './captureOverlays.js';
+import { createTurntableRecorder } from '../tools/turntableRecorder.js';
+import { exportClientShotPack } from '../tools/shotPackExporter.js';
 
-const ASPECT_RATIOS = Object.freeze({
+export {
+  resolveOverlayTheme,
+  formatBoundingEnvelope,
+  computeAssemblyMassAndMaterial,
+  resolveCadFormatStandard,
+  computeScaleBarSpec,
+  drawStudioBackdrop,
+  drawWatermarkOverlay,
+  drawQrPassportCornerBadge
+};
+
+export const ASPECT_RATIOS = Object.freeze({
   free: null,
   '16:9': 16 / 9,
   '4:3': 4 / 3,
@@ -29,167 +46,78 @@ const ASPECT_RATIOS = Object.freeze({
   a4: 297 / 210
 });
 
-const FORMAT_MIME_MAP = Object.freeze({
+export const FORMAT_MIME_MAP = Object.freeze({
   png: { mime: 'image/png', ext: 'png' },
   jpeg: { mime: 'image/jpeg', ext: 'jpg', quality: 0.95 },
   jpg: { mime: 'image/jpeg', ext: 'jpg', quality: 0.95 },
   webp: { mime: 'image/webp', ext: 'webp', quality: 0.95 }
 });
 
-/**
- * Format a bounding box `{ x, y, z }` (or `[x, y, z]`) in mm into the active unit using cadStore.
- * @param {{ x?: number, y?: number, z?: number } | number[] | null | undefined} bboxMm
- * @param {string} [unitId]
- */
-export function formatBoundingEnvelope(bboxMm, unitId) {
-  if (!bboxMm) return 'Bounding: -';
-  let x = 0;
-  let y = 0;
-  let z = 0;
-  if (Array.isArray(bboxMm) && bboxMm.length >= 3) {
-    x = Number(bboxMm[0]);
-    y = Number(bboxMm[1]);
-    z = Number(bboxMm[2]);
-  } else if (typeof bboxMm === 'object') {
-    const obj = /** @type {any} */ (bboxMm);
-    x = Number(obj.x);
-    y = Number(obj.y);
-    z = Number(obj.z);
-  }
-  if (!isFinite(x) || !isFinite(y) || !isFinite(z)) return 'Bounding: -';
-  const meta = getUnitMeta(unitId || cadStore.get('currentUnit') || 'mm');
-  const dx = convertFromMm(x, meta.id).toFixed(meta.decimals);
-  const dy = convertFromMm(y, meta.id).toFixed(meta.decimals);
-  const dz = convertFromMm(z, meta.id).toFixed(meta.decimals);
-  return `${dx} × ${dy} × ${dz} ${meta.label}`;
-}
+export const STUDIO_SMART_PRESETS = Object.freeze({
+  client_studio: Object.freeze({
+    id: 'client_studio',
+    buttonId: 'snap-preset-studio',
+    label: 'Client Studio',
+    snapExportMode: 'realview',
+    snapTitleBlockMode: 'none',
+    snapUseRealView: 'on',
+    snapExportScale: 2,
+    snapExportFormat: 'png',
+    snapExport4View: false
+  }),
+  cutout_png: Object.freeze({
+    id: 'cutout_png',
+    buttonId: 'snap-preset-cutout',
+    label: 'Cutout PNG',
+    snapExportMode: 'transparent',
+    snapTitleBlockMode: 'none',
+    snapUseRealView: 'on',
+    snapExportIncludeShadow: true,
+    snapExportScale: 2,
+    snapExportFormat: 'png',
+    snapExport4View: false
+  }),
+  review_shot: Object.freeze({
+    id: 'review_shot',
+    buttonId: 'snap-preset-review',
+    label: 'Review Shot',
+    snapExportMode: 'realview',
+    snapTitleBlockMode: 'review',
+    snapUseRealView: 'on',
+    snapExportIncludeScaleBar: true,
+    snapExportIncludeDims: true,
+    snapExportScale: 2,
+    snapExport4View: false
+  }),
+  spec_sheet: Object.freeze({
+    id: 'spec_sheet',
+    buttonId: 'snap-preset-spec',
+    label: 'Spec Sheet',
+    snapExportMode: 'dark',
+    snapTitleBlockMode: 'full',
+    snapExportIncludeQR: true,
+    snapExportIncludeMat: true,
+    snapExportIncludeScaleBar: true,
+    snapExportScale: 2
+  })
+});
 
-/**
- * Sums total volume and mass across ALL visible modelBodies in canonical g/cm^3
- * (never parses unit-converted DOM innerText, preventing the 27.6x imperial density bug!).
- * @param {any[]} [bodiesInput]
- * @param {any} [physicalPropsInput]
- * @param {{ defaultDensity?: number, defaultMaterialName?: string, unit?: string }} [options]
- */
-export function computeAssemblyMassAndMaterial(bodiesInput, physicalPropsInput, options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const bodies = Array.isArray(bodiesInput) ? bodiesInput : (cadStore.get('modelBodies') || []);
-  const physProps = physicalPropsInput || cadStore.get('modelPhysicalProps') || null;
-  const unitId = getUnitMeta(opts.unit || cadStore.get('currentUnit') || 'mm').id;
+const RV_LIGHTING_BUTTON_IDS = Object.freeze({
+  auto: 'snap-rv-auto',
+  on: 'snap-rv-on',
+  off: 'snap-rv-off'
+});
 
-  const storeDens = Number(cadStore.get('activeMaterialDensity'));
-  const defaultDensity =
-    typeof opts.defaultDensity === 'number' && opts.defaultDensity > 0
-      ? opts.defaultDensity
-      : (isFinite(storeDens) && storeDens > 0 ? storeDens : 2.7);
-  const defaultMaterialName =
-    opts.defaultMaterialName || cadStore.get('activeMaterialName') || 'Aluminum 6061-T6';
-
-  const visibleBodies = bodies.filter((b) => b && !b.isHidden && (!b.mesh || b.mesh.visible !== false));
-
-  let totalVolumeMm3 = 0;
-  let totalMassGrams = 0;
-  const materialNames = new Set();
-  /** @type {number[]} */
-  const densitiesUsed = [];
-
-  if (visibleBodies.length > 0) {
-    for (let i = 0; i < visibleBodies.length; i++) {
-      const b = visibleBodies[i];
-      const rawVol =
-        typeof b.volumeMm3 === 'number'
-          ? b.volumeMm3
-          : b.data && typeof b.data.volumeMm3 === 'number'
-            ? b.data.volumeMm3
-            : b.mesh?.userData && typeof b.mesh.userData.volumeMm3 === 'number'
-              ? b.mesh.userData.volumeMm3
-              : 0;
-      const volMm3 = Math.abs(Number(rawVol) || 0);
-      const density =
-        typeof b.materialDensity === 'number' && b.materialDensity > 0
-          ? b.materialDensity
-          : b.data && typeof b.data.materialDensity === 'number' && b.data.materialDensity > 0
-            ? b.data.materialDensity
-            : defaultDensity;
-      const matName = b.materialPreset || b.materialName || b.data?.materialPreset || defaultMaterialName;
-
-      materialNames.add(matName);
-      densitiesUsed.push(density);
-      totalVolumeMm3 += volMm3;
-
-      if (typeof b.massGrams === 'number' && b.massGrams >= 0) {
-        totalMassGrams += b.massGrams;
-      } else {
-        totalMassGrams += (volMm3 / 1000.0) * density;
-      }
-    }
-  } else if (physProps && typeof physProps.volumeMm3 === 'number' && physProps.volumeMm3 > 0) {
-    totalVolumeMm3 = Math.abs(physProps.volumeMm3);
-    totalMassGrams = (totalVolumeMm3 / 1000.0) * defaultDensity;
-    materialNames.add(defaultMaterialName);
-    densitiesUsed.push(defaultDensity);
-  }
-
-  const totalMassKg = totalMassGrams / 1000.0;
-  const massLabel = formatMass(totalMassGrams, unitId);
-
-  let materialLabel = defaultMaterialName;
-  if (materialNames.size === 1) {
-    const singleMat = Array.from(materialNames)[0];
-    const singleDens = densitiesUsed[0] || defaultDensity;
-    materialLabel = `${singleMat} (${formatDensity(singleDens, unitId)})`;
-  } else if (materialNames.size > 1) {
-    materialLabel = `Multi-Material (${Array.from(materialNames).join(' + ')})`;
-  }
-
-  return {
-    visibleBodyCount: visibleBodies.length,
-    totalBodyCount: bodies.length || 1,
-    totalVolumeMm3,
-    totalMassGrams,
-    totalMassKg,
-    massLabel,
-    materialLabel,
-    materialNames: Array.from(materialNames),
-    summaryLine: `${materialLabel} • ${massLabel}`
-  };
-}
-
-/**
- * Resolve ISO/industry standard specification string for the active CAD format.
- * @param {string} [fmtInput]
- */
-export function resolveCadFormatStandard(fmtInput) {
-  const raw = fmtInput || cadStore.get('activeCadFormat') || 'STEP';
-  const fmt = String(raw || 'STEP').trim().toUpperCase();
-  switch (fmt) {
-    case 'STEP':
-    case 'STP':
-      return 'STEP ISO 10303-21';
-    case 'IGES':
-    case 'IGS':
-      return 'IGES 5.3';
-    case 'BREP':
-      return 'OpenCASCADE B-Rep';
-    case 'STL':
-      return 'STL Mesh';
-    case 'SLDPRT':
-    case 'SLDASM':
-    case 'SOLIDWORKS':
-      return 'SolidWorks';
-    case '3MF':
-      return '3MF';
-    case 'GLTF':
-    case 'GLB':
-      return 'glTF 2.0';
-    case 'OBJ':
-      return 'Wavefront OBJ';
-    case 'PLY':
-      return 'Stanford PLY';
-    default:
-      return 'STEP ISO 10303-21';
-  }
-}
+const VALID_BACKDROP_MODES = new Set(['realview', 'transparent', 'dark', 'white', 'blueprint', 'custom']);
+const VALID_RV_LIGHTING = new Set(['auto', 'on', 'off']);
+const VALID_RV_PRESETS = new Set([
+  'match',
+  'sw_studio_light',
+  'industrial_dark',
+  'showroom',
+  'warm_workshop',
+  'white_cyclorama'
+]);
 
 /**
  * Compute target pixel dimensions respecting aspect ratio preset and 4096px WebGL cap.
@@ -238,77 +166,52 @@ export function computeTargetDimensions(baseWInput, baseHInput, scaleInput = 2, 
 }
 
 /**
- * Calculate a calibrated real-world scale bar from camera frustum & active unit.
- * @param {number} targetW
- * @param {number} targetH
- * @param {any} [cameraInput]
- * @param {any} [controlsInput]
- * @param {string} [unitIdInput]
+ * Format byte size cleanly for preview badge.
+ * @param {number} bytes
  */
-export function computeScaleBarSpec(targetW, targetH, cameraInput, controlsInput, unitIdInput) {
-  const w = Math.max(200, Number(targetW) || 1920);
-  const h = Math.max(200, Number(targetH) || 1080);
-  const cam = cameraInput || cadStore.get('camera') || null;
-  const ctrls = controlsInput || cadStore.get('controls') || null;
-  const meta = getUnitMeta(unitIdInput || cadStore.get('currentUnit') || 'mm');
+function formatEstimatedBytes(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+  return `${b} B`;
+}
 
-  let worldHeightMm = 200;
-  if (cam) {
-    if (cam.isOrthographicCamera && typeof cam.top === 'number' && typeof cam.bottom === 'number') {
-      const zoom = typeof cam.zoom === 'number' && cam.zoom > 0 ? cam.zoom : 1.0;
-      worldHeightMm = Math.abs(cam.top - cam.bottom) / zoom;
-    } else {
-      let dist = 150;
-      if (ctrls?.target && cam.position && typeof cam.position.distanceTo === 'function') {
-        dist = cam.position.distanceTo(ctrls.target);
-      } else if (cam.position && typeof cam.position.length === 'function') {
-        dist = cam.position.length();
-      }
-      const fovDeg = typeof cam.fov === 'number' && cam.fov > 0 ? cam.fov : 45;
-      const vFovRad = (fovDeg * Math.PI) / 180;
-      worldHeightMm = 2 * Math.max(dist, 1e-3) * Math.tan(vFovRad / 2);
+/**
+ * Extract normalized SolidWorks/CAD metadata fields when present in cadStore.
+ * @param {any} swMeta
+ */
+function extractSwMetadataSeeds(swMeta) {
+  if (!swMeta || typeof swMeta !== 'object') return {};
+  const custom = swMeta.customProperties && typeof swMeta.customProperties === 'object' ? swMeta.customProperties : {};
+  const pick = (/** @type {string[]} */ keys) => {
+    for (const k of keys) {
+      const v = swMeta[k] !== undefined ? swMeta[k] : custom[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
     }
-  }
-
-  const mmPerPixel = Math.max(worldHeightMm / h, 1e-6);
-  const unitsPerPixel = Math.max(convertFromMm(mmPerPixel, meta.id), 1e-9);
-  const idealPixelWidth = Math.max(90, Math.min(w * 0.18, 320));
-  const rawUnits = idealPixelWidth * unitsPerPixel;
-
-  const exponent = Math.floor(Math.log10(rawUnits));
-  const magnitude = Math.pow(10, exponent);
-  const normalized = rawUnits / magnitude;
-  const niceMultiplier = normalized >= 3.5 ? 5 : normalized >= 1.6 ? 2 : 1;
-  const niceValue = niceMultiplier * magnitude;
-  const pixelLength = Math.round(niceValue / unitsPerPixel);
-
-  const formattedVal =
-    niceValue >= 1
-      ? Number.isInteger(niceValue)
-        ? String(niceValue)
-        : niceValue.toFixed(1)
-      : niceValue.toFixed(Math.min(4, Math.max(1, -exponent)));
-
+    return '';
+  };
   return {
-    unit: meta.id,
-    valueInUnits: niceValue,
-    valueInMm: niceValue / (convertFromMm(1, meta.id) || 1),
-    pixelLength: Math.max(36, pixelLength),
-    mmPerPixel,
-    unitsPerPixel,
-    label: `${formattedVal} ${meta.label}`
+    partName: pick(['partName', 'PartName', 'title', 'Title', 'PartNo', 'DocumentName']),
+    companyName: pick(['companyName', 'CompanyName', 'Company', 'Organization']),
+    engineerName: pick(['engineerName', 'drawnBy', 'DrawnBy', 'Author', 'Engineer']),
+    revision: pick(['revision', 'Revision', 'Rev']),
+    description: pick(['description', 'Description', 'Subject']),
+    material: pick(['material', 'Material'])
   };
 }
 
 /**
- * Create the v4 Capture Studio controller.
+ * Create the v4.5 Capture Studio Pro controller.
  * @param {Record<string, any>} [deps]
  */
 export function createCaptureStudio(deps = {}) {
   const store = deps.store || cadStore;
 
   let isSnapshotActive = false;
-  let snapExportMode = 'transparent';
+  let snapExportMode = 'realview';
+  let snapCustomBgColor = '#1A1E26';
+  let snapUseRealView = 'auto';
+  let snapRealViewPreset = 'match';
   let snapExportScale = 2;
   let snapTitleBlockMode = 'full';
   let snapAspectRatio = 'free';
@@ -319,9 +222,25 @@ export function createCaptureStudio(deps = {}) {
   let snapExportIncludeDims = true;
   let snapExportIncludeScaleBar = true;
   let snapExport4View = false;
+  let snapShowThirds = false;
   let snapReviewCalloutText = '';
   let snapQrNoteText = '';
+  let snapCompanyName = '';
+  let snapEngineerName = '';
+  let snapRevision = 'REV 4.5';
+  let snapCompanyLogoDataUrl = '';
+  /** @type {any} */
+  let snapLogoImageObj = null;
+  let snapWatermarkEnabled = false;
+  let snapWatermarkText = 'CONFIDENTIAL';
+  let snapTurntableDurationSec = 6;
+  let snapTurntableExplode = false;
+  let snapShotPackIncludeSpec = true;
+  let activePresetId = '';
+  let lastPreviewDataUrl = '';
+  let lastPreviewMetaText = '';
   let listenersBound = false;
+  let storeUnsubModelLoaded = /** @type {(() => void) | null} */ (null);
 
   /** @param {string} msg @param {string} [level] */
   function toast(msg, level) {
@@ -342,274 +261,155 @@ export function createCaptureStudio(deps = {}) {
     return false;
   }
 
-  /** @param {CanvasRenderingContext2D} ctx @param {number} targetW @param {number} targetH */
-  function drawBlueprintGridBackdrop(ctx, targetW, targetH) {
-    if (!ctx) return;
-    ctx.save();
-    ctx.fillStyle = '#0D1B2A';
-    ctx.fillRect(0, 0, targetW, targetH);
-
-    const minorStep = Math.max(20, Math.round(targetW / 64));
-    const majorStep = minorStep * 5;
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(249, 115, 22, 0.08)';
-    ctx.beginPath();
-    for (let x = 0; x <= targetW; x += minorStep) {
-      ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, targetH);
+  /** @param {string} key @param {any} val */
+  function saveLocal(key, val) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.setItem(key, String(val));
+      }
+    } catch (_) {
+      // Ignore storage quota or private-mode access errors
     }
-    for (let y = 0; y <= targetH; y += minorStep) {
-      ctx.moveTo(0, y + 0.5);
-      ctx.lineTo(targetW, y + 0.5);
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = 'rgba(249, 115, 22, 0.18)';
-    ctx.beginPath();
-    for (let x = 0; x <= targetW; x += majorStep) {
-      ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, targetH);
-    }
-    for (let y = 0; y <= targetH; y += majorStep) {
-      ctx.moveTo(0, y + 0.5);
-      ctx.lineTo(targetW, y + 0.5);
-    }
-    ctx.stroke();
-    ctx.restore();
   }
 
-  /** @param {CanvasRenderingContext2D} ctx @param {number} targetW @param {number} targetH @param {string} mode @param {any} [options] */
-  function drawDynamicScaleBar(ctx, targetW, targetH, mode, options) {
-    if (!ctx) return null;
-    const opts = options && typeof options === 'object' ? options : {};
-    const uiScale = Math.max(targetW / 1280, 1.0);
-    const spec = computeScaleBarSpec(targetW, targetH, opts.camera, opts.controls, opts.unit || store.get('currentUnit'));
-
-    const isLightBg = mode === 'white';
-    const panelBg = isLightBg ? 'rgba(248, 250, 252, 0.94)' : 'rgba(21, 24, 30, 0.92)';
-    const borderCol = isLightBg ? '#CBD5E1' : '#262B35';
-    const primaryCol = isLightBg ? '#0F172A' : '#F8FAFC';
-    const accentCol = '#EA580C';
-    const mutedCol = isLightBg ? '#475569' : '#94A3B8';
-
-    const pad = Math.round(24 * uiScale);
-    const barW = spec.pixelLength;
-    const barH = Math.max(5, Math.round(6 * uiScale));
-    const boxW = barW + Math.round(32 * uiScale);
-    const boxH = Math.round(42 * uiScale);
-    const x0 = pad;
-    const y0 = targetH - boxH - pad;
-
-    ctx.save();
-    ctx.fillStyle = panelBg;
-    ctx.fillRect(x0, y0, boxW, boxH);
-    ctx.lineWidth = Math.max(1, Math.round(1 * uiScale));
-    ctx.strokeStyle = borderCol;
-    ctx.strokeRect(x0, y0, boxW, boxH);
-
-    const bx = x0 + Math.round(16 * uiScale);
-    const by = y0 + Math.round(26 * uiScale);
-    ctx.font = `700 ${Math.round(9.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-    ctx.fillStyle = mutedCol;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText('SCALE', bx, y0 + Math.round(8 * uiScale));
-    ctx.fillStyle = primaryCol;
-    ctx.textAlign = 'right';
-    ctx.fillText(spec.label, bx + barW, y0 + Math.round(8 * uiScale));
-
-    const segCount = 4;
-    const segW = barW / segCount;
-    for (let i = 0; i < segCount; i++) {
-      ctx.fillStyle = i % 2 === 0 ? accentCol : isLightBg ? '#E2E8F0' : '#323846';
-      ctx.fillRect(Math.round(bx + i * segW), by, Math.ceil(segW), barH);
+  /** @param {string} dataUrl */
+  function syncLogoImageCache(dataUrl) {
+    snapCompanyLogoDataUrl = typeof dataUrl === 'string' ? dataUrl.trim() : '';
+    if (!snapCompanyLogoDataUrl) {
+      snapLogoImageObj = null;
+      return;
     }
-    ctx.strokeStyle = primaryCol;
-    ctx.strokeRect(bx, by, barW, barH);
-    ctx.restore();
-    return spec;
-  }
-
-  /** @param {CanvasRenderingContext2D} ctx @param {number} targetW @param {number} targetH @param {string} [calloutTextInput] @param {string} [mode] */
-  function drawReviewCalloutBanner(ctx, targetW, targetH, calloutTextInput, mode) {
-    if (!ctx) return false;
-    const inputEl = typeof document !== 'undefined' ? /** @type {HTMLInputElement | null} */ (document.getElementById('snap-review-callout')) : null;
-    const rawText = (calloutTextInput !== undefined && calloutTextInput !== null ? String(calloutTextInput) : snapReviewCalloutText || inputEl?.value || '').trim();
-    if (!rawText) return false;
-
-    const uiScale = Math.max(targetW / 1280, 1.0);
-    const isLightBg = mode === 'white';
-    const pad = Math.round(24 * uiScale);
-    const tagW = Math.round(74 * uiScale);
-    const fontPx = Math.round(11 * uiScale);
-    ctx.save();
-    ctx.font = `600 ${fontPx}px "JetBrains Mono", Consolas, sans-serif`;
-    const measuredW = typeof ctx.measureText === 'function' ? ctx.measureText(rawText).width : rawText.length * fontPx * 0.6;
-    const boxW = Math.min(targetW - pad * 2, Math.round(tagW + measuredW + 32 * uiScale));
-    const boxH = Math.round(32 * uiScale);
-
-    ctx.fillStyle = isLightBg ? '#F8FAFC' : '#15181E';
-    ctx.fillRect(pad, pad, boxW, boxH);
-    ctx.fillStyle = '#EA580C';
-    ctx.fillRect(pad, pad, tagW, boxH);
-    ctx.strokeStyle = isLightBg ? '#CBD5E1' : '#262B35';
-    ctx.lineWidth = Math.max(1, Math.round(1 * uiScale));
-    ctx.strokeRect(pad, pad, boxW, boxH);
-
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = `700 ${Math.round(9.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('REV NOTE', pad + Math.round(tagW / 2), pad + Math.round(boxH / 2));
-
-    ctx.fillStyle = isLightBg ? '#0F172A' : '#F8FAFC';
-    ctx.font = `600 ${fontPx}px "Inter", "Segoe UI", sans-serif`;
-    ctx.textAlign = 'left';
-    ctx.fillText(rawText, pad + tagW + Math.round(12 * uiScale), pad + Math.round(boxH / 2));
-    ctx.restore();
-    return true;
-  }
-
-  /** @param {CanvasRenderingContext2D} ctx @param {number} targetW @param {number} targetH @param {string} mode @param {any} [options] */
-  function drawEngineeringTitleBlock(ctx, targetW, targetH, mode, options) {
-    if (!ctx) return null;
-    const opts = options && typeof options === 'object' ? options : {};
-    const activeTbMode = opts.titleBlockMode || snapTitleBlockMode;
-    if (activeTbMode === 'none' || activeTbMode === 'clean' || activeTbMode === 'studio') return null;
-
-    if (activeTbMode === 'review') {
-      const scaleSpec =
-        opts.includeScaleBar !== false && snapExportIncludeScaleBar
-          ? drawDynamicScaleBar(ctx, targetW, targetH, mode, opts)
-          : null;
-      const drewCallout = drawReviewCalloutBanner(ctx, targetW, targetH, opts.calloutText, mode);
-      return { mode: 'review', scaleBar: scaleSpec, drewCallout };
+    if (typeof Image !== 'undefined') {
+      try {
+        const img = new Image();
+        img.onload = () => {
+          snapLogoImageObj = img;
+        };
+        img.src = snapCompanyLogoDataUrl;
+        snapLogoImageObj = img;
+      } catch (_) {
+        snapLogoImageObj = null;
+      }
     }
-
-    const uiScale = Math.max(targetW / 1280, 1.0);
-    const unitId = getUnitMeta(opts.unit || store.get('currentUnit') || 'mm').id;
-    const rawName = opts.fileName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
-    const cleanName = rawName.length > 34 ? rawName.slice(0, 32) + '...' : rawName;
-    const dateStr = opts.date || new Date().toISOString().slice(0, 10);
-
-    const physProps = opts.physicalProps || store.get('modelPhysicalProps') || null;
-    const dimStr = physProps && physProps.bbox ? formatBoundingEnvelope(physProps.bbox, unitId) : 'Bounding: -';
-    const bodies = opts.bodies || store.get('modelBodies') || [];
-    const massInfo = computeAssemblyMassAndMaterial(bodies, physProps, Object.assign({}, opts, { unit: unitId }));
-    const visibleCount = massInfo.visibleBodyCount || (bodies.length > 0 ? bodies.length : 1);
-    const triNum = physProps && physProps.triangles ? Math.round(physProps.triangles).toLocaleString() : '0';
-    const topologyStr = `${visibleCount} Solid${visibleCount > 1 ? 's' : ''} • ${triNum} Tri`;
-    const formatStandard = resolveCadFormatStandard(opts.format);
-    const includeMat = opts.includeMat !== undefined ? Boolean(opts.includeMat) : Boolean(snapExportIncludeMat);
-    const customNote = (opts.note !== undefined ? String(opts.note) : snapQrNoteText || snapReviewCalloutText || '').trim();
-
-    const isLightBg = mode === 'white';
-    const panelBg = isLightBg ? '#F8FAFC' : '#15181E';
-    const headerBg = isLightBg ? '#F1F5F9' : '#1C2028';
-    const borderCol = isLightBg ? '#94A3B8' : '#323846';
-    const frameCol = isLightBg ? '#CBD5E1' : '#262B35';
-    const valueCol = isLightBg ? '#1E293B' : '#E2E8F0';
-    const labelCol = isLightBg ? '#64748B' : '#94A3B8';
-    const accentCol = '#EA580C';
-
-    ctx.save();
-    ctx.lineWidth = Math.max(1, Math.round(1 * uiScale));
-
-    const frameMargin = Math.round(16 * uiScale);
-    const frameW = targetW - frameMargin * 2;
-    const frameH = targetH - frameMargin * 2;
-    ctx.strokeStyle = frameCol;
-    ctx.strokeRect(frameMargin, frameMargin, frameW, frameH);
-
-    if (opts.includeScaleBar !== false && snapExportIncludeScaleBar) {
-      drawDynamicScaleBar(ctx, targetW, targetH, mode, opts);
-    }
-    if (customNote && !customNote.startsWith('http')) {
-      drawReviewCalloutBanner(ctx, targetW, targetH, customNote, mode);
-    }
-
-    const mainGridW = Math.round(440 * uiScale);
-    const rowH = Math.round(32 * uiScale);
-    const headerH = Math.round(24 * uiScale);
-    const tbH = headerH + rowH * 3;
-    const tbX = frameMargin + frameW - mainGridW;
-    const tbY = frameMargin + frameH - tbH;
-
-    ctx.fillStyle = panelBg;
-    ctx.fillRect(tbX, tbY, mainGridW, tbH);
-    ctx.fillStyle = headerBg;
-    ctx.fillRect(tbX, tbY, mainGridW, headerH);
-    ctx.fillStyle = accentCol;
-    ctx.fillRect(tbX, tbY, Math.max(2, Math.round(3 * uiScale)), headerH);
-    ctx.strokeStyle = borderCol;
-    ctx.strokeRect(tbX, tbY, mainGridW, tbH);
-
-    const r1Y = tbY + headerH;
-    const r2Y = r1Y + rowH;
-    const r3Y = r2Y + rowH;
-    const colSplitX = tbX + Math.round(mainGridW * 0.56);
-
-    ctx.beginPath();
-    ctx.moveTo(tbX, r1Y);
-    ctx.lineTo(tbX + mainGridW, r1Y);
-    ctx.moveTo(tbX, r2Y);
-    ctx.lineTo(tbX + mainGridW, r2Y);
-    ctx.moveTo(tbX, r3Y);
-    ctx.lineTo(tbX + mainGridW, r3Y);
-    ctx.moveTo(colSplitX, r1Y);
-    ctx.lineTo(colSplitX, tbY + tbH);
-    ctx.stroke();
-
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = accentCol;
-    ctx.font = `700 ${Math.round(9 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-    ctx.fillText('ISO 7200 TECHNICAL SPECIFICATION SHEET', tbX + Math.round(10 * uiScale), tbY + Math.round(headerH / 2));
-
-    ctx.textAlign = 'right';
-    ctx.fillStyle = labelCol;
-    ctx.font = `600 ${Math.round(8.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-    ctx.fillText(`UNITS: ${unitId.toUpperCase()}`, tbX + mainGridW - Math.round(8 * uiScale), tbY + Math.round(headerH / 2));
-
-    const drawCell = (
-      /** @type {number} */ cellX,
-      /** @type {number} */ cellY,
-      /** @type {number} */ cellW,
-      /** @type {string} */ label,
-      /** @type {string} */ value,
-      /** @type {boolean} */ isAccentValue
-    ) => {
-      const padX = Math.round(8 * uiScale);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
-      ctx.fillStyle = labelCol;
-      ctx.font = `700 ${Math.round(7.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-      ctx.fillText(label, cellX + padX, cellY + Math.round(4 * uiScale));
-
-      ctx.fillStyle = isAccentValue ? accentCol : valueCol;
-      ctx.font = `600 ${Math.round(10 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
-      let valStr = String(value || '-');
-      const maxChars = Math.max(12, Math.floor((cellW - padX * 2) / (6.2 * uiScale)));
-      if (valStr.length > maxChars) valStr = valStr.slice(0, maxChars - 2) + '..';
-      ctx.fillText(valStr, cellX + padX, cellY + Math.round(15 * uiScale));
-    };
-
-    const col1W = colSplitX - tbX;
-    const col2W = tbX + mainGridW - colSplitX;
-    drawCell(tbX, r1Y, col1W, 'PART / ASSEMBLY', cleanName, false);
-    drawCell(colSplitX, r1Y, col2W, 'FORMAT STANDARD', formatStandard, false);
-    drawCell(tbX, r2Y, col1W, `BOUNDING ENVELOPE (${unitId.toUpperCase()})`, dimStr, true);
-    drawCell(colSplitX, r2Y, col2W, 'TOPOLOGY / SOLIDS', topologyStr, false);
-    drawCell(tbX, r3Y, col1W, 'TOTAL ASSEMBLY MASS & MATERIAL', includeMat ? massInfo.summaryLine : 'Mass omitted', false);
-    drawCell(colSplitX, r3Y, col2W, 'DATE / REVISION', customNote ? `${dateStr} • ${customNote}` : `${dateStr} • REV 4.0`, false);
-
-    ctx.restore();
-    return { mode: 'spec_sheet', partName: cleanName, dimStr, topologyStr, formatStandard, massInfo };
   }
 
   /**
-   * 4-Up Multi-View Contact Sheet Renderer (Front, Right, Top, Isometric).
-   * Assumes caller has already cleared camera.view (setViewOffset).
+   * Seed branding/callout fields from SolidWorks/CAD metadata if user has not customized them.
+   * @param {any} [swMetaInput]
+   */
+  function seedFromSwMetadata(swMetaInput) {
+    const swMeta = swMetaInput || store.get('swMetadata');
+    const seeds = extractSwMetadataSeeds(swMeta);
+    if (seeds.companyName && !snapCompanyName) snapCompanyName = seeds.companyName;
+    if (seeds.engineerName && !snapEngineerName) snapEngineerName = seeds.engineerName;
+    if (seeds.revision && snapRevision === 'REV 4.5') snapRevision = seeds.revision;
+    if (seeds.description && !snapReviewCalloutText) snapReviewCalloutText = seeds.description.slice(0, 120);
+  }
+
+  /** @param {string} presetId @param {any} [realViewObj] */
+  function isRealViewPresetLight(presetId, realViewObj) {
+    const presets = realViewObj?.REALVIEW_SCENE_PRESETS;
+    if (presets && presetId && presets[presetId]) {
+      return Boolean(presets[presetId].isLight);
+    }
+    return presetId === 'sw_studio_light' || presetId === 'white_cyclorama';
+  }
+
+  /**
+   * Resolve active overlay theme and forward scale bar rendering to captureOverlays.
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} targetW
+   * @param {number} targetH
+   * @param {string} mode
+   * @param {any} [options]
+   */
+  function drawDynamicScaleBar(ctx, targetW, targetH, mode, options = {}) {
+    return overlayDrawDynamicScaleBar(ctx, targetW, targetH, mode, {
+      camera: options.camera || deps.getCamera?.() || store.get('camera'),
+      controls: options.controls || deps.getControls?.() || store.get('controls'),
+      unit: options.unit || store.get('currentUnit'),
+      realViewPresetIsLight: options.realViewPresetIsLight
+    });
+  }
+
+  /**
+   * Forward review callout rendering to captureOverlays.
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} targetW
+   * @param {number} targetH
+   * @param {string} [calloutTextInput]
+   * @param {string} [mode]
+   */
+  function drawReviewCalloutBanner(ctx, targetW, targetH, calloutTextInput, mode) {
+    const inputEl =
+      typeof document !== 'undefined'
+        ? /** @type {HTMLInputElement | null} */ (document.getElementById('snap-review-callout'))
+        : null;
+    const rawText = (
+      calloutTextInput !== undefined && calloutTextInput !== null
+        ? String(calloutTextInput)
+        : snapReviewCalloutText || inputEl?.value || ''
+    ).trim();
+    if (!rawText) return false;
+    return overlayDrawReviewCalloutBanner(ctx, targetW, targetH, rawText, mode || 'dark');
+  }
+
+  /**
+   * Compose engineering title block, scale bar, callouts, watermark, logo, and QR cell via captureOverlays.
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} targetW
+   * @param {number} targetH
+   * @param {string | ReturnType<typeof resolveOverlayTheme>} modeOrTheme
+   * @param {Record<string, any>} [options]
+   */
+  function drawEngineeringTitleBlock(ctx, targetW, targetH, modeOrTheme, options = {}) {
+    if (!ctx) return null;
+    const opts = options && typeof options === 'object' ? options : {};
+    const swSeeds = extractSwMetadataSeeds(opts.swMetadata || store.get('swMetadata'));
+    const activeTbMode = opts.titleBlockMode || snapTitleBlockMode;
+    const includeQR = opts.includeQR !== undefined ? Boolean(opts.includeQR) : Boolean(snapExportIncludeQR);
+    const includeScaleBar =
+      opts.includeScaleBar !== undefined ? Boolean(opts.includeScaleBar) : Boolean(snapExportIncludeScaleBar);
+    const includeMat = opts.includeMat !== undefined ? Boolean(opts.includeMat) : Boolean(snapExportIncludeMat);
+
+    const watermarkOpt =
+      opts.watermark !== undefined
+        ? opts.watermark
+        : snapWatermarkEnabled && snapWatermarkText.trim()
+          ? { enabled: true, text: snapWatermarkText.trim(), style: 'diagonal', opacity: 0.08 }
+          : null;
+
+    const mergedOpts = Object.assign({}, opts, {
+      titleBlockMode: activeTbMode,
+      unit: opts.unit || store.get('currentUnit') || 'mm',
+      fileName: opts.fileName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model',
+      partName: opts.partName || swSeeds.partName || opts.fileName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model',
+      companyName: opts.companyName !== undefined ? opts.companyName : snapCompanyName || swSeeds.companyName,
+      drawnBy: opts.drawnBy !== undefined ? opts.drawnBy : opts.engineer || snapEngineerName || swSeeds.engineerName,
+      revision: opts.revision !== undefined ? opts.revision : snapRevision || swSeeds.revision || 'REV 4.5',
+      logoImage: opts.logoImage !== undefined ? opts.logoImage : snapLogoImageObj,
+      includeQR,
+      includeScaleBar,
+      includeMat,
+      qrText: opts.qrText !== undefined ? opts.qrText : snapQrNoteText,
+      calloutText: opts.calloutText !== undefined ? opts.calloutText : snapReviewCalloutText || swSeeds.description,
+      note: opts.note !== undefined ? opts.note : snapQrNoteText || snapReviewCalloutText,
+      watermark: watermarkOpt,
+      camera: opts.camera || deps.getCamera?.() || store.get('camera'),
+      controls: opts.controls || deps.getControls?.() || store.get('controls'),
+      physicalProps: opts.physicalProps || store.get('modelPhysicalProps') || null,
+      bodies: opts.bodies || store.get('modelBodies') || []
+    });
+
+    const result = overlayDrawEngineeringTitleBlock(ctx, targetW, targetH, modeOrTheme, mergedOpts);
+    if (!result) return null;
+    return Object.assign({}, result, {
+      includeQR: Boolean(result.hasQR || (result.qrBadge && includeQR))
+    });
+  }
+
+  /**
+   * 4-Up Multi-View Contact Sheet Renderer aligned with active Up-Axis (`Y`, `Z`, `X`, or Custom).
    * @param {CanvasRenderingContext2D} compCtx
    * @param {number} targetW
    * @param {number} targetH
@@ -618,19 +418,39 @@ export function createCaptureStudio(deps = {}) {
    * @param {any} rendererObj
    * @param {any} controlsObj
    * @param {string} mode
+   * @param {{ renderPassFn?: (w: number, h: number) => void, upAxisController?: any, theme?: any }} [extra]
    */
-  function renderFourViewContactSheetToCanvas(compCtx, targetW, targetH, sceneObj, cameraObj, rendererObj, controlsObj, mode) {
+  function renderFourViewContactSheetToCanvas(
+    compCtx,
+    targetW,
+    targetH,
+    sceneObj,
+    cameraObj,
+    rendererObj,
+    controlsObj,
+    mode,
+    extra = {}
+  ) {
     if (!compCtx || !sceneObj || !cameraObj || !rendererObj) return false;
     const halfW = Math.floor(targetW / 2);
     const halfH = Math.floor(targetH / 2);
     const center = controlsObj?.target ? controlsObj.target.clone() : new THREE.Vector3(0, 0, 0);
     const dist = cameraObj.position?.distanceTo ? Math.max(cameraObj.position.distanceTo(center), 10) : 100;
 
+    const upCtrl = extra.upAxisController || deps.upAxisController || store.get('upAxisController') || null;
+    const std = upCtrl && typeof upCtrl.getStandardViews === 'function' ? upCtrl.getStandardViews() : null;
+    const upBase = std?.up ? std.up.clone().normalize() : new THREE.Vector3(0, 1, 0);
+    const frontDir = std?.front ? std.front.clone().normalize() : new THREE.Vector3(0, 0, 1);
+    const rightDir = std?.right ? std.right.clone().normalize() : new THREE.Vector3(1, 0, 0);
+    const topDir = std?.top ? std.top.clone().normalize() : upBase.clone();
+    const isoDir = std?.iso ? std.iso.clone().normalize() : new THREE.Vector3(1, 0.85, 1).normalize();
+    const topUp = frontDir.clone().negate();
+
     const views = [
-      { label: 'FRONT', x: 0, y: 0, dir: new THREE.Vector3(0, 0, 1), up: new THREE.Vector3(0, 1, 0) },
-      { label: 'RIGHT', x: halfW, y: 0, dir: new THREE.Vector3(1, 0, 0), up: new THREE.Vector3(0, 1, 0) },
-      { label: 'TOP', x: 0, y: halfH, dir: new THREE.Vector3(0, 1, 0), up: new THREE.Vector3(0, 0, -1) },
-      { label: 'ISOMETRIC', x: halfW, y: halfH, dir: new THREE.Vector3(1, 0.85, 1).normalize(), up: new THREE.Vector3(0, 1, 0) }
+      { label: 'FRONT', x: 0, y: 0, dir: frontDir, up: upBase },
+      { label: 'RIGHT', x: halfW, y: 0, dir: rightDir, up: upBase },
+      { label: 'TOP', x: 0, y: halfH, dir: topDir, up: topUp },
+      { label: 'ISOMETRIC', x: halfW, y: halfH, dir: isoDir, up: upBase }
     ];
 
     rendererObj.setPixelRatio?.(1);
@@ -648,7 +468,7 @@ export function createCaptureStudio(deps = {}) {
     cameraObj.updateProjectionMatrix?.();
 
     const uiScale = Math.max(targetW / 1280, 1.0);
-    const isLightBg = mode === 'white';
+    const theme = extra.theme || resolveOverlayTheme(mode);
 
     for (const v of views) {
       cameraObj.position.copy(center).add(v.dir.clone().multiplyScalar(dist));
@@ -657,8 +477,17 @@ export function createCaptureStudio(deps = {}) {
       if (controlsObj?.update) {
         controlsObj.target.copy(center);
         controlsObj.update();
+        // Enforce exact view direction & up even if orbit controller nudged it
+        cameraObj.position.copy(center).add(v.dir.clone().multiplyScalar(dist));
+        cameraObj.up.copy(v.up);
+        cameraObj.lookAt(center);
       }
-      rendererObj.render(sceneObj, cameraObj);
+
+      if (typeof extra.renderPassFn === 'function') {
+        extra.renderPassFn(halfW, halfH);
+      } else {
+        rendererObj.render(sceneObj, cameraObj);
+      }
       compCtx.drawImage(rendererObj.domElement, v.x, v.y, halfW, halfH);
 
       compCtx.save();
@@ -667,12 +496,12 @@ export function createCaptureStudio(deps = {}) {
       const tagY = v.y + tagPad;
       const tw = Math.round(78 * uiScale);
       const th = Math.round(20 * uiScale);
-      compCtx.fillStyle = isLightBg ? 'rgba(241, 245, 249, 0.92)' : 'rgba(21, 24, 30, 0.90)';
-      compCtx.strokeStyle = isLightBg ? '#CBD5E1' : '#262B35';
+      compCtx.fillStyle = theme.panelTranslucent;
+      compCtx.strokeStyle = theme.frameBorder;
       compCtx.lineWidth = 1;
       compCtx.fillRect(tagX, tagY, tw, th);
       compCtx.strokeRect(tagX, tagY, tw, th);
-      compCtx.fillStyle = '#EA580C';
+      compCtx.fillStyle = theme.accent;
       compCtx.font = `700 ${Math.round(8.5 * uiScale)}px "JetBrains Mono", Consolas, monospace`;
       compCtx.textAlign = 'center';
       compCtx.textBaseline = 'middle';
@@ -681,7 +510,7 @@ export function createCaptureStudio(deps = {}) {
     }
 
     compCtx.save();
-    compCtx.strokeStyle = isLightBg ? '#CBD5E1' : '#262B35';
+    compCtx.strokeStyle = theme.frameBorder;
     compCtx.lineWidth = Math.max(1, Math.round(1 * uiScale));
     compCtx.beginPath();
     compCtx.moveTo(halfW + 0.5, 0);
@@ -694,47 +523,35 @@ export function createCaptureStudio(deps = {}) {
   }
 
   /**
-   * Reliability-first Capture Studio export with guaranteed try/finally restoration:
-   * - Clears camera.view (setViewOffset) before rendering and restores it in finally.
-   * - Hides realViewFloorDisc & realViewReflector on Transparent/White backdrops.
-   * - Hides section plane helpers & gizmos during capture.
-   * - Dispatches COPY_PNG / SAVE_PNG via C# WebView2 IPC without racing navigator.clipboard.write.
-   *
-   * @param {'clipboard'|'file'|'test'|'memory'} [destination='clipboard']
-   * @param {string} [targetPath='']
-   * @param {Record<string, any> | null} [overrideOptions=null]
+   * Prepare WebGL scene, RealView lighting/preset/reflector/alpha-catcher, camera view offset,
+   * and helper visibility for deterministic capture; returns an idempotent restore() closure.
+   * @param {Record<string, any>} opts
    */
-  async function executeEngineeringExport(destination = 'clipboard', targetPath = '', overrideOptions = null) {
-    const opts = overrideOptions && typeof overrideOptions === 'object' ? overrideOptions : {};
-    const exportMode = opts.mode || snapExportMode;
-    const exportScale = opts.scale || snapExportScale;
-    const exportTbMode = opts.titleBlockMode || snapTitleBlockMode;
-    const exportAspect = opts.aspectRatio || snapAspectRatio;
-    const exportFormatKey = String(opts.format || snapExportFormat || 'png').toLowerCase();
-    const formatMeta = (/** @type {Record<string, any>} */ (FORMAT_MIME_MAP))[exportFormatKey] || FORMAT_MIME_MAP.png;
-    const effectiveFormatMeta = destination === 'clipboard' ? FORMAT_MIME_MAP.png : formatMeta;
-    const includeShadow = opts.includeShadow !== undefined ? Boolean(opts.includeShadow) : Boolean(snapExportIncludeShadow);
-    const includeDims = opts.includeDims !== undefined ? Boolean(opts.includeDims) : Boolean(snapExportIncludeDims);
-    const use4View =
-      opts.fourView !== undefined
-        ? Boolean(opts.fourView)
-        : Boolean(snapExport4View && (exportTbMode === 'full' || exportTbMode === 'spec_sheet'));
-
-    const copyLabel = typeof document !== 'undefined' ? document.getElementById('snap-copy-label') : null;
-    const origCopyText = copyLabel ? copyLabel.textContent || 'Copy Image' : 'Copy Image';
-    if (destination === 'clipboard' && copyLabel) copyLabel.textContent = 'Rendering...';
-
+  function acquireStudioCaptureSession(opts = {}) {
     const sceneObj = opts.scene || deps.getScene?.() || store.get('scene') || null;
     const cameraObj = opts.camera || deps.getCamera?.() || store.get('camera') || null;
     const rendererObj = opts.renderer || deps.getRenderer?.() || store.get('renderer') || null;
     const controlsObj = opts.controls || deps.getControls?.() || store.get('controls') || null;
 
     if (!sceneObj || !cameraObj || !rendererObj) {
-      if (copyLabel) copyLabel.textContent = origCopyText;
-      const err = new Error('Viewport renderer or scene is not initialized');
-      toast(`Capture export failed: ${err.message}`, 'error');
-      throw err;
+      throw new Error('Viewport renderer or scene is not initialized');
     }
+
+    const exportMode = String(opts.mode || snapExportMode || 'realview').toLowerCase();
+    const exportScale = Number(opts.scale || snapExportScale || 2);
+    const exportTbMode = String(opts.titleBlockMode || snapTitleBlockMode || 'full').toLowerCase();
+    const exportFormatKey = String(opts.format || snapExportFormat || 'png').toLowerCase();
+    const effectiveFormatMeta =
+      opts.destination === 'clipboard'
+        ? FORMAT_MIME_MAP.png
+        : (/** @type {Record<string, any>} */ (FORMAT_MIME_MAP))[exportFormatKey] || FORMAT_MIME_MAP.png;
+
+    const effectiveBackdrop =
+      effectiveFormatMeta.ext === 'jpg' && exportMode === 'transparent' ? 'dark' : exportMode;
+    const customColor = String(opts.customBgColor || snapCustomBgColor || '#1A1E26').trim();
+
+    const includeShadow = opts.includeShadow !== undefined ? Boolean(opts.includeShadow) : Boolean(snapExportIncludeShadow);
+    const includeDims = opts.includeDims !== undefined ? Boolean(opts.includeDims) : Boolean(snapExportIncludeDims);
 
     const gridObj = opts.gridHelper !== undefined ? opts.gridHelper : deps.getGridHelper?.() || store.get('gridHelper') || null;
     const snapIndObj = opts.snapIndicator !== undefined ? opts.snapIndicator : store.get('snapIndicator') || null;
@@ -743,29 +560,45 @@ export function createCaptureStudio(deps = {}) {
     const shadowMeshObj = opts.contactShadowMesh !== undefined ? opts.contactShadowMesh : deps.getContactShadowMesh?.() || null;
     const shadowMatObj = opts.contactShadowMaterial !== undefined ? opts.contactShadowMaterial : shadowMeshObj?.material || null;
 
-    // RealView floor objects (must hide on Transparent/White backdrops!)
-    const rvFloorObjs = deps.realView?.getFloorObjects?.() || {};
-    const rvFloorDisc = opts.realViewFloorDisc !== undefined ? opts.realViewFloorDisc : rvFloorObjs.realViewFloorDisc || null;
-    const rvReflector = opts.realViewReflector !== undefined ? opts.realViewReflector : rvFloorObjs.realViewReflector || null;
-
-    // Section plane helpers & gizmo (must hide during clean snapshot!)
     const secHelpers = deps.sectionEngine?.getHelperMeshes?.() || {};
-    const secPrimaryHelper = opts.sectionPlaneHelperMesh !== undefined ? opts.sectionPlaneHelperMesh : secHelpers.primaryHelperMesh || store.get('sectionPlaneHelperMesh') || null;
-    const secSecondaryHelper = opts.secondarySectionHelperMesh !== undefined ? opts.secondarySectionHelperMesh : secHelpers.secondaryHelperMesh || null;
-    const secGizmoObj = opts.sectionGizmoMesh !== undefined ? opts.sectionGizmoMesh : deps.sectionEngine?.getGizmoMesh?.() || store.get('sectionGizmoMesh') || null;
+    const secPrimaryHelper =
+      opts.sectionPlaneHelperMesh !== undefined
+        ? opts.sectionPlaneHelperMesh
+        : secHelpers.primaryHelperMesh || store.get('sectionPlaneHelperMesh') || null;
+    const secSecondaryHelper =
+      opts.secondarySectionHelperMesh !== undefined
+        ? opts.secondarySectionHelperMesh
+        : secHelpers.secondaryHelperMesh || null;
+    const secGizmoObj =
+      opts.sectionGizmoMesh !== undefined
+        ? opts.sectionGizmoMesh
+        : deps.sectionEngine?.getGizmoMesh?.() || store.get('sectionGizmoMesh') || null;
 
-    const origW = (typeof window !== 'undefined' && window.innerWidth) || 1280;
-    const origH = (typeof window !== 'undefined' && window.innerHeight) || 800;
-    const { targetW, targetH } = computeTargetDimensions(origW, origH, exportScale, exportAspect);
+    const realViewObj = opts.realView !== undefined ? opts.realView : deps.realView || null;
+    const ssaoObj = opts.ssaoPipeline !== undefined ? opts.ssaoPipeline : deps.ssaoPipeline || null;
+    const upAxisControllerObj =
+      opts.upAxisController !== undefined ? opts.upAxisController : deps.upAxisController || store.get('upAxisController') || null;
+
+    const origW =
+      (typeof opts.origWidth === 'number' && opts.origWidth > 0 ? opts.origWidth : null) ||
+      (typeof window !== 'undefined' && window.innerWidth) ||
+      1280;
+    const origH =
+      (typeof opts.origHeight === 'number' && opts.origHeight > 0 ? opts.origHeight : null) ||
+      (typeof window !== 'undefined' && window.innerHeight) ||
+      800;
 
     // 1. Save complete immutable state BEFORE any mutation
     const prevBg = sceneObj.background;
     const prevPixelRatio = typeof rendererObj.getPixelRatio === 'function' ? rendererObj.getPixelRatio() : 1;
+    const prevRendererSize = new THREE.Vector2(origW, origH);
+    if (typeof rendererObj.getSize === 'function') {
+      rendererObj.getSize(prevRendererSize);
+    }
     const prevClearColor = new THREE.Color();
     if (typeof rendererObj.getClearColor === 'function') rendererObj.getClearColor(prevClearColor);
     const prevClearAlpha = typeof rendererObj.getClearAlpha === 'function' ? rendererObj.getClearAlpha() : 1;
 
-    // Save camera.view (setViewOffset) so drawer inset never shifts snapshots by ~180px!
     const prevCamView = cameraObj.view ? Object.assign({}, cameraObj.view) : null;
     const prevCamAspect = cameraObj.aspect;
     const prevCamLeft = cameraObj.left;
@@ -787,135 +620,384 @@ export function createCaptureStudio(deps = {}) {
     const prevSecGizmoVisible = secGizmoObj ? secGizmoObj.visible : false;
     const prevSecPrimaryHelperVisible = secPrimaryHelper ? secPrimaryHelper.visible : false;
     const prevSecSecondaryHelperVisible = secSecondaryHelper ? secSecondaryHelper.visible : false;
-    const prevRvDiscVisible = rvFloorDisc ? rvFloorDisc.visible : false;
-    const prevRvReflectorVisible = rvReflector ? rvReflector.visible : false;
 
-    let dataUrl = '';
+    const prevRvActive = realViewObj && typeof realViewObj.isActive === 'function' ? Boolean(realViewObj.isActive()) : false;
+    const prevRvScene = realViewObj && typeof realViewObj.getActiveScene === 'function' ? realViewObj.getActiveScene() : null;
+    const prevAlphaCatcher =
+      realViewObj && typeof realViewObj.isAlphaShadowCatcherEnabled === 'function'
+        ? Boolean(realViewObj.isAlphaShadowCatcherEnabled())
+        : false;
+    const initialRvFloors = realViewObj?.getFloorObjects?.() || {};
+    const initialRvDisc = opts.realViewFloorDisc !== undefined ? opts.realViewFloorDisc : initialRvFloors.realViewFloorDisc || null;
+    const initialRvReflector =
+      opts.realViewReflector !== undefined ? opts.realViewReflector : initialRvFloors.realViewReflector || null;
+    const prevRvDiscVisible = initialRvDisc ? initialRvDisc.visible : false;
+    const prevRvReflectorVisible = initialRvReflector ? initialRvReflector.visible : false;
 
-    try {
-      // 2. Clear camera.view offset so renders are perfectly centered
-      if (typeof cameraObj.clearViewOffset === 'function') {
+    /** @type {{ width: number, height: number } | null} */
+    let prevReflectorRes = null;
+    /** @type {any} */
+    let mutatedReflector = null;
+    let didMutateRvActive = false;
+    let didMutateRvScene = false;
+    let didMutateAlphaCatcher = false;
+    let resolvedRvPresetId = prevRvScene || 'industrial_dark';
+
+    // 2. Clear camera.view offset so captures never shift under open drawers
+    if (typeof cameraObj.clearViewOffset === 'function') {
+      cameraObj.clearViewOffset();
+    } else if (cameraObj.view) {
+      cameraObj.view.enabled = false;
+    }
+
+    // 3. Hide viewport helpers & gizmos
+    if (gridObj) gridObj.visible = false;
+    if (snapIndObj) snapIndObj.visible = false;
+    if (hoverEdgeObj) hoverEdgeObj.visible = false;
+    if (secGizmoObj) secGizmoObj.visible = false;
+    if (secPrimaryHelper) secPrimaryHelper.visible = false;
+    if (secSecondaryHelper) secSecondaryHelper.visible = false;
+    if (measureGrpObj) {
+      measureGrpObj.visible =
+        exportTbMode === 'none' || exportTbMode === 'studio' || exportTbMode === 'clean' || exportTbMode === 'badge'
+          ? false
+          : includeDims;
+    }
+
+    // 4. Configure decoupled RealView v3 lighting, 2K reflector & Alpha Shadow-Catcher
+    const useRvSetting = String(opts.useRealView || snapUseRealView || 'auto').toLowerCase();
+    const chosenRvPreset = String(opts.realViewPreset || snapRealViewPreset || 'match');
+    const effectiveUseRealView =
+      useRvSetting === 'on'
+        ? true
+        : useRvSetting === 'off'
+          ? false
+          : Boolean(prevRvActive || effectiveBackdrop === 'realview');
+
+    if (realViewObj) {
+      if (effectiveUseRealView && !prevRvActive && typeof realViewObj.toggleRealViewMode === 'function') {
+        realViewObj.toggleRealViewMode(true);
+        didMutateRvActive = true;
+      } else if (!effectiveUseRealView && prevRvActive && typeof realViewObj.toggleRealViewMode === 'function') {
+        realViewObj.toggleRealViewMode(false);
+        didMutateRvActive = true;
+      }
+
+      if (effectiveUseRealView && chosenRvPreset !== 'match' && chosenRvPreset !== prevRvScene && typeof realViewObj.setRealViewScene === 'function') {
+        realViewObj.setRealViewScene(chosenRvPreset);
+        didMutateRvScene = true;
+      }
+      resolvedRvPresetId =
+        (typeof realViewObj.getActiveScene === 'function' && realViewObj.getActiveScene()) ||
+        (chosenRvPreset !== 'match' ? chosenRvPreset : prevRvScene || 'industrial_dark');
+    } else if (chosenRvPreset !== 'match') {
+      resolvedRvPresetId = chosenRvPreset;
+    }
+
+    const activeRvFloors = realViewObj?.getFloorObjects?.() || {};
+    const rvFloorDisc = opts.realViewFloorDisc !== undefined ? opts.realViewFloorDisc : activeRvFloors.realViewFloorDisc || null;
+    const rvReflector = opts.realViewReflector !== undefined ? opts.realViewReflector : activeRvFloors.realViewReflector || null;
+    const rvBackdropTex = activeRvFloors.realViewBackdropTex || null;
+
+    if (effectiveBackdrop === 'transparent' && effectiveUseRealView && includeShadow && realViewObj && typeof realViewObj.configureAlphaShadowCatcher === 'function') {
+      realViewObj.configureAlphaShadowCatcher(true);
+      didMutateAlphaCatcher = true;
+    } else {
+      if (prevAlphaCatcher && realViewObj && typeof realViewObj.configureAlphaShadowCatcher === 'function') {
+        realViewObj.configureAlphaShadowCatcher(false);
+        didMutateAlphaCatcher = true;
+      }
+      if (effectiveBackdrop !== 'realview') {
+        if (rvFloorDisc) rvFloorDisc.visible = false;
+        if (rvReflector) rvReflector.visible = false;
+      } else if (effectiveUseRealView && exportScale >= 2 && rvReflector && typeof rvReflector.setResolution === 'function') {
+        prevReflectorRes = typeof rvReflector.getResolution === 'function' ? rvReflector.getResolution() : { width: 1024, height: 1024 };
+        mutatedReflector = rvReflector;
+        rvReflector.setResolution(2048, 2048);
+      }
+    }
+
+    if (shadowMeshObj && shadowMatObj) {
+      if (!includeShadow || effectiveBackdrop === 'transparent') {
+        shadowMeshObj.visible = false;
+      } else {
+        shadowMeshObj.visible = true;
+        shadowMatObj.opacity = effectiveBackdrop === 'white' ? 0.24 : 0.5;
+      }
+    }
+
+    // 5. Configure WebGL scene background & clear color
+    if (effectiveBackdrop === 'transparent' || effectiveBackdrop === 'blueprint' || effectiveBackdrop === 'custom') {
+      sceneObj.background = null;
+      rendererObj.setClearColor?.(0x000000, 0);
+    } else if (effectiveBackdrop === 'white') {
+      sceneObj.background = new THREE.Color(0xffffff);
+      rendererObj.setClearColor?.(0xffffff, 1);
+    } else if (effectiveBackdrop === 'realview') {
+      if (rvBackdropTex) {
+        sceneObj.background = rvBackdropTex;
+      } else if (!effectiveUseRealView || !sceneObj.background) {
+        sceneObj.background = new THREE.Color(0x111317);
+        rendererObj.setClearColor?.(0x111317, 1);
+      }
+    } else {
+      sceneObj.background = new THREE.Color(0x111317);
+      rendererObj.setClearColor?.(0x111317, 1);
+    }
+
+    const activeDisplayMode =
+      (typeof opts.displayMode === 'string' && opts.displayMode) ||
+      deps.getDisplayMode?.() ||
+      store.get('displayMode') ||
+      'shaded_edges';
+    const ssaoShouldRun = Boolean(
+      ssaoObj &&
+        typeof ssaoObj.renderOffscreen === 'function' &&
+        (typeof ssaoObj.isEnabled !== 'function' || ssaoObj.isEnabled())
+    );
+
+    /**
+     * Render one frame at `(w, h)` through GTAO bilateral SSAO + AgX when active, else WebGLRenderer.
+     * @param {number} w
+     * @param {number} h
+     */
+    function renderPass(w, h) {
+      rendererObj.setPixelRatio?.(1);
+      rendererObj.setSize?.(w, h, false);
+      if (ssaoShouldRun) {
+        ssaoObj.renderOffscreen(rendererObj, sceneObj, cameraObj, null, {
+          width: w,
+          height: h,
+          displayMode: activeDisplayMode
+        });
+      } else {
+        rendererObj.render(sceneObj, cameraObj);
+      }
+    }
+
+    const realViewPresetIsLight = isRealViewPresetLight(resolvedRvPresetId, realViewObj);
+    const overlayTheme = resolveOverlayTheme(effectiveBackdrop, realViewPresetIsLight);
+
+    function restore() {
+      if (mutatedReflector && prevReflectorRes && typeof mutatedReflector.setResolution === 'function') {
+        mutatedReflector.setResolution(prevReflectorRes.width, prevReflectorRes.height);
+      }
+      if (didMutateAlphaCatcher && realViewObj && typeof realViewObj.configureAlphaShadowCatcher === 'function') {
+        realViewObj.configureAlphaShadowCatcher(prevAlphaCatcher);
+      }
+      if (didMutateRvScene && prevRvScene && realViewObj && typeof realViewObj.setRealViewScene === 'function') {
+        realViewObj.setRealViewScene(prevRvScene);
+      }
+      if (didMutateRvActive && realViewObj && typeof realViewObj.toggleRealViewMode === 'function') {
+        realViewObj.toggleRealViewMode(prevRvActive);
+      }
+
+      const restoreFloors = realViewObj?.getFloorObjects?.() || {};
+      const restoreDisc = opts.realViewFloorDisc !== undefined ? opts.realViewFloorDisc : restoreFloors.realViewFloorDisc || initialRvDisc;
+      const restoreReflector =
+        opts.realViewReflector !== undefined ? opts.realViewReflector : restoreFloors.realViewReflector || initialRvReflector;
+      if (restoreDisc) restoreDisc.visible = prevRvDiscVisible;
+      if (restoreReflector) restoreReflector.visible = prevRvReflectorVisible;
+
+      sceneObj.background = prevBg;
+      rendererObj.setClearColor?.(prevClearColor, prevClearAlpha);
+      if (gridObj) gridObj.visible = prevGridVisible;
+      if (snapIndObj) snapIndObj.visible = prevSnapVisible;
+      if (hoverEdgeObj) hoverEdgeObj.visible = prevHoverVisible;
+      if (secGizmoObj) secGizmoObj.visible = prevSecGizmoVisible;
+      if (secPrimaryHelper) secPrimaryHelper.visible = prevSecPrimaryHelperVisible;
+      if (secSecondaryHelper) secSecondaryHelper.visible = prevSecSecondaryHelperVisible;
+      if (measureGrpObj) measureGrpObj.visible = prevMeasureVisible;
+      if (shadowMeshObj && shadowMatObj) {
+        shadowMeshObj.visible = prevShadowVisible;
+        shadowMatObj.opacity = prevShadowOpacity;
+      }
+
+      if (prevCamPos && cameraObj.position?.copy) cameraObj.position.copy(prevCamPos);
+      if (prevCamQuat && cameraObj.quaternion?.copy) cameraObj.quaternion.copy(prevCamQuat);
+      if (prevCamUp && cameraObj.up?.copy) cameraObj.up.copy(prevCamUp);
+      if (prevTarget && controlsObj?.target?.copy) {
+        controlsObj.target.copy(prevTarget);
+        controlsObj.update?.();
+        if (prevCamPos && cameraObj.position?.copy) cameraObj.position.copy(prevCamPos);
+        if (prevCamQuat && cameraObj.quaternion?.copy) cameraObj.quaternion.copy(prevCamQuat);
+        if (prevCamUp && cameraObj.up?.copy) cameraObj.up.copy(prevCamUp);
+      }
+
+      // Restore viewOffset before aspect/ortho/zoom so setViewOffset cannot overwrite saved aspect
+      if (prevCamView && prevCamView.enabled && typeof cameraObj.setViewOffset === 'function') {
+        cameraObj.setViewOffset(
+          prevCamView.fullWidth,
+          prevCamView.fullHeight,
+          prevCamView.offsetX,
+          prevCamView.offsetY,
+          prevCamView.width,
+          prevCamView.height
+        );
+      } else if (typeof cameraObj.clearViewOffset === 'function') {
         cameraObj.clearViewOffset();
       } else if (cameraObj.view) {
         cameraObj.view.enabled = false;
       }
 
-      // 3. Hide viewport helpers, gizmos, and RealView floor on Transparent/White
-      if (gridObj) gridObj.visible = false;
-      if (snapIndObj) snapIndObj.visible = false;
-      if (hoverEdgeObj) hoverEdgeObj.visible = false;
-      if (secGizmoObj) secGizmoObj.visible = false;
-      if (secPrimaryHelper) secPrimaryHelper.visible = false;
-      if (secSecondaryHelper) secSecondaryHelper.visible = false;
-      if (measureGrpObj) {
-        measureGrpObj.visible = exportTbMode === 'none' || exportTbMode === 'studio' || exportTbMode === 'clean' ? false : includeDims;
+      cameraObj.aspect = prevCamAspect;
+      if (cameraObj.isOrthographicCamera) {
+        cameraObj.left = prevCamLeft;
+        cameraObj.right = prevCamRight;
+        cameraObj.top = prevCamTop;
+        cameraObj.bottom = prevCamBottom;
+        cameraObj.zoom = prevCamZoom;
       }
+      cameraObj.updateProjectionMatrix?.();
 
-      const effectiveBackdrop =
-        effectiveFormatMeta.ext === 'jpg' && exportMode === 'transparent'
-          ? 'dark'
-          : exportMode;
-
-      if (effectiveBackdrop === 'transparent' || effectiveBackdrop === 'white') {
-        if (rvFloorDisc) rvFloorDisc.visible = false;
-        if (rvReflector) rvReflector.visible = false;
+      const restoreW = Math.max(1, Math.round(prevRendererSize.x || origW));
+      const restoreH = Math.max(1, Math.round(prevRendererSize.y || origH));
+      rendererObj.setPixelRatio?.(prevPixelRatio);
+      rendererObj.setSize?.(restoreW, restoreH, false);
+      if (ssaoObj && typeof ssaoObj.resize === 'function') {
+        ssaoObj.resize(Math.round(restoreW * prevPixelRatio), Math.round(restoreH * prevPixelRatio));
       }
-
-      if (shadowMeshObj && shadowMatObj) {
-        if (!includeShadow || effectiveBackdrop === 'transparent') {
-          shadowMeshObj.visible = false;
-        } else {
-          shadowMeshObj.visible = true;
-          shadowMatObj.opacity = effectiveBackdrop === 'white' ? 0.24 : 0.5;
-        }
+      deps.updateScreenSpaceAnnotations?.();
+      try {
+        rendererObj.render(sceneObj, cameraObj);
+      } catch (_) {
+        // Preserve any primary export error during cleanup
       }
+      deps.requestRender?.(2);
+    }
 
-      if (effectiveBackdrop === 'transparent' || effectiveBackdrop === 'blueprint') {
-        sceneObj.background = null;
-        rendererObj.setClearColor?.(0x000000, 0);
-      } else if (effectiveBackdrop === 'white') {
-        sceneObj.background = new THREE.Color(0xffffff);
-        rendererObj.setClearColor?.(0xffffff, 1);
-      } else {
-        sceneObj.background = new THREE.Color(0x111317);
-        rendererObj.setClearColor?.(0x111317, 1);
-      }
+    return {
+      sceneObj,
+      cameraObj,
+      rendererObj,
+      controlsObj,
+      upAxisControllerObj,
+      effectiveBackdrop,
+      customColor,
+      exportScale,
+      exportTbMode,
+      effectiveFormatMeta,
+      includeDims,
+      overlayTheme,
+      realViewPresetIsLight,
+      origW,
+      origH,
+      renderPass,
+      restore
+    };
+  }
 
-      // 4. Create 2D composite canvas
+  /**
+   * Reliability-first Capture Studio Pro export with guaranteed try/finally restoration.
+   * @param {'clipboard'|'file'|'test'|'memory'} [destination='clipboard']
+   * @param {string} [targetPath='']
+   * @param {Record<string, any> | null} [overrideOptions=null]
+   */
+  async function executeEngineeringExport(destination = 'clipboard', targetPath = '', overrideOptions = null) {
+    const opts = overrideOptions && typeof overrideOptions === 'object' ? overrideOptions : {};
+    const exportScale = opts.scale || snapExportScale;
+    const exportAspect = opts.aspectRatio || snapAspectRatio;
+    const exportTbMode = opts.titleBlockMode || snapTitleBlockMode;
+    const use4View =
+      opts.fourView !== undefined
+        ? Boolean(opts.fourView)
+        : Boolean(snapExport4View && (exportTbMode === 'full' || exportTbMode === 'spec_sheet'));
+
+    const copyLabel = typeof document !== 'undefined' ? document.getElementById('snap-copy-label') : null;
+    const origCopyText = copyLabel ? copyLabel.textContent || 'Copy Image' : 'Copy Image';
+    if (destination === 'clipboard' && copyLabel) copyLabel.textContent = 'Rendering...';
+
+    let session = null;
+    let dataUrl = '';
+
+    try {
+      session = acquireStudioCaptureSession(Object.assign({}, opts, { destination }));
+      const { targetW, targetH } = computeTargetDimensions(session.origW, session.origH, exportScale, exportAspect);
+
       const compCanvas =
         typeof opts.createCanvas === 'function' ? opts.createCanvas(targetW, targetH) : document.createElement('canvas');
       compCanvas.width = targetW;
       compCanvas.height = targetH;
       const ctx = compCanvas.getContext('2d');
 
-      if (effectiveBackdrop === 'blueprint') {
-        drawBlueprintGridBackdrop(ctx, targetW, targetH);
+      if (session.effectiveBackdrop === 'blueprint' || session.effectiveBackdrop === 'custom') {
+        drawStudioBackdrop(ctx, targetW, targetH, session.effectiveBackdrop, session.customColor);
       }
 
-      // 5. Render 4-View Contact Sheet or Single Supersampled View
       if (use4View) {
-        renderFourViewContactSheetToCanvas(ctx, targetW, targetH, sceneObj, cameraObj, rendererObj, controlsObj, effectiveBackdrop);
-      } else {
-        rendererObj.setPixelRatio?.(1);
-        rendererObj.setSize?.(targetW, targetH, false);
-
-        const targetAspect = targetW / targetH;
-        if (cameraObj.isOrthographicCamera && cameraObj.userData?.baseHalfH) {
-          const halfH = cameraObj.userData.baseHalfH;
-          cameraObj.left = -halfH * targetAspect;
-          cameraObj.right = halfH * targetAspect;
-          cameraObj.top = halfH;
-          cameraObj.bottom = -halfH;
-        } else {
-          cameraObj.aspect = targetAspect;
-        }
-        cameraObj.updateProjectionMatrix?.();
-
-        if (includeDims && typeof deps.updateScreenSpaceAnnotations === 'function') {
-          deps.updateScreenSpaceAnnotations();
-        }
-
-        rendererObj.render(sceneObj, cameraObj);
-        ctx.drawImage(rendererObj.domElement, 0, 0, targetW, targetH);
-      }
-
-      // 6. Composite Engineering Title Block / Review Overlays
-      if (exportTbMode !== 'none' && exportTbMode !== 'clean' && exportTbMode !== 'studio') {
-        drawEngineeringTitleBlock(
+        renderFourViewContactSheetToCanvas(
           ctx,
           targetW,
           targetH,
-          effectiveBackdrop,
-          Object.assign({}, opts, {
-            titleBlockMode: exportTbMode,
-            camera: cameraObj,
-            controls: controlsObj
-          })
+          session.sceneObj,
+          session.cameraObj,
+          session.rendererObj,
+          session.controlsObj,
+          session.effectiveBackdrop,
+          {
+            renderPassFn: session.renderPass,
+            upAxisController: session.upAxisControllerObj,
+            theme: session.overlayTheme
+          }
         );
+      } else {
+        const targetAspect = targetW / targetH;
+        const cam = session.cameraObj;
+        if (cam.isOrthographicCamera && cam.userData?.baseHalfH) {
+          const halfH = cam.userData.baseHalfH;
+          cam.left = -halfH * targetAspect;
+          cam.right = halfH * targetAspect;
+          cam.top = halfH;
+          cam.bottom = -halfH;
+        } else {
+          cam.aspect = targetAspect;
+        }
+        cam.updateProjectionMatrix?.();
+
+        if (session.includeDims && typeof deps.updateScreenSpaceAnnotations === 'function') {
+          deps.updateScreenSpaceAnnotations();
+        }
+
+        session.renderPass(targetW, targetH);
+        ctx.drawImage(session.rendererObj.domElement, 0, 0, targetW, targetH);
       }
 
-      dataUrl =
-        effectiveFormatMeta.quality !== undefined
-          ? compCanvas.toDataURL(effectiveFormatMeta.mime, effectiveFormatMeta.quality)
-          : compCanvas.toDataURL(effectiveFormatMeta.mime);
+      drawEngineeringTitleBlock(
+        ctx,
+        targetW,
+        targetH,
+        session.overlayTheme,
+        Object.assign({}, opts, {
+          titleBlockMode: session.exportTbMode,
+          camera: session.cameraObj,
+          controls: session.controlsObj,
+          realViewPresetIsLight: session.realViewPresetIsLight
+        })
+      );
 
-      // 7. Dispatch cleanly to WebView2 IPC (no navigator.clipboard.write race!) or browser fallback
+      dataUrl =
+        session.effectiveFormatMeta.quality !== undefined
+          ? compCanvas.toDataURL(session.effectiveFormatMeta.mime, session.effectiveFormatMeta.quality)
+          : compCanvas.toDataURL(session.effectiveFormatMeta.mime);
+
       const rawFileName = store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
       const baseName = sanitizeFilename(String(rawFileName).replace(/\.[^/.]+$/, ''), 'CAD_Model');
       const dateStr = new Date().toISOString().slice(0, 10);
       const modeTag =
-        exportTbMode === 'none' || exportTbMode === 'studio' || exportTbMode === 'clean'
+        session.exportTbMode === 'none' || session.exportTbMode === 'studio' || session.exportTbMode === 'clean'
           ? 'studio'
-          : exportTbMode === 'review'
+          : session.exportTbMode === 'review'
             ? 'review'
-            : 'iso7200';
-      const defaultName = `${baseName}_${modeTag}_${targetW}x${targetH}_${dateStr}.${effectiveFormatMeta.ext}`;
+            : session.exportTbMode === 'badge'
+              ? 'badge'
+              : 'iso7200';
+      const defaultName = `${baseName}_${modeTag}_${targetW}x${targetH}_${dateStr}.${session.effectiveFormatMeta.ext}`;
 
       if (destination === 'clipboard') {
         const sent = postHost({
           type: 'COPY_SNAPSHOT_CLIPBOARD',
           action: 'COPY_SNAPSHOT_CLIPBOARD',
-          format: effectiveFormatMeta.ext,
+          format: session.effectiveFormatMeta.ext,
           data: dataUrl
         });
         if (sent === true) {
@@ -941,10 +1023,10 @@ export function createCaptureStudio(deps = {}) {
                   return;
                 }
                 navigator.clipboard
-                  .write([new ClipboardItem({ [effectiveFormatMeta.mime]: blob })])
+                  .write([new ClipboardItem({ [session.effectiveFormatMeta.mime]: blob })])
                   .then(() => resolve(true))
                   .catch(() => resolve(false));
-              }, effectiveFormatMeta.mime);
+              }, session.effectiveFormatMeta.mime);
             } catch (_) {
               resolve(false);
             }
@@ -968,7 +1050,7 @@ export function createCaptureStudio(deps = {}) {
         const savePayload = {
           type: 'SAVE_SNAPSHOT',
           action: 'SAVE_SNAPSHOT',
-          format: effectiveFormatMeta.ext,
+          format: session.effectiveFormatMeta.ext,
           data: dataUrl,
           defaultName
         };
@@ -994,63 +1076,7 @@ export function createCaptureStudio(deps = {}) {
       toast(`Capture export failed: ${err && err.message ? err.message : err}`, 'error');
       throw err;
     } finally {
-      // 8. Guaranteed 100% state restoration even if rendering throws
-      sceneObj.background = prevBg;
-      rendererObj.setClearColor?.(prevClearColor, prevClearAlpha);
-      if (gridObj) gridObj.visible = prevGridVisible;
-      if (snapIndObj) snapIndObj.visible = prevSnapVisible;
-      if (hoverEdgeObj) hoverEdgeObj.visible = prevHoverVisible;
-      if (secGizmoObj) secGizmoObj.visible = prevSecGizmoVisible;
-      if (secPrimaryHelper) secPrimaryHelper.visible = prevSecPrimaryHelperVisible;
-      if (secSecondaryHelper) secSecondaryHelper.visible = prevSecSecondaryHelperVisible;
-      if (rvFloorDisc) rvFloorDisc.visible = prevRvDiscVisible;
-      if (rvReflector) rvReflector.visible = prevRvReflectorVisible;
-      if (measureGrpObj) measureGrpObj.visible = prevMeasureVisible;
-      if (shadowMeshObj && shadowMatObj) {
-        shadowMeshObj.visible = prevShadowVisible;
-        shadowMatObj.opacity = prevShadowOpacity;
-      }
-
-      if (prevCamPos && cameraObj.position?.copy) cameraObj.position.copy(prevCamPos);
-      if (prevCamQuat && cameraObj.quaternion?.copy) cameraObj.quaternion.copy(prevCamQuat);
-      if (prevCamUp && cameraObj.up?.copy) cameraObj.up.copy(prevCamUp);
-      if (prevTarget && controlsObj?.target?.copy) {
-        controlsObj.target.copy(prevTarget);
-        controlsObj.update?.();
-      }
-
-      cameraObj.aspect = prevCamAspect;
-      if (cameraObj.isOrthographicCamera) {
-        cameraObj.left = prevCamLeft;
-        cameraObj.right = prevCamRight;
-        cameraObj.top = prevCamTop;
-        cameraObj.bottom = prevCamBottom;
-        cameraObj.zoom = prevCamZoom;
-      }
-
-      // Restore camera.view (setViewOffset)
-      if (prevCamView && prevCamView.enabled && typeof cameraObj.setViewOffset === 'function') {
-        cameraObj.setViewOffset(
-          prevCamView.fullWidth,
-          prevCamView.fullHeight,
-          prevCamView.offsetX,
-          prevCamView.offsetY,
-          prevCamView.width,
-          prevCamView.height
-        );
-      } else if (typeof cameraObj.clearViewOffset === 'function') {
-        cameraObj.clearViewOffset();
-      }
-
-      cameraObj.updateProjectionMatrix?.();
-      rendererObj.setPixelRatio?.(prevPixelRatio);
-      rendererObj.setSize?.(origW, origH);
-      deps.updateScreenSpaceAnnotations?.();
-      try {
-        rendererObj.render(sceneObj, cameraObj);
-      } catch (_) {
-        // preserve original error
-      }
+      if (session) session.restore();
       if (copyLabel && copyLabel.textContent === 'Rendering...') {
         copyLabel.textContent = origCopyText;
       }
@@ -1069,6 +1095,296 @@ export function createCaptureStudio(deps = {}) {
         console.warn('[CaptureStudio] Quick copy failed:', err);
       }
       return '';
+    }
+  }
+
+  /**
+   * Apply one of the 4 one-click Smart Studio Presets and refresh UI.
+   * @param {'client_studio'|'cutout_png'|'review_shot'|'spec_sheet'|string} presetId
+   */
+  function applyStudioPreset(presetId) {
+    const key = String(presetId || '').trim().toLowerCase();
+    const preset = (/** @type {Record<string, any>} */ (STUDIO_SMART_PRESETS))[key];
+    if (!preset) return false;
+
+    activePresetId = preset.id;
+    if (preset.snapExportMode !== undefined) {
+      snapExportMode = preset.snapExportMode;
+      saveLocal('stepviewer_snap_mode', snapExportMode);
+    }
+    if (preset.snapTitleBlockMode !== undefined) {
+      snapTitleBlockMode = preset.snapTitleBlockMode;
+      saveLocal('stepviewer_snap_tb', snapTitleBlockMode);
+    }
+    if (preset.snapUseRealView !== undefined) {
+      snapUseRealView = preset.snapUseRealView;
+      saveLocal('stepviewer_snap_rv', snapUseRealView);
+    }
+    if (preset.snapExportScale !== undefined) {
+      snapExportScale = preset.snapExportScale;
+      saveLocal('stepviewer_snap_scale', snapExportScale);
+    }
+    if (preset.snapExportFormat !== undefined) {
+      snapExportFormat = preset.snapExportFormat;
+      saveLocal('stepviewer_snap_format', snapExportFormat);
+    }
+    if (preset.snapExportIncludeShadow !== undefined) {
+      snapExportIncludeShadow = Boolean(preset.snapExportIncludeShadow);
+      saveLocal('stepviewer_snap_shadow', snapExportIncludeShadow);
+    }
+    if (preset.snapExportIncludeDims !== undefined) {
+      snapExportIncludeDims = Boolean(preset.snapExportIncludeDims);
+      saveLocal('stepviewer_snap_dims', snapExportIncludeDims);
+    }
+    if (preset.snapExportIncludeScaleBar !== undefined) {
+      snapExportIncludeScaleBar = Boolean(preset.snapExportIncludeScaleBar);
+      saveLocal('stepviewer_snap_scalebar', snapExportIncludeScaleBar);
+    }
+    if (preset.snapExportIncludeMat !== undefined) {
+      snapExportIncludeMat = Boolean(preset.snapExportIncludeMat);
+      saveLocal('stepviewer_snap_mat', snapExportIncludeMat);
+    }
+    if (preset.snapExportIncludeQR !== undefined) {
+      snapExportIncludeQR = Boolean(preset.snapExportIncludeQR);
+      saveLocal('stepviewer_snap_qr', snapExportIncludeQR);
+    }
+    if (preset.snapExport4View !== undefined) {
+      snapExport4View = Boolean(preset.snapExport4View);
+      saveLocal('stepviewer_snap_4view', snapExport4View);
+    }
+
+    updateSnapshotUIFromState();
+    toast(`Preset applied: ${preset.label}`);
+    return true;
+  }
+
+  /**
+   * Render a quick 1x preview thumbnail + estimated byte size inside the panel.
+   * @param {Record<string, any> | null} [overrideOptions]
+   */
+  async function generateLivePreview(overrideOptions = null) {
+    const dataUrl = await executeEngineeringExport(
+      'memory',
+      '',
+      Object.assign({}, overrideOptions || {}, { scale: 1 })
+    );
+    lastPreviewDataUrl = dataUrl;
+    const commaIdx = dataUrl.indexOf(',');
+    const b64Len = commaIdx >= 0 ? dataUrl.length - commaIdx - 1 : dataUrl.length;
+    const estBytes = Math.max(0, Math.round(b64Len * 0.75));
+    const dims = computeTargetDimensions(undefined, undefined, snapExportScale, snapAspectRatio);
+    const fmt = String(snapExportFormat || 'png').toUpperCase();
+    lastPreviewMetaText = `${dims.targetW}x${dims.targetH} ${fmt} | Preview ~${formatEstimatedBytes(estBytes)}`;
+
+    if (typeof document !== 'undefined') {
+      const box = document.getElementById('snap-preview-box');
+      const img = /** @type {HTMLImageElement | null} */ (document.getElementById('snap-preview-img'));
+      const meta = document.getElementById('snap-preview-meta');
+      if (img) img.src = dataUrl;
+      if (meta) meta.textContent = lastPreviewMetaText;
+      if (box) box.style.display = 'flex';
+    }
+    return { dataUrl, estimatedBytes: estBytes, metaText: lastPreviewMetaText };
+  }
+
+  /**
+   * Resize and persist an uploaded company logo image (capped at 256px) for ISO 7200 title blocks.
+   * @param {File | Blob | null | undefined} file
+   */
+  async function handleLogoFileChange(file) {
+    if (!file) return false;
+    const rawDataUrl = await new Promise((resolve, reject) => {
+      if (typeof FileReader !== 'undefined') {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read company logo file'));
+        reader.readAsDataURL(file);
+      } else {
+        reject(new Error('FileReader is unavailable'));
+      }
+    });
+
+    let finalDataUrl = rawDataUrl;
+    if (typeof document !== 'undefined' && typeof Image !== 'undefined') {
+      try {
+        const loadedImg = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error('Invalid logo image'));
+          img.src = rawDataUrl;
+        });
+        const w = Number(loadedImg.naturalWidth || loadedImg.width || 0);
+        const h = Number(loadedImg.naturalHeight || loadedImg.height || 0);
+        if (w > 0 && h > 0) {
+          const maxSide = Math.max(w, h);
+          const scale = maxSide > 256 ? 256 / maxSide : 1;
+          const outW = Math.max(1, Math.round(w * scale));
+          const outH = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(loadedImg, 0, 0, outW, outH);
+            finalDataUrl = canvas.toDataURL('image/png');
+          }
+        }
+      } catch (_) {
+        // Fallback to raw data URL if canvas downscaling is unavailable
+      }
+    }
+
+    syncLogoImageCache(finalDataUrl);
+    saveLocal('stepviewer_snap_logo', finalDataUrl);
+    updateSnapshotUIFromState();
+    toast('Company logo loaded for ISO 7200 Spec Sheet');
+    return true;
+  }
+
+  function clearBrandingLogo() {
+    syncLogoImageCache('');
+    saveLocal('stepviewer_snap_logo', '');
+    updateSnapshotUIFromState();
+  }
+
+  const turntableRecorder = createTurntableRecorder({
+    store,
+    getScene: () => deps.getScene?.() || store.get('scene'),
+    getCamera: () => deps.getCamera?.() || store.get('camera'),
+    getRenderer: () => deps.getRenderer?.() || store.get('renderer'),
+    getControls: () => deps.getControls?.() || store.get('controls'),
+    getUpAxisController: () => deps.upAxisController || store.get('upAxisController'),
+    getExplodedView: () => deps.explodedView || store.get('explodedView'),
+    getBodies: () => deps.getBodies?.() || store.get('modelBodies') || [],
+    getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
+    postHostMessage: (msg) => postHost(msg),
+    requestRender: (n) => deps.requestRender?.(n),
+    showToast: toast
+  });
+
+  /** @param {Record<string, any>} [options] */
+  async function startTurntableRecording(options = {}) {
+    const durationSec = Number(options.durationSec || snapTurntableDurationSec || 6);
+    const includeExplode =
+      options.includeExplode !== undefined ? Boolean(options.includeExplode) : Boolean(snapTurntableExplode);
+    const width = Number(options.width || (snapExportScale >= 2 ? 1920 : 1280));
+    const height = Number(options.height || (snapExportScale >= 2 ? 1080 : 720));
+
+    const updateProgressDom = (/** @type {number} */ pct, /** @type {boolean} */ active) => {
+      if (typeof document === 'undefined') return;
+      const wrap = document.getElementById('snap-turntable-progress-wrap');
+      const bar = document.getElementById('snap-turntable-bar');
+      const status = document.getElementById('snap-turntable-status');
+      const btnStart = /** @type {HTMLButtonElement | null} */ (document.getElementById('snap-btn-turntable'));
+      const btnCancel = document.getElementById('snap-btn-turntable-cancel');
+      if (wrap) wrap.style.display = active ? 'flex' : 'none';
+      if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      if (status) status.textContent = active ? `Recording 360°... ${pct}%` : 'Idle';
+      if (btnStart) btnStart.disabled = active;
+      if (btnCancel) btnCancel.style.display = active ? 'inline-flex' : 'none';
+    };
+
+    const session = acquireStudioCaptureSession(
+      Object.assign({}, options, {
+        destination: 'file',
+        mode: options.mode || snapExportMode || 'realview',
+        scale: options.scale || snapExportScale
+      })
+    );
+
+    const frameRec = createTurntableRecorder({
+      store,
+      MediaRecorder: deps.MediaRecorder,
+      getScene: () => session.sceneObj,
+      getCamera: () => session.cameraObj,
+      getRenderer: () => session.rendererObj,
+      getControls: () => session.controlsObj,
+      getUpAxisController: () => session.upAxisControllerObj,
+      getExplodedView: () => deps.explodedView || store.get('explodedView'),
+      getBodies: () => deps.getBodies?.() || store.get('modelBodies') || [],
+      getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
+      postHostMessage: (msg) => postHost(msg),
+      showToast: toast,
+      renderFrameForCapture: (w, h) => {
+        session.renderPass(w, h);
+      }
+    });
+
+    activeTurntableCtrl = frameRec;
+    updateProgressDom(0, true);
+    try {
+      const res = await frameRec.recordTurntableVideo({
+        durationSec,
+        fps: options.fps || 30,
+        width,
+        height,
+        includeExplode,
+        easeExplode: options.easeExplode !== false,
+        onProgress: (pct) => {
+          updateProgressDom(pct, true);
+          options.onProgress?.(pct);
+        }
+      });
+      return res;
+    } finally {
+      activeTurntableCtrl = null;
+      updateProgressDom(0, false);
+      session.restore();
+    }
+  }
+
+  /** @type {ReturnType<typeof createTurntableRecorder> | null} */
+  let activeTurntableCtrl = null;
+
+  function cancelTurntableRecording() {
+    if (activeTurntableCtrl) {
+      activeTurntableCtrl.cancel();
+      return true;
+    }
+    if (turntableRecorder.isRecording()) {
+      turntableRecorder.cancel();
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {Record<string, any>} [options] */
+  async function runClientShotPack(options = {}) {
+    const includeSpecSheet =
+      options.includeSpecSheet !== undefined ? Boolean(options.includeSpecSheet) : Boolean(snapShotPackIncludeSpec);
+    const statusEl = typeof document !== 'undefined' ? document.getElementById('snap-shotpack-status') : null;
+    if (statusEl) statusEl.textContent = 'Capturing angles...';
+
+    try {
+      const result = await exportClientShotPack(
+        {
+          store,
+          getCamera: () => deps.getCamera?.() || store.get('camera'),
+          getControls: () => deps.getControls?.() || store.get('controls'),
+          getModelGroup: () => deps.getModelGroup?.() || store.get('modelGroup'),
+          getUpAxisController: () => deps.upAxisController || store.get('upAxisController'),
+          getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
+          postHostMessage: (msg) => postHost(msg),
+          requestRender: (n) => deps.requestRender?.(n),
+          showToast: toast,
+          renderSingleCapture: (viewOpts) => executeEngineeringExport('memory', '', viewOpts)
+        },
+        Object.assign({}, options, {
+          includeSpecSheet,
+          scale: options.scale || snapExportScale,
+          mode: options.mode || snapExportMode,
+          format: options.format || (snapExportFormat === 'webp' ? 'webp' : 'png'),
+          onProgress: (pct, info) => {
+            if (statusEl) statusEl.textContent = `Packing ${info.viewKey} (${pct}%)...`;
+            options.onProgress?.(pct, info);
+          }
+        })
+      );
+      if (statusEl) statusEl.textContent = `Ready (${result.entries.length} files)`;
+      return result;
+    } catch (err) {
+      if (statusEl) statusEl.textContent = 'Export failed';
+      throw err;
     }
   }
 
@@ -1092,7 +1408,8 @@ export function createCaptureStudio(deps = {}) {
     const fov = cam.fov && cam.fov > 0 ? cam.fov : 45;
     const vFovRad = (fov * Math.PI) / 180;
     const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * aspect);
-    const safeDistance = Math.max(radius / Math.sin(vFovRad / 2), radius / Math.sin(hFovRad / 2), 10) * paddingMultiplier;
+    const safeDistance =
+      Math.max(radius / Math.sin(vFovRad / 2), radius / Math.sin(hFovRad / 2), 10) * paddingMultiplier;
 
     const currentTarget = ctrls?.target ? ctrls.target.clone() : center;
     const viewDir = cam.position.clone().sub(currentTarget);
@@ -1102,7 +1419,10 @@ export function createCaptureStudio(deps = {}) {
     cam.position.copy(center).add(viewDir.multiplyScalar(safeDistance));
     cam.lookAt(center);
     if (cam.isOrthographicCamera) {
-      const vpAspect = typeof window !== 'undefined' && window.innerWidth && window.innerHeight ? window.innerWidth / window.innerHeight : aspect;
+      const vpAspect =
+        typeof window !== 'undefined' && window.innerWidth && window.innerHeight
+          ? window.innerWidth / window.innerHeight
+          : aspect;
       const halfH = safeDistance * Math.tan(vFovRad / 2);
       const halfW = halfH * vpAspect;
       cam.left = -halfW;
@@ -1133,12 +1453,16 @@ export function createCaptureStudio(deps = {}) {
 
     const safeFrame = document.getElementById('capture-safe-frame');
     if (!safeFrame) return;
+    safeFrame.classList?.toggle?.('thirds-visible', Boolean(snapShowThirds));
     const ratio = (/** @type {Record<string, number | null>} */ (ASPECT_RATIOS))[snapAspectRatio];
     if (!ratio) {
       safeFrame.style.width = '100%';
       safeFrame.style.height = '100%';
     } else {
-      const availW = Math.max(200, ((typeof window !== 'undefined' && window.innerWidth) || 1024) - (isSnapshotActive ? 410 : 48));
+      const availW = Math.max(
+        200,
+        ((typeof window !== 'undefined' && window.innerWidth) || 1024) - (isSnapshotActive ? 410 : 48)
+      );
       const availH = Math.max(200, ((typeof window !== 'undefined' && window.innerHeight) || 768) - 120);
       let boxW = availW;
       let boxH = Math.round(boxW / ratio);
@@ -1165,11 +1489,46 @@ export function createCaptureStudio(deps = {}) {
 
   function updateSnapshotUIFromState() {
     if (typeof document === 'undefined') return;
-    document.querySelectorAll?.('.snap-mode-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-mode') === snapExportMode));
-    document.querySelectorAll?.('.snap-res-btn').forEach((b) => b.classList.toggle('active', parseInt(b.getAttribute('data-scale') || '2', 10) === snapExportScale));
-    document.querySelectorAll?.('.snap-tb-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tb') === snapTitleBlockMode));
-    document.querySelectorAll?.('.snap-aspect-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-aspect') === snapAspectRatio));
-    document.querySelectorAll?.('.snap-format-btn').forEach((b) => b.classList.toggle('active', b.getAttribute('data-format') === snapExportFormat));
+    document.querySelectorAll?.('.snap-preset-btn').forEach((b) => {
+      const isActive = b.getAttribute('data-preset') === activePresetId;
+      b.classList.toggle('active', isActive);
+      b.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
+    });
+    for (const [rvKey, rvBtnId] of Object.entries(RV_LIGHTING_BUTTON_IDS)) {
+      const rvEl = document.getElementById(rvBtnId);
+      if (rvEl) {
+        const isActive = snapUseRealView === rvKey;
+        rvEl.classList?.toggle?.('active', isActive);
+        rvEl.setAttribute?.('aria-pressed', isActive ? 'true' : 'false');
+      }
+    }
+    const badgeTbBtn = document.getElementById('snap-tb-badge');
+    if (badgeTbBtn) {
+      const isBadge = snapTitleBlockMode === 'badge';
+      badgeTbBtn.classList?.toggle?.('active', isBadge);
+      badgeTbBtn.setAttribute?.('aria-pressed', isBadge ? 'true' : 'false');
+    }
+    document.querySelectorAll?.('.snap-mode-btn').forEach((b) =>
+      b.classList.toggle('active', b.getAttribute('data-mode') === snapExportMode)
+    );
+    document.querySelectorAll?.('.snap-rv-toggle-btn').forEach((b) =>
+      b.classList.toggle('active', b.getAttribute('data-rv') === snapUseRealView)
+    );
+    document.querySelectorAll?.('.snap-res-btn').forEach((b) =>
+      b.classList.toggle('active', parseInt(b.getAttribute('data-scale') || '2', 10) === snapExportScale)
+    );
+    document.querySelectorAll?.('.snap-tb-btn').forEach((b) =>
+      b.classList.toggle('active', b.getAttribute('data-tb') === snapTitleBlockMode)
+    );
+    document.querySelectorAll?.('.snap-aspect-btn').forEach((b) =>
+      b.classList.toggle('active', b.getAttribute('data-aspect') === snapAspectRatio)
+    );
+    document.querySelectorAll?.('.snap-format-btn').forEach((b) =>
+      b.classList.toggle('active', b.getAttribute('data-format') === snapExportFormat)
+    );
+    document.querySelectorAll?.('.snap-turntable-dur-btn').forEach((b) =>
+      b.classList.toggle('active', parseInt(b.getAttribute('data-dur') || '6', 10) === snapTurntableDurationSec)
+    );
 
     const setChk = (/** @type {string} */ id, /** @type {boolean} */ val) => {
       const el = /** @type {HTMLInputElement | null} */ (document.getElementById(id));
@@ -1181,19 +1540,46 @@ export function createCaptureStudio(deps = {}) {
     setChk('snap-opt-dims', snapExportIncludeDims);
     setChk('snap-opt-scalebar', snapExportIncludeScaleBar);
     setChk('snap-opt-4view', snapExport4View);
+    setChk('snap-opt-thirds', snapShowThirds);
+    setChk('snap-opt-watermark', snapWatermarkEnabled);
+    setChk('snap-opt-turntable-explode', snapTurntableExplode);
+    setChk('snap-opt-shotpack-spec', snapShotPackIncludeSpec);
+
+    const setVal = (/** @type {string} */ id, /** @type {string} */ val) => {
+      const el = /** @type {HTMLInputElement | HTMLSelectElement | null} */ (document.getElementById(id));
+      if (el && el.value !== val) el.value = val;
+    };
+    setVal('snap-rv-preset', snapRealViewPreset);
+    setVal('snap-custom-color', snapCustomBgColor);
+    setVal('snap-review-callout', snapReviewCalloutText);
+    setVal('snap-qr-note', snapQrNoteText);
+    setVal('snap-brand-company', snapCompanyName);
+    setVal('snap-brand-engineer', snapEngineerName);
+    setVal('snap-brand-revision', snapRevision);
+    setVal('snap-watermark-text', snapWatermarkText);
+
+    const hexLbl = document.getElementById('snap-custom-color-hex');
+    if (hexLbl) hexLbl.textContent = snapCustomBgColor.toUpperCase();
+
+    const logoStatus = document.getElementById('snap-brand-logo-status');
+    const logoClear = document.getElementById('snap-btn-logo-clear');
+    if (logoStatus) logoStatus.textContent = snapCompanyLogoDataUrl ? 'Logo attached' : 'No logo';
+    if (logoClear) logoClear.style.display = snapCompanyLogoDataUrl ? 'inline-flex' : 'none';
 
     const isSpecSheet = snapTitleBlockMode === 'full' || snapTitleBlockMode === 'spec_sheet';
     const isReview = snapTitleBlockMode === 'review';
-    const setDisp = (/** @type {string} */ id, /** @type {boolean} */ show) => {
+    const isBadge = snapTitleBlockMode === 'badge';
+    const setDisp = (/** @type {string} */ id, /** @type {boolean} */ show, /** @type {string} */ disp = 'flex') => {
       const el = document.getElementById(id);
-      if (el) el.style.display = show ? 'flex' : 'none';
+      if (el) el.style.display = show ? disp : 'none';
     };
-    setDisp('row-opt-qr', isSpecSheet);
+    setDisp('snap-custom-color-row', snapExportMode === 'custom');
     setDisp('row-opt-4view', isSpecSheet);
     setDisp('row-opt-mat', isSpecSheet);
-    setDisp('row-opt-scalebar', isReview || isSpecSheet);
-    setDisp('snap-review-callout-container', isReview || isSpecSheet);
-    setDisp('snap-qr-custom-container', snapTitleBlockMode === 'badge' || (isSpecSheet && snapExportIncludeQR));
+    setDisp('row-opt-scalebar', isReview || isSpecSheet || isBadge);
+    setDisp('snap-review-callout-container', isReview || isSpecSheet, 'flex');
+    setDisp('snap-qr-custom-container', isBadge || Boolean(snapExportIncludeQR), 'flex');
+    setDisp('snap-watermark-input-row', snapWatermarkEnabled, 'flex');
 
     updateViewfinderOverlay();
   }
@@ -1202,7 +1588,13 @@ export function createCaptureStudio(deps = {}) {
     try {
       if (typeof localStorage !== 'undefined' && localStorage) {
         const sMode = localStorage.getItem('stepviewer_snap_mode');
-        if (sMode) snapExportMode = sMode;
+        if (sMode && VALID_BACKDROP_MODES.has(sMode)) snapExportMode = sMode;
+        const sCustom = localStorage.getItem('stepviewer_snap_custom_color');
+        if (sCustom) snapCustomBgColor = sCustom;
+        const sRv = localStorage.getItem('stepviewer_snap_rv');
+        if (sRv && VALID_RV_LIGHTING.has(sRv)) snapUseRealView = sRv;
+        const sRvPreset = localStorage.getItem('stepviewer_snap_rv_preset');
+        if (sRvPreset && VALID_RV_PRESETS.has(sRvPreset)) snapRealViewPreset = sRvPreset;
         const sScale = localStorage.getItem('stepviewer_snap_scale');
         if (sScale) snapExportScale = parseInt(sScale, 10) || 2;
         const sTb = localStorage.getItem('stepviewer_snap_tb');
@@ -1211,34 +1603,88 @@ export function createCaptureStudio(deps = {}) {
         if (sAsp && Object.prototype.hasOwnProperty.call(ASPECT_RATIOS, sAsp)) snapAspectRatio = sAsp;
         const sFmt = localStorage.getItem('stepviewer_snap_format');
         if (sFmt && Object.prototype.hasOwnProperty.call(FORMAT_MIME_MAP, sFmt)) snapExportFormat = sFmt;
+        const sThirds = localStorage.getItem('stepviewer_snap_thirds');
+        if (sThirds === 'true' || sThirds === 'false') snapShowThirds = sThirds === 'true';
+        const sCo = localStorage.getItem('stepviewer_snap_company');
+        if (sCo !== null) snapCompanyName = sCo;
+        const sEng = localStorage.getItem('stepviewer_snap_engineer');
+        if (sEng !== null) snapEngineerName = sEng;
+        const sRev = localStorage.getItem('stepviewer_snap_revision');
+        if (sRev) snapRevision = sRev;
+        const sLogo = localStorage.getItem('stepviewer_snap_logo');
+        if (sLogo) syncLogoImageCache(sLogo);
+        const sWmOn = localStorage.getItem('stepviewer_snap_wm_on');
+        if (sWmOn === 'true' || sWmOn === 'false') snapWatermarkEnabled = sWmOn === 'true';
+        const sWmTxt = localStorage.getItem('stepviewer_snap_wm_text');
+        if (sWmTxt !== null) snapWatermarkText = sWmTxt;
+        const sNote = localStorage.getItem('stepviewer_snap_note');
+        if (sNote !== null) snapQrNoteText = sNote;
       }
     } catch (_) {
-      // ignore storage errors
+      // Ignore storage access failures in sandboxed contexts
     }
+
+    seedFromSwMetadata();
+    if (!storeUnsubModelLoaded && typeof store?.on === 'function') {
+      storeUnsubModelLoaded = store.on('modelLoaded', (payload) => {
+        seedFromSwMetadata(payload?.swMetadata || store.get('swMetadata'));
+        updateSnapshotUIFromState();
+      });
+    }
+
     updateSnapshotUIFromState();
   }
 
   function setupListeners() {
     if (typeof document === 'undefined' || listenersBound) return;
     listenersBound = true;
-    const saveLocal = (/** @type {string} */ k, /** @type {any} */ v) => {
-      try {
-        localStorage?.setItem(k, String(v));
-      } catch (_) {
-        // ignore storage errors
-      }
-    };
+
+    document.querySelectorAll?.('.snap-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const presetId = btn.getAttribute('data-preset');
+        if (presetId) applyStudioPreset(presetId);
+      });
+    });
 
     document.querySelectorAll?.('.snap-mode-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.getAttribute('data-mode');
-        if (mode) {
+        if (mode && VALID_BACKDROP_MODES.has(mode)) {
+          activePresetId = '';
           snapExportMode = mode;
           saveLocal('stepviewer_snap_mode', mode);
           updateSnapshotUIFromState();
         }
       });
     });
+
+    document.getElementById('snap-custom-color')?.addEventListener('input', (e) => {
+      const val = String(/** @type {HTMLInputElement} */ (e.target).value || '#1A1E26');
+      snapCustomBgColor = val;
+      saveLocal('stepviewer_snap_custom_color', val);
+      updateSnapshotUIFromState();
+    });
+
+    document.querySelectorAll?.('.snap-rv-toggle-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rv = btn.getAttribute('data-rv');
+        if (rv && VALID_RV_LIGHTING.has(rv)) {
+          activePresetId = '';
+          snapUseRealView = rv;
+          saveLocal('stepviewer_snap_rv', rv);
+          updateSnapshotUIFromState();
+        }
+      });
+    });
+
+    document.getElementById('snap-rv-preset')?.addEventListener('change', (e) => {
+      const val = String(/** @type {HTMLSelectElement} */ (e.target).value || 'match');
+      if (VALID_RV_PRESETS.has(val)) {
+        snapRealViewPreset = val;
+        saveLocal('stepviewer_snap_rv_preset', val);
+      }
+    });
+
     document.querySelectorAll?.('.snap-res-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sc = parseInt(btn.getAttribute('data-scale') || '2', 10);
@@ -1249,6 +1695,7 @@ export function createCaptureStudio(deps = {}) {
         }
       });
     });
+
     document.querySelectorAll?.('.snap-aspect-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const asp = btn.getAttribute('data-aspect');
@@ -1259,6 +1706,7 @@ export function createCaptureStudio(deps = {}) {
         }
       });
     });
+
     document.querySelectorAll?.('.snap-format-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fmt = btn.getAttribute('data-format');
@@ -1269,6 +1717,7 @@ export function createCaptureStudio(deps = {}) {
         }
       });
     });
+
     document.querySelectorAll?.('.snap-angle-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const angle = btn.getAttribute('data-angle');
@@ -1276,10 +1725,12 @@ export function createCaptureStudio(deps = {}) {
         document.querySelectorAll('.snap-angle-btn').forEach((b) => b.classList.toggle('active', b === btn));
       });
     });
+
     document.querySelectorAll?.('.snap-tb-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tb = btn.getAttribute('data-tb');
         if (tb) {
+          activePresetId = '';
           snapTitleBlockMode = tb;
           saveLocal('stepviewer_snap_tb', tb);
           updateSnapshotUIFromState();
@@ -1289,6 +1740,13 @@ export function createCaptureStudio(deps = {}) {
 
     document.getElementById('snap-btn-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
     document.getElementById('btn-snap-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
+
+    document.getElementById('snap-opt-thirds')?.addEventListener('change', (e) => {
+      snapShowThirds = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+      saveLocal('stepviewer_snap_thirds', snapShowThirds);
+      updateViewfinderOverlay();
+    });
+
     document.getElementById('snap-opt-qr')?.addEventListener('change', (e) => {
       snapExportIncludeQR = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
       saveLocal('stepviewer_snap_qr', snapExportIncludeQR);
@@ -1321,6 +1779,73 @@ export function createCaptureStudio(deps = {}) {
       snapQrNoteText = /** @type {HTMLInputElement} */ (e.target).value;
       saveLocal('stepviewer_snap_note', snapQrNoteText);
     });
+
+    document.getElementById('snap-brand-company')?.addEventListener('input', (e) => {
+      snapCompanyName = /** @type {HTMLInputElement} */ (e.target).value;
+      saveLocal('stepviewer_snap_company', snapCompanyName);
+    });
+    document.getElementById('snap-brand-engineer')?.addEventListener('input', (e) => {
+      snapEngineerName = /** @type {HTMLInputElement} */ (e.target).value;
+      saveLocal('stepviewer_snap_engineer', snapEngineerName);
+    });
+    document.getElementById('snap-brand-revision')?.addEventListener('input', (e) => {
+      snapRevision = /** @type {HTMLInputElement} */ (e.target).value || 'REV 4.5';
+      saveLocal('stepviewer_snap_revision', snapRevision);
+    });
+    document.getElementById('snap-btn-logo-upload')?.addEventListener('click', () => {
+      document.getElementById('snap-brand-logo-input')?.click();
+    });
+    document.getElementById('snap-brand-logo-input')?.addEventListener('change', (e) => {
+      const input = /** @type {HTMLInputElement} */ (e.target);
+      const file = input?.files?.[0];
+      if (file) {
+        handleLogoFileChange(file).catch((err) => toast(`Logo upload failed: ${err?.message || err}`, 'error'));
+      }
+    });
+    document.getElementById('snap-btn-logo-clear')?.addEventListener('click', () => clearBrandingLogo());
+    document.getElementById('snap-opt-watermark')?.addEventListener('change', (e) => {
+      snapWatermarkEnabled = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+      saveLocal('stepviewer_snap_wm_on', snapWatermarkEnabled);
+      updateSnapshotUIFromState();
+    });
+    document.getElementById('snap-watermark-text')?.addEventListener('input', (e) => {
+      snapWatermarkText = /** @type {HTMLInputElement} */ (e.target).value;
+      saveLocal('stepviewer_snap_wm_text', snapWatermarkText);
+    });
+
+    document.querySelectorAll?.('.snap-turntable-dur-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dur = parseInt(btn.getAttribute('data-dur') || '6', 10);
+        if (dur) {
+          snapTurntableDurationSec = dur;
+          updateSnapshotUIFromState();
+        }
+      });
+    });
+    document.getElementById('snap-opt-turntable-explode')?.addEventListener('change', (e) => {
+      snapTurntableExplode = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    });
+    document.getElementById('snap-btn-turntable')?.addEventListener('click', () => {
+      startTurntableRecording().catch((err) => toast(`Turntable export failed: ${err?.message || err}`, 'error'));
+    });
+    document.getElementById('snap-btn-turntable-cancel')?.addEventListener('click', () => cancelTurntableRecording());
+    document.getElementById('snap-opt-shotpack-spec')?.addEventListener('change', (e) => {
+      snapShotPackIncludeSpec = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+    });
+    document.getElementById('snap-btn-shotpack')?.addEventListener('click', () => {
+      runClientShotPack().catch((err) => toast(`Shot pack export failed: ${err?.message || err}`, 'error'));
+    });
+
+    document.getElementById('snap-btn-preview')?.addEventListener('click', () => {
+      generateLivePreview().catch((err) => toast(`Preview failed: ${err?.message || err}`, 'error'));
+    });
+    document.getElementById('snap-btn-preview-clear')?.addEventListener('click', () => {
+      lastPreviewDataUrl = '';
+      lastPreviewMetaText = '';
+      const box = document.getElementById('snap-preview-box');
+      if (box) box.style.display = 'none';
+    });
+
     const runSafeExport = async (/** @type {'clipboard'|'file'|'test'|'memory'} */ dest, tp = '', ov = null) => {
       try {
         return await executeEngineeringExport(dest, tp, ov);
@@ -1350,6 +1875,14 @@ export function createCaptureStudio(deps = {}) {
     setupListeners,
     executeEngineeringExport,
     quickCopyStudioRender,
+    applyStudioPreset,
+    generateLivePreview,
+    startTurntableRecording,
+    cancelTurntableRecording,
+    runClientShotPack,
+    handleLogoFileChange,
+    clearBrandingLogo,
+    getTurntableRecorder: () => activeTurntableCtrl || turntableRecorder,
     drawEngineeringTitleBlock,
     drawDynamicScaleBar,
     drawReviewCalloutBanner,
@@ -1363,7 +1896,11 @@ export function createCaptureStudio(deps = {}) {
     onCaptureStudioVisibilityChanged,
     getState: () => ({
       isSnapshotActive,
+      activePresetId,
       snapExportMode,
+      snapCustomBgColor,
+      snapUseRealView,
+      snapRealViewPreset,
       snapExportScale,
       snapTitleBlockMode,
       snapAspectRatio,
@@ -1373,11 +1910,29 @@ export function createCaptureStudio(deps = {}) {
       snapExportIncludeShadow,
       snapExportIncludeDims,
       snapExportIncludeScaleBar,
-      snapExport4View
+      snapExport4View,
+      snapShowThirds,
+      snapReviewCalloutText,
+      snapQrNoteText,
+      snapCompanyName,
+      snapEngineerName,
+      snapRevision,
+      snapCompanyLogoDataUrl,
+      snapWatermarkEnabled,
+      snapWatermarkText,
+      snapTurntableDurationSec,
+      snapTurntableExplode,
+      snapShotPackIncludeSpec,
+      lastPreviewDataUrl,
+      lastPreviewMetaText
     }),
     setState: (/** @type {Record<string, any>} */ partial) => {
       if (!partial || typeof partial !== 'object') return;
+      if (partial.activePresetId !== undefined) activePresetId = String(partial.activePresetId || '');
       if (partial.snapExportMode !== undefined) snapExportMode = partial.snapExportMode;
+      if (partial.snapCustomBgColor !== undefined) snapCustomBgColor = String(partial.snapCustomBgColor || '#1A1E26');
+      if (partial.snapUseRealView !== undefined) snapUseRealView = partial.snapUseRealView;
+      if (partial.snapRealViewPreset !== undefined) snapRealViewPreset = partial.snapRealViewPreset;
       if (partial.snapExportScale !== undefined) snapExportScale = partial.snapExportScale;
       if (partial.snapTitleBlockMode !== undefined) snapTitleBlockMode = partial.snapTitleBlockMode;
       if (partial.snapAspectRatio !== undefined) snapAspectRatio = partial.snapAspectRatio;
@@ -1386,8 +1941,24 @@ export function createCaptureStudio(deps = {}) {
       if (partial.snapExportIncludeMat !== undefined) snapExportIncludeMat = Boolean(partial.snapExportIncludeMat);
       if (partial.snapExportIncludeShadow !== undefined) snapExportIncludeShadow = Boolean(partial.snapExportIncludeShadow);
       if (partial.snapExportIncludeDims !== undefined) snapExportIncludeDims = Boolean(partial.snapExportIncludeDims);
-      if (partial.snapExportIncludeScaleBar !== undefined) snapExportIncludeScaleBar = Boolean(partial.snapExportIncludeScaleBar);
+      if (partial.snapExportIncludeScaleBar !== undefined) {
+        snapExportIncludeScaleBar = Boolean(partial.snapExportIncludeScaleBar);
+      }
       if (partial.snapExport4View !== undefined) snapExport4View = Boolean(partial.snapExport4View);
+      if (partial.snapShowThirds !== undefined) snapShowThirds = Boolean(partial.snapShowThirds);
+      if (partial.snapReviewCalloutText !== undefined) snapReviewCalloutText = String(partial.snapReviewCalloutText || '');
+      if (partial.snapQrNoteText !== undefined) snapQrNoteText = String(partial.snapQrNoteText || '');
+      if (partial.snapCompanyName !== undefined) snapCompanyName = String(partial.snapCompanyName || '');
+      if (partial.snapEngineerName !== undefined) snapEngineerName = String(partial.snapEngineerName || '');
+      if (partial.snapRevision !== undefined) snapRevision = String(partial.snapRevision || 'REV 4.5');
+      if (partial.snapCompanyLogoDataUrl !== undefined) syncLogoImageCache(String(partial.snapCompanyLogoDataUrl || ''));
+      if (partial.snapWatermarkEnabled !== undefined) snapWatermarkEnabled = Boolean(partial.snapWatermarkEnabled);
+      if (partial.snapWatermarkText !== undefined) snapWatermarkText = String(partial.snapWatermarkText || '');
+      if (partial.snapTurntableDurationSec !== undefined) {
+        snapTurntableDurationSec = Number(partial.snapTurntableDurationSec) || 6;
+      }
+      if (partial.snapTurntableExplode !== undefined) snapTurntableExplode = Boolean(partial.snapTurntableExplode);
+      if (partial.snapShotPackIncludeSpec !== undefined) snapShotPackIncludeSpec = Boolean(partial.snapShotPackIncludeSpec);
       updateSnapshotUIFromState();
     }
   };

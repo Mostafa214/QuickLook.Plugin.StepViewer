@@ -334,8 +334,17 @@ export function bootstrapCadStudio() {
     getRenderer: () => rendererCore.getRenderer(),
     getModelGroup: () => rendererCore.getModelGroup(),
     getModelName: () => activeFileName || 'model',
+    getBodies: () => rendererCore.getModelBodies(),
+    getContactShadowMesh: () => rendererCore.getContactShadowMesh(),
+    getGridHelper: () => rendererCore.getGridHelper(),
+    getDisplayMode: () => rendererCore.displayModes?.getDisplayMode?.() || cadStore.get('displayMode') || 'shaded_edges',
     realView: rendererCore.realViewEngine,
+    ssaoPipeline: rendererCore.ssaoPipeline,
+    upAxisController: rendererCore.upAxisController,
+    explodedView: rendererCore.explodedView,
     sectionEngine: rendererCore.sectionEngine,
+    requestRender: (n) => rendererCore.requestRender(n),
+    updateScreenSpaceAnnotations: () => measureEngine?.updatePinnedBadgePositions?.(),
     postHostMessage: (msg) => rendererCore.notifyHost(msg),
     showToast
   });
