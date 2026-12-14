@@ -6,7 +6,7 @@
 
 import * as THREE from 'three';
 import {
-  assembleBlueprintSvg,
+  assembleBlueprintDocument,
   getOrBuildMeshBVH
 } from '../core/blueprintCore.js';
 
@@ -137,11 +137,16 @@ export function handleBlueprintMessage(msg) {
     }
 
     if (!ctxs || ctxs.length === 0) {
-      return { id: msg.id, ok: true, svg: null };
+      return { id: msg.id, ok: true, svg: null, doc: null };
     }
 
-    const svg = assembleBlueprintSvg(ctxs, payload.meta || {});
-    return { id: msg.id, ok: true, svg };
+    const result = assembleBlueprintDocument(ctxs, payload.meta || {});
+    return {
+      id: msg.id,
+      ok: true,
+      svg: result ? result.svg : null,
+      doc: result ? result.doc : null
+    };
   } catch (err) {
     return {
       id: msg.id,

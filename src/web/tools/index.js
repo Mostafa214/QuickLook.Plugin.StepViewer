@@ -31,6 +31,15 @@ export {
 } from './blueprintSvgEngine.js';
 
 export {
+  buildVectorPdfBytes,
+  buildVectorPdfDataUrl
+} from './blueprintPdfVector.js';
+
+export {
+  buildBlueprintDxf
+} from './blueprintDxfExporter.js';
+
+export {
   arrayBufferToBase64,
   extractCleanMaterialDescriptor,
   cloneCleanMaterial,
