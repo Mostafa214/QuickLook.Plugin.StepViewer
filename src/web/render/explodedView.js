@@ -25,6 +25,7 @@ export const EXPLODE_MODES = Object.freeze(['radial', 'axial_x', 'axial_y', 'axi
  *   getControls?: () => any,
  *   getRenderer?: () => (THREE.WebGLRenderer | null),
  *   getTrailsGroup?: () => THREE.Group,
+ *   getUpAxisController?: () => any,
  *   computeSafeCameraDistance?: (box: THREE.Box3, padding?: number) => number,
  *   requestRender?: (frames?: number) => void
  * }} [ctx]
@@ -41,12 +42,84 @@ export function createExplodedView(ctx = {}) {
   let isInitialized = false;
   /** @type {number | string | null} */
   let anchorBodyId = null;
+  /** @type {number | string | null} */
+  let manualAnchorBodyId = null;
   /** @type {number | null} */
   let animId = null;
+  let isPlayLoopActive = false;
+  /** @type {number | null} */
+  let playAnimId = null;
+  let playPhaseRad = 0;
+  let playLastTime = 0;
+  const PLAY_CYCLE_MS = 3600;
 
   /** @type {{ unexplodedCenter: THREE.Vector3, fullExplodedCenter: THREE.Vector3, baseCamDist: number, fullCamDist: number } | null} */
   let frameState = null;
-  let floorMinY = 0;
+  let floorMinUp = 0;
+  let activeUpVec = new THREE.Vector3(0, 1, 0);
+
+  /** @returns {THREE.Vector3} */
+  function resolveActiveUpVector() {
+    const upCtrl = typeof ctx.getUpAxisController === 'function' ? ctx.getUpAxisController() : null;
+    if (upCtrl && typeof upCtrl.getEffectiveUpVector === 'function') {
+      const v = upCtrl.getEffectiveUpVector();
+      if (v && v.lengthSq && v.lengthSq() > 1e-8) return v.clone().normalize();
+    }
+    const axisId = String(store.get('effectiveUpAxis') || 'Y').trim().toUpperCase();
+    switch (axisId) {
+      case '-Y': return new THREE.Vector3(0, -1, 0);
+      case 'Z': return new THREE.Vector3(0, 0, 1);
+      case '-Z': return new THREE.Vector3(0, 0, -1);
+      case 'X': return new THREE.Vector3(1, 0, 0);
+      case '-X': return new THREE.Vector3(-1, 0, 0);
+      case 'Y':
+      default:
+        return new THREE.Vector3(0, 1, 0);
+    }
+  }
+
+  /** @param {THREE.Box3} box @param {THREE.Vector3} upVec */
+  function computeBoxMinAlongUp(box, upVec) {
+    const c = box.getCenter(new THREE.Vector3());
+    const h = box.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+    return c.dot(upVec) - (Math.abs(upVec.x) * h.x + Math.abs(upVec.y) * h.y + Math.abs(upVec.z) * h.z);
+  }
+
+  /** @param {THREE.Vector3} size @param {THREE.Vector3} upVec */
+  function computeBoxFootprint(size, upVec) {
+    return (
+      size.x * size.z * Math.abs(upVec.y) +
+      size.x * size.y * Math.abs(upVec.z) +
+      size.y * size.z * Math.abs(upVec.x)
+    );
+  }
+
+  /** @param {THREE.Vector3} upVec @returns {'x' | 'y' | 'z'} */
+  function resolveDominantUpAxisKey(upVec) {
+    const ax = Math.abs(upVec.x);
+    const ay = Math.abs(upVec.y);
+    const az = Math.abs(upVec.z);
+    if (az >= ax && az >= ay) return 'z';
+    if (ax >= ay && ax >= az) return 'x';
+    return 'y';
+  }
+
+  function stopPlayLoop(emitChange = false) {
+    if (playAnimId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(playAnimId);
+    }
+    playAnimId = null;
+    const wasPlaying = isPlayLoopActive;
+    isPlayLoopActive = false;
+    if (emitChange && wasPlaying) {
+      store.emit('explodeChanged', {
+        percent: currentPercent,
+        mode: currentMode,
+        playing: false,
+        anchorBodyId
+      });
+    }
+  }
 
   function clearTrails() {
     while (trailsGroup.children.length > 0) {
@@ -73,6 +146,9 @@ export function createExplodedView(ctx = {}) {
     currentPercent = 0;
     isInitialized = false;
     clearTrails();
+    activeUpVec = resolveActiveUpVector();
+    const dominantUpKey = resolveDominantUpAxisKey(activeUpVec);
+    const dominantUpSign = activeUpVec[dominantUpKey] >= 0 ? 1 : -1;
 
     const bodies = getBodies();
     if (!Array.isArray(bodies) || bodies.length <= 1) {
@@ -82,7 +158,7 @@ export function createExplodedView(ctx = {}) {
 
     // 1. Capture each body's actual initial mesh.position as homePosition (never overwrite to (0,0,0)!)
     const asmBox = new THREE.Box3();
-    /** @type {Array<{ b: any, idx: number, bBox: THREE.Box3, bCenter: THREE.Vector3, bSize: THREE.Vector3, vol: number, footprint: number, offset: THREE.Vector3, homeDistToAnchor: number }>} */
+    /** @type {Array<{ b: any, idx: number, bBox: THREE.Box3, bCenter: THREE.Vector3, bSize: THREE.Vector3, vol: number, footprint: number, minUp: number, offset: THREE.Vector3, homeDistToAnchor: number }>} */
     const entries = [];
     for (let idx = 0; idx < bodies.length; idx++) {
       const b = bodies[idx];
@@ -103,8 +179,10 @@ export function createExplodedView(ctx = {}) {
       if (vol <= 0) {
         vol = bSize.x * bSize.y * bSize.z;
       }
+      const minUp = computeBoxMinAlongUp(bBox, activeUpVec);
       b.homeCenter = bCenter.clone();
       b.homeMinY = bBox.min.y;
+      b.homeMinUp = minUp;
 
       entries.push({
         b,
@@ -113,7 +191,8 @@ export function createExplodedView(ctx = {}) {
         bCenter,
         bSize,
         vol,
-        footprint: bSize.x * bSize.z,
+        footprint: computeBoxFootprint(bSize, activeUpVec),
+        minUp,
         offset: new THREE.Vector3(0, 0, 0),
         homeDistToAnchor: 0
       });
@@ -127,28 +206,47 @@ export function createExplodedView(ctx = {}) {
     const asmCenter = asmBox.getCenter(new THREE.Vector3());
     const asmSize = asmBox.getSize(new THREE.Vector3());
     const maxAsmDim = Math.max(asmSize.x, asmSize.y, asmSize.z, 10);
-    floorMinY = asmBox.isEmpty() ? 0 : asmBox.min.y;
+    floorMinUp = asmBox.isEmpty() ? 0 : computeBoxMinAlongUp(asmBox, activeUpVec);
 
-    // 2. Grounded Lowest-Part Anchor Selection
-    const floorTol = Math.max(1e-3, maxAsmDim * 0.01);
-    const grounded = entries.filter((e) => e.bBox.min.y <= floorMinY + floorTol);
-    const candidates = grounded.length > 0 ? grounded : entries;
-    let anchorEntry = candidates[0];
-    for (let i = 1; i < candidates.length; i++) {
-      const c = candidates[i];
-      if (
-        c.footprint > anchorEntry.footprint + 1e-6 ||
-        (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && c.vol > anchorEntry.vol + 1e-6) ||
-        (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && Math.abs(c.vol - anchorEntry.vol) <= 1e-6 && c.bBox.min.y < anchorEntry.bBox.min.y)
-      ) {
-        anchorEntry = c;
+    // 2. Manual Anchor Override or Grounded Lowest-Part Anchor Selection along active Up-Axis
+    let anchorEntry = null;
+    if (manualAnchorBodyId !== null && manualAnchorBodyId !== undefined) {
+      anchorEntry = entries.find(
+        (e) => e.b.id === manualAnchorBodyId || String(e.b.id) === String(manualAnchorBodyId)
+      ) || null;
+    }
+    if (!anchorEntry) {
+      const floorTol = Math.max(1e-3, maxAsmDim * 0.01);
+      const grounded = entries.filter((e) => e.minUp <= floorMinUp + floorTol);
+      const candidates = grounded.length > 0 ? grounded : entries;
+      anchorEntry = candidates[0];
+      for (let i = 1; i < candidates.length; i++) {
+        const c = candidates[i];
+        if (
+          c.footprint > anchorEntry.footprint + 1e-6 ||
+          (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && c.vol > anchorEntry.vol + 1e-6) ||
+          (Math.abs(c.footprint - anchorEntry.footprint) <= 1e-6 && Math.abs(c.vol - anchorEntry.vol) <= 1e-6 && c.minUp < anchorEntry.minUp)
+        ) {
+          anchorEntry = c;
+        }
       }
     }
     anchorBodyId = anchorEntry.b.id;
+    store.set('explodeAnchorBodyId', anchorBodyId, { silent: true });
 
-    // 3. Outward Vectors Relative to Grounded Anchor
+    // 3. Outward Vectors Relative to Grounded/Manual Anchor
     const anchorCenter = anchorEntry.bCenter;
-    const anchorOrigin = new THREE.Vector3(anchorCenter.x, anchorEntry.bBox.min.y, anchorCenter.z);
+    const anchorOrigin = anchorCenter.clone().addScaledVector(
+      activeUpVec,
+      anchorEntry.minUp - anchorCenter.dot(activeUpVec)
+    );
+
+    const clampEntryAboveFloor = (/** @type {typeof entries[0]} */ entry) => {
+      const curUp = entry.minUp + entry.offset.dot(activeUpVec);
+      if (curUp < floorMinUp) {
+        entry.offset.addScaledVector(activeUpVec, floorMinUp - curUp);
+      }
+    };
 
     for (const e of entries) {
       e.homeDistToAnchor = e.bCenter.distanceTo(anchorOrigin);
@@ -160,29 +258,31 @@ export function createExplodedView(ctx = {}) {
       if (currentMode === 'axial_x' || currentMode === 'axial_y' || currentMode === 'axial_z') {
         const axis = /** @type {'x' | 'y' | 'z'} */ (currentMode.slice(-1));
         const delta = e.bCenter[axis] - anchorCenter[axis];
-        const sign = axis === 'y'
-          ? 1
+        const isUpAxis = axis === dominantUpKey;
+        const sign = isUpAxis
+          ? dominantUpSign
           : (Math.abs(delta) > 1e-3 ? Math.sign(delta) : (e.idx % 2 === 0 ? 1 : -1));
         const mag = maxAsmDim * (0.22 + 0.30 * Math.min(1.5, Math.abs(delta) / Math.max(maxAsmDim * 0.5, 1)));
         e.offset.set(0, 0, 0);
         e.offset[axis] = sign * mag;
-        if (axis === 'y') {
-          e.offset.y = Math.max(e.offset.y, floorMinY - e.bBox.min.y);
-        }
+        clampEntryAboveFloor(e);
       } else {
         const rel = e.bCenter.clone().sub(anchorOrigin);
         const relLen = rel.length();
         if (relLen < 1e-3) {
           const angle = (e.idx / entries.length) * Math.PI * 2;
-          rel.set(Math.cos(angle), 0.6, Math.sin(angle));
+          rel.set(Math.cos(angle), 0, Math.sin(angle)).addScaledVector(activeUpVec, 0.6);
         }
-        rel.y = Math.max(0, rel.y);
-        if (rel.lengthSq() < 1e-6) rel.set(0, 1, 0);
+        const upComp = rel.dot(activeUpVec);
+        if (upComp < 0) {
+          rel.addScaledVector(activeUpVec, -upComp);
+        }
+        if (rel.lengthSq() < 1e-6) rel.copy(activeUpVec);
         const dir = rel.normalize();
         const distRatio = Math.min(1.6, relLen / Math.max(maxAsmDim * 0.5, 1));
         const baseDist = maxAsmDim * (0.20 + 0.35 * distRatio);
         e.offset.copy(dir).multiplyScalar(baseDist);
-        e.offset.y = Math.max(e.offset.y, floorMinY - e.bBox.min.y);
+        clampEntryAboveFloor(e);
       }
     }
 
@@ -230,10 +330,10 @@ export function createExplodedView(ctx = {}) {
             wOuter = 1;
           } else {
             const dDiff = ei.homeDistToAnchor - ej.homeDistToAnchor;
-            const yDiff = ei.b.homeMinY - ej.b.homeMinY;
+            const uDiff = ei.minUp - ej.minUp;
             const iIsInner = Math.abs(dDiff) > 1e-4
               ? dDiff < 0
-              : (Math.abs(yDiff) > 1e-4 ? yDiff < 0 : ei.vol >= ej.vol);
+              : (Math.abs(uDiff) > 1e-4 ? uDiff < 0 : ei.vol >= ej.vol);
             if (!iIsInner) {
               inner = ej;
               outer = ei;
@@ -244,7 +344,7 @@ export function createExplodedView(ctx = {}) {
           curCenterOuter.copy(outer.bCenter).add(outer.offset);
 
           /** @type {'x' | 'y' | 'z'} */
-          let axis = 'y';
+          let axis = dominantUpKey;
           let push = 0;
           let sign = 1;
 
@@ -252,8 +352,8 @@ export function createExplodedView(ctx = {}) {
             axis = /** @type {'x' | 'y' | 'z'} */ (currentMode.slice(-1));
             const oMap = { x: ox, y: oy, z: oz };
             push = oMap[axis] + 1e-3;
-            if (axis === 'y') {
-              sign = 1;
+            if (axis === dominantUpKey) {
+              sign = dominantUpSign;
             } else {
               const diff = curCenterOuter[axis] - curCenterInner[axis];
               if (Math.abs(diff) > 1e-2) {
@@ -275,8 +375,8 @@ export function createExplodedView(ctx = {}) {
               push = oz + 1e-3;
             }
 
-            if (axis === 'y') {
-              sign = 1;
+            if (axis === dominantUpKey) {
+              sign = dominantUpSign;
             } else {
               const diff = curCenterOuter[axis] - curCenterInner[axis];
               if (Math.abs(diff) > 1e-2) {
@@ -290,10 +390,10 @@ export function createExplodedView(ctx = {}) {
 
           let upTarget = outer;
           let downTarget = inner;
-          if (axis === 'y') {
-            const outerCurMinY = outer.bBox.min.y + outer.offset.y;
-            const innerCurMinY = inner.bBox.min.y + inner.offset.y;
-            if (outerCurMinY < innerCurMinY && inner.b.id !== anchorBodyId) {
+          if (axis === dominantUpKey) {
+            const outerCurMinUp = outer.minUp + outer.offset.dot(activeUpVec);
+            const innerCurMinUp = inner.minUp + inner.offset.dot(activeUpVec);
+            if (outerCurMinUp < innerCurMinUp && inner.b.id !== anchorBodyId) {
               upTarget = inner;
               downTarget = outer;
             }
@@ -301,26 +401,26 @@ export function createExplodedView(ctx = {}) {
 
           upTarget.offset[axis] += sign * push * wOuter;
           if (wInner > 0) {
-            if (axis === 'y') {
-              const minAllowedY = floorMinY - downTarget.bBox.min.y;
-              const desiredY = downTarget.offset.y - sign * push * wInner;
-              const clampedY = Math.max(minAllowedY, desiredY);
-              const blocked = clampedY - desiredY;
-              downTarget.offset.y = clampedY;
-              if (blocked > 0) {
-                upTarget.offset.y += blocked;
+            if (axis === dominantUpKey) {
+              const prevAxisOffset = downTarget.offset[axis];
+              downTarget.offset[axis] -= sign * push * wInner;
+              const curUp = downTarget.minUp + downTarget.offset.dot(activeUpVec);
+              if (curUp < floorMinUp) {
+                const deficit = floorMinUp - curUp;
+                downTarget.offset.addScaledVector(activeUpVec, deficit);
+                const applied = Math.abs(downTarget.offset[axis] - prevAxisOffset);
+                const blocked = Math.max(0, push * wInner - applied);
+                if (blocked > 0) {
+                  upTarget.offset[axis] += sign * blocked;
+                }
               }
             } else {
               downTarget.offset[axis] -= sign * push * wInner;
             }
           }
 
-          if (inner.b.id !== anchorBodyId) {
-            inner.offset.y = Math.max(inner.offset.y, floorMinY - inner.bBox.min.y);
-          }
-          if (outer.b.id !== anchorBodyId) {
-            outer.offset.y = Math.max(outer.offset.y, floorMinY - outer.bBox.min.y);
-          }
+          if (inner.b.id !== anchorBodyId) clampEntryAboveFloor(inner);
+          if (outer.b.id !== anchorBodyId) clampEntryAboveFloor(outer);
           moved = true;
         }
       }
@@ -411,11 +511,11 @@ export function createExplodedView(ctx = {}) {
 
   /**
    * Apply explosion progress [0..100], preserving each body's homePosition and never
-   * applying legacy left-tree camera target offsets.
+   * dropping below the floor along the active Up-Axis.
    * @param {number} percent
    * @param {boolean} [adaptCamera=true]
    */
-  function setExplodeProgress(percent, adaptCamera = true) {
+  function applyExplodeProgress(percent, adaptCamera = true) {
     if (!isInitialized) initExplodeVectors();
     currentPercent = Math.max(0, Math.min(100, Number(percent) || 0));
     const factor = currentPercent / 100.0;
@@ -431,12 +531,13 @@ export function createExplodedView(ctx = {}) {
         continue;
       }
 
-      // Offset strictly relative to body's actual homePosition, never dropping below floorMinY
+      // Offset strictly relative to body's actual homePosition, never dropping below floorMinUp
       b.mesh.position.copy(home).addScaledVector(b.explodeOffset, factor);
-      if (typeof b.homeMinY === 'number') {
-        const currentMinY = b.homeMinY + (b.mesh.position.y - home.y);
-        if (currentMinY < floorMinY) {
-          b.mesh.position.y += (floorMinY - currentMinY);
+      if (typeof b.homeMinUp === 'number') {
+        const deltaUp = b.mesh.position.clone().sub(home).dot(activeUpVec);
+        const curMinUp = b.homeMinUp + deltaUp;
+        if (curMinUp < floorMinUp) {
+          b.mesh.position.addScaledVector(activeUpVec, floorMinUp - curMinUp);
         }
       }
       b.mesh.updateMatrixWorld(true);
@@ -489,7 +590,9 @@ export function createExplodedView(ctx = {}) {
     store.set('currentExplodePercent', currentPercent, { silent: true });
     store.emit('explodeChanged', {
       percent: currentPercent,
-      mode: currentMode
+      mode: currentMode,
+      playing: isPlayLoopActive,
+      anchorBodyId
     });
 
     const renderer = ctx.getRenderer ? ctx.getRenderer() : null;
@@ -499,11 +602,93 @@ export function createExplodedView(ctx = {}) {
   }
 
   /**
+   * Manually set explode progress [0..100] (stops active continuous playback).
+   * @param {number} percent
+   * @param {boolean} [adaptCamera=true]
+   */
+  function setExplodeProgress(percent, adaptCamera = true) {
+    if (isPlayLoopActive) stopPlayLoop(false);
+    return applyExplodeProgress(percent, adaptCamera);
+  }
+
+  /**
+   * Manually designate a body as the fixed explode anchor (or pass null for automatic floor anchor).
+   * @param {number | string | null} bodyId
+   */
+  function setAnchorBody(bodyId) {
+    manualAnchorBodyId = (bodyId === undefined || bodyId === null || bodyId === '') ? null : bodyId;
+    const prevPct = currentPercent;
+    initExplodeVectors();
+    if (prevPct > 0 && isInitialized) {
+      applyExplodeProgress(prevPct, false);
+    } else {
+      store.emit('explodeChanged', {
+        percent: currentPercent,
+        mode: currentMode,
+        playing: isPlayLoopActive,
+        anchorBodyId
+      });
+    }
+    return anchorBodyId;
+  }
+
+  /**
+   * Toggle continuous sinusoidal 0% -> 100% -> 0% explode inspection playback.
+   * @param {boolean} [forceState]
+   * @returns {boolean}
+   */
+  function togglePlayExplode(forceState) {
+    const next = forceState !== undefined ? Boolean(forceState) : !isPlayLoopActive;
+    if (!next) {
+      stopPlayLoop(true);
+      return false;
+    }
+
+    if (animId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(animId);
+      animId = null;
+    }
+    if (!isInitialized) initExplodeVectors();
+    if (!isInitialized) return false;
+
+    const clampedCos = Math.max(-1, Math.min(1, 1 - currentPercent / 50));
+    playPhaseRad = Math.acos(clampedCos);
+    playLastTime = typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+    isPlayLoopActive = true;
+
+    store.emit('explodeChanged', {
+      percent: currentPercent,
+      mode: currentMode,
+      playing: true,
+      anchorBodyId
+    });
+
+    if (typeof requestAnimationFrame === 'function') {
+      const tick = (now) => {
+        if (!isPlayLoopActive) return;
+        const dt = Math.max(0, Math.min(100, now - playLastTime));
+        playLastTime = now;
+        playPhaseRad = (playPhaseRad + (dt / PLAY_CYCLE_MS) * Math.PI * 2) % (Math.PI * 2);
+        const pct = 50 * (1 - Math.cos(playPhaseRad));
+        applyExplodeProgress(pct, false);
+        if (isPlayLoopActive) {
+          playAnimId = requestAnimationFrame(tick);
+        }
+      };
+      playAnimId = requestAnimationFrame(tick);
+    }
+    return true;
+  }
+
+  /**
    * Smoothly animate explode progress to targetPercent.
    * @param {number} targetPercent
    * @param {number} [duration=600]
    */
   function animateExplodeTo(targetPercent, duration = 600) {
+    if (isPlayLoopActive) stopPlayLoop(false);
     if (animId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animId);
       animId = null;
@@ -512,7 +697,7 @@ export function createExplodedView(ctx = {}) {
     const target = Math.max(0, Math.min(100, targetPercent));
     const delta = target - start;
     if (Math.abs(delta) < 0.5 || duration <= 0 || typeof requestAnimationFrame !== 'function') {
-      setExplodeProgress(target);
+      applyExplodeProgress(target);
       return;
     }
 
@@ -522,11 +707,11 @@ export function createExplodedView(ctx = {}) {
       const ease = progress < 0.5
         ? 4 * progress * progress * progress
         : 1 - Math.pow(-2 * progress + 2, 3) / 2;
-      setExplodeProgress(start + delta * ease);
+      applyExplodeProgress(start + delta * ease);
       if (progress < 1.0) {
         animId = requestAnimationFrame(step);
       } else {
-        setExplodeProgress(target);
+        applyExplodeProgress(target);
         animId = null;
       }
     }
@@ -562,18 +747,37 @@ export function createExplodedView(ctx = {}) {
   }
 
   function resetExplodedView() {
+    stopPlayLoop(false);
     if (animId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animId);
       animId = null;
     }
     if (isInitialized) {
-      setExplodeProgress(0, false);
+      applyExplodeProgress(0, false);
     } else {
       currentPercent = 0;
     }
     clearTrails();
     isInitialized = false;
     frameState = null;
+  }
+
+  const unsubUpAxis = typeof store.on === 'function'
+    ? store.on('upAxisChanged', () => {
+        if (!isInitialized) return;
+        const prevPct = currentPercent;
+        const wasPlaying = isPlayLoopActive;
+        initExplodeVectors();
+        if (prevPct > 0 && isInitialized) {
+          applyExplodeProgress(prevPct, false);
+        }
+        if (wasPlaying) togglePlayExplode(true);
+      })
+    : null;
+
+  function dispose() {
+    resetExplodedView();
+    if (unsubUpAxis) unsubUpAxis();
   }
 
   return {
@@ -583,18 +787,22 @@ export function createExplodedView(ctx = {}) {
     getExplodeMode: () => currentMode,
     setExplodeProgress,
     getExplodePercent: () => currentPercent,
+    setAnchorBody,
+    getAnchorBodyId: () => anchorBodyId,
+    togglePlayExplode,
+    isPlaying: () => isPlayLoopActive,
     setTrailsActive: (active) => {
       isTrailsActive = Boolean(active);
       store.set('isExplodeTrailsActive', isTrailsActive, { silent: true });
-      if (isInitialized) setExplodeProgress(currentPercent, false);
+      if (isInitialized) applyExplodeProgress(currentPercent, false);
     },
     isTrailsActive: () => isTrailsActive,
-    isAnimating: () => animId !== null,
+    isAnimating: () => animId !== null || isPlayLoopActive,
     animateExplodeTo,
     cycleExplodeStage,
     getStageLabel,
     resetExplodedView,
-    getTrailsGroup: () => trailsGroup,
-    getAnchorBodyId: () => anchorBodyId
+    dispose,
+    getTrailsGroup: () => trailsGroup
   };
 }

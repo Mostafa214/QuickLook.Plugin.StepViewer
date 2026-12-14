@@ -85,6 +85,8 @@ self.onmessage = async function (e) {
       }
     }
 
+    if (result && result.swMetadata === undefined) result.swMetadata = null;
+    if (result && result.featureTree === undefined) result.featureTree = null;
     result.elapsedMs = Math.round(now() - t0);
 
     const transferables = /** @type {Transferable[]} */ (Array.from(transferSet));

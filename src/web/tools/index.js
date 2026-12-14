@@ -63,3 +63,10 @@ export {
   buildShotPackSpecsReadme,
   exportClientShotPack
 } from './shotPackExporter.js';
+
+export {
+  WALL_THICKNESS_COLORS,
+  WALL_THICKNESS_VERTEX_SHADER,
+  WALL_THICKNESS_FRAGMENT_SHADER,
+  createWallThicknessEngine
+} from './wallThicknessEngine.js';

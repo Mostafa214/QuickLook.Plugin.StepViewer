@@ -18,6 +18,7 @@ import { MeshBVH } from 'three-mesh-bvh';
 import { cadStore, getUnitMeta } from '../core/cadStore.js';
 import { weldMeshVertices, buildEdgeTable } from '../core/meshTopology.js';
 import { escapeHtml } from '../core/sanitize.js';
+import { createWallThicknessEngine } from './wallThicknessEngine.js';
 
 export const REFERENCE_PLANES = Object.freeze({
   XY: new THREE.Vector3(0, 0, 1),
@@ -249,6 +250,9 @@ export function calculateDraftTicks(thresholdDeg) {
  * @property {() => THREE.Scene|null} [getScene]
  * @property {any} [camera]
  * @property {() => any} [getCamera]
+ * @property {any} [controls]
+ * @property {() => any} [getControls]
+ * @property {any} [cameraFraming]
  * @property {THREE.Object3D|null} [modelGroup]
  * @property {() => THREE.Object3D|null} [getModelGroup]
  * @property {any[]} [modelBodies]
@@ -257,6 +261,7 @@ export function calculateDraftTicks(thresholdDeg) {
  * @property {any} [sectionEngine]
  * @property {any} [materialsEngine]
  * @property {(volMm3: number) => string} [formatVol]
+ * @property {(payload: Record<string, any>) => boolean | void} [postHostMessage]
  * @property {() => void} [requestRender]
  * @property {(msg: string) => void} [showToast]
  */
@@ -292,6 +297,9 @@ export function createCadAnalysisEngine(deps = {}) {
   let collisionHighlightMeshes = [];
   /** @type {THREE.MeshStandardMaterial|null} */
   let activeCollisionMat = null;
+  /** @type {THREE.MeshStandardMaterial|null} */
+  let activeCollisionGhostMat = null;
+  let focusedCollisionPairIndex = -1;
 
   // CoM state
   let isComGizmoActive = false;
@@ -311,10 +319,10 @@ export function createCadAnalysisEngine(deps = {}) {
   /** @type {THREE.ShaderMaterial|null} */
   let activeDraftShaderMat = null;
 
-  // Overhang state
+  // Overhang state (synced initially with global Up-Axis)
   let isOverhangActive = false;
   let overhangThresholdDeg = 45;
-  let overhangAxis = 'Y';
+  let overhangAxis = String(store.get('effectiveUpAxis') || 'Y').toUpperCase().includes('Z') ? 'Z' : 'Y';
   /** @type {THREE.Object3D|null} */
   let overhangExplicitGroup = null;
   let overhangStats = {
@@ -324,7 +332,7 @@ export function createCadAnalysisEngine(deps = {}) {
     totalAreaMm2: 0,
     overhangPercent: 0,
     thresholdDeg: 45,
-    axis: 'Y'
+    axis: overhangAxis
   };
   /** @type {THREE.ShaderMaterial|null} */
   let activeOverhangMaterial = null;
@@ -356,6 +364,25 @@ export function createCadAnalysisEngine(deps = {}) {
     if (typeof deps.getCamera === 'function') return deps.getCamera();
     if (deps.camera) return deps.camera;
     return store.get('camera') || null;
+  }
+
+  function _getControls() {
+    if (typeof deps.getControls === 'function') return deps.getControls();
+    if (deps.controls) return deps.controls;
+    return store.get('controls') || null;
+  }
+
+  /** @param {Record<string, any>} payload */
+  function _postHost(payload) {
+    if (typeof deps.postHostMessage === 'function') {
+      return deps.postHostMessage(payload) !== false;
+    }
+    const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
+    if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
+      win.chrome.webview.postMessage(payload);
+      return true;
+    }
+    return false;
   }
 
   function _getModelGroup() {
@@ -438,6 +465,11 @@ export function createCadAnalysisEngine(deps = {}) {
       activeCollisionMat.clippingPlanes = planes;
       activeCollisionMat.needsUpdate = true;
     }
+    if (activeCollisionGhostMat) {
+      activeCollisionGhostMat.clippingPlanes = planes;
+      activeCollisionGhostMat.needsUpdate = true;
+    }
+    wallThicknessEngine.syncClippingPlanes();
   }
 
   // =========================================================================
@@ -846,9 +878,14 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function clearCollisionHighlights() {
     popMaterialOverride('collision');
+    popMaterialOverride('collisionGhost');
     if (activeCollisionMat) {
       activeCollisionMat.dispose();
       activeCollisionMat = null;
+    }
+    if (activeCollisionGhostMat) {
+      activeCollisionGhostMat.dispose();
+      activeCollisionGhostMat = null;
     }
     const scene = _getScene();
     for (let i = 0; i < collisionHighlightMeshes.length; i++) {
@@ -858,8 +895,135 @@ export function createCadAnalysisEngine(deps = {}) {
       if (m.material) m.material.dispose();
     }
     collisionHighlightMeshes = [];
+    focusedCollisionPairIndex = -1;
     isCollisionActive = false;
     _emitAnalysisChange('collision', false);
+  }
+
+  /**
+   * Isolate/ghost non-colliding bodies, highlight the exact colliding pair,
+   * and frame the camera smoothly on their intersection bounding box.
+   * @param {number} pairIndex
+   */
+  function focusCollisionPair(pairIndex) {
+    const idx = Math.floor(Number(pairIndex));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= collisionResults.length) {
+      return null;
+    }
+
+    const res = collisionResults[idx];
+    clearCollisionHighlights();
+    focusedCollisionPairIndex = idx;
+    isCollisionActive = true;
+
+    const scene = _getScene();
+    const sectionPlanes = _getActiveSectionPlanes();
+
+    activeCollisionMat = new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      emissive: 0x991b1b,
+      emissiveIntensity: 0.65,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      clippingPlanes: sectionPlanes
+    });
+    activeCollisionMat.userData.isAnalysisOverride = true;
+
+    activeCollisionGhostMat = new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      clippingPlanes: sectionPlanes
+    });
+    activeCollisionGhostMat.userData.isAnalysisOverride = true;
+
+    if (scene && res.overlapBox) {
+      const boxGeom = new THREE.BoxGeometry(
+        Math.max(res.overlapBox.max.x - res.overlapBox.min.x, 0.5),
+        Math.max(res.overlapBox.max.y - res.overlapBox.min.y, 0.5),
+        Math.max(res.overlapBox.max.z - res.overlapBox.min.z, 0.5)
+      );
+      const boxEdges = new THREE.EdgesGeometry(boxGeom);
+      boxGeom.dispose();
+      const wireMesh = new THREE.LineSegments(
+        boxEdges,
+        new THREE.LineBasicMaterial({ color: 0xf97316, linewidth: 2 })
+      );
+      wireMesh.position.copy(res.overlapCenter);
+      wireMesh.userData._isAnalysisOverlay = true;
+      scene.add(wireMesh);
+      collisionHighlightMeshes.push(wireMesh);
+    }
+
+    const bodies = _getModelBodies();
+    const pairBox = new THREE.Box3();
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b || !b.mesh) continue;
+      const bId = b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : i);
+      const isPairMember =
+        bId === res.bodyIndexA ||
+        bId === res.bodyIndexB ||
+        (b.bodyId !== undefined && (b.bodyId === res.bodyIndexA || b.bodyId === res.bodyIndexB));
+
+      if (isPairMember) {
+        pushMaterialOverride('collision', b.mesh, activeCollisionMat);
+        b.mesh.updateMatrixWorld(true);
+        pairBox.expandByObject(b.mesh);
+      } else {
+        pushMaterialOverride('collisionGhost', b.mesh, activeCollisionGhostMat);
+      }
+    }
+
+    const focusBox = (res.overlapBox && !res.overlapBox.isEmpty())
+      ? res.overlapBox.clone()
+      : pairBox.clone();
+    const overlapSize = focusBox.getSize(new THREE.Vector3());
+    const minExtent = Math.max(overlapSize.x, overlapSize.y, overlapSize.z);
+    if (minExtent < 4 && !pairBox.isEmpty()) {
+      const pairDiag = pairBox.min.distanceTo(pairBox.max);
+      focusBox.expandByScalar(Math.max(pairDiag * 0.12, 2));
+    }
+
+    const center = res.overlapCenter ? res.overlapCenter.clone() : focusBox.getCenter(new THREE.Vector3());
+    const camera = _getCamera();
+    const controls = _getControls();
+
+    if (deps.cameraFraming && typeof deps.cameraFraming.tweenCamera === 'function' && camera) {
+      const viewDir = (controls && controls.target)
+        ? camera.position.clone().sub(controls.target)
+        : new THREE.Vector3(1, 0.85, 1);
+      if (viewDir.lengthSq() < 1e-6) viewDir.set(1, 0.85, 1);
+      viewDir.normalize();
+      const dist = typeof deps.cameraFraming.computeSafeCameraDistance === 'function'
+        ? deps.cameraFraming.computeSafeCameraDistance(focusBox, 1.6)
+        : Math.max(focusBox.min.distanceTo(focusBox.max) * 2.2, 20);
+      const targetPos = center.clone().addScaledVector(viewDir, dist);
+      deps.cameraFraming.tweenCamera(targetPos, center, camera.up.clone(), 300);
+    } else if (camera) {
+      const viewDir = (controls && controls.target)
+        ? camera.position.clone().sub(controls.target)
+        : new THREE.Vector3(1, 0.85, 1);
+      if (viewDir.lengthSq() < 1e-6) viewDir.set(1, 0.85, 1);
+      viewDir.normalize();
+      const diag = Math.max(focusBox.min.distanceTo(focusBox.max), 10);
+      camera.position.copy(center).addScaledVector(viewDir, diag * 2.0);
+      if (controls && controls.target) {
+        controls.target.copy(center);
+        if (typeof controls.update === 'function') controls.update();
+      } else if (typeof camera.lookAt === 'function') {
+        camera.lookAt(center);
+      }
+    }
+
+    renderCollisionResultsUI();
+    _emitAnalysisChange('collision', true);
+    _showToast(`Focused interference #${idx + 1}: ${res.nameA} <-> ${res.nameB}`);
+    return { index: idx, pair: res, center };
   }
 
   function renderCollisionResultsUI() {
@@ -882,8 +1046,10 @@ export function createCadAnalysisEngine(deps = {}) {
       const volFormatted = typeof deps.formatVol === 'function'
         ? deps.formatVol(c.overlapVolMm3)
         : `${c.overlapVolMm3.toFixed(1)} mm³`;
+      const isFocused = idx === focusedCollisionPairIndex;
+      const borderCol = isFocused ? 'var(--token-accent, #EA580C)' : 'rgba(239,68,68,0.3)';
       html += `
-        <div class="collision-item" style="background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.3); border-radius: 6px; padding: 8px;">
+        <button type="button" class="collision-pair-row collision-item${isFocused ? ' active' : ''}" data-pair-index="${idx}" style="width: 100%; text-align: left; cursor: pointer; background: rgba(239,68,68,0.12); border: 1px solid ${borderCol}; border-radius: 6px; padding: 8px; color: inherit;">
           <div style="display: flex; justify-content: space-between; font-weight: 600; font-size: 11.5px; color: #fca5a5;">
             <span>#${idx + 1} Interference</span>
             <span>Vol: ${escapeHtml(volFormatted)}</span>
@@ -891,11 +1057,24 @@ export function createCadAnalysisEngine(deps = {}) {
           <div style="font-size: 10.5px; color: #e2e8f0; margin-top: 3px;">
             ${escapeHtml(c.nameA)} <span style="color:#ef4444;">&lt;-&gt;</span> ${escapeHtml(c.nameB)}
           </div>
-        </div>
+        </button>
       `;
     }
     html += '</div>';
     container.innerHTML = html;
+
+    if (!container.dataset.boundCollisionPairClick) {
+      container.dataset.boundCollisionPairClick = '1';
+      container.addEventListener('click', (ev) => {
+        const target = /** @type {HTMLElement | null} */ (ev.target);
+        const row = target && typeof target.closest === 'function'
+          ? /** @type {HTMLElement | null} */ (target.closest('.collision-pair-row'))
+          : null;
+        if (!row) return;
+        const idx = Number(row.getAttribute('data-pair-index'));
+        if (Number.isInteger(idx)) focusCollisionPair(idx);
+      });
+    }
   }
 
   // =========================================================================
@@ -1195,6 +1374,41 @@ export function createCadAnalysisEngine(deps = {}) {
     if (comGizmoGroup) comGizmoGroup.position.set(com.x, com.y, com.z);
     updateComReadout(com);
     _emitAnalysisChange('com', true);
+  }
+
+  /**
+   * Format active-unit Center of Mass coordinates and send via WebView2 COPY_TEXT IPC
+   * (with browser clipboard fallback only if postHostMessage returns false).
+   * @returns {Promise<string>}
+   */
+  async function copyComCoordinates() {
+    const com = computeCenterOfMass();
+    const unitVal = store.get('currentUnit') || 'mm';
+    const meta = getUnitMeta(unitVal);
+    const xStr = (com.x * meta.factor).toFixed(meta.decimals);
+    const yStr = (com.y * meta.factor).toFixed(meta.decimals);
+    const zStr = (com.z * meta.factor).toFixed(meta.decimals);
+    const text = `CoM: X=${xStr}, Y=${yStr}, Z=${zStr} ${meta.label}`;
+
+    const sentIpc = _postHost({
+      type: 'COPY_TEXT',
+      action: 'COPY_TEXT',
+      text
+    });
+    if (
+      !sentIpc &&
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        // ignore clipboard permission errors
+      }
+    }
+    _showToast(`Copied ${text}`);
+    return text;
   }
 
   // =========================================================================
@@ -1550,6 +1764,9 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function toggleDraftAngleHeatmap(forceState, axis = null) {
     isDraftAngleActive = (forceState !== undefined) ? Boolean(forceState) : !isDraftAngleActive;
+    if (isDraftAngleActive) {
+      _deactivateExclusiveHeatmaps('draft');
+    }
 
     if (axis !== null && axis !== undefined) {
       if (axis === 'XY' || axis === 'YZ' || axis === 'ZX') {
@@ -1842,6 +2059,7 @@ export function createCadAnalysisEngine(deps = {}) {
       return Object.assign({}, overhangStats);
     }
 
+    _deactivateExclusiveHeatmaps('overhang');
     return applyOverhangHeatmap(explicitGroup, false);
   }
 
@@ -2015,6 +2233,49 @@ export function createCadAnalysisEngine(deps = {}) {
     return analyzeManifoldEdges(group, true);
   }
 
+  // =========================================================================
+  // 6. Wall Thickness DFM Heatmap Integration (Mutually Exclusive w/ Draft & Overhang)
+  // =========================================================================
+  const wallThicknessEngine = createWallThicknessEngine({
+    store,
+    getModelGroup: _getModelGroup,
+    getModelBodies: _getModelBodies,
+    getActiveSectionPlanes: _getActiveSectionPlanes,
+    collectTargetMeshes,
+    pushMaterialOverride,
+    popMaterialOverride,
+    requestRender: _requestRender,
+    showToast: _showToast
+  });
+
+  /**
+   * Ensure Draft Angle, Overhang, and Wall Thickness heatmaps swap cleanly without stacking.
+   * @param {'draft' | 'overhang' | 'wallThickness' | null} keepMode
+   */
+  function _deactivateExclusiveHeatmaps(keepMode) {
+    if (keepMode !== 'draft' && isDraftAngleActive) {
+      toggleDraftAngleHeatmap(false);
+    }
+    if (keepMode !== 'overhang' && isOverhangActive) {
+      toggleOverhangHeatmap(false);
+    }
+    if (keepMode !== 'wallThickness' && wallThicknessEngine.isActive()) {
+      wallThicknessEngine.toggleWallThicknessHeatmap(false);
+    }
+  }
+
+  /**
+   * @param {boolean} [enable]
+   * @param {{ minMm?: number, targetMm?: number, group?: THREE.Object3D | null }} [options]
+   */
+  function toggleWallThicknessHeatmap(enable, options = {}) {
+    const nextState = enable !== undefined ? Boolean(enable) : !wallThicknessEngine.isActive();
+    if (nextState) {
+      _deactivateExclusiveHeatmaps('wallThickness');
+    }
+    return wallThicknessEngine.toggleWallThicknessHeatmap(nextState, options);
+  }
+
   function invalidateCaches() {
     cachedOverhangHistogram = null;
   }
@@ -2028,6 +2289,7 @@ export function createCadAnalysisEngine(deps = {}) {
     if (isDraftAngleActive) toggleDraftAngleHeatmap(false);
     else hideDraftLegend();
     if (isOverhangActive) toggleOverhangHeatmap(false);
+    if (wallThicknessEngine.isActive()) wallThicknessEngine.toggleWallThicknessHeatmap(false);
     if (isManifoldActive) toggleManifoldEdges(false);
     else clearManifoldOverlay();
     invalidateCaches();
@@ -2039,10 +2301,31 @@ export function createCadAnalysisEngine(deps = {}) {
       canvasUnsubscribe = null;
     }
     resetAnalysisState();
+    wallThicknessEngine.dispose();
     while (unsubscribers.length > 0) {
       const fn = unsubscribers.pop();
       if (fn) fn();
     }
+  }
+
+  function _syncOverhangAxisFromUpAxis(payloadOrAxis) {
+    let targetAxis = 'Y';
+    if (payloadOrAxis && typeof payloadOrAxis === 'object') {
+      const id = String(payloadOrAxis.effectiveAxisId || '').toUpperCase();
+      if (id.includes('Z')) {
+        targetAxis = 'Z';
+      } else if (id.includes('Y')) {
+        targetAxis = 'Y';
+      } else if (payloadOrAxis.up && typeof payloadOrAxis.up.z === 'number') {
+        targetAxis = Math.abs(payloadOrAxis.up.z) > Math.abs(payloadOrAxis.up.y || 0) ? 'Z' : 'Y';
+      }
+    } else if (typeof payloadOrAxis === 'string') {
+      targetAxis = payloadOrAxis.toUpperCase().includes('Z') ? 'Z' : 'Y';
+    } else {
+      const eff = String(store.get('effectiveUpAxis') || 'Y').toUpperCase();
+      targetAxis = eff.includes('Z') ? 'Z' : 'Y';
+    }
+    setOverhangAxis(targetAxis);
   }
 
   // Subscribe cleanly to CadStore events
@@ -2059,6 +2342,9 @@ export function createCadAnalysisEngine(deps = {}) {
   unsubscribers.push(store.on('sectionChanged', () => {
     syncClippingPlanes();
   }));
+  unsubscribers.push(store.on('upAxisChanged', (ev) => {
+    _syncOverhangAxisFromUpAxis(ev);
+  }));
 
   return {
     resetAnalysisState,
@@ -2072,12 +2358,15 @@ export function createCadAnalysisEngine(deps = {}) {
     checkAssemblyInterferences,
     clearCollisions: clearCollisionHighlights,
     clearCollisionHighlights,
+    focusCollisionPair,
+    getCollisionResults: () => collisionResults.slice(),
     toggleCoM: toggleCenterOfMassGizmo,
     toggleCenterOfMass: toggleCenterOfMassGizmo,
     toggleCenterOfMassGizmo,
     computeCoM: computeCenterOfMass,
     computeCenterOfMass,
     computeGeometryCentroidAndVolume,
+    copyComCoordinates,
     isComActive: () => isComGizmoActive,
     refreshCoM: refreshComReadout,
     refreshComReadout,
@@ -2126,6 +2415,13 @@ export function createCadAnalysisEngine(deps = {}) {
     getActiveDraftMaterial: () => activeDraftShaderMat,
     getActiveOverhangMaterial: () => activeOverhangMaterial,
     getActiveCollisionMaterial: () => activeCollisionMat,
+    wallThicknessEngine,
+    toggleWallThicknessHeatmap,
+    setWallThicknessThresholds: (minMm, targetMm) => wallThicknessEngine.setThresholds(minMm, targetMm),
+    getWallThicknessStats: () => wallThicknessEngine.getStats(),
+    probeWallThicknessAtPointer: (pt, normal, mesh) => wallThicknessEngine.probeThicknessAtPointer(pt, normal, mesh),
+    isWallThicknessActive: () => wallThicknessEngine.isActive(),
+    getActiveWallThicknessMaterial: () => wallThicknessEngine.getActiveMaterial(),
     _shaders: {
       DRAFT_VERTEX_SHADER,
       DRAFT_FRAGMENT_SHADER,

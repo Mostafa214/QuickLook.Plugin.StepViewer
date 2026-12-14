@@ -17,6 +17,8 @@
 import * as fflate from 'fflate';
 import { analyzeMeshTopology } from '../core/meshTopology.js';
 import { parseXml as coreParseXml, decodeXmlEntities } from '../core/xmlParser.js';
+import { extractSolidWorksProperties } from './solidworksProperties.js';
+import { extractSolidWorksFeatureTree } from './solidworksFeatureTree.js';
 
 const SW_SIGNATURE = [0x14, 0x00, 0x06, 0x00, 0x08, 0x00];
 const OLE2_MAGIC = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
@@ -2685,6 +2687,36 @@ export async function parse(buffer, fileName, siblingResolver) {
   }
 
   const previewPngDataUrl = (totalTriangles === 0) ? extractPreviewPngDataUrl(blocks) : null;
+
+  let treeXml = null;
+  const treeBlock = findBlock(blocks, 'swXmlContents/COMPINSTANCETREE');
+  if (treeBlock) {
+    try {
+      treeXml = parseXml(decodeStreamText(treeBlock.inflate()));
+    } catch {
+      treeXml = null;
+    }
+  }
+  const swMetadata = extractSolidWorksProperties(blocks);
+  const featureTree = extractSolidWorksFeatureTree(blocks, format, treeXml);
+  if (swMetadata && featureTree && Array.isArray(featureTree.configurations) && featureTree.configurations.length > 0) {
+    const existingNames = new Set(
+      swMetadata.configurations.map((c) => String(c.name || '').toLowerCase())
+    );
+    for (let ci = 0; ci < featureTree.configurations.length; ci++) {
+      const fc = featureTree.configurations[ci];
+      if (!fc || !fc.name) continue;
+      const key = fc.name.toLowerCase();
+      if (!existingNames.has(key)) {
+        existingNames.add(key);
+        swMetadata.configurations.push({ name: fc.name, isActive: Boolean(fc.isActive) });
+      } else if (fc.isActive) {
+        const match = swMetadata.configurations.find((c) => String(c.name || '').toLowerCase() === key);
+        if (match) match.isActive = true;
+      }
+    }
+  }
+
   const tEnd = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
   return {
@@ -2704,7 +2736,9 @@ export async function parse(buffer, fileName, siblingResolver) {
     isWatertight: allWatertight,
     isManifold: allManifold,
     topologyStatus: allWatertight ? 'Watertight' : (allManifold ? 'Open Shell' : 'Non-Manifold'),
-    previewPngDataUrl
+    previewPngDataUrl,
+    swMetadata,
+    featureTree
   };
 }
 
@@ -2725,6 +2759,8 @@ export const SolidWorksLoader = {
   extractRawMeshesFromBlocks,
   transformRawMesh,
   mergeAnalyticAndPaintedFaces,
+  extractSolidWorksProperties,
+  extractSolidWorksFeatureTree,
   crc32
 };
 

@@ -41,7 +41,9 @@ const PRESERVED_TOP_LEVEL_KEYS = [
   'elapsedMs',
   'bufferSize',
   'wasmSource',
-  'siblingManifest'
+  'siblingManifest',
+  'swMetadata',
+  'featureTree'
 ];
 
 // IEEE 802.3 CRC-32 lookup table
@@ -266,6 +268,22 @@ export function computePayloadByteSize(modelData) {
   if (modelData.assemblyTree) {
     try {
       totalBytes += JSON.stringify(modelData.assemblyTree).length * 2;
+    } catch {
+      totalBytes += 1024;
+    }
+  }
+
+  if (modelData.swMetadata) {
+    try {
+      totalBytes += JSON.stringify(modelData.swMetadata).length * 2;
+    } catch {
+      totalBytes += 1024;
+    }
+  }
+
+  if (modelData.featureTree) {
+    try {
+      totalBytes += JSON.stringify(modelData.featureTree).length * 2;
     } catch {
       totalBytes += 1024;
     }

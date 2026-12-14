@@ -17,6 +17,11 @@ import { cadStore, convertFromMm, convertToMm, formatLength, getUnitMeta } from 
 
 export const STENCIL_MASK_PRIMARY = 0x01;
 export const STENCIL_MASK_SECONDARY = 0x02;
+export const SECTION_CAP_STYLES = Object.freeze(['hatch', 'solid', 'per_body']);
+
+const PER_BODY_CAP_FALLBACK_HEX = [
+  0x60a5fa, 0xf97316, 0x34d399, 0xa78bfa, 0xfbbf24, 0xf472b6, 0x22d3ee
+];
 
 const SECTION_COLOR_ORANGE = 0xf97316;
 const SECTION_COLOR_ORANGE_HOT = 0xea580c;
@@ -329,6 +334,80 @@ export function createSectionHatchCapMaterial(maxDim, otherPlane, bitMask = STEN
   return shaderMat;
 }
 
+/**
+ * Create a solid matte stencil cap material (used by 'solid' and 'per_body' cap styles).
+ * @param {number | THREE.Color} baseColor
+ * @param {THREE.Plane | null} otherPlane
+ * @param {number} bitMask
+ * @param {boolean} [isLightTheme=false]
+ */
+export function createSectionSolidCapMaterial(baseColor, otherPlane, bitMask = STENCIL_MASK_PRIMARY, isLightTheme = false) {
+  const col = baseColor instanceof THREE.Color ? baseColor.clone() : new THREE.Color(baseColor);
+  const rimCol = new THREE.Color(isLightTheme ? 0x1e293b : 0xf8fafc);
+  const useOther = Boolean(otherPlane);
+  const otherVec4 = new THREE.Vector4(
+    otherPlane ? otherPlane.normal.x : 0,
+    otherPlane ? otherPlane.normal.y : 0,
+    otherPlane ? otherPlane.normal.z : 0,
+    otherPlane ? otherPlane.constant : 0
+  );
+
+  const shaderMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uBaseColor: { value: col },
+      uRimColor: { value: rimCol },
+      uUseOtherClip: { value: useOther ? 1.0 : 0.0 },
+      uOtherClipPlane: { value: otherVec4 }
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      varying vec3 vViewNormal;
+      varying vec3 vViewPos;
+      void main() {
+        vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPosition.xyz;
+        vec4 mvPos = viewMatrix * worldPosition;
+        vViewPos = -mvPos.xyz;
+        vViewNormal = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uBaseColor;
+      uniform vec3 uRimColor;
+      uniform float uUseOtherClip;
+      uniform vec4 uOtherClipPlane;
+      varying vec3 vWorldPos;
+      varying vec3 vViewNormal;
+      varying vec3 vViewPos;
+      void main() {
+        if (uUseOtherClip > 0.5) {
+          float dOther = dot(vWorldPos, uOtherClipPlane.xyz) + uOtherClipPlane.w;
+          if (dOther < 0.0) discard;
+        }
+        float fresnel = pow(1.0 - abs(dot(normalize(vViewNormal), normalize(vViewPos))), 3.5) * 0.18;
+        vec3 col = mix(uBaseColor, uRimColor, clamp(fresnel, 0.0, 0.25));
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    stencilWrite: true,
+    stencilWriteMask: bitMask,
+    stencilFuncMask: bitMask,
+    stencilRef: 0,
+    stencilFunc: THREE.NotEqualStencilFunc,
+    stencilFail: THREE.ReplaceStencilOp,
+    stencilZFail: THREE.ReplaceStencilOp,
+    stencilZPass: THREE.ReplaceStencilOp,
+    side: THREE.DoubleSide,
+    clipping: false
+  });
+  shaderMat.userData.isSectionSolidCapShader = true;
+  shaderMat.userData.stencilBitMask = bitMask;
+  return shaderMat;
+}
+
 function createUnclippedGlassMaterial(colorHex, opacity) {
   const mat = new THREE.ShaderMaterial({
     uniforms: {
@@ -436,6 +515,8 @@ export function createSectionEngine(ctx = {}) {
   let secondarySectionRatio = 0.5;
 
   let isCappingActive = true;
+  /** @type {'hatch' | 'solid' | 'per_body'} */
+  let capStyle = 'hatch';
   let isPlaneHelperActive = true;
   let isDraggingGizmo = false;
   let isGizmoHovered = false;
@@ -449,11 +530,21 @@ export function createSectionEngine(ctx = {}) {
   const sectionBox = new THREE.Box3();
   const primaryPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
   const secondaryPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
+  /** @type {THREE.Vector3 | null} */
+  let customBaseNormal = null;
+  /** @type {THREE.Vector3 | null} */
+  let customAnchorPoint = null;
+  let cachedCutAreaMm2 = 0;
+  let cachedCutAreaKey = '';
 
   /** @type {THREE.Mesh | null} */
   let primaryCapMesh = null;
   /** @type {THREE.Mesh | null} */
   let secondaryCapMesh = null;
+  /** @type {THREE.Mesh[]} */
+  let primaryPerBodyCaps = [];
+  /** @type {THREE.Mesh[]} */
+  let secondaryPerBodyCaps = [];
   /** @type {THREE.Mesh | null} */
   let primaryHelperMesh = null;
   /** @type {THREE.Mesh | null} */
@@ -546,20 +637,21 @@ export function createSectionEngine(ctx = {}) {
   }
 
   function syncCapCrossClipUniforms() {
-    if (primaryCapMesh && /** @type {any} */ (primaryCapMesh.material).uniforms?.uUseOtherClip) {
-      const u = /** @type {THREE.ShaderMaterial} */ (primaryCapMesh.material).uniforms;
-      if (isDualSectionActive) {
-        u.uUseOtherClip.value = 1.0;
-        u.uOtherClipPlane.value.set(secondaryPlane.normal.x, secondaryPlane.normal.y, secondaryPlane.normal.z, secondaryPlane.constant);
-      } else {
-        u.uUseOtherClip.value = 0.0;
-      }
+    const capTargets = [];
+    if (primaryCapMesh) capTargets.push({ mesh: primaryCapMesh, other: secondaryPlane });
+    for (const c of primaryPerBodyCaps) {
+      if (c !== primaryCapMesh) capTargets.push({ mesh: c, other: secondaryPlane });
     }
-    if (secondaryCapMesh && /** @type {any} */ (secondaryCapMesh.material).uniforms?.uUseOtherClip) {
-      const u = /** @type {THREE.ShaderMaterial} */ (secondaryCapMesh.material).uniforms;
+    if (secondaryCapMesh) capTargets.push({ mesh: secondaryCapMesh, other: primaryPlane });
+    for (const c of secondaryPerBodyCaps) {
+      if (c !== secondaryCapMesh) capTargets.push({ mesh: c, other: primaryPlane });
+    }
+    for (const item of capTargets) {
+      const u = /** @type {THREE.ShaderMaterial} */ (item.mesh.material)?.uniforms;
+      if (!u || !u.uUseOtherClip) continue;
       if (isDualSectionActive) {
         u.uUseOtherClip.value = 1.0;
-        u.uOtherClipPlane.value.set(primaryPlane.normal.x, primaryPlane.normal.y, primaryPlane.normal.z, primaryPlane.constant);
+        u.uOtherClipPlane.value.set(item.other.normal.x, item.other.normal.y, item.other.normal.z, item.other.constant);
       } else {
         u.uUseOtherClip.value = 0.0;
       }
@@ -579,22 +671,30 @@ export function createSectionEngine(ctx = {}) {
     const center = sectionBox.isEmpty() ? new THREE.Vector3() : sectionBox.getCenter(new THREE.Vector3());
     const dist = normal.dot(center) + primaryPlane.constant;
     const planePos = center.clone().sub(normal.clone().multiplyScalar(dist));
+    const lookTarget = planePos.clone().add(normal);
 
     if (primaryCapMesh) {
       primaryCapMesh.position.copy(planePos);
-      primaryCapMesh.lookAt(planePos.clone().add(normal));
+      primaryCapMesh.lookAt(lookTarget);
       primaryCapMesh.visible = isCappingActive;
       primaryCapMesh.updateMatrixWorld?.(true);
     }
+    for (const cap of primaryPerBodyCaps) {
+      if (cap === primaryCapMesh) continue;
+      cap.position.copy(planePos);
+      cap.lookAt(lookTarget);
+      cap.visible = isCappingActive;
+      cap.updateMatrixWorld?.(true);
+    }
     if (primaryHelperMesh) {
       primaryHelperMesh.position.copy(planePos);
-      primaryHelperMesh.lookAt(planePos.clone().add(normal));
+      primaryHelperMesh.lookAt(lookTarget);
       primaryHelperMesh.visible = isPlaneHelperActive;
       primaryHelperMesh.updateMatrixWorld?.(true);
     }
     if (gizmoMesh) {
       gizmoMesh.position.copy(planePos);
-      gizmoMesh.lookAt(planePos.clone().add(normal));
+      gizmoMesh.lookAt(lookTarget);
       gizmoMesh.visible = isPlaneHelperActive;
       gizmoMesh.updateMatrixWorld?.(true);
     }
@@ -603,21 +703,29 @@ export function createSectionEngine(ctx = {}) {
       const sNormal = secondaryPlane.normal;
       const sDist = sNormal.dot(center) + secondaryPlane.constant;
       const sPos = center.clone().sub(sNormal.clone().multiplyScalar(sDist));
+      const sLook = sPos.clone().add(sNormal);
       if (secondaryCapMesh) {
         secondaryCapMesh.position.copy(sPos);
-        secondaryCapMesh.lookAt(sPos.clone().add(sNormal));
+        secondaryCapMesh.lookAt(sLook);
         secondaryCapMesh.visible = isCappingActive;
         secondaryCapMesh.updateMatrixWorld?.(true);
       }
+      for (const cap of secondaryPerBodyCaps) {
+        if (cap === secondaryCapMesh) continue;
+        cap.position.copy(sPos);
+        cap.lookAt(sLook);
+        cap.visible = isCappingActive;
+        cap.updateMatrixWorld?.(true);
+      }
       if (secondaryHelperMesh) {
         secondaryHelperMesh.position.copy(sPos);
-        secondaryHelperMesh.lookAt(sPos.clone().add(sNormal));
+        secondaryHelperMesh.lookAt(sLook);
         secondaryHelperMesh.visible = isPlaneHelperActive;
         secondaryHelperMesh.updateMatrixWorld?.(true);
       }
       if (secondaryGizmoMesh) {
         secondaryGizmoMesh.position.copy(sPos);
-        secondaryGizmoMesh.lookAt(sPos.clone().add(sNormal));
+        secondaryGizmoMesh.lookAt(sLook);
         secondaryGizmoMesh.visible = isPlaneHelperActive;
         secondaryGizmoMesh.updateMatrixWorld?.(true);
       }
@@ -625,48 +733,65 @@ export function createSectionEngine(ctx = {}) {
   }
 
   function updateSectionPlane() {
-    if (sectionBox.isEmpty()) return;
-    const min = sectionBox.min;
-    const max = sectionBox.max;
-    const center = sectionBox.getCenter(new THREE.Vector3());
+    if (sectionBox.isEmpty() && !customAnchorPoint) return;
     const clampedVal = Number.isFinite(sectionRatio) ? Math.max(0, Math.min(1, sectionRatio)) : 0.5;
 
-    const baseNormal = new THREE.Vector3();
-    const pivotPoint = center.clone();
-    let pos = 0;
-
-    if (sectionAxis === 'x') {
-      pos = min.x + (max.x - min.x) * clampedVal;
-      pivotPoint.x = pos;
-      baseNormal.set(sectionFlipped ? 1 : -1, 0, 0);
-    } else if (sectionAxis === 'y') {
-      pos = min.y + (max.y - min.y) * clampedVal;
-      pivotPoint.y = pos;
-      baseNormal.set(0, sectionFlipped ? 1 : -1, 0);
+    if (customBaseNormal) {
+      const dir = sectionFlipped ? customBaseNormal.clone().negate() : customBaseNormal.clone();
+      const tiltRad = (sectionTiltDeg * Math.PI) / 180;
+      const tiltAxis = getTiltTangentAxis(Math.abs(dir.y) < 0.9 ? 'y' : 'x');
+      const finalNormal = Math.abs(sectionTiltDeg) > 1e-6
+        ? rotateVectorAroundAxis(dir, tiltAxis, tiltRad)
+        : dir;
+      primaryPlane.normal.copy(finalNormal);
+      if (customAnchorPoint) {
+        primaryPlane.constant = -finalNormal.dot(customAnchorPoint);
+      } else if (!sectionBox.isEmpty()) {
+        const proj = projectBoxOntoDirection(sectionBox, finalNormal);
+        const targetProj = proj.minProj + proj.span * (sectionFlipped ? clampedVal : (1 - clampedVal));
+        primaryPlane.constant = -targetProj;
+      }
     } else {
-      pos = min.z + (max.z - min.z) * clampedVal;
-      pivotPoint.z = pos;
-      baseNormal.set(0, 0, sectionFlipped ? 1 : -1);
-    }
+      const min = sectionBox.min;
+      const max = sectionBox.max;
+      const center = sectionBox.getCenter(new THREE.Vector3());
+      const baseNormal = new THREE.Vector3();
+      const pivotPoint = center.clone();
+      let pos = 0;
 
-    const tiltRad = (sectionTiltDeg * Math.PI) / 180;
-    const tiltAxis = getTiltTangentAxis(sectionAxis);
-    const finalNormal = rotateVectorAroundAxis(baseNormal, tiltAxis, tiltRad);
+      if (sectionAxis === 'x') {
+        pos = min.x + (max.x - min.x) * clampedVal;
+        pivotPoint.x = pos;
+        baseNormal.set(sectionFlipped ? 1 : -1, 0, 0);
+      } else if (sectionAxis === 'y') {
+        pos = min.y + (max.y - min.y) * clampedVal;
+        pivotPoint.y = pos;
+        baseNormal.set(0, sectionFlipped ? 1 : -1, 0);
+      } else {
+        pos = min.z + (max.z - min.z) * clampedVal;
+        pivotPoint.z = pos;
+        baseNormal.set(0, 0, sectionFlipped ? 1 : -1);
+      }
 
-    primaryPlane.normal.copy(finalNormal);
-    if (Math.abs(sectionTiltDeg) < 1e-6) {
-      primaryPlane.constant = sectionFlipped ? -pos : pos;
-    } else {
-      // Position along the tilted slideDir span so ratio [0..1] sweeps cleanly across the box
-      const proj = projectBoxOntoDirection(sectionBox, finalNormal);
-      const targetProj = proj.minProj + proj.span * (sectionFlipped ? clampedVal : (1 - clampedVal));
-      primaryPlane.constant = -targetProj;
+      const tiltRad = (sectionTiltDeg * Math.PI) / 180;
+      const tiltAxis = getTiltTangentAxis(sectionAxis);
+      const finalNormal = rotateVectorAroundAxis(baseNormal, tiltAxis, tiltRad);
+
+      primaryPlane.normal.copy(finalNormal);
+      if (Math.abs(sectionTiltDeg) < 1e-6) {
+        primaryPlane.constant = sectionFlipped ? -pos : pos;
+      } else {
+        const proj = projectBoxOntoDirection(sectionBox, finalNormal);
+        const targetProj = proj.minProj + proj.span * (sectionFlipped ? clampedVal : (1 - clampedVal));
+        primaryPlane.constant = -targetProj;
+      }
     }
 
     if (isDualSectionActive) {
       updateSecondaryPlane();
     }
 
+    cachedCutAreaKey = '';
     syncCapCrossClipUniforms();
     updateSectionGizmos();
 
@@ -747,6 +872,8 @@ export function createSectionEngine(ctx = {}) {
 
     primaryCapMesh = null;
     secondaryCapMesh = null;
+    primaryPerBodyCaps = [];
+    secondaryPerBodyCaps = [];
     primaryHelperMesh = null;
     secondaryHelperMesh = null;
     gizmoMesh = null;
@@ -880,6 +1007,80 @@ export function createSectionEngine(ctx = {}) {
     }
   }
 
+  /**
+   * Resolve a body's display color for per-body stencil capping.
+   * @param {any} body
+   * @param {number} idx
+   * @returns {THREE.Color}
+   */
+  function resolveBodyCapColor(body, idx) {
+    if (body && body.customColor) {
+      return new THREE.Color(body.customColor);
+    }
+    if (body && body.data && Array.isArray(body.data.color) && body.data.color.length >= 3) {
+      return new THREE.Color().setRGB(body.data.color[0], body.data.color[1], body.data.color[2], THREE.SRGBColorSpace);
+    }
+    if (body && body.mesh && body.mesh.userData && body.mesh.userData.originalColor instanceof THREE.Color) {
+      return body.mesh.userData.originalColor.clone();
+    }
+    if (body && body.mesh && body.mesh.material && !Array.isArray(body.mesh.material) && body.mesh.material.color instanceof THREE.Color && !body.mesh.material.vertexColors) {
+      return body.mesh.material.color.clone();
+    }
+    return new THREE.Color(PER_BODY_CAP_FALLBACK_HEX[idx % PER_BODY_CAP_FALLBACK_HEX.length]);
+  }
+
+  /**
+   * Build per-body sequential stencil + solid cap passes so each body gets its own color
+   * while reusing the same bitMask (cap quad resets stencil bitMask to 0 via ReplaceStencilOp).
+   */
+  function addPerBodyStencilAndCaps(plane, otherPlane, planeIndex, bitMask, baseOrder, sharedCapGeom, isLight, outCapMeshes) {
+    const bodies = ctx.getModelBodies ? ctx.getModelBodies() : (store.get('modelBodies') || []);
+    let idx = 0;
+    for (const b of bodies) {
+      if (!b || !b.mesh || !b.mesh.geometry || !b.mesh.visible) continue;
+      const edgeLines = b.edgeLines || b.edgeMesh || b.mesh.userData?.edgeLines || null;
+
+      if (isBodyGhostedOrTransparent(b)) {
+        b.mesh.renderOrder = b.isGhosted ? 10 : 2;
+        if (edgeLines) edgeLines.renderOrder = 3;
+        continue;
+      }
+
+      const order = baseOrder + idx * 0.01;
+      const matBack = createSectionStencilPassMaterial(plane, THREE.BackSide, THREE.IncrementWrapStencilOp, bitMask, isDualSectionActive);
+      const meshBack = new THREE.Mesh(b.mesh.geometry, matBack);
+      meshBack.userData = { sharedBodyGeometry: true, sourceMesh: b.mesh, sourceBodyId: b.id, stencilPlaneIndex: planeIndex, stencilBitMask: bitMask };
+      meshBack.position.copy(b.mesh.position);
+      meshBack.rotation.copy(b.mesh.rotation);
+      meshBack.scale.copy(b.mesh.scale);
+      meshBack.renderOrder = order;
+      sectionStencilGroup.add(meshBack);
+
+      const matFront = createSectionStencilPassMaterial(plane, THREE.FrontSide, THREE.DecrementWrapStencilOp, bitMask, isDualSectionActive);
+      const meshFront = new THREE.Mesh(b.mesh.geometry, matFront);
+      meshFront.userData = { sharedBodyGeometry: true, sourceMesh: b.mesh, sourceBodyId: b.id, stencilPlaneIndex: planeIndex, stencilBitMask: bitMask };
+      meshFront.position.copy(b.mesh.position);
+      meshFront.rotation.copy(b.mesh.rotation);
+      meshFront.scale.copy(b.mesh.scale);
+      meshFront.renderOrder = order;
+      sectionStencilGroup.add(meshFront);
+
+      const bodyColor = resolveBodyCapColor(b, idx);
+      const capMat = createSectionSolidCapMaterial(bodyColor, otherPlane, bitMask, isLight);
+      capMat.userData.bodyCapColor = '#' + bodyColor.getHexString();
+      const capMesh = new THREE.Mesh(sharedCapGeom, capMat);
+      capMesh.name = `sectionCapMeshPerBody_${planeIndex}_${b.id ?? idx}`;
+      capMesh.userData = { isPerBodyCap: true, bodyId: b.id, sharedCapGeometry: true };
+      capMesh.renderOrder = order + 0.005;
+      sectionStencilGroup.add(capMesh);
+      outCapMeshes.push(capMesh);
+
+      b.mesh.renderOrder = 2;
+      if (edgeLines) edgeLines.renderOrder = 3;
+      idx++;
+    }
+  }
+
   function rebuildSectionStencilMeshes() {
     disposeSectionGroup();
     isDraggingGizmo = false;
@@ -891,29 +1092,67 @@ export function createSectionEngine(ctx = {}) {
     const palette = light ? SECTION_THEME_PALETTES.light : SECTION_THEME_PALETTES.dark;
 
     if (isCappingActive) {
-      // Primary stencil pass isolated to hardware bitmask 0x01
-      addStencilPassForPlane(primaryPlane, 0, STENCIL_MASK_PRIMARY, 1.0);
-      const capGeom = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
-      const capMat = createSectionHatchCapMaterial(maxDim, isDualSectionActive ? secondaryPlane : null, STENCIL_MASK_PRIMARY, light);
-      primaryCapMesh = new THREE.Mesh(capGeom, capMat);
-      primaryCapMesh.name = 'sectionCapMeshPrimary';
-      primaryCapMesh.renderOrder = 1.1;
-      sectionStencilGroup.add(primaryCapMesh);
+      if (capStyle === 'per_body') {
+        const sharedCapGeom = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
+        addPerBodyStencilAndCaps(
+          primaryPlane,
+          isDualSectionActive ? secondaryPlane : null,
+          0,
+          STENCIL_MASK_PRIMARY,
+          1.0,
+          sharedCapGeom,
+          light,
+          primaryPerBodyCaps
+        );
+        primaryCapMesh = primaryPerBodyCaps[0] || null;
+        if (!primaryCapMesh) sharedCapGeom.dispose();
 
-      // Secondary Quarter-Cut stencil pass isolated to hardware bitmask 0x02 (never bleeds into 0x01!)
-      if (isDualSectionActive) {
-        addStencilPassForPlane(secondaryPlane, 1, STENCIL_MASK_SECONDARY, 1.2);
-        const capGeom2 = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
-        const capMat2 = createSectionHatchCapMaterial(maxDim, primaryPlane, STENCIL_MASK_SECONDARY, light);
-        secondaryCapMesh = new THREE.Mesh(capGeom2, capMat2);
-        secondaryCapMesh.name = 'sectionCapMeshSecondary';
-        secondaryCapMesh.renderOrder = 1.3;
-        sectionStencilGroup.add(secondaryCapMesh);
+        if (isDualSectionActive) {
+          const sharedCapGeom2 = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
+          addPerBodyStencilAndCaps(
+            secondaryPlane,
+            primaryPlane,
+            1,
+            STENCIL_MASK_SECONDARY,
+            2.5,
+            sharedCapGeom2,
+            light,
+            secondaryPerBodyCaps
+          );
+          secondaryCapMesh = secondaryPerBodyCaps[0] || null;
+          if (!secondaryCapMesh) sharedCapGeom2.dispose();
+        }
+      } else {
+        // Primary stencil pass isolated to hardware bitmask 0x01
+        addStencilPassForPlane(primaryPlane, 0, STENCIL_MASK_PRIMARY, 1.0);
+        const capGeom = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
+        const capMat = capStyle === 'solid'
+          ? createSectionSolidCapMaterial(palette.hatchBaseColor, isDualSectionActive ? secondaryPlane : null, STENCIL_MASK_PRIMARY, light)
+          : createSectionHatchCapMaterial(maxDim, isDualSectionActive ? secondaryPlane : null, STENCIL_MASK_PRIMARY, light);
+        primaryCapMesh = new THREE.Mesh(capGeom, capMat);
+        primaryCapMesh.name = 'sectionCapMeshPrimary';
+        primaryCapMesh.renderOrder = 1.1;
+        sectionStencilGroup.add(primaryCapMesh);
+
+        // Secondary Quarter-Cut stencil pass isolated to hardware bitmask 0x02 (never bleeds into 0x01!)
+        if (isDualSectionActive) {
+          addStencilPassForPlane(secondaryPlane, 1, STENCIL_MASK_SECONDARY, 1.2);
+          const capGeom2 = new THREE.PlaneGeometry(maxDim * 4, maxDim * 4);
+          const capMat2 = capStyle === 'solid'
+            ? createSectionSolidCapMaterial(palette.hatchBaseColor, primaryPlane, STENCIL_MASK_SECONDARY, light)
+            : createSectionHatchCapMaterial(maxDim, primaryPlane, STENCIL_MASK_SECONDARY, light);
+          secondaryCapMesh = new THREE.Mesh(capGeom2, capMat2);
+          secondaryCapMesh.name = 'sectionCapMeshSecondary';
+          secondaryCapMesh.renderOrder = 1.3;
+          sectionStencilGroup.add(secondaryCapMesh);
+        }
       }
     }
 
     if (isPlaneHelperActive) {
-      const dims = computeFrameDimensions(boxSize, sectionAxis);
+      const dims = customBaseNormal
+        ? { width: Math.max(boxSize.x, boxSize.y, boxSize.z, 24) * 1.28, height: Math.max(boxSize.x, boxSize.y, boxSize.z, 24) * 1.28 }
+        : computeFrameDimensions(boxSize, sectionAxis);
       const helperGeom = new THREE.PlaneGeometry(dims.width, dims.height);
 
       primaryVisuals = createPlaneVisualBundle(palette, false);
@@ -1082,6 +1321,7 @@ export function createSectionEngine(ctx = {}) {
       return { plane: 'secondary', ratio: secondarySectionRatio, hitPoint: hitPoint.clone(), slideDir: slideDir.clone() };
     }
 
+    customAnchorPoint = null;
     sectionRatio = nextRatio;
     updateSectionPlane();
     return { plane: 'primary', ratio: sectionRatio, hitPoint: hitPoint.clone(), slideDir: slideDir.clone() };
@@ -1140,9 +1380,238 @@ export function createSectionEngine(ctx = {}) {
   function setPrimaryOffset(ratio) {
     const n = Number(ratio);
     if (!Number.isFinite(n)) return sectionRatio;
+    customAnchorPoint = null;
     sectionRatio = Math.max(0, Math.min(1, n > 1 ? n / 100 : n));
     if (isSectionActive) updateSectionPlane();
     return sectionRatio;
+  }
+
+  /**
+   * Set normalized primary section offset ratio (0..1 or 0..100) and emit sectionChanged.
+   * @param {number} ratio
+   */
+  function setOffsetRatio(ratio) {
+    const next = setPrimaryOffset(ratio);
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    return next;
+  }
+
+  /**
+   * Nudge primary section plane along its active normal/axis by `deltaMm`.
+   * @param {number} deltaMm
+   * @returns {number} updated offset in mm from box center
+   */
+  function nudgeOffsetMm(deltaMm) {
+    const delta = Number(deltaMm);
+    if (!Number.isFinite(delta) || sectionBox.isEmpty()) return getCurrentOffsetMm();
+    let span = 0;
+    if (customBaseNormal || Math.abs(sectionTiltDeg) > 1e-6) {
+      span = projectBoxOntoDirection(sectionBox, primaryPlane.normal).span;
+    } else {
+      span = sectionBox.max[sectionAxis] - sectionBox.min[sectionAxis];
+    }
+    if (span <= 1e-6) return getCurrentOffsetMm();
+    customAnchorPoint = null;
+    sectionRatio = Math.max(0, Math.min(1, sectionRatio + delta / span));
+    if (isSectionActive) updateSectionPlane();
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    return getCurrentOffsetMm();
+  }
+
+  /**
+   * Align the primary section plane parallel to a clicked face's world normal at `hitPoint`.
+   * @param {THREE.Vector3 | readonly number[]} worldNormal
+   * @param {THREE.Vector3 | readonly number[] | null} [hitPoint]
+   */
+  function alignToFace(worldNormal, hitPoint = null) {
+    const n = worldNormal instanceof THREE.Vector3
+      ? worldNormal.clone()
+      : (Array.isArray(worldNormal)
+        ? new THREE.Vector3(Number(worldNormal[0]) || 0, Number(worldNormal[1]) || 0, Number(worldNormal[2]) || 0)
+        : new THREE.Vector3(0, 1, 0));
+    if (n.lengthSq() < 1e-10) return null;
+    n.normalize();
+
+    const anchor = hitPoint instanceof THREE.Vector3
+      ? hitPoint.clone()
+      : (Array.isArray(hitPoint)
+        ? new THREE.Vector3(Number(hitPoint[0]) || 0, Number(hitPoint[1]) || 0, Number(hitPoint[2]) || 0)
+        : (sectionBox.isEmpty() ? new THREE.Vector3() : sectionBox.getCenter(new THREE.Vector3())));
+
+    customBaseNormal = n.clone().negate().normalize();
+    customAnchorPoint = anchor.clone();
+    sectionFlipped = false;
+    sectionTiltDeg = 0;
+
+    if (!sectionBox.isEmpty()) {
+      const proj = projectBoxOntoDirection(sectionBox, customBaseNormal);
+      if (proj.span > 1e-6) {
+        const hitProj = anchor.dot(customBaseNormal);
+        sectionRatio = Math.max(0, Math.min(1, 1 - (hitProj - proj.minProj) / proj.span));
+      }
+    }
+
+    const wasActive = isSectionActive;
+    isSectionActive = true;
+    store.set('isSectionActive', true, { silent: true });
+    updateSectionPlane();
+    if (!wasActive) {
+      rebuildSectionStencilMeshes();
+    } else {
+      syncCapCrossClipUniforms();
+      updateSectionGizmos();
+    }
+    applyClippingPlanes();
+    syncDomFromState();
+    const state = getState();
+    store.emit('sectionChanged', state);
+    requestRender(3);
+    return {
+      normal: primaryPlane.normal.clone(),
+      constant: primaryPlane.constant,
+      ratio: sectionRatio,
+      cutAreaMm2: state.cutAreaMm2
+    };
+  }
+
+  /**
+   * Set section cap visual style ('hatch' | 'solid' | 'per_body').
+   * @param {'hatch' | 'solid' | 'per_body'} style
+   */
+  function setCapStyle(style) {
+    const normalized = String(style || 'hatch').toLowerCase();
+    capStyle = SECTION_CAP_STYLES.includes(/** @type {any} */ (normalized))
+      ? /** @type {'hatch' | 'solid' | 'per_body'} */ (normalized)
+      : 'hatch';
+    if (isSectionActive) {
+      rebuildSectionStencilMeshes();
+    }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(2);
+    return capStyle;
+  }
+
+  /**
+   * Compute approximate cross-sectional cut area in mm^2 on the active primary plane
+   * using Stokes / signed-loop integration across all visible opaque body triangles.
+   * @returns {number}
+   */
+  function computeApproximateCutAreaMm2() {
+    if (!isSectionActive) return 0;
+    const n = primaryPlane.normal;
+    const c = primaryPlane.constant;
+    const sig = `${n.x.toFixed(5)},${n.y.toFixed(5)},${n.z.toFixed(5)},${c.toFixed(4)}|${isSectionActive}`;
+    if (cachedCutAreaKey === sig) return cachedCutAreaMm2;
+
+    const bodies = ctx.getModelBodies ? ctx.getModelBodies() : (store.get('modelBodies') || []);
+    const meshes = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b || !b.mesh || !b.mesh.geometry || !b.mesh.visible) continue;
+      if (isBodyGhostedOrTransparent(b)) continue;
+      meshes.push(b.mesh);
+    }
+    if (meshes.length === 0) {
+      const mg = ctx.getModelGroup ? ctx.getModelGroup() : null;
+      if (mg && typeof mg.traverse === 'function') {
+        mg.traverse((/** @type {any} */ child) => {
+          if (child.isMesh && child.visible && child.name !== 'solidworks_edges') meshes.push(child);
+        });
+      }
+    }
+
+    const v0 = new THREE.Vector3();
+    const v1 = new THREE.Vector3();
+    const v2 = new THREE.Vector3();
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    const triN = new THREE.Vector3();
+    const edgeDir = new THREE.Vector3();
+    const pA = new THREE.Vector3();
+    const pB = new THREE.Vector3();
+    const segVec = new THREE.Vector3();
+    const relA = new THREE.Vector3();
+    const relB = new THREE.Vector3();
+    const crossAB = new THREE.Vector3();
+    const originRef = new THREE.Vector3();
+
+    const perturbDist = (d) => (Math.abs(d) < 1e-7 ? 1e-7 : d);
+    const interpEdge = (va, da, vb, db, out) => {
+      const t = da / (da - db);
+      out.copy(va).lerp(vb, t);
+    };
+
+    let totalArea = 0;
+
+    for (let mIdx = 0; mIdx < meshes.length; mIdx++) {
+      const mesh = meshes[mIdx];
+      mesh.updateMatrixWorld?.(true);
+      const geom = mesh.geometry;
+      const posAttr = geom.attributes && geom.attributes.position;
+      if (!posAttr || posAttr.count < 3) continue;
+      const idxAttr = geom.index;
+      const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(posAttr.count / 3);
+      const matWorld = mesh.matrixWorld;
+
+      let signedArea = 0;
+      let hasRef = false;
+
+      for (let t = 0; t < triCount; t++) {
+        const base = t * 3;
+        const i0 = idxAttr ? idxAttr.getX(base) : base;
+        const i1 = idxAttr ? idxAttr.getX(base + 1) : base + 1;
+        const i2 = idxAttr ? idxAttr.getX(base + 2) : base + 2;
+
+        v0.fromBufferAttribute(posAttr, i0).applyMatrix4(matWorld);
+        v1.fromBufferAttribute(posAttr, i1).applyMatrix4(matWorld);
+        v2.fromBufferAttribute(posAttr, i2).applyMatrix4(matWorld);
+
+        const d0 = perturbDist(n.dot(v0) + c);
+        const d1 = perturbDist(n.dot(v1) + c);
+        const d2 = perturbDist(n.dot(v2) + c);
+
+        const s0 = d0 > 0;
+        const s1 = d1 > 0;
+        const s2 = d2 > 0;
+        if (s0 === s1 && s1 === s2) continue;
+
+        let got = 0;
+        if (s0 !== s1) { interpEdge(v0, d0, v1, d1, got === 0 ? pA : pB); got++; }
+        if (s1 !== s2) { interpEdge(v1, d1, v2, d2, got === 0 ? pA : pB); got++; }
+        if (s2 !== s0 && got < 2) { interpEdge(v2, d2, v0, d0, got === 0 ? pA : pB); got++; }
+        if (got < 2) continue;
+
+        if (!hasRef) {
+          originRef.copy(pA);
+          hasRef = true;
+        }
+
+        e1.subVectors(v1, v0);
+        e2.subVectors(v2, v0);
+        triN.crossVectors(e1, e2);
+        edgeDir.crossVectors(n, triN);
+        segVec.subVectors(pB, pA);
+
+        if (segVec.dot(edgeDir) >= 0) {
+          relA.subVectors(pA, originRef);
+          relB.subVectors(pB, originRef);
+        } else {
+          relA.subVectors(pB, originRef);
+          relB.subVectors(pA, originRef);
+        }
+        crossAB.crossVectors(relA, relB);
+        signedArea += 0.5 * n.dot(crossAB);
+      }
+
+      totalArea += Math.abs(signedArea);
+    }
+
+    cachedCutAreaMm2 = totalArea;
+    cachedCutAreaKey = sig;
+    return totalArea;
   }
 
   /** @param {number} ratio  [0..1] or [0..100] */
@@ -1188,6 +1657,8 @@ export function createSectionEngine(ctx = {}) {
   /** @param {'x' | 'y' | 'z'} axis */
   function setSectionAxis(axis) {
     if (axis !== 'x' && axis !== 'y' && axis !== 'z') return sectionAxis;
+    customBaseNormal = null;
+    customAnchorPoint = null;
     sectionAxis = axis;
     secondarySectionAxis = getOrthogonalSecondaryAxis(sectionAxis, secondarySectionAxis);
     if (isSectionActive) {
@@ -1282,6 +1753,10 @@ export function createSectionEngine(ctx = {}) {
   function getCurrentOffsetMm() {
     if (sectionBox.isEmpty()) return 0;
     const center = sectionBox.getCenter(new THREE.Vector3());
+    if (customBaseNormal) {
+      const dist = primaryPlane.normal.dot(center) + primaryPlane.constant;
+      return -dist;
+    }
     const min = sectionBox.min[sectionAxis];
     const max = sectionBox.max[sectionAxis];
     const pos = min + (max - min) * sectionRatio;
@@ -1340,7 +1815,8 @@ export function createSectionEngine(ctx = {}) {
     const offsetVal = document.getElementById('sec-offset-val');
     if (offsetVal) {
       const sign = offsetInUnit >= 0 ? '+' : '';
-      offsetVal.textContent = `${sectionAxis.toUpperCase()}: ${sign}${offsetInUnit.toFixed(unitMeta.decimals)} ${unitMeta.label}`;
+      const axisLbl = customBaseNormal ? 'FACE' : sectionAxis.toUpperCase();
+      offsetVal.textContent = `${axisLbl}: ${sign}${offsetInUnit.toFixed(unitMeta.decimals)} ${unitMeta.label}`;
     }
 
     const dualSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-dual-slider'));
@@ -1351,6 +1827,31 @@ export function createSectionEngine(ctx = {}) {
     const dualOffsetVal = document.getElementById('sec-dual-offset-val');
     if (dualOffsetVal) {
       dualOffsetVal.textContent = `${Math.round(secondarySectionRatio * 100)}%`;
+    }
+
+    const areaReadout = document.getElementById('sec-area-readout');
+    if (areaReadout) {
+      if (!isSectionActive) {
+        areaReadout.textContent = 'Area: -';
+      } else {
+        const areaMm2 = computeApproximateCutAreaMm2();
+        const factorSq = unitMeta.factor * unitMeta.factor;
+        const converted = areaMm2 * factorSq;
+        areaReadout.textContent = `Area: ${converted.toFixed(unitMeta.areaDecimals)} ${unitMeta.label}²`;
+      }
+    }
+
+    const activePill = document.getElementById('btn-section-active-toggle');
+    if (activePill && activePill.classList) {
+      activePill.classList.toggle('active', Boolean(isSectionActive));
+      activePill.setAttribute?.('aria-pressed', String(Boolean(isSectionActive)));
+    }
+
+    if (typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('.sec-cap-style-btn').forEach((btn) => {
+        const styleVal = btn.getAttribute('data-cap-style');
+        btn.classList.toggle('active', styleVal === capStyle);
+      });
     }
   }
 
@@ -1678,14 +2179,19 @@ export function createSectionEngine(ctx = {}) {
   }
 
   function getState() {
+    const cutAreaMm2 = isSectionActive ? computeApproximateCutAreaMm2() : 0;
     return {
       isSectionActive: Boolean(isSectionActive),
       active: Boolean(isDualSectionActive),
       dual: Boolean(isDualSectionActive),
       sectionAxis,
       primaryAxis: sectionAxis,
+      isCustomFaceAligned: Boolean(customBaseNormal),
       sectionFlipped: Boolean(sectionFlipped),
       sectionRatio,
+      offsetMm: getCurrentOffsetMm(),
+      capStyle,
+      cutAreaMm2,
       secondarySectionAxis,
       secondaryAxis: secondarySectionAxis,
       secondarySectionFlipped: Boolean(secondarySectionFlipped),
@@ -1740,13 +2246,17 @@ export function createSectionEngine(ctx = {}) {
   return {
     STENCIL_MASK_PRIMARY,
     STENCIL_MASK_SECONDARY,
+    SECTION_CAP_STYLES,
     getActiveSectionPlanes,
     getState,
     setSectionBox,
     toggleSectionView,
     toggleDualSectionPlane,
     setSectionAxis,
+    alignToFace,
     setPrimaryOffset,
+    setOffsetRatio,
+    nudgeOffsetMm,
     setSecondaryOffset,
     setSecondarySectionOffset: setSecondaryOffset,
     flipPrimaryPlane,
@@ -1756,6 +2266,9 @@ export function createSectionEngine(ctx = {}) {
     getSectionTilt: () => sectionTiltDeg,
     setCapVisible,
     isCapVisible,
+    setCapStyle,
+    getCapStyle: () => capStyle,
+    computeApproximateCutAreaMm2,
     setPlaneHelperVisible,
     isPlaneHelperVisible,
     centerSectionPlane,
@@ -1771,7 +2284,7 @@ export function createSectionEngine(ctx = {}) {
     getStencilGroup: () => sectionStencilGroup,
     getGizmoMesh: () => gizmoMesh,
     getSecondaryGizmoMesh: () => secondaryGizmoMesh,
-    getCapMeshes: () => ({ primaryCapMesh, secondaryCapMesh }),
+    getCapMeshes: () => ({ primaryCapMesh, secondaryCapMesh, primaryPerBodyCaps, secondaryPerBodyCaps }),
     getHelperMeshes: () => ({ primaryHelperMesh, secondaryHelperMesh }),
     getVisualBundles: () => ({ primaryVisuals, secondaryVisuals }),
     getPlanes: () => ({ primaryPlane, secondaryPlane }),

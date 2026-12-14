@@ -146,6 +146,7 @@ export function closestPointsBetweenSegments(p1, q1, p2, q2) {
  * @property {() => number} [getModelDistance]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
  * @property {any} [sectionEngine]
+ * @property {any} [cameraFraming]
  * @property {(payload: Record<string, any>) => boolean | void} [postHostMessage]
  * @property {() => void} [requestRender]
  * @property {(msg: string) => void} [showToast]
@@ -1071,9 +1072,13 @@ export function createMeasureEngine(deps = {}) {
     const rend = _getRenderer();
     if (!mg || mg.children.length === 0 || !cam || !rend || !rend.domElement) return null;
 
-    const rect = rend.domElement.getBoundingClientRect();
-    const mouseX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const mouseY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    const rect = typeof rend.domElement.getBoundingClientRect === 'function'
+      ? rend.domElement.getBoundingClientRect()
+      : { left: 0, top: 0, width: 800, height: 600 };
+    const rectW = rect.width > 0 ? rect.width : 800;
+    const rectH = rect.height > 0 ? rect.height : 600;
+    const mouseX = ((e.clientX - rect.left) / rectW) * 2 - 1;
+    const mouseY = -((e.clientY - rect.top) / rectH) * 2 + 1;
 
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(mouseX, mouseY), cam);
@@ -1083,8 +1088,30 @@ export function createMeasureEngine(deps = {}) {
     mg.traverse((/** @type {any} */ child) => {
       if (child.isMesh && child.name !== 'solidworks_edges' && child.visible) meshes.push(child);
     });
+    if (meshes.length === 0) return null;
 
-    const intersects = ray.intersectObjects(meshes, false);
+    const activeSectionPlanes = _getActiveSectionPlanes();
+    /** @type {Array<{ mat: any, side: any }>} */
+    const savedSides = [];
+    if (activeSectionPlanes.length > 0) {
+      // Ensure FrontSide meshes expose internal cavities/bores behind active section planes
+      for (let i = 0; i < meshes.length; i++) {
+        const mat = /** @type {any} */ (meshes[i].material);
+        if (mat && !Array.isArray(mat) && mat.side !== THREE.DoubleSide) {
+          savedSides.push({ mat, side: mat.side });
+          mat.side = THREE.DoubleSide;
+        }
+      }
+    }
+
+    let intersects;
+    try {
+      intersects = ray.intersectObjects(meshes, false);
+    } finally {
+      for (let i = 0; i < savedSides.length; i++) {
+        savedSides[i].mat.side = savedSides[i].side;
+      }
+    }
     if (!intersects || intersects.length === 0) return null;
 
     let hit = null;
@@ -1096,10 +1123,6 @@ export function createMeasureEngine(deps = {}) {
     }
     if (!hit) return null;
 
-    const localNormal = hit.face ? hit.face.normal.clone() : new THREE.Vector3(0, 1, 0);
-    const normalMatrix = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
-    const worldNormal = localNormal.clone().applyMatrix3(normalMatrix).normalize();
-
     let matchedBrepFace = null;
     if (hit.object && hit.object.userData && hit.object.userData.brepFaces) {
       const tIdx = hit.faceIndex;
@@ -1107,6 +1130,12 @@ export function createMeasureEngine(deps = {}) {
         (f.triangles ? f.triangles.includes(tIdx) : (f.first <= tIdx && tIdx <= f.last))
       );
     }
+
+    const localNormal = (matchedBrepFace && matchedBrepFace.surfaceType === 'plane' && Array.isArray(matchedBrepFace.normal))
+      ? new THREE.Vector3(matchedBrepFace.normal[0], matchedBrepFace.normal[1], matchedBrepFace.normal[2]).normalize()
+      : (hit.face ? hit.face.normal.clone() : new THREE.Vector3(0, 1, 0));
+    const normalMatrix = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+    const worldNormal = localNormal.clone().applyMatrix3(normalMatrix).normalize();
 
     const scaleFactor = _getUniformScaleFromMatrix(hit.object.matrixWorld);
 
@@ -2245,15 +2274,22 @@ export function createMeasureEngine(deps = {}) {
 
     listEl.innerHTML = pinnedMeasurements.map((pin) => `
       <div class="measure-pin-item" data-pin-id="${escapeHtml(pin.id)}">
-        <div class="measure-pin-meta">
+        <button type="button" class="measure-pin-focus-btn measure-pin-meta" data-pin-id="${escapeHtml(pin.id)}" title="Zoom to dimension">
           <span class="measure-pin-title">${escapeHtml(pin.title || 'Dimension')}</span>
           <span class="measure-pin-value">${escapeHtml(pin.valueText || '')}</span>
-        </div>
+        </button>
         <button type="button" class="measure-pin-remove" data-pin-id="${escapeHtml(pin.id)}" title="Remove pin" aria-label="Remove pin">&times;</button>
       </div>
     `).join('');
 
     if (typeof listEl.querySelectorAll === 'function') {
+      listEl.querySelectorAll('.measure-pin-focus-btn').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const id = btn.getAttribute('data-pin-id');
+          if (id) focusPinnedMeasurement(id);
+        });
+      });
       listEl.querySelectorAll('.measure-pin-remove').forEach((btn) => {
         btn.addEventListener('click', (ev) => {
           ev.stopPropagation();
@@ -2469,6 +2505,128 @@ export function createMeasureEngine(deps = {}) {
       color: p.color,
       screenPos: p.screenPos ? Object.assign({}, p.screenPos) : null
     }));
+  }
+
+  /**
+   * Export all pinned dimensions as a CSV or Markdown table string and copy via host-first IPC.
+   * @param {'csv' | 'markdown'} [format='markdown']
+   * @returns {string}
+   */
+  function exportPinnedDimensions(format = 'markdown') {
+    const normalized = String(format || 'markdown').toLowerCase() === 'csv' ? 'csv' : 'markdown';
+    const unit = _getActiveUnit();
+    const meta = getUnitMeta(unit);
+
+    const escapeCsv = (val) => {
+      const str = String(val ?? '');
+      return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+    };
+
+    let output = '';
+    if (normalized === 'csv') {
+      const rows = [`ID,Title,Value,Type,Distance_${meta.label},AnchorX_mm,AnchorY_mm,AnchorZ_mm`];
+      for (let i = 0; i < pinnedMeasurements.length; i++) {
+        const p = pinnedMeasurements[i];
+        const distVal = typeof p.distanceMm === 'number' && Number.isFinite(p.distanceMm)
+          ? (p.distanceMm * meta.factor).toFixed(meta.decimals)
+          : '';
+        const a = p.anchorPoint || new THREE.Vector3();
+        rows.push([
+          escapeCsv(p.id),
+          escapeCsv(p.title || 'Dimension'),
+          escapeCsv(p.valueText || ''),
+          escapeCsv(p.type || 'distance'),
+          escapeCsv(distVal),
+          a.x.toFixed(2),
+          a.y.toFixed(2),
+          a.z.toFixed(2)
+        ].join(','));
+      }
+      output = rows.join('\n');
+    } else {
+      const rows = [
+        '| ID | Title | Value | Type | Anchor (mm) |',
+        '| --- | --- | --- | --- | --- |'
+      ];
+      for (let i = 0; i < pinnedMeasurements.length; i++) {
+        const p = pinnedMeasurements[i];
+        const a = p.anchorPoint || new THREE.Vector3();
+        const anchorStr = `(${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)})`;
+        const safeTitle = String(p.title || 'Dimension').replace(/\|/g, '\\|');
+        const safeValue = String(p.valueText || '').replace(/\|/g, '\\|');
+        rows.push(`| ${p.id} | ${safeTitle} | ${safeValue} | ${p.type || 'distance'} | ${anchorStr} |`);
+      }
+      output = rows.join('\n');
+    }
+
+    if (pinnedMeasurements.length > 0) {
+      const sentIpc = _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: output });
+      if (!sentIpc && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(output).catch(() => {});
+      }
+      _showToast(`Exported ${pinnedMeasurements.length} pinned dimension(s) (${normalized.toUpperCase()})`);
+    } else {
+      _showToast('No pinned dimensions to export');
+    }
+
+    return output;
+  }
+
+  /**
+   * Tween camera smoothly to focus on a pinned dimension by ID.
+   * @param {string} pinId
+   * @returns {boolean}
+   */
+  function focusPinnedMeasurement(pinId) {
+    const pin = pinnedMeasurements.find((p) => p.id === pinId);
+    if (!pin) return false;
+
+    const box = new THREE.Box3();
+    for (let i = 0; i < pin.points.length; i++) {
+      box.expandByPoint(pin.points[i]);
+    }
+    if (pin.anchorPoint) box.expandByPoint(pin.anchorPoint);
+    if (box.isEmpty()) return false;
+
+    const center = pin.anchorPoint ? pin.anchorPoint.clone() : box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3());
+    const span = Math.max(size.x, size.y, size.z, 6);
+    box.expandByScalar(span * 0.65);
+
+    const cam = _getCamera();
+    const controls = _getControls();
+    if (cam) {
+      const viewDir = (controls && controls.target)
+        ? cam.position.clone().sub(controls.target)
+        : new THREE.Vector3(1, 0.85, 1);
+      if (viewDir.lengthSq() < 1e-6) viewDir.set(1, 0.85, 1);
+      viewDir.normalize();
+
+      const dist = (deps.cameraFraming && typeof deps.cameraFraming.computeSafeCameraDistance === 'function')
+        ? deps.cameraFraming.computeSafeCameraDistance(box, 1.55)
+        : Math.max(span * 2.6, _getModelDistance() * 0.35, 14);
+      const targetPos = center.clone().addScaledVector(viewDir, dist);
+
+      if (deps.cameraFraming && typeof deps.cameraFraming.tweenCamera === 'function') {
+        deps.cameraFraming.tweenCamera(targetPos, center, cam.up.clone(), 300);
+      } else {
+        cam.position.copy(targetPos);
+        if (controls && controls.target) {
+          controls.target.copy(center);
+          if (typeof controls.update === 'function') controls.update();
+        } else if (typeof cam.lookAt === 'function') {
+          cam.lookAt(center);
+        }
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      document.querySelectorAll('.measure-pin-item').forEach((el) => {
+        el.classList.toggle('active', el.getAttribute('data-pin-id') === pinId);
+      });
+    }
+    _requestRender();
+    return true;
   }
 
   // =========================================================================
@@ -3733,43 +3891,49 @@ export function createMeasureEngine(deps = {}) {
         pinDistanceMm = cDist;
         pinCanonical = { kind: 'length', distanceMm: cDist, prefix: '' };
       }
-      // 5. Surface + Surface
+      // 5. Surface + Surface (Parallel Distance or Dihedral Angle)
       else if (isSurfaceTarget(e1) && isSurfaceTarget(e2)) {
         const n1 = e1.normal.clone().normalize();
         const n2 = e2.normal.clone().normalize();
-        const dot = Math.abs(n1.dot(n2));
+        const absDot = Math.max(0, Math.min(1, Math.abs(n1.dot(n2))));
 
-        if (dot > 0.96) {
+        if (absDot > 0.999) {
           const diff = e2.point.clone().sub(e1.point);
           const signedGap = diff.dot(n1);
           const gap = Math.abs(signedGap);
           const proj2 = e2.point.clone().addScaledVector(n1, -signedGap);
           drawPointPin(proj2, MEASURE_COLORS.primaryHex);
           drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
-          drawCADDimensionLine(proj2, e2.point, gap, `Gap: ${_formatDim(gap)}`);
+          drawCADDimensionLine(proj2, e2.point, gap, `Parallel: ${_formatDim(gap)}`);
           drawAxisComponentTriad(proj2, e2.point);
 
           if (titleEl) titleEl.innerText = 'Parallel Faces Distance';
-          if (distEl) distEl.innerText = `Thickness / Gap: ${_formatDim(gap)}`;
-          if (deltasEl) deltasEl.innerHTML = `Parallel Planes (Normal Match: ${(dot * 100).toFixed(1)}%)`;
-          if (extraEl) extraEl.style.display = 'none';
+          if (distEl) distEl.innerText = `Parallel: ${_formatDim(gap)}`;
+          if (deltasEl) deltasEl.innerHTML = `<span class="measure-parallel-badge">Parallel Faces (||)</span> &nbsp;Plane-to-Plane: <strong>${_formatDim(gap)}</strong>`;
+          if (extraEl) {
+            extraEl.innerHTML = `Normal Alignment: ${(absDot * 100).toFixed(2)}%`;
+            extraEl.style.display = 'block';
+          }
           if (angleEl) angleEl.style.display = 'none';
-          valTxt = `Gap: ${_formatDim(gap)}`;
+          valTxt = `Parallel: ${_formatDim(gap)}`;
           pinPoints = [proj2.clone(), e2.point.clone()];
           pinDistanceMm = gap;
-          pinCanonical = { kind: 'length', distanceMm: gap, prefix: 'Gap' };
+          pinCanonical = { kind: 'length', distanceMm: gap, prefix: 'Parallel' };
         } else {
           drawPointPin(e1.point, MEASURE_COLORS.primaryHex);
           drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
-          const clamped = Math.max(-1, Math.min(1, n1.dot(n2)));
-          const deg = THREE.MathUtils.radToDeg(Math.acos(clamped));
+          const deg = THREE.MathUtils.radToDeg(Math.acos(absDot));
+          const supplDeg = 180 - deg;
           drawCADDimensionLine(e1.point, e2.point, 0, `∠ ${deg.toFixed(1)}°`);
 
-          if (titleEl) titleEl.innerText = 'Face-to-Face Angle';
-          if (distEl) distEl.innerText = `Angle: ${deg.toFixed(1)}° (${(180 - deg).toFixed(1)}° suppl)`;
+          if (titleEl) titleEl.innerText = 'Face-to-Face Dihedral Angle';
+          if (distEl) distEl.innerText = `Angle: ${deg.toFixed(1)}° (${supplDeg.toFixed(1)}° suppl)`;
           if (deltasEl) deltasEl.innerHTML = `Normal 1: [${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]<br>Normal 2: [${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]`;
           if (extraEl) extraEl.style.display = 'none';
-          if (angleEl) angleEl.style.display = 'none';
+          if (angleEl) {
+            angleEl.innerText = `Dihedral: ${deg.toFixed(1)}° / ${supplDeg.toFixed(1)}°`;
+            angleEl.style.display = 'inline-flex';
+          }
           valTxt = `∠ ${deg.toFixed(1)}°`;
           pinPoints = [e1.point.clone(), e2.point.clone()];
           pinCanonical = { kind: 'angle', angleDeg: deg };
@@ -4551,6 +4715,8 @@ export function createMeasureEngine(deps = {}) {
     removePinnedMeasurement,
     clearPinnedMeasurements,
     getPinnedMeasurements,
+    exportPinnedDimensions,
+    focusPinnedMeasurement,
     updatePinnedBadgePositions,
     refreshPinnedUnits,
     measureWallThickness,
