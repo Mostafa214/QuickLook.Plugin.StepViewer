@@ -1077,16 +1077,16 @@
             </div>
           </div>
           <div class="analysis-card">
-            <div class="analysis-row">
-              <span class="analysis-label">2D Engineering Blueprint</span>
-              <div class="blueprint-btn-group">
-                <button id="btn-preview-blueprint" class="btn-xs" title="Open Interactive 2D Engineering Blueprint Studio">Preview</button>
-                <button id="btn-generate-blueprint" class="btn-xs active" title="Save as High-Resolution 300 DPI PNG Image">Save PNG</button>
-                <button id="btn-blueprint-pdf" class="btn-xs" title="Save as Standard ISO A3 PDF Document">PDF</button>
-                <button id="btn-blueprint-svg" class="btn-xs" title="Export as Scalable Vector Graphics (SVG)">SVG</button>
-              </div>
+            <div class="analysis-row bp-launcher-row">
+              <span class="analysis-label">2D Engineering Drawing</span>
+              <button type="button" id="btn-preview-blueprint" class="btn-xs active bp-studio-launch-btn" title="Open Dedicated 2D Drafting &amp; Blueprint Studio [D]">Open 2D Drawing Studio [D]</button>
             </div>
-            <div class="analysis-subtext">ISO 5457 standard 4-view drawing (Front, Top, Right, Isometric)</div>
+            <div class="bp-quick-export-strip">
+              <button type="button" id="btn-generate-blueprint" class="btn-xs" title="Quick Save as High-Resolution 300 DPI PNG Image">PNG</button>
+              <button type="button" id="btn-blueprint-pdf" class="btn-xs" title="Quick Save as True Vector PDF">Vector PDF</button>
+              <button type="button" id="btn-blueprint-svg" class="btn-xs" title="Quick Export as Scalable Vector Graphics (SVG)">SVG</button>
+            </div>
+            <div class="analysis-subtext">Multi-sheet drafting studio (A4/A3/A2, RealView Iso, DXF, Vector PDF)</div>
           </div>
         </div>
       </div>
@@ -1746,8 +1746,8 @@
             </svg>
           </div>
           <div class="bp-modal-titles">
-            <h2 id="bp-modal-title" class="bp-modal-title">2D Engineering Blueprint Studio</h2>
-            <span class="bp-modal-subtitle">ISO 5457 / ASME Y14.5 • A3 Landscape</span>
+            <h2 id="bp-modal-title" class="bp-modal-title">2D Drafting &amp; Blueprint Studio</h2>
+            <span id="bp-modal-subtitle" class="bp-modal-subtitle">ISO 5457 • A3 Landscape • Scale Auto</span>
           </div>
         </div>
 
@@ -1756,7 +1756,7 @@
             <span class="bp-control-label">PROJECTION</span>
             <div class="bp-seg-group">
               <button type="button" id="btn-bp-proj-first" class="bp-seg-btn active" data-projection="first" aria-pressed="true" title="ISO 128 First-Angle Projection">1st Angle (ISO)</button>
-              <button type="button" id="btn-bp-proj-third" class="bp-seg-btn" data-projection="third" aria-pressed="false" title="ASME Y14.5 Third-Angle Projection">3rd Angle (ASME)</button>
+              <button type="button" id="btn-bp-proj-third" class="bp-seg-btn" data-projection="third" aria-pressed="false" title="ASME Y14.3 Third-Angle Projection">3rd Angle (ASME)</button>
             </div>
           </div>
 
@@ -1769,26 +1769,205 @@
           </div>
         </div>
 
-        <button type="button" id="btn-close-blueprint-modal" class="bp-modal-close" title="Close Studio (Esc)" aria-label="Close Blueprint Studio">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
+        <div class="bp-header-right">
+          <button type="button" id="btn-bp-toggle-sidebar" class="bp-modal-close" aria-expanded="true" aria-controls="bp-studio-sidebar" title="Toggle Drafting Inspector" aria-label="Toggle Drafting Inspector">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2"/>
+              <line x1="9" y1="4" x2="9" y2="20"/>
+            </svg>
+          </button>
+          <button type="button" id="btn-close-blueprint-modal" class="bp-modal-close" title="Close Studio (Esc)" aria-label="Close Blueprint Studio">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+            </svg>
+          </button>
+        </div>
       </header>
 
-      <div class="bp-modal-body">
-        <div id="blueprint-preview-stage" class="bp-paper-stage" aria-live="polite"></div>
+      <div class="bp-modal-workspace">
+        <aside id="bp-studio-sidebar" class="bp-studio-sidebar" aria-label="Drafting Sheet Controls">
+          <section class="bp-side-section">
+            <h3 class="bp-side-heading">Sheet Setup</h3>
+            <div class="bp-side-row">
+              <span class="bp-side-label">Paper</span>
+              <div class="bp-seg-group" role="group" aria-label="Paper Size">
+                <button type="button" id="btn-bp-paper-a4" class="bp-seg-btn" data-paper="A4" aria-pressed="false">A4</button>
+                <button type="button" id="btn-bp-paper-a3" class="bp-seg-btn active" data-paper="A3" aria-pressed="true">A3</button>
+                <button type="button" id="btn-bp-paper-a2" class="bp-seg-btn" data-paper="A2" aria-pressed="false">A2</button>
+              </div>
+            </div>
+            <div class="bp-side-row">
+              <span class="bp-side-label">Orient</span>
+              <div class="bp-seg-group" role="group" aria-label="Sheet Orientation">
+                <button type="button" id="btn-bp-orient-landscape" class="bp-seg-btn active" data-orient="landscape" aria-pressed="true">Landscape</button>
+                <button type="button" id="btn-bp-orient-portrait" class="bp-seg-btn" data-orient="portrait" aria-pressed="false">Portrait</button>
+              </div>
+            </div>
+            <div class="bp-field-row">
+              <label class="bp-side-label" for="bp-scale-select">Scale</label>
+              <select id="bp-scale-select" class="bp-select">
+                <option value="auto">Auto Fit</option>
+                <option value="2:1">2:1</option>
+                <option value="1:1">1:1</option>
+                <option value="1:2">1:2</option>
+                <option value="1:5">1:5</option>
+                <option value="1:10">1:10</option>
+                <option value="1:20">1:20</option>
+                <option value="1:50">1:50</option>
+                <option value="1:100">1:100</option>
+              </select>
+            </div>
+          </section>
+
+          <section class="bp-side-section">
+            <h3 class="bp-side-heading">Views &amp; Orientation</h3>
+            <div class="bp-field-row">
+              <label class="bp-side-label" for="bp-up-axis-select">Up Axis</label>
+              <select id="bp-up-axis-select" class="bp-select">
+                <option value="auto">Auto (Viewport)</option>
+                <option value="Y">Y-Up (Three/STEP)</option>
+                <option value="Z">Z-Up (SolidWorks/STL)</option>
+                <option value="X">X-Up</option>
+              </select>
+            </div>
+            <div class="bp-field-row">
+              <label class="bp-side-label" for="bp-front-dir-select">Front Face</label>
+              <select id="bp-front-dir-select" class="bp-select">
+                <option value="auto">Auto (Up-Axis)</option>
+                <option value="+Z">+Z Front</option>
+                <option value="-Z">-Z Front</option>
+                <option value="+X">+X Front</option>
+                <option value="-X">-X Front</option>
+                <option value="+Y">+Y Front</option>
+                <option value="-Y">-Y Front</option>
+              </select>
+            </div>
+            <div class="bp-check-grid">
+              <label class="bp-check-item" for="chk-bp-view-front"><input type="checkbox" id="chk-bp-view-front" checked /><span>Front</span></label>
+              <label class="bp-check-item" for="chk-bp-view-top"><input type="checkbox" id="chk-bp-view-top" checked /><span>Top</span></label>
+              <label class="bp-check-item" for="chk-bp-view-right"><input type="checkbox" id="chk-bp-view-right" checked /><span>Right</span></label>
+              <label class="bp-check-item" for="chk-bp-view-left"><input type="checkbox" id="chk-bp-view-left" /><span>Left</span></label>
+              <label class="bp-check-item" for="chk-bp-view-iso"><input type="checkbox" id="chk-bp-view-iso" checked /><span>Isometric</span></label>
+            </div>
+            <div class="bp-side-row bp-side-row-stack">
+              <span class="bp-side-label">Isometric Render</span>
+              <div class="bp-seg-group" role="group" aria-label="Isometric Render Mode">
+                <button type="button" id="btn-bp-iso-hlr" class="bp-seg-btn active" aria-pressed="true">Vector HLR</button>
+                <button type="button" id="btn-bp-iso-realview" class="bp-seg-btn" aria-pressed="false">RealView 3D Shaded</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="bp-side-section">
+            <h3 class="bp-side-heading">Detailing &amp; Style</h3>
+            <div class="bp-check-stack">
+              <label class="bp-check-item" for="chk-bp-hidden"><input type="checkbox" id="chk-bp-hidden" checked /><span>Hidden Lines (Dashed)</span></label>
+              <label class="bp-check-item" for="chk-bp-centerlines"><input type="checkbox" id="chk-bp-centerlines" checked /><span>Centerlines &amp; Marks</span></label>
+              <label class="bp-check-item" for="chk-bp-dims"><input type="checkbox" id="chk-bp-dims" checked /><span>Overall Dimensions</span></label>
+              <label class="bp-check-item" for="chk-bp-hole-callouts"><input type="checkbox" id="chk-bp-hole-callouts" checked /><span>Hole Callouts (Ø)</span></label>
+              <label class="bp-check-item" for="chk-bp-qr"><input type="checkbox" id="chk-bp-qr" /><span>Include QR Code</span></label>
+            </div>
+            <div class="bp-side-row bp-side-row-stack">
+              <span class="bp-side-label">Line Weight</span>
+              <div class="bp-seg-group" role="group" aria-label="Line Weight Preset">
+                <button type="button" id="btn-bp-lw-iso" class="bp-seg-btn active" aria-pressed="true">ISO</button>
+                <button type="button" id="btn-bp-lw-bold" class="bp-seg-btn" aria-pressed="false">Bold</button>
+                <button type="button" id="btn-bp-lw-hairline" class="bp-seg-btn" aria-pressed="false">Hairline</button>
+              </div>
+            </div>
+            <div class="bp-side-row bp-side-row-stack">
+              <span class="bp-side-label">Sheet Theme</span>
+              <div class="bp-seg-group" role="group" aria-label="Sheet Theme">
+                <button type="button" id="btn-bp-theme-paper" class="bp-seg-btn active" aria-pressed="true">Paper</button>
+                <button type="button" id="btn-bp-theme-blueprint" class="bp-seg-btn" aria-pressed="false">Navy</button>
+                <button type="button" id="btn-bp-theme-dark" class="bp-seg-btn" aria-pressed="false">Dark</button>
+              </div>
+            </div>
+          </section>
+
+          <details id="bp-titleblock-accordion" class="bp-tb-accordion">
+            <summary class="bp-tb-summary">ISO 7200 Title Block</summary>
+            <div class="bp-tb-fields">
+              <div class="bp-tb-field">
+                <label for="bp-tb-title">Part Title</label>
+                <input type="text" id="bp-tb-title" class="bp-input" />
+              </div>
+              <div class="bp-tb-grid-2">
+                <div class="bp-tb-field">
+                  <label for="bp-tb-drawing-no">Drawing No</label>
+                  <input type="text" id="bp-tb-drawing-no" class="bp-input" />
+                </div>
+                <div class="bp-tb-field">
+                  <label for="bp-tb-revision">Revision</label>
+                  <input type="text" id="bp-tb-revision" class="bp-input" />
+                </div>
+              </div>
+              <div class="bp-tb-grid-2">
+                <div class="bp-tb-field">
+                  <label for="bp-tb-drawn-by">Drawn By</label>
+                  <input type="text" id="bp-tb-drawn-by" class="bp-input" />
+                </div>
+                <div class="bp-tb-field">
+                  <label for="bp-tb-checked-by">Checked By</label>
+                  <input type="text" id="bp-tb-checked-by" class="bp-input" />
+                </div>
+              </div>
+              <div class="bp-tb-field">
+                <label for="bp-tb-company">Company</label>
+                <input type="text" id="bp-tb-company" class="bp-input" />
+              </div>
+              <div class="bp-tb-field">
+                <label for="bp-tb-material">Material</label>
+                <input type="text" id="bp-tb-material" class="bp-input" />
+              </div>
+              <div class="bp-tb-grid-2">
+                <div class="bp-tb-field">
+                  <label for="bp-tb-finish">Finish (Ra)</label>
+                  <input type="text" id="bp-tb-finish" class="bp-input" />
+                </div>
+                <div class="bp-tb-field">
+                  <label for="bp-tb-tolerance">Tolerance</label>
+                  <input type="text" id="bp-tb-tolerance" class="bp-input" />
+                </div>
+              </div>
+              <div class="bp-tb-field">
+                <label for="bp-tb-notes">Notes</label>
+                <input type="text" id="bp-tb-notes" class="bp-input" />
+              </div>
+            </div>
+          </details>
+        </aside>
+
+        <div class="bp-canvas-pane">
+          <div class="bp-zoom-toolbar" role="toolbar" aria-label="Blueprint Canvas Zoom Controls">
+            <button type="button" id="btn-bp-zoom-out" class="bp-zoom-btn" title="Zoom Out">Zoom -</button>
+            <span id="bp-zoom-readout" class="bp-zoom-readout">100%</span>
+            <button type="button" id="btn-bp-zoom-in" class="bp-zoom-btn" title="Zoom In">Zoom +</button>
+            <button type="button" id="btn-bp-zoom-fit" class="bp-zoom-btn" title="Fit Sheet to Viewport">Fit Sheet</button>
+            <button type="button" id="btn-bp-zoom-100" class="bp-zoom-btn" title="Reset Zoom to 100%">100%</button>
+            <span class="bp-zoom-hint">Drag to Pan • Scroll to Zoom</span>
+          </div>
+
+          <div id="bp-loading-indicator" class="bp-status-banner" style="display: none;" aria-live="polite">Generating vector drawing...</div>
+          <div id="bp-error-banner" class="bp-status-banner bp-status-error" style="display: none;" role="alert"></div>
+
+          <div id="bp-stage-viewport" class="bp-stage-viewport">
+            <div id="blueprint-preview-stage" class="bp-paper-stage" aria-live="polite"></div>
+          </div>
+        </div>
       </div>
 
       <footer class="bp-modal-footer">
         <div class="bp-footer-meta">
-          <span class="bp-meta-pill">A3 (420 × 297 mm)</span>
+          <span id="bp-footer-paper-pill" class="bp-meta-pill">A3 (420 × 297 mm)</span>
           <span class="bp-meta-hint">Esc to close</span>
         </div>
         <div class="bp-footer-actions">
-          <button type="button" id="btn-bp-export-svg" class="bp-export-btn" title="Export Vector SVG">Export SVG</button>
-          <button type="button" id="btn-bp-export-pdf" class="bp-export-btn" title="Export ISO A3 PDF Document">Export PDF (A3)</button>
-          <button type="button" id="btn-bp-export-png" class="bp-export-btn bp-export-primary" title="Export High-Resolution 300 DPI PNG">Export PNG (300 DPI)</button>
+          <button type="button" id="btn-bp-copy-png" class="bp-export-btn" title="Copy 300 DPI PNG to Clipboard">Copy PNG</button>
+          <button type="button" id="btn-bp-export-png" class="bp-export-btn bp-export-primary" title="Save High-Resolution 300 DPI PNG">PNG (300 DPI)</button>
+          <button type="button" id="btn-bp-export-pdf" class="bp-export-btn" title="Save True Vector PDF 1.4">Vector PDF</button>
+          <button type="button" id="btn-bp-export-svg" class="bp-export-btn" title="Save Scalable Vector SVG">SVG</button>
+          <button type="button" id="btn-bp-export-dxf" class="bp-export-btn" title="Save Layered AutoCAD / SolidWorks .DXF">DXF (CAD)</button>
         </div>
       </footer>
     </div>

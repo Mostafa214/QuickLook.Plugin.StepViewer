@@ -273,14 +273,57 @@ export function bootstrapCadStudio() {
     showToast
   });
 
+  async function captureBlueprintIsoRealView(opts = {}) {
+    const cam = rendererCore.getCamera();
+    const ctrls = rendererCore.getControls();
+    if (!cam || typeof captureStudio?.executeEngineeringExport !== 'function') return '';
+    const prevPos = cam.position.clone();
+    const prevQuat = cam.quaternion.clone();
+    const prevUp = cam.up.clone();
+    const prevZoom = cam.zoom;
+    const prevTarget = ctrls && ctrls.target ? ctrls.target.clone() : null;
+    try {
+      rendererCore.cameraFraming?.setStandardView?.('iso', { duration: 0 });
+      const sheetTheme = String(opts?.sheetTheme || 'paper').toLowerCase();
+      const backdrop = sheetTheme === 'paper' ? 'white' : (sheetTheme === 'blueprint' ? 'blueprint' : 'dark');
+      return await captureStudio.executeEngineeringExport('memory', '', {
+        mode: backdrop,
+        useRealView: 'on',
+        titleBlockMode: 'none',
+        includeDims: false,
+        includeShadow: true,
+        scale: 1,
+        aspectRatio: '4:3',
+        format: 'jpeg'
+      });
+    } catch (_) {
+      return '';
+    } finally {
+      cam.position.copy(prevPos);
+      cam.quaternion.copy(prevQuat);
+      cam.up.copy(prevUp);
+      cam.zoom = prevZoom;
+      cam.updateProjectionMatrix?.();
+      if (ctrls && prevTarget && ctrls.target) {
+        ctrls.target.copy(prevTarget);
+        ctrls.update?.();
+      }
+      rendererCore.requestRender(2);
+    }
+  }
+
   const blueprintSvgEngine = createBlueprintSvgEngine({
     store: cadStore,
     workerUrl: WORKER_PATHS.blueprint,
     getLoadedFileName: () => activeFileName || 'model',
     getModelBodies: () => rendererCore.getModelBodies(),
+    getModelEdgeFeatures: () => (/** @type {any} */ (rendererCore)).getModelEdgeFeatures?.() || cadStore.get('modelEdgeFeatures') || [],
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
+    getUpAxis: () => rendererCore.upAxisController?.getEffectiveAxisId?.() || cadStore.get('effectiveUpAxis') || 'Y',
     materialsEngine: rendererCore.materialsEngine,
     sectionEngine: rendererCore.sectionEngine,
+    getCaptureStudio: () => captureStudio,
+    captureIsoRealViewRender: (opts) => captureBlueprintIsoRealView(opts),
     postHostMessage: (msg) => rendererCore.notifyHost(msg),
     showToast
   });

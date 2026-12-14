@@ -1,13 +1,9 @@
 /**
- * QuickLook CAD Studio v4 - 2D Vector Blueprint Generator Engine (Three.js 0.187.0 ESM)
+ * QuickLook CAD Studio v4.5 - 2D Drafting & Blueprint Studio Engine (Three.js 0.187.0 ESM)
  *
- * Wave 2B thin wrapper over shared `../core/blueprintCore.js`:
- * - Delegates all HLR, ISO 128-30 truncated-cone First-Angle / ASME Third-Angle layout,
- *   world-space BVH ray distance + grazing-face handling, active section-plane clipping,
- *   sanitized XML text, and `v4.0` title block generation to `blueprintCore.js`.
- * - Offloads HLR to `blueprintWorker.js` with per-model BVH caching (and sync fallback).
- * - Replaces legacy 1500ms `setTimeout` export lock with strict `try / finally`.
- * - Exposes `openBlueprintPreview`, `closeBlueprintPreview`, and `refreshBlueprintPreview`.
+ * Integrates `blueprintCore.js` Vector Drawing IR + `blueprintWorker.js` off-thread HLR
+ * with `blueprintPdfVector.js` (True Vector PDF 1.4) and `blueprintDxfExporter.js` (R12 DXF),
+ * plus Pan/Zoom drafting canvas, Hybrid RealView Isometric Inset, and editable ISO 7200 Title Block.
  */
 
 import * as THREE from 'three';
@@ -15,13 +11,26 @@ import {
   SVG_WIDTH,
   SVG_HEIGHT,
   TITLE_BLOCK_VERSION,
-  assembleBlueprintSvg,
-  getOrBuildMeshBVH
+  assembleBlueprintDocument,
+  getOrBuildMeshBVH,
+  resolvePaperSpec,
+  resolveSheetTheme
 } from '../core/blueprintCore.js';
+import { buildVectorPdfDataUrl } from './blueprintPdfVector.js';
+import { buildBlueprintDxf } from './blueprintDxfExporter.js';
 import { cadStore, getUnitMeta } from '../core/cadStore.js';
 import { escapeXml, sanitizeFilename } from '../core/sanitize.js';
 
 export { TITLE_BLOCK_VERSION, escapeXml };
+
+const MIN_STAGE_ZOOM = 0.5;
+const MAX_STAGE_ZOOM = 4.0;
+const BRAND_KEYS = Object.freeze({
+  company: 'stepviewer_snap_company',
+  engineer: 'stepviewer_snap_engineer',
+  revision: 'stepviewer_snap_revision',
+  logo: 'stepviewer_snap_logo'
+});
 
 /**
  * Properly walks JPEG segments using 16-bit segment lengths to find true SOF dimensions.
@@ -129,22 +138,50 @@ export function jpegToPdfBytes(jpegDataUrl, widthPt, heightPt) {
   return result;
 }
 
+/** @param {string} key */
+function readLocalPref(key) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      return localStorage.getItem(key) || '';
+    }
+  } catch (_) {
+    // Ignore storage access errors in restricted modes
+  }
+  return '';
+}
+
+/** @param {string} key @param {string} val */
+function writeLocalPref(key, val) {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.setItem(key, String(val || ''));
+    }
+  } catch (_) {
+    // Ignore storage quota or access errors
+  }
+}
+
 /**
  * @typedef {Object} BlueprintEngineDeps
  * @property {any} [store]
  * @property {any[]} [modelBodies]
  * @property {() => any[]} [getModelBodies]
+ * @property {() => any[]} [getModelEdgeFeatures]
  * @property {() => string} [getLoadedFileName]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
+ * @property {() => string} [getUpAxis]
  * @property {any} [sectionEngine]
  * @property {any} [materialsEngine]
+ * @property {any} [captureStudio]
+ * @property {() => any} [getCaptureStudio]
+ * @property {(opts?: Record<string, any>) => Promise<string>} [captureIsoRealViewRender]
  * @property {string} [workerUrl]
  * @property {(payload: any) => boolean | void} [postHostMessage]
  * @property {(msg: string) => void} [showToast]
  */
 
 /**
- * Create an isolated 2D Vector Blueprint Engine instance.
+ * Create an isolated 2D Drafting & Blueprint Studio Engine instance.
  * @param {BlueprintEngineDeps} [deps]
  */
 export function createBlueprintSvgEngine(deps = {}) {
@@ -152,8 +189,43 @@ export function createBlueprintSvgEngine(deps = {}) {
   const workerUrl = deps.workerUrl || 'dist/workers/blueprintWorker.js';
 
   const studioState = {
-    projection: 'first',
-    showHiddenLines: true
+    projection: /** @type {'first'|'third'} */ ('first'),
+    showHiddenLines: true,
+    showCenterlines: true,
+    showDimensions: true,
+    showHoleCallouts: true,
+    includeQR: false,
+    paperSize: /** @type {'A4'|'A3'|'A2'} */ ('A3'),
+    orientation: /** @type {'landscape'|'portrait'} */ ('landscape'),
+    scaleOverride: 'auto',
+    upAxis: 'auto',
+    frontDir: 'auto',
+    enabledViews: {
+      front: true,
+      top: true,
+      right: true,
+      left: false,
+      iso: true
+    },
+    isoMode: /** @type {'hlr'|'realview'} */ ('hlr'),
+    lineWeightPreset: /** @type {'iso'|'bold'|'hairline'} */ ('iso'),
+    sheetTheme: /** @type {'paper'|'blueprint'|'dark'} */ ('paper'),
+    titleBlock: {
+      title: '',
+      drawingNo: 'STP-DWG-01',
+      revision: TITLE_BLOCK_VERSION,
+      drawnBy: '',
+      checkedBy: '',
+      company: '',
+      material: '',
+      finishRa: 'Ra 1.6 µm',
+      tolerance: 'ISO 2768-mK',
+      notes: ''
+    },
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+    sidebarCollapsed: false
   };
 
   /** @type {Worker|null} */
@@ -163,16 +235,40 @@ export function createBlueprintSvgEngine(deps = {}) {
   let lastCachedWorkerModelKey = '';
   let previewSeq = 0;
   let isExportInProgress = false;
+  let listenersBound = false;
+  /** @type {ReturnType<typeof setTimeout>|null} */
+  let titleBlockDebounceTimer = null;
+  /** @type {string|null} */
+  let lastBlueprintSvg = null;
+  /** @type {any} */
+  let lastBlueprintDoc = null;
+  /** @type {string} */
+  let lastGeneratedStateKey = '';
+  /** @type {string} */
+  let cachedIsoRealViewKey = '';
+  /** @type {string} */
+  let cachedIsoRealViewDataUrl = '';
   /** @type {Map<number, { resolve: Function, reject: Function }>} */
   const bpPendingRequests = new Map();
   /** @type {Array<() => void>} */
   const unsubscribers = [];
+  /** @type {Array<() => void>} */
+  const domCleanupFns = [];
 
   function _getModelBodies() {
     if (typeof deps.getModelBodies === 'function') return deps.getModelBodies() || [];
     if (Array.isArray(deps.modelBodies)) return deps.modelBodies;
     const b = store.get('modelBodies');
     return Array.isArray(b) ? b : [];
+  }
+
+  function _getEdgeFeatures() {
+    if (typeof deps.getModelEdgeFeatures === 'function') {
+      const f = deps.getModelEdgeFeatures();
+      if (Array.isArray(f)) return f;
+    }
+    const stored = store.get('modelEdgeFeatures');
+    return Array.isArray(stored) ? stored : [];
   }
 
   function _showToast(msg) {
@@ -203,6 +299,70 @@ export function createBlueprintSvgEngine(deps = {}) {
     if (bodies.length === 1 && bodies[0] && bodies[0].name) return String(bodies[0].name);
     if (bodies.length > 1) return `Assembly_${bodies.length}_Bodies`;
     return 'CAD_Model';
+  }
+
+  function _getCaptureStudio() {
+    if (typeof deps.getCaptureStudio === 'function') return deps.getCaptureStudio() || null;
+    return deps.captureStudio || null;
+  }
+
+  function _syncBrandingAndSwSeed() {
+    const cap = _getCaptureStudio();
+    const capState = typeof cap?.getState === 'function' ? cap.getState() : null;
+    const lsCompany = capState?.snapCompanyName || readLocalPref(BRAND_KEYS.company);
+    const lsEngineer = capState?.snapEngineerName || readLocalPref(BRAND_KEYS.engineer);
+    const lsRev = capState?.snapRevision || readLocalPref(BRAND_KEYS.revision);
+
+    const swMeta = store.get('swMetadata');
+    const customProps = swMeta && typeof swMeta === 'object' ? (swMeta.customProperties || swMeta.properties || swMeta) : null;
+    const pickSw = (/** @type {string[]} */ keys) => {
+      if (!customProps || typeof customProps !== 'object') return '';
+      for (const k of keys) {
+        for (const [pk, pv] of Object.entries(customProps)) {
+          if (pk.toLowerCase() === k.toLowerCase() && pv !== undefined && pv !== null && String(pv).trim()) {
+            return String(pv).trim();
+          }
+        }
+      }
+      return '';
+    };
+
+    if (!studioState.titleBlock.company) {
+      studioState.titleBlock.company = lsCompany || pickSw(['Company', 'Organization']) || '';
+    }
+    if (!studioState.titleBlock.drawnBy) {
+      studioState.titleBlock.drawnBy = lsEngineer || pickSw(['Author', 'DrawnBy', 'Engineer', 'Drawn By']) || '';
+    }
+    if (!studioState.titleBlock.checkedBy) {
+      studioState.titleBlock.checkedBy = pickSw(['CheckedBy', 'Checked By', 'ApprovedBy']) || '';
+    }
+    if (studioState.titleBlock.revision === TITLE_BLOCK_VERSION) {
+      const seedRev = pickSw(['Revision', 'Rev']) || (lsRev && lsRev !== 'REV 4.5' ? lsRev : '');
+      if (seedRev) studioState.titleBlock.revision = seedRev;
+    }
+    const swDwg = pickSw(['PartNo', 'DrawingNo', 'Number', 'DocumentNumber']);
+    if (studioState.titleBlock.drawingNo === 'STP-DWG-01' && swDwg) {
+      studioState.titleBlock.drawingNo = swDwg;
+    }
+    if (!studioState.titleBlock.material) {
+      const swMat = pickSw(['Material', 'SW-Material']);
+      if (swMat) studioState.titleBlock.material = swMat;
+    }
+    if (!studioState.titleBlock.finishRa || studioState.titleBlock.finishRa === 'Ra 1.6 µm') {
+      const swFinish = pickSw(['Finish', 'SurfaceFinish']);
+      if (swFinish) studioState.titleBlock.finishRa = swFinish;
+    }
+    if (!studioState.titleBlock.notes) {
+      const swNotes = pickSw(['Description', 'Notes', 'Comment']);
+      if (swNotes) studioState.titleBlock.notes = swNotes.slice(0, 72);
+    }
+  }
+
+  function _resolveBrandingLogoDataUrl() {
+    const cap = _getCaptureStudio();
+    const capState = typeof cap?.getState === 'function' ? cap.getState() : null;
+    const raw = capState?.snapCompanyLogoDataUrl || readLocalPref(BRAND_KEYS.logo) || '';
+    return typeof raw === 'string' && raw.startsWith('data:image/') ? raw : '';
   }
 
   function _resolveTitleBlockMetadata(explicitUnit) {
@@ -237,6 +397,64 @@ export function createBlueprintSvgEngine(deps = {}) {
       materialText: rawMatName,
       dateStr: new Date().toISOString().split('T')[0],
       unitMeta: getUnitMeta(unit)
+    };
+  }
+
+  /**
+   * Build the full BlueprintCore metadata payload merging `studioState` and explicit `opts`.
+   * @param {Record<string, any>} [opts]
+   */
+  function _buildBlueprintMeta(opts = {}) {
+    _syncBrandingAndSwSeed();
+    const baseMeta = _resolveTitleBlockMetadata(opts.unit);
+    const activeUpAxis = opts.upAxis && opts.upAxis !== 'auto'
+      ? opts.upAxis
+      : (studioState.upAxis !== 'auto'
+        ? studioState.upAxis
+        : (typeof deps.getUpAxis === 'function' ? deps.getUpAxis() : (store.get('effectiveUpAxis') || 'Y')));
+
+    const tbOverride = opts.titleBlock && typeof opts.titleBlock === 'object' ? opts.titleBlock : {};
+    const mergedTb = {
+      ...studioState.titleBlock,
+      ...tbOverride
+    };
+    if (!mergedTb.title) mergedTb.title = baseMeta.partName;
+    if (!mergedTb.material) mergedTb.material = baseMeta.materialText;
+
+    const mergedViews = {
+      ...studioState.enabledViews,
+      ...(opts.enabledViews && typeof opts.enabledViews === 'object' ? opts.enabledViews : {})
+    };
+
+    const isoMode = opts.isoMode || studioState.isoMode;
+    const sheetTheme = opts.sheetTheme || studioState.sheetTheme;
+    const rvKey = `${_computeModelKey(_getModelBodies())}|${sheetTheme}|${activeUpAxis}`;
+    const resolvedIsoDataUrl = opts.isoRenderDataUrl
+      || (isoMode === 'realview' && cachedIsoRealViewKey === rvKey ? cachedIsoRealViewDataUrl : '');
+
+    return {
+      ...baseMeta,
+      projection: opts.projection === 'third' ? 'third' : (opts.projection === 'first' ? 'first' : studioState.projection),
+      showHiddenLines: opts.showHiddenLines !== undefined ? Boolean(opts.showHiddenLines) : studioState.showHiddenLines,
+      showCenterlines: opts.showCenterlines !== undefined ? Boolean(opts.showCenterlines) : studioState.showCenterlines,
+      showDimensions: opts.showDimensions !== undefined ? Boolean(opts.showDimensions) : studioState.showDimensions,
+      showHoleCallouts: opts.showHoleCallouts !== undefined ? Boolean(opts.showHoleCallouts) : studioState.showHoleCallouts,
+      includeQR: opts.includeQR !== undefined ? Boolean(opts.includeQR) : studioState.includeQR,
+      qrText: opts.qrText || '',
+      paperSize: opts.paperSize || studioState.paperSize,
+      orientation: opts.orientation || studioState.orientation,
+      scaleOverride: opts.scaleOverride !== undefined ? opts.scaleOverride : studioState.scaleOverride,
+      upAxis: activeUpAxis,
+      frontDir: opts.frontDir !== undefined ? opts.frontDir : studioState.frontDir,
+      enabledViews: mergedViews,
+      isoMode,
+      isoRenderDataUrl: resolvedIsoDataUrl,
+      lineWeightPreset: opts.lineWeightPreset || studioState.lineWeightPreset,
+      sheetTheme,
+      sectionPlane: opts.sectionPlane !== undefined ? opts.sectionPlane : _getPrimarySectionPlaneSpec(),
+      edgeFeatures: Array.isArray(opts.edgeFeatures) ? opts.edgeFeatures : _getEdgeFeatures(),
+      companyLogoDataUrl: opts.companyLogoDataUrl !== undefined ? opts.companyLogoDataUrl : _resolveBrandingLogoDataUrl(),
+      titleBlock: mergedTb
     };
   }
 
@@ -287,20 +505,28 @@ export function createBlueprintSvgEngine(deps = {}) {
     return parts.join('|');
   }
 
-  /** @param {Record<string, any>} [options] */
-  function generateBlueprintSvg(options = {}) {
+  function _computeStateSignature(bodies) {
+    return JSON.stringify({
+      modelKey: _computeModelKey(bodies),
+      unit: store.get('currentUnit') || 'mm',
+      section: _getPrimarySectionPlaneSpec(),
+      state: studioState
+    });
+  }
+
+  /**
+   * Generate `{ svg, doc }` synchronously.
+   * @param {Record<string, any>} [options]
+   */
+  function generateBlueprintDocument(options = {}) {
     const bodies = _getModelBodies();
     if (!bodies || bodies.length === 0) {
       _showToast('No CAD model loaded to generate blueprint');
       return null;
     }
 
-    /** @type {Record<string, any>} */
     const opts = options && typeof options === 'object' ? options : {};
-    const meta = _resolveTitleBlockMetadata(opts.unit);
-    meta.projection = opts.projection === 'third' ? 'third' : 'first';
-    meta.showHiddenLines = opts.showHiddenLines !== false;
-    meta.sectionPlane = opts.sectionPlane !== undefined ? opts.sectionPlane : _getPrimarySectionPlaneSpec();
+    const meta = _buildBlueprintMeta(opts);
 
     return _withAssembledBodyTransforms(() => {
       /** @type {Array<{ mesh: THREE.Mesh, bvh: any, invMatrixWorld: THREE.Matrix4 }>} */
@@ -316,8 +542,20 @@ export function createBlueprintSvgEngine(deps = {}) {
         }
       }
       if (bodyContexts.length === 0) return null;
-      return assembleBlueprintSvg(bodyContexts, meta);
+      const result = assembleBlueprintDocument(bodyContexts, meta);
+      if (result) {
+        lastBlueprintSvg = result.svg;
+        lastBlueprintDoc = result.doc;
+        lastGeneratedStateKey = _computeStateSignature(bodies);
+      }
+      return result;
     });
+  }
+
+  /** @param {Record<string, any>} [options] */
+  function generateBlueprintSvg(options = {}) {
+    const res = generateBlueprintDocument(options);
+    return res ? res.svg : null;
   }
 
   function _getBlueprintWorker() {
@@ -331,7 +569,7 @@ export function createBlueprintSvgEngine(deps = {}) {
         const pending = bpPendingRequests.get(msg.id);
         if (!pending) return;
         bpPendingRequests.delete(msg.id);
-        if (msg.ok) pending.resolve(msg.svg);
+        if (msg.ok) pending.resolve({ svg: msg.svg || null, doc: msg.doc || null });
         else pending.reject(new Error(msg.error || 'Blueprint worker failed'));
       };
       bpWorker.onerror = function (err) {
@@ -383,41 +621,80 @@ export function createBlueprintSvgEngine(deps = {}) {
     });
   }
 
-  /** @param {Record<string, any>} [options] */
-  function generateBlueprintSvgAsync(options = {}) {
+  /**
+   * Capture a matching Isometric RealView render once per (modelKey, sheetTheme, upAxis).
+   * @param {Record<string, any>} meta
+   * @param {string} modelKey
+   */
+  async function _resolveIsoRealViewDataUrl(meta, modelKey) {
+    if (meta.isoMode !== 'realview') return '';
+    if (typeof meta.isoRenderDataUrl === 'string' && meta.isoRenderDataUrl.startsWith('data:image/')) {
+      return meta.isoRenderDataUrl;
+    }
+    if (typeof deps.captureIsoRealViewRender !== 'function') return '';
+    const cacheKey = `${modelKey}|${meta.sheetTheme}|${meta.upAxis}`;
+    if (cachedIsoRealViewKey === cacheKey && cachedIsoRealViewDataUrl) {
+      return cachedIsoRealViewDataUrl;
+    }
+    try {
+      const url = await deps.captureIsoRealViewRender({
+        sheetTheme: meta.sheetTheme,
+        upAxis: meta.upAxis
+      });
+      if (typeof url === 'string' && url.startsWith('data:image/')) {
+        cachedIsoRealViewKey = cacheKey;
+        cachedIsoRealViewDataUrl = url;
+        return url;
+      }
+    } catch (_) {
+      // Fallback safely to vector HLR if capture fails
+    }
+    return '';
+  }
+
+  /**
+   * Generate `{ svg, doc }` asynchronously via Web Worker (with sync fallback).
+   * @param {Record<string, any>} [options]
+   */
+  async function generateBlueprintDocumentAsync(options = {}) {
     const bodies = _getModelBodies();
     if (!bodies || bodies.length === 0) {
       _showToast('No CAD model loaded to generate blueprint');
-      return Promise.resolve(null);
+      return null;
     }
 
-    /** @type {Record<string, any>} */
     const opts = options && typeof options === 'object' ? options : {};
+    const meta = _buildBlueprintMeta(opts);
+    const modelKey = _computeModelKey(bodies);
+    if (meta.isoMode === 'realview') {
+      const rvUrl = await _resolveIsoRealViewDataUrl(meta, modelKey);
+      if (rvUrl) meta.isoRenderDataUrl = rvUrl;
+    }
+
     const worker = _getBlueprintWorker();
     if (!worker) {
-      return Promise.resolve(generateBlueprintSvg(opts));
+      return generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl });
     }
 
-    const meta = _resolveTitleBlockMetadata(opts.unit);
-    meta.projection = opts.projection === 'third' ? 'third' : 'first';
-    meta.showHiddenLines = opts.showHiddenLines !== false;
-    meta.sectionPlane = opts.sectionPlane !== undefined ? opts.sectionPlane : _getPrimarySectionPlaneSpec();
-
-    const modelKey = _computeModelKey(bodies);
     const needsGeometry = !modelKey || modelKey !== lastCachedWorkerModelKey;
     const { serialized, bodyMatrices, transferables } = _serializeBodiesForWorker(needsGeometry);
-    if (bodyMatrices.length === 0) return Promise.resolve(null);
+    if (bodyMatrices.length === 0) return null;
 
     return new Promise((resolve) => {
       const id = ++bpReqCounter;
       bpPendingRequests.set(id, {
-        resolve: (/** @type {string|null} */ svg) => {
+        resolve: (/** @type {{ svg: string|null, doc: any }|null} */ res) => {
           lastCachedWorkerModelKey = modelKey;
-          resolve(svg);
+          if (res && res.svg) {
+            lastBlueprintSvg = res.svg;
+            lastBlueprintDoc = res.doc || null;
+            lastGeneratedStateKey = _computeStateSignature(bodies);
+          }
+          resolve(res);
         },
         reject: () => {
           lastCachedWorkerModelKey = '';
-          resolve(generateBlueprintSvg(opts));
+          resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
         }
       });
       worker.postMessage({
@@ -433,7 +710,18 @@ export function createBlueprintSvgEngine(deps = {}) {
     });
   }
 
-  function convertSvgToPngDataUrl(svgString, scale = 2) {
+  /** @param {Record<string, any>} [options] */
+  async function generateBlueprintSvgAsync(options = {}) {
+    const res = await generateBlueprintDocumentAsync(options);
+    return res ? res.svg : null;
+  }
+
+  /**
+   * Rasterize an SVG drawing to PNG data URL at 300 DPI for the active paper size.
+   * @param {string} svgString
+   * @param {any} [doc]
+   */
+  function convertSvgToPngDataUrl(svgString, doc = null) {
     return new Promise((resolve, reject) => {
       if (typeof Image === 'undefined' || typeof document === 'undefined') {
         const NodeBuffer = /** @type {any} */ (globalThis).Buffer;
@@ -441,8 +729,10 @@ export function createBlueprintSvgEngine(deps = {}) {
         return;
       }
       try {
-        const width = SVG_WIDTH * scale;
-        const height = SVG_HEIGHT * scale;
+        const paper = doc?.paper || resolvePaperSpec(studioState.paperSize, studioState.orientation);
+        const themeBg = doc?.theme?.bg || resolveSheetTheme(studioState.sheetTheme).bg || '#ffffff';
+        const width = Math.min(4961, Math.max(SVG_WIDTH, Math.round((paper.widthMm / 25.4) * 300)));
+        const height = Math.min(4961, Math.max(SVG_HEIGHT, Math.round((paper.heightMm / 25.4) * 300)));
         const img = new Image();
         const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
         const url = URL.createObjectURL(blob);
@@ -453,7 +743,7 @@ export function createBlueprintSvgEngine(deps = {}) {
             canvas.height = height;
             const ctx = canvas.getContext('2d');
             if (ctx) {
-              ctx.fillStyle = '#ffffff';
+              ctx.fillStyle = themeBg;
               ctx.fillRect(0, 0, width, height);
               ctx.drawImage(img, 0, 0, width, height);
             }
@@ -472,47 +762,53 @@ export function createBlueprintSvgEngine(deps = {}) {
     });
   }
 
-  function convertSvgToPdfDataUrl(svgString, scale = 2) {
-    return new Promise((resolve, reject) => {
-      if (typeof Image === 'undefined' || typeof document === 'undefined') {
-        const NodeBuffer = /** @type {any} */ (globalThis).Buffer;
-        resolve('data:application/pdf;base64,' + (NodeBuffer ? NodeBuffer.from('%PDF-1.4\n').toString('base64') : ''));
-        return;
-      }
+  /**
+   * Convert non-JPEG image entries in `doc.layers.images` to JPEG data URLs in browser contexts
+   * so the PDF 1.4 `/DCTDecode` pipeline embeds PNG RealView insets and company logos cleanly.
+   * @param {any} doc
+   * @returns {Promise<Record<string, string>>}
+   */
+  async function _prepareJpegOverridesForDoc(doc) {
+    /** @type {Record<string, string>} */
+    const out = {};
+    const imgs = doc?.layers?.images;
+    if (!Array.isArray(imgs) || imgs.length === 0) return out;
+    if (typeof Image === 'undefined' || typeof document === 'undefined') return out;
+
+    for (const item of imgs) {
+      if (!item || typeof item.dataUrl !== 'string' || !item.role) continue;
+      if (item.dataUrl.startsWith('data:image/jpeg;base64,')) continue;
+      if (!item.dataUrl.startsWith('data:image/')) continue;
       try {
-        const width = SVG_WIDTH * scale;
-        const height = SVG_HEIGHT * scale;
-        const img = new Image();
-        const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        img.onload = () => {
-          try {
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-              ctx.fillStyle = '#ffffff';
-              ctx.fillRect(0, 0, width, height);
-              ctx.drawImage(img, 0, 0, width, height);
+        const jpegUrl = await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, img.naturalWidth || Math.round(item.w * 2) || 400);
+              canvas.height = Math.max(1, img.naturalHeight || Math.round(item.h * 2) || 300);
+              const ctx = canvas.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                resolve(canvas.toDataURL('image/jpeg', 0.92));
+              } else {
+                resolve('');
+              }
+            } catch (_) {
+              resolve('');
             }
-            URL.revokeObjectURL(url);
-            const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.95);
-            const pdfBytes = jpegToPdfBytes(jpegDataUrl, 1191, 842);
-            const chunkParts = [];
-            for (let i = 0; i < pdfBytes.length; i++) chunkParts.push(String.fromCharCode(pdfBytes[i]));
-            resolve('data:application/pdf;base64,' + btoa(chunkParts.join('')));
-          } catch (e) {
-            URL.revokeObjectURL(url);
-            reject(e);
-          }
-        };
-        img.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
-        img.src = url;
-      } catch (err) {
-        reject(err);
+          };
+          img.onerror = () => resolve('');
+          img.src = item.dataUrl;
+        });
+        if (jpegUrl) out[item.role] = jpegUrl;
+      } catch (_) {
+        // Skip image on failure rather than aborting vector PDF export
       }
-    });
+    }
+    return out;
   }
 
   function _encodeSvgDataUrl(svgData) {
@@ -526,63 +822,110 @@ export function createBlueprintSvgEngine(deps = {}) {
     return 'data:image/svg+xml;base64,' + btoa(bin);
   }
 
+  function _postHost(msg) {
+    if (typeof deps.postHostMessage === 'function') {
+      if (deps.postHostMessage(msg) !== false) return true;
+    }
+    const win = typeof window !== 'undefined' ? /** @type {any} */ (window) : null;
+    if (win && win.chrome && win.chrome.webview && typeof win.chrome.webview.postMessage === 'function') {
+      win.chrome.webview.postMessage(msg);
+      return true;
+    }
+    return false;
+  }
+
+  /** @param {string} href @param {string} filename */
+  function _triggerBrowserDownload(href, filename) {
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  }
+
+  function _buildDefaultExportFilename(ext, customFilename = null) {
+    const rawBase = _getResolvedModelFileName().replace(/^.*[\\/]/, '').replace(/\.[^/.]+$/, '').trim() || 'CAD_Model';
+    const safeBaseName = sanitizeFilename(rawBase, 'CAD_Model');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const defaultFilename = `${safeBaseName}_Blueprint_${dateStr}.${ext}`;
+    return customFilename ? sanitizeFilename(customFilename, defaultFilename) : defaultFilename;
+  }
+
   /**
-   * Export blueprint as PNG, PDF, or SVG with strict try/finally re-entrancy lock (no 1500ms timer).
+   * Ensure a fresh `{ svg, doc }` pair respecting `options` or current `studioState`.
+   * @param {Record<string, any>|null} options
+   */
+  async function _resolveExportDocAndSvg(options) {
+    const hasExplicitOpts = Boolean(options && typeof options === 'object');
+    const curKey = _computeStateSignature(_getModelBodies());
+    if (!hasExplicitOpts && lastBlueprintSvg && lastBlueprintDoc && lastGeneratedStateKey === curKey) {
+      return { svg: lastBlueprintSvg, doc: lastBlueprintDoc };
+    }
+    const svgOptions = hasExplicitOpts ? options : undefined;
+    return await generateBlueprintDocumentAsync(svgOptions || {});
+  }
+
+  /**
+   * Export blueprint as `png`, `pdf` (True Vector PDF 1.4), `svg`, or `dxf` (Layered R12 DXF)
+   * with strict `try / finally` re-entrancy lock.
+   * @param {'png'|'pdf'|'svg'|'dxf'|string} [format='png']
+   * @param {string|null} [filename=null]
+   * @param {Record<string, any>|null} [options=null]
    */
   async function downloadBlueprint(format = 'png', filename = null, options = null) {
     if (isExportInProgress) return false;
     isExportInProgress = true;
     try {
-      const svgOptions = options && typeof options === 'object'
-        ? options
-        : { projection: studioState.projection, showHiddenLines: studioState.showHiddenLines };
-      const svgData = typeof Worker === 'function'
-        ? await generateBlueprintSvgAsync(svgOptions)
-        : generateBlueprintSvg(svgOptions);
-      if (!svgData) return false;
+      const result = await _resolveExportDocAndSvg(options);
+      if (!result || !result.svg) return false;
 
-      const rawBase = _getResolvedModelFileName().replace(/^.*[\\/]/, '').replace(/\.[^/.]+$/, '').trim() || 'CAD_Model';
-      const safeBaseName = sanitizeFilename(rawBase, 'CAD_Model');
-      const dateStr = new Date().toISOString().slice(0, 10);
       const ext = String(format || 'png').toLowerCase();
-      const defaultFilename = `${safeBaseName}_Blueprint_${dateStr}.${ext}`;
-      const safeFilename = filename ? sanitizeFilename(filename, defaultFilename) : defaultFilename;
+      const safeFilename = _buildDefaultExportFilename(ext, filename);
+
+      if (ext === 'dxf') {
+        const dxfString = buildBlueprintDxf(result.doc);
+        const hostMsg = {
+          type: 'SAVE_FILE',
+          action: 'SAVE_FILE',
+          format: 'dxf',
+          fileName: safeFilename,
+          defaultName: safeFilename,
+          data: dxfString,
+          mimeType: 'application/dxf'
+        };
+        if (!_postHost(hostMsg)) {
+          const dxfUrl = typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(new Blob([dxfString], { type: 'application/dxf' }))
+            : 'data:application/dxf;charset=utf-8,' + encodeURIComponent(dxfString);
+          _triggerBrowserDownload(dxfUrl, safeFilename);
+        }
+        _showToast(`CAD DXF exported (${safeFilename})`);
+        return true;
+      }
 
       let payloadDataUrl;
-      try {
-        if (ext === 'png') payloadDataUrl = await convertSvgToPngDataUrl(svgData, 2);
-        else if (ext === 'pdf') payloadDataUrl = await convertSvgToPdfDataUrl(svgData, 2);
-        else payloadDataUrl = _encodeSvgDataUrl(svgData);
-      } catch (_) {
-        payloadDataUrl = _encodeSvgDataUrl(svgData);
+      if (ext === 'png') {
+        payloadDataUrl = await convertSvgToPngDataUrl(result.svg, result.doc);
+      } else if (ext === 'pdf') {
+        const jpegDataUrls = await _prepareJpegOverridesForDoc(result.doc);
+        payloadDataUrl = buildVectorPdfDataUrl(result.doc, { jpegDataUrls });
+      } else {
+        payloadDataUrl = _encodeSvgDataUrl(result.svg);
       }
 
       const hostMsg = {
         type: 'SAVE_SNAPSHOT',
         action: 'SAVE_SNAPSHOT',
+        format: ext,
         data: payloadDataUrl,
         defaultName: safeFilename
       };
 
-      if (typeof deps.postHostMessage === 'function') {
-        if (deps.postHostMessage(hostMsg) !== false) {
-          return true;
-        }
-      }
-
-      const win = typeof window !== 'undefined' ? /** @type {any} */ (window) : null;
-      if (win && win.chrome && win.chrome.webview && typeof win.chrome.webview.postMessage === 'function') {
-        win.chrome.webview.postMessage(hostMsg);
-        return true;
-      }
-
-      if (typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
-        const link = document.createElement('a');
-        link.href = payloadDataUrl;
-        link.download = safeFilename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+      if (!_postHost(hostMsg)) {
+        _triggerBrowserDownload(payloadDataUrl, safeFilename);
       }
 
       _showToast(`Blueprint exported (${safeFilename})`);
@@ -592,51 +935,442 @@ export function createBlueprintSvgEngine(deps = {}) {
     }
   }
 
+  /**
+   * Copy current blueprint sheet as crisp 300 DPI PNG to clipboard via Host IPC first,
+   * falling back to browser `navigator.clipboard.write` only when Host IPC is unavailable.
+   * @param {Record<string, any>|null} [options=null]
+   */
+  async function copyBlueprintPng(options = null) {
+    if (isExportInProgress) return false;
+    isExportInProgress = true;
+    try {
+      const result = await _resolveExportDocAndSvg(options);
+      if (!result || !result.svg) return false;
+
+      const pngDataUrl = await convertSvgToPngDataUrl(result.svg, result.doc);
+      const sent = _postHost({
+        type: 'COPY_SNAPSHOT_CLIPBOARD',
+        action: 'COPY_SNAPSHOT_CLIPBOARD',
+        format: 'png',
+        data: pngDataUrl
+      });
+      if (sent) {
+        _showToast('Blueprint PNG copied to clipboard');
+        return true;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof ClipboardItem !== 'undefined' && typeof fetch === 'function') {
+        try {
+          const resp = await fetch(pngDataUrl);
+          const blob = await resp.blob();
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          _showToast('Blueprint PNG copied to clipboard');
+          return true;
+        } catch (_) {
+          // Ignore clipboard permission errors in headless contexts
+        }
+      }
+      return false;
+    } finally {
+      isExportInProgress = false;
+    }
+  }
+
+  /** Apply zoom/pan transform to `#blueprint-preview-stage` and update `#bp-zoom-readout`. */
+  function _applyStageTransform() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const stage = document.getElementById('blueprint-preview-stage');
+    if (stage && stage.style) {
+      stage.style.transform = `translate(${studioState.panX.toFixed(1)}px, ${studioState.panY.toFixed(1)}px) scale(${studioState.zoom.toFixed(3)})`;
+    }
+    const readout = document.getElementById('bp-zoom-readout');
+    if (readout) {
+      readout.textContent = `${Math.round(studioState.zoom * 100)}%`;
+    }
+  }
+
+  /**
+   * Clamp and apply canvas zoom (`0.5 .. 4.0`). Optionally zooms smoothly around `(clientX, clientY)`.
+   * @param {number} nextZoom
+   * @param {number} [anchorClientX]
+   * @param {number} [anchorClientY]
+   */
+  function setZoom(nextZoom, anchorClientX, anchorClientY) {
+    const prevZoom = studioState.zoom;
+    const clamped = Math.max(MIN_STAGE_ZOOM, Math.min(MAX_STAGE_ZOOM, Number(nextZoom) || 1));
+    if (typeof anchorClientX === 'number' && typeof anchorClientY === 'number' && typeof document !== 'undefined') {
+      const vp = document.getElementById('bp-stage-viewport');
+      if (vp && typeof vp.getBoundingClientRect === 'function') {
+        const rect = vp.getBoundingClientRect();
+        const cx = rect.left + rect.width * 0.5;
+        const cy = rect.top + rect.height * 0.5;
+        const ratio = clamped / prevZoom;
+        studioState.panX = (anchorClientX - cx) - ((anchorClientX - cx) - studioState.panX) * ratio;
+        studioState.panY = (anchorClientY - cy) - ((anchorClientY - cy) - studioState.panY) * ratio;
+      }
+    }
+    studioState.zoom = clamped;
+    _applyStageTransform();
+    return studioState.zoom;
+  }
+
+  function zoomIn() {
+    return setZoom(studioState.zoom * 1.2);
+  }
+
+  function zoomOut() {
+    return setZoom(studioState.zoom / 1.2);
+  }
+
+  function resetZoomAndPan() {
+    studioState.zoom = 1;
+    studioState.panX = 0;
+    studioState.panY = 0;
+    _applyStageTransform();
+    return { zoom: 1, panX: 0, panY: 0 };
+  }
+
+  function setZoomActualSize() {
+    studioState.zoom = 1;
+    studioState.panX = 0;
+    studioState.panY = 0;
+    _applyStageTransform();
+    return 1;
+  }
+
   function syncStudioControls() {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
-    const btnFirst = document.getElementById('btn-bp-proj-first');
-    const btnThird = document.getElementById('btn-bp-proj-third');
-    const btnDashed = document.getElementById('btn-bp-hlr-dashed');
-    const btnClean = document.getElementById('btn-bp-hlr-clean');
-    const isThird = studioState.projection === 'third';
+    const setSeg = (/** @type {string} */ id, /** @type {boolean} */ active) => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.toggle('active', active);
+        el.setAttribute('aria-pressed', String(active));
+      }
+    };
+    const setChk = (/** @type {string} */ id, /** @type {boolean} */ val) => {
+      const el = /** @type {HTMLInputElement|null} */ (document.getElementById(id));
+      if (el) el.checked = Boolean(val);
+    };
+    const setVal = (/** @type {string} */ id, /** @type {string} */ val) => {
+      const el = /** @type {HTMLInputElement|HTMLSelectElement|null} */ (document.getElementById(id));
+      if (el && el.value !== val) el.value = val;
+    };
 
-    if (btnFirst) { btnFirst.classList.toggle('active', !isThird); btnFirst.setAttribute('aria-pressed', String(!isThird)); }
-    if (btnThird) { btnThird.classList.toggle('active', isThird); btnThird.setAttribute('aria-pressed', String(isThird)); }
-    if (btnDashed) { btnDashed.classList.toggle('active', studioState.showHiddenLines); btnDashed.setAttribute('aria-pressed', String(studioState.showHiddenLines)); }
-    if (btnClean) { btnClean.classList.toggle('active', !studioState.showHiddenLines); btnClean.setAttribute('aria-pressed', String(!studioState.showHiddenLines)); }
+    const isThird = studioState.projection === 'third';
+    setSeg('btn-bp-proj-first', !isThird);
+    setSeg('btn-bp-proj-third', isThird);
+    setSeg('btn-bp-hlr-dashed', studioState.showHiddenLines);
+    setSeg('btn-bp-hlr-clean', !studioState.showHiddenLines);
+
+    setSeg('btn-bp-paper-a4', studioState.paperSize === 'A4');
+    setSeg('btn-bp-paper-a3', studioState.paperSize === 'A3');
+    setSeg('btn-bp-paper-a2', studioState.paperSize === 'A2');
+    setSeg('btn-bp-orient-landscape', studioState.orientation === 'landscape');
+    setSeg('btn-bp-orient-portrait', studioState.orientation === 'portrait');
+
+    setSeg('btn-bp-iso-hlr', studioState.isoMode === 'hlr');
+    setSeg('btn-bp-iso-realview', studioState.isoMode === 'realview');
+
+    setSeg('btn-bp-lw-iso', studioState.lineWeightPreset === 'iso');
+    setSeg('btn-bp-lw-bold', studioState.lineWeightPreset === 'bold');
+    setSeg('btn-bp-lw-hairline', studioState.lineWeightPreset === 'hairline');
+
+    setSeg('btn-bp-theme-paper', studioState.sheetTheme === 'paper');
+    setSeg('btn-bp-theme-blueprint', studioState.sheetTheme === 'blueprint');
+    setSeg('btn-bp-theme-dark', studioState.sheetTheme === 'dark');
+
+    setVal('bp-scale-select', studioState.scaleOverride);
+    setVal('bp-up-axis-select', studioState.upAxis);
+    setVal('bp-front-dir-select', studioState.frontDir);
+
+    setChk('chk-bp-view-front', studioState.enabledViews.front);
+    setChk('chk-bp-view-top', studioState.enabledViews.top);
+    setChk('chk-bp-view-right', studioState.enabledViews.right);
+    setChk('chk-bp-view-left', studioState.enabledViews.left);
+    setChk('chk-bp-view-iso', studioState.enabledViews.iso);
+
+    setChk('chk-bp-hidden', studioState.showHiddenLines);
+    setChk('chk-bp-centerlines', studioState.showCenterlines);
+    setChk('chk-bp-dims', studioState.showDimensions);
+    setChk('chk-bp-hole-callouts', studioState.showHoleCallouts);
+    setChk('chk-bp-qr', studioState.includeQR);
+
+    const tb = studioState.titleBlock;
+    setVal('bp-tb-title', tb.title || _resolveTitleBlockMetadata().partName);
+    setVal('bp-tb-drawing-no', tb.drawingNo);
+    setVal('bp-tb-revision', tb.revision);
+    setVal('bp-tb-drawn-by', tb.drawnBy);
+    setVal('bp-tb-checked-by', tb.checkedBy);
+    setVal('bp-tb-company', tb.company);
+    setVal('bp-tb-material', tb.material || _resolveTitleBlockMetadata().materialText);
+    setVal('bp-tb-finish', tb.finishRa);
+    setVal('bp-tb-tolerance', tb.tolerance);
+    setVal('bp-tb-notes', tb.notes);
+
+    const paper = resolvePaperSpec(studioState.paperSize, studioState.orientation);
+    const orientCap = paper.orientation === 'portrait' ? 'Portrait' : 'Landscape';
+    const scaleLabel = lastBlueprintDoc?.scaleStr || studioState.scaleOverride || 'Auto';
+    const subtitle = document.getElementById('bp-modal-subtitle');
+    if (subtitle) {
+      subtitle.textContent = `${isThird ? 'ASME Y14.3' : 'ISO 5457'} • ${paper.id} ${orientCap} • Scale ${scaleLabel}`;
+    }
+    const footerPill = document.getElementById('bp-footer-paper-pill');
+    if (footerPill) {
+      footerPill.textContent = `${paper.id} (${paper.widthMm} × ${paper.heightMm} mm) • Scale ${scaleLabel}`;
+    }
+
+    const sidebar = document.getElementById('bp-studio-sidebar');
+    if (sidebar && sidebar.classList) {
+      sidebar.classList.toggle('is-collapsed', studioState.sidebarCollapsed);
+    }
+    const toggleSidebarBtn = document.getElementById('btn-bp-toggle-sidebar');
+    if (toggleSidebarBtn) {
+      toggleSidebarBtn.setAttribute('aria-expanded', String(!studioState.sidebarCollapsed));
+    }
+
+    _applyStageTransform();
+  }
+
+  /**
+   * Merge partial drafting studio options into `studioState`.
+   * @param {Record<string, any>} overrides
+   */
+  function setStudioOptions(overrides) {
+    if (!overrides || typeof overrides !== 'object') return;
+    if (overrides.projection === 'first' || overrides.projection === 'third') studioState.projection = overrides.projection;
+    if (typeof overrides.showHiddenLines === 'boolean') studioState.showHiddenLines = overrides.showHiddenLines;
+    if (typeof overrides.showCenterlines === 'boolean') studioState.showCenterlines = overrides.showCenterlines;
+    if (typeof overrides.showDimensions === 'boolean') studioState.showDimensions = overrides.showDimensions;
+    if (typeof overrides.showHoleCallouts === 'boolean') studioState.showHoleCallouts = overrides.showHoleCallouts;
+    if (typeof overrides.includeQR === 'boolean') studioState.includeQR = overrides.includeQR;
+    if (overrides.paperSize === 'A4' || overrides.paperSize === 'A3' || overrides.paperSize === 'A2') studioState.paperSize = overrides.paperSize;
+    if (overrides.orientation === 'landscape' || overrides.orientation === 'portrait') studioState.orientation = overrides.orientation;
+    if (typeof overrides.scaleOverride === 'string') studioState.scaleOverride = overrides.scaleOverride;
+    if (typeof overrides.upAxis === 'string') studioState.upAxis = overrides.upAxis;
+    if (typeof overrides.frontDir === 'string') studioState.frontDir = overrides.frontDir;
+    if (overrides.enabledViews && typeof overrides.enabledViews === 'object') {
+      studioState.enabledViews = { ...studioState.enabledViews, ...overrides.enabledViews };
+    }
+    if (overrides.isoMode === 'hlr' || overrides.isoMode === 'realview') studioState.isoMode = overrides.isoMode;
+    if (overrides.lineWeightPreset === 'iso' || overrides.lineWeightPreset === 'bold' || overrides.lineWeightPreset === 'hairline') {
+      studioState.lineWeightPreset = overrides.lineWeightPreset;
+    }
+    if (overrides.sheetTheme === 'paper' || overrides.sheetTheme === 'blueprint' || overrides.sheetTheme === 'dark') {
+      studioState.sheetTheme = overrides.sheetTheme;
+    }
+    if (overrides.titleBlock && typeof overrides.titleBlock === 'object') {
+      studioState.titleBlock = { ...studioState.titleBlock, ...overrides.titleBlock };
+    }
+  }
+
+  function _setCanvasLoading(loading, errText = '') {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const loader = document.getElementById('bp-loading-indicator');
+    if (loader && loader.style) {
+      loader.style.display = loading ? 'flex' : 'none';
+    }
+    const errEl = document.getElementById('bp-error-banner');
+    if (errEl && errEl.style) {
+      errEl.style.display = errText ? 'flex' : 'none';
+      errEl.textContent = errText;
+    }
   }
 
   function refreshBlueprintPreview(overrides = null) {
+    _syncBrandingAndSwSeed();
     if (overrides && typeof overrides === 'object') {
-      if (overrides.projection === 'first' || overrides.projection === 'third') {
-        studioState.projection = overrides.projection;
-      }
-      if (typeof overrides.showHiddenLines === 'boolean') {
-        studioState.showHiddenLines = overrides.showHiddenLines;
-      }
+      setStudioOptions(overrides);
     }
     syncStudioControls();
 
-    const opts = {
-      projection: studioState.projection,
-      showHiddenLines: studioState.showHiddenLines
+    const stage = typeof document !== 'undefined' ? document.getElementById('blueprint-preview-stage') : null;
+    const activeUpAxis = studioState.upAxis !== 'auto'
+      ? studioState.upAxis
+      : (typeof deps.getUpAxis === 'function' ? deps.getUpAxis() : (store.get('effectiveUpAxis') || 'Y'));
+    const rvKey = `${_computeModelKey(_getModelBodies())}|${studioState.sheetTheme}|${activeUpAxis}`;
+    const needsAsyncRealView = studioState.isoMode === 'realview'
+      && typeof deps.captureIsoRealViewRender === 'function'
+      && !(cachedIsoRealViewKey === rvKey && cachedIsoRealViewDataUrl);
+
+    if ((typeof Worker === 'function' && !bpWorkerFailed) || needsAsyncRealView) {
+      const seq = ++previewSeq;
+      _setCanvasLoading(true, '');
+      return generateBlueprintDocumentAsync()
+        .then((res) => {
+          if (seq !== previewSeq) return res ? res.svg : null;
+          _setCanvasLoading(false, res && res.svg ? '' : 'Unable to generate blueprint from current geometry.');
+          if (res && res.svg && stage) {
+            stage.innerHTML = res.svg;
+          }
+          syncStudioControls();
+          return res ? res.svg : null;
+        })
+        .catch((err) => {
+          if (seq === previewSeq) {
+            _setCanvasLoading(false, err instanceof Error ? err.message : 'Blueprint generation failed');
+          }
+          return null;
+        });
+    }
+
+    const res = generateBlueprintDocument();
+    _setCanvasLoading(false, res && res.svg ? '' : 'Unable to generate blueprint from current geometry.');
+    if (res && res.svg && stage) {
+      stage.innerHTML = res.svg;
+    }
+    syncStudioControls();
+    return res ? res.svg : null;
+  }
+
+  function setupStudioListeners() {
+    if (listenersBound || typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const modal = document.getElementById('blueprint-preview-modal');
+    if (!modal || typeof modal.addEventListener !== 'function') return;
+    listenersBound = true;
+
+    const on = (/** @type {any} */ el, /** @type {string} */ ev, /** @type {any} */ fn, /** @type {any} */ opts = undefined) => {
+      if (!el || typeof el.addEventListener !== 'function') return;
+      el.addEventListener(ev, fn, opts);
+      domCleanupFns.push(() => el.removeEventListener?.(ev, fn, opts));
     };
 
-    if (typeof Worker === 'function' && !bpWorkerFailed) {
-      const seq = ++previewSeq;
-      const stage = typeof document !== 'undefined' ? document.getElementById('blueprint-preview-stage') : null;
-      return generateBlueprintSvgAsync(opts).then((svg) => {
-        if (seq === previewSeq && svg && stage) stage.innerHTML = svg;
-        return svg;
+    const bindClick = (/** @type {string} */ id, /** @type {() => void} */ fn) => {
+      on(document.getElementById(id), 'click', fn);
+    };
+
+    bindClick('btn-bp-toggle-sidebar', () => {
+      studioState.sidebarCollapsed = !studioState.sidebarCollapsed;
+      syncStudioControls();
+    });
+
+    bindClick('btn-bp-paper-a4', () => refreshBlueprintPreview({ paperSize: 'A4' }));
+    bindClick('btn-bp-paper-a3', () => refreshBlueprintPreview({ paperSize: 'A3' }));
+    bindClick('btn-bp-paper-a2', () => refreshBlueprintPreview({ paperSize: 'A2' }));
+    bindClick('btn-bp-orient-landscape', () => refreshBlueprintPreview({ orientation: 'landscape' }));
+    bindClick('btn-bp-orient-portrait', () => refreshBlueprintPreview({ orientation: 'portrait' }));
+
+    bindClick('btn-bp-iso-hlr', () => refreshBlueprintPreview({ isoMode: 'hlr' }));
+    bindClick('btn-bp-iso-realview', () => refreshBlueprintPreview({ isoMode: 'realview' }));
+
+    bindClick('btn-bp-lw-iso', () => refreshBlueprintPreview({ lineWeightPreset: 'iso' }));
+    bindClick('btn-bp-lw-bold', () => refreshBlueprintPreview({ lineWeightPreset: 'bold' }));
+    bindClick('btn-bp-lw-hairline', () => refreshBlueprintPreview({ lineWeightPreset: 'hairline' }));
+
+    bindClick('btn-bp-theme-paper', () => refreshBlueprintPreview({ sheetTheme: 'paper' }));
+    bindClick('btn-bp-theme-blueprint', () => refreshBlueprintPreview({ sheetTheme: 'blueprint' }));
+    bindClick('btn-bp-theme-dark', () => refreshBlueprintPreview({ sheetTheme: 'dark' }));
+
+    on(document.getElementById('bp-scale-select'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ scaleOverride: e?.target?.value || 'auto' });
+    });
+    on(document.getElementById('bp-up-axis-select'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ upAxis: e?.target?.value || 'auto' });
+    });
+    on(document.getElementById('bp-front-dir-select'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ frontDir: e?.target?.value || 'auto' });
+    });
+
+    const viewMap = [
+      ['chk-bp-view-front', 'front'],
+      ['chk-bp-view-top', 'top'],
+      ['chk-bp-view-right', 'right'],
+      ['chk-bp-view-left', 'left'],
+      ['chk-bp-view-iso', 'iso']
+    ];
+    for (const [id, key] of viewMap) {
+      on(document.getElementById(id), 'change', (/** @type {any} */ e) => {
+        refreshBlueprintPreview({ enabledViews: { [key]: Boolean(e?.target?.checked) } });
       });
     }
 
-    const svg = generateBlueprintSvg(opts);
-    if (svg && typeof document !== 'undefined') {
-      const stage = document.getElementById('blueprint-preview-stage');
-      if (stage) stage.innerHTML = svg;
+    on(document.getElementById('chk-bp-hidden'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ showHiddenLines: Boolean(e?.target?.checked) });
+    });
+    on(document.getElementById('chk-bp-centerlines'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ showCenterlines: Boolean(e?.target?.checked) });
+    });
+    on(document.getElementById('chk-bp-dims'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ showDimensions: Boolean(e?.target?.checked) });
+    });
+    on(document.getElementById('chk-bp-hole-callouts'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ showHoleCallouts: Boolean(e?.target?.checked) });
+    });
+    on(document.getElementById('chk-bp-qr'), 'change', (/** @type {any} */ e) => {
+      refreshBlueprintPreview({ includeQR: Boolean(e?.target?.checked) });
+    });
+
+    const tbFieldMap = [
+      ['bp-tb-title', 'title'],
+      ['bp-tb-drawing-no', 'drawingNo'],
+      ['bp-tb-revision', 'revision'],
+      ['bp-tb-drawn-by', 'drawnBy'],
+      ['bp-tb-checked-by', 'checkedBy'],
+      ['bp-tb-company', 'company'],
+      ['bp-tb-material', 'material'],
+      ['bp-tb-finish', 'finishRa'],
+      ['bp-tb-tolerance', 'tolerance'],
+      ['bp-tb-notes', 'notes']
+    ];
+    const scheduleTitleBlockRefresh = () => {
+      if (titleBlockDebounceTimer) clearTimeout(titleBlockDebounceTimer);
+      titleBlockDebounceTimer = setTimeout(() => {
+        titleBlockDebounceTimer = null;
+        refreshBlueprintPreview();
+      }, 250);
+    };
+    for (const [id, field] of tbFieldMap) {
+      on(document.getElementById(id), 'input', (/** @type {any} */ e) => {
+        const val = String(e?.target?.value ?? '');
+        studioState.titleBlock[/** @type {keyof typeof studioState.titleBlock} */ (field)] = val;
+        if (field === 'company') writeLocalPref(BRAND_KEYS.company, val);
+        if (field === 'drawnBy') writeLocalPref(BRAND_KEYS.engineer, val);
+        if (field === 'revision') writeLocalPref(BRAND_KEYS.revision, val);
+        scheduleTitleBlockRefresh();
+      });
     }
-    return svg;
+
+    bindClick('btn-bp-zoom-out', () => zoomOut());
+    bindClick('btn-bp-zoom-in', () => zoomIn());
+    bindClick('btn-bp-zoom-fit', () => resetZoomAndPan());
+    bindClick('btn-bp-zoom-100', () => setZoomActualSize());
+
+    bindClick('btn-bp-copy-png', () => { copyBlueprintPng(); });
+    bindClick('btn-bp-export-dxf', () => { downloadBlueprint('dxf'); });
+
+    const viewport = document.getElementById('bp-stage-viewport');
+    if (viewport) {
+      on(viewport, 'wheel', (/** @type {WheelEvent} */ e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+        setZoom(studioState.zoom * factor, e.clientX, e.clientY);
+      }, { passive: false });
+
+      let dragging = false;
+      let startX = 0;
+      let startY = 0;
+      let startPanX = 0;
+      let startPanY = 0;
+      on(viewport, 'pointerdown', (/** @type {PointerEvent} */ e) => {
+        if (e.button !== 0) return;
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        startPanX = studioState.panX;
+        startPanY = studioState.panY;
+        viewport.classList?.add('is-panning');
+      });
+      on(window, 'pointermove', (/** @type {PointerEvent} */ e) => {
+        if (!dragging) return;
+        studioState.panX = startPanX + (e.clientX - startX);
+        studioState.panY = startPanY + (e.clientY - startY);
+        _applyStageTransform();
+      });
+      on(window, 'pointerup', () => {
+        if (!dragging) return;
+        dragging = false;
+        viewport.classList?.remove('is-panning');
+      });
+    }
   }
 
   function openBlueprintPreview() {
@@ -646,12 +1380,14 @@ export function createBlueprintSvgEngine(deps = {}) {
       return false;
     }
     if (typeof document === 'undefined') return false;
+    setupStudioListeners();
     const modal = document.getElementById('blueprint-preview-modal');
     if (modal) {
       modal.style.display = 'flex';
       modal.setAttribute('aria-hidden', 'false');
       modal.classList.add('is-open');
     }
+    resetZoomAndPan();
     refreshBlueprintPreview();
     return true;
   }
@@ -668,6 +1404,11 @@ export function createBlueprintSvgEngine(deps = {}) {
 
   function clearWorkerCache() {
     lastCachedWorkerModelKey = '';
+    cachedIsoRealViewKey = '';
+    cachedIsoRealViewDataUrl = '';
+    lastBlueprintSvg = null;
+    lastBlueprintDoc = null;
+    lastGeneratedStateKey = '';
     if (bpWorker) {
       bpWorker.postMessage({ type: 'CLEAR_CACHE', id: ++bpReqCounter });
     }
@@ -675,6 +1416,15 @@ export function createBlueprintSvgEngine(deps = {}) {
 
   function dispose() {
     closeBlueprintPreview();
+    if (titleBlockDebounceTimer) {
+      clearTimeout(titleBlockDebounceTimer);
+      titleBlockDebounceTimer = null;
+    }
+    while (domCleanupFns.length > 0) {
+      const fn = domCleanupFns.pop();
+      if (fn) fn();
+    }
+    listenersBound = false;
     while (unsubscribers.length > 0) {
       const fn = unsubscribers.pop();
       if (fn) fn();
@@ -695,6 +1445,8 @@ export function createBlueprintSvgEngine(deps = {}) {
     }
   }));
   unsubscribers.push(store.on('modelLoaded', () => {
+    studioState.titleBlock.title = '';
+    studioState.titleBlock.material = '';
     clearWorkerCache();
   }));
 
@@ -703,10 +1455,28 @@ export function createBlueprintSvgEngine(deps = {}) {
     generateBlueprintSvg,
     generateSvgAsync: generateBlueprintSvgAsync,
     generateBlueprintSvgAsync,
+    generateDocument: generateBlueprintDocument,
+    generateDocumentAsync: generateBlueprintDocumentAsync,
+    getLastDocument: () => lastBlueprintDoc,
+    getLastSvg: () => lastBlueprintSvg,
+    getStudioState: () => ({
+      ...studioState,
+      enabledViews: { ...studioState.enabledViews },
+      titleBlock: { ...studioState.titleBlock }
+    }),
+    setStudioOptions,
+    setZoom,
+    zoomIn,
+    zoomOut,
+    resetZoomAndPan,
+    setZoomActualSize,
+    setupStudioListeners,
     downloadBlueprint,
     downloadSvg: (/** @type {string|null} */ fn, /** @type {any} */ opts) => downloadBlueprint('svg', fn, opts),
     downloadPng: (/** @type {string|null} */ fn, /** @type {any} */ opts) => downloadBlueprint('png', fn, opts),
     downloadPdf: (/** @type {string|null} */ fn, /** @type {any} */ opts) => downloadBlueprint('pdf', fn, opts),
+    downloadDxf: (/** @type {string|null} */ fn, /** @type {any} */ opts) => downloadBlueprint('dxf', fn, opts),
+    copyBlueprintPng,
     generateAndDownload: () => downloadBlueprint('png'),
     openBlueprintPreview,
     closeBlueprintPreview,
