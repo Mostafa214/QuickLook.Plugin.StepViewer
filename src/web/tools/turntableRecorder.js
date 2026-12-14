@@ -1,0 +1,662 @@
+/**
+ * QuickLook CAD Studio v4.5 - 360-Degree RealView Turntable Video Recorder (.webm)
+ *
+ * Records deterministic 360-degree orbit sweeps around the active Up-Axis
+ * (Y-Up, Z-Up, X-Up, or custom face floor normal) with optional smooth
+ * 0 -> 85% -> 0 explode animation wave, MediaRecorder VP9/VP8 WebM capture,
+ * cancellation safety, and guaranteed try/finally camera/renderer/explode restoration.
+ */
+
+import * as THREE from 'three';
+import { cadStore } from '../core/cadStore.js';
+import { sanitizeFilename } from '../core/sanitize.js';
+
+/** @type {readonly string[]} */
+export const TURNTABLE_CODEC_CANDIDATES = Object.freeze([
+  'video/webm;codecs=vp9',
+  'video/webm;codecs=vp8',
+  'video/webm'
+]);
+
+/**
+ * Select the highest-priority supported WebM MIME type for MediaRecorder.
+ * @param {any} [recorderCtor]
+ * @returns {string}
+ */
+export function selectSupportedWebmMimeType(recorderCtor) {
+  const ctor = recorderCtor === undefined && typeof MediaRecorder !== 'undefined'
+    ? MediaRecorder
+    : recorderCtor;
+
+  if (ctor && typeof ctor.isTypeSupported === 'function') {
+    for (let i = 0; i < TURNTABLE_CODEC_CANDIDATES.length; i++) {
+      const candidate = TURNTABLE_CODEC_CANDIDATES[i];
+      try {
+        if (ctor.isTypeSupported(candidate)) return candidate;
+      } catch (_) {
+        // Ignore unsupported codec query exceptions
+      }
+    }
+  }
+  return 'video/webm';
+}
+
+/**
+ * Encode raw bytes to base64 safely in both Node.js and browser environments.
+ * @param {Uint8Array} u8
+ * @returns {string}
+ */
+function bytesToBase64(u8) {
+  const NodeBuffer = /** @type {any} */ (globalThis).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
+  }
+  const chunkSize = 0x8000;
+  /** @type {string[]} */
+  const chunks = [];
+  for (let i = 0; i < u8.length; i += chunkSize) {
+    const sub = u8.subarray(i, i + chunkSize);
+    let str = '';
+    for (let j = 0; j < sub.length; j++) {
+      str += String.fromCharCode(sub[j]);
+    }
+    chunks.push(str);
+  }
+  return btoa(chunks.join(''));
+}
+
+/**
+ * Convert a Blob to a base64 data URL. Uses FileReader in browser environments
+ * and falls back to blob.arrayBuffer() in Node/headless environments.
+ * @param {Blob} blob
+ * @returns {Promise<string>}
+ */
+export async function blobToBase64DataUrl(blob) {
+  if (!blob) {
+    throw new Error('Invalid Blob provided for base64 conversion');
+  }
+
+  if (typeof FileReader === 'function') {
+    try {
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === 'string') {
+            resolve(reader.result);
+          } else {
+            reject(new Error('FileReader produced non-string result'));
+          }
+        };
+        reader.onerror = () => {
+          reject(reader.error || new Error('FileReader failed reading Blob'));
+        };
+        reader.readAsDataURL(blob);
+      });
+    } catch (err) {
+      if (typeof blob.arrayBuffer !== 'function') throw err;
+    }
+  }
+
+  if (typeof blob.arrayBuffer === 'function') {
+    const buf = await blob.arrayBuffer();
+    const b64 = bytesToBase64(new Uint8Array(buf));
+    const mime = blob.type ? String(blob.type) : 'video/webm';
+    return `data:${mime};base64,${b64}`;
+  }
+
+  throw new Error('No supported Blob reader is available in this environment');
+}
+
+/**
+ * @param {any} deps
+ * @param {Record<string, any>} payload
+ * @returns {boolean}
+ */
+function postHost(deps, payload) {
+  if (typeof deps?.postHostMessage === 'function') {
+    const res = deps.postHostMessage(payload);
+    return res !== false;
+  }
+  const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
+  if (win?.chrome?.webview && typeof win.chrome.webview.postMessage === 'function') {
+    win.chrome.webview.postMessage(payload);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Trigger browser file download fallback (called ONLY when postHost returns false).
+ * @param {string} dataUrl
+ * @param {string} fileName
+ * @returns {boolean}
+ */
+function triggerBrowserDownload(dataUrl, fileName) {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return false;
+  }
+  const a = document.createElement('a');
+  a.href = dataUrl;
+  a.download = fileName;
+  document.body?.appendChild?.(a);
+  a.click();
+  document.body?.removeChild?.(a);
+  return true;
+}
+
+/**
+ * Stop all MediaStream tracks safely.
+ * @param {any} streamObj
+ */
+function stopStreamTracks(streamObj) {
+  if (!streamObj || typeof streamObj.getTracks !== 'function') return;
+  const tracks = streamObj.getTracks();
+  for (let i = 0; i < tracks.length; i++) {
+    try {
+      tracks[i]?.stop?.();
+    } catch (_) {
+      // Ignore track stop errors during teardown
+    }
+  }
+}
+
+/**
+ * Create a 360-degree RealView Turntable WebM video recorder controller.
+ *
+ * @param {{
+ *   store?: typeof cadStore,
+ *   MediaRecorder?: any,
+ *   requestAnimationFrame?: (cb: FrameRequestCallback) => any,
+ *   cancelAnimationFrame?: (handle: any) => void,
+ *   getScene?: () => any,
+ *   scene?: any,
+ *   getCamera?: () => any,
+ *   camera?: any,
+ *   getRenderer?: () => any,
+ *   renderer?: any,
+ *   getControls?: () => any,
+ *   controls?: any,
+ *   getUpAxisController?: () => any,
+ *   upAxisController?: any,
+ *   getExplodedView?: () => any,
+ *   explodedView?: any,
+ *   getBodies?: () => any[],
+ *   bodies?: any[],
+ *   getCaptureCanvas?: () => any,
+ *   getModelName?: () => string,
+ *   renderFrameForCapture?: (width: number, height: number, meta?: Record<string, any>) => (Promise<void> | void),
+ *   postHostMessage?: (payload: Record<string, any>) => (boolean | void),
+ *   showToast?: (msg: string, level?: string) => void,
+ *   requestRender?: (frames?: number) => void
+ * }} [deps]
+ */
+export function createTurntableRecorder(deps = {}) {
+  const store = deps.store || cadStore;
+
+  let recording = false;
+  let cancelled = false;
+  /** @type {any} */
+  let activeRecorder = null;
+  /** @type {any} */
+  let activeStream = null;
+  /** @type {{ type: 'raf' | 'timeout', id: any } | null} */
+  let scheduledFrameHandle = null;
+  /** @type {(() => void) | null} */
+  let pendingFrameResolve = null;
+
+  const raf = typeof deps.requestAnimationFrame === 'function'
+    ? deps.requestAnimationFrame
+    : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+  const caf = typeof deps.cancelAnimationFrame === 'function'
+    ? deps.cancelAnimationFrame
+    : (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null);
+
+  function clearPendingFrameWait() {
+    if (scheduledFrameHandle) {
+      if (scheduledFrameHandle.type === 'raf' && caf) {
+        try { caf(scheduledFrameHandle.id); } catch (_) {}
+      } else if (scheduledFrameHandle.type === 'timeout') {
+        clearTimeout(scheduledFrameHandle.id);
+      }
+      scheduledFrameHandle = null;
+    }
+    if (typeof pendingFrameResolve === 'function') {
+      const resolvePending = pendingFrameResolve;
+      pendingFrameResolve = null;
+      resolvePending();
+    }
+  }
+
+  /** @returns {Promise<void>} */
+  function waitNextFrame() {
+    if (cancelled) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        scheduledFrameHandle = null;
+        pendingFrameResolve = null;
+        resolve();
+      };
+      pendingFrameResolve = done;
+      if (raf) {
+        const id = raf(() => done());
+        scheduledFrameHandle = { type: 'raf', id };
+      } else {
+        const id = setTimeout(() => done(), 0);
+        scheduledFrameHandle = { type: 'timeout', id };
+      }
+    });
+  }
+
+  function isRecording() {
+    return recording;
+  }
+
+  function cancel() {
+    cancelled = true;
+    clearPendingFrameWait();
+    if (activeRecorder && activeRecorder.state !== 'inactive' && typeof activeRecorder.stop === 'function') {
+      try {
+        activeRecorder.stop();
+      } catch (_) {
+        // Ignore stop errors if recorder already stopped
+      }
+    }
+  }
+
+  /**
+   * Record a full 360-degree turntable WebM video and dispatch SAVE_FILE.
+   * @param {{
+   *   durationSec?: number,
+   *   fps?: number,
+   *   width?: number,
+   *   height?: number,
+   *   includeExplode?: boolean,
+   *   easeExplode?: boolean,
+   *   videoBitsPerSecond?: number,
+   *   onProgress?: (percent: number) => void,
+   *   fileName?: string,
+   *   modelName?: string,
+   *   date?: string
+   * }} [options]
+   */
+  async function recordTurntableVideo(options = {}) {
+    if (recording) {
+      throw new Error('Turntable recording is already in progress');
+    }
+
+    const RecorderCtor = /** @type {any} */ (
+      deps.MediaRecorder || (typeof MediaRecorder !== 'undefined' ? MediaRecorder : null)
+    );
+    if (!RecorderCtor) {
+      throw new Error('MediaRecorder is unavailable in this environment for turntable recording');
+    }
+
+    const scene = deps.getScene?.() || deps.scene || store.get('scene') || null;
+    const camera = deps.getCamera?.() || deps.camera || store.get('camera') || null;
+    const renderer = deps.getRenderer?.() || deps.renderer || store.get('renderer') || null;
+    const controls = deps.getControls?.() || deps.controls || store.get('controls') || null;
+    const upAxisController = deps.getUpAxisController?.() || deps.upAxisController || store.get('upAxisController') || null;
+    const explodedView = deps.getExplodedView?.() || deps.explodedView || store.get('explodedView') || null;
+    const bodies = deps.getBodies?.() || deps.bodies || store.get('modelBodies') || [];
+    const renderFrameForCapture = typeof deps.renderFrameForCapture === 'function' ? deps.renderFrameForCapture : null;
+
+    if (!camera) {
+      throw new Error('Viewport camera is not initialized for turntable recording');
+    }
+    if (!renderFrameForCapture && (!scene || !renderer)) {
+      throw new Error('Viewport scene or renderer is not initialized for turntable recording');
+    }
+
+    const captureCanvas = (typeof deps.getCaptureCanvas === 'function' ? deps.getCaptureCanvas() : null)
+      || renderer?.domElement
+      || null;
+    const captureCanvasAny = /** @type {any} */ (captureCanvas);
+    if (!captureCanvasAny || typeof captureCanvasAny.captureStream !== 'function') {
+      throw new Error('Canvas captureStream() is unavailable for turntable recording');
+    }
+
+    const durationSec = (typeof options.durationSec === 'number' && Number.isFinite(options.durationSec) && options.durationSec > 0)
+      ? options.durationSec
+      : 6;
+    const fps = (typeof options.fps === 'number' && Number.isFinite(options.fps) && options.fps > 0)
+      ? Math.max(1, Math.round(options.fps))
+      : 30;
+    const width = (typeof options.width === 'number' && Number.isFinite(options.width) && options.width > 0)
+      ? Math.round(options.width)
+      : 1280;
+    const height = (typeof options.height === 'number' && Number.isFinite(options.height) && options.height > 0)
+      ? Math.round(options.height)
+      : 720;
+    const includeExplode = Boolean(options.includeExplode);
+    const easeExplode = options.easeExplode !== false;
+    const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+
+    const mimeType = selectSupportedWebmMimeType(RecorderCtor);
+
+    // Save complete prior state BEFORE any mutation
+    const camAny = /** @type {any} */ (camera);
+    const prevCamPos = camera.position?.clone ? camera.position.clone() : null;
+    const prevCamQuat = camera.quaternion?.clone ? camera.quaternion.clone() : null;
+    const prevCamUp = camera.up?.clone ? camera.up.clone() : null;
+    const prevCamAspect = camAny.aspect;
+    const prevCamLeft = camAny.left;
+    const prevCamRight = camAny.right;
+    const prevCamTop = camAny.top;
+    const prevCamBottom = camAny.bottom;
+    const prevCamZoom = camAny.zoom;
+    const prevCamView = camAny.view ? Object.assign({}, camAny.view) : null;
+    const prevTarget = controls?.target?.clone ? controls.target.clone() : null;
+    const prevAutoRotate = controls && 'autoRotate' in controls ? controls.autoRotate : undefined;
+
+    const prevPixelRatio = renderer && typeof renderer.getPixelRatio === 'function' ? renderer.getPixelRatio() : 1;
+    const prevRendererSize = new THREE.Vector2();
+    if (renderer && typeof renderer.getSize === 'function') {
+      renderer.getSize(prevRendererSize);
+    } else {
+      const fbW = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
+      const fbH = (typeof window !== 'undefined' && window.innerHeight > 0) ? window.innerHeight : 800;
+      prevRendererSize.set(fbW, fbH);
+    }
+
+    const prevExplodePct = (explodedView && typeof explodedView.getExplodePercent === 'function')
+      ? explodedView.getExplodePercent()
+      : 0;
+
+    let didMutateExplode = false;
+    let recorderStopped = false;
+    let renderedFrames = 0;
+
+    recording = true;
+    cancelled = false;
+
+    try {
+      if (controls && 'autoRotate' in controls) {
+        controls.autoRotate = false;
+      }
+
+      // Clear active drawer inset (camera.view) so turntable framing is perfectly centered
+      if (typeof camAny.clearViewOffset === 'function') {
+        camAny.clearViewOffset();
+      } else if (camAny.view) {
+        camAny.view.enabled = false;
+      }
+
+      const targetAspect = width / height;
+      if (camAny.isOrthographicCamera) {
+        const baseHalfH = (camAny.userData && typeof camAny.userData.baseHalfH === 'number' && camAny.userData.baseHalfH > 0)
+          ? camAny.userData.baseHalfH
+          : Math.abs((prevCamTop ?? 100) - (prevCamBottom ?? -100)) * 0.5;
+        camAny.left = -baseHalfH * targetAspect;
+        camAny.right = baseHalfH * targetAspect;
+        camAny.top = baseHalfH;
+        camAny.bottom = -baseHalfH;
+      } else {
+        camAny.aspect = targetAspect;
+      }
+      camera.updateProjectionMatrix?.();
+
+      if (!renderFrameForCapture && renderer) {
+        renderer.setPixelRatio?.(1);
+        renderer.setSize?.(width, height, false);
+      }
+
+      const stream = captureCanvasAny.captureStream(fps);
+      activeStream = stream;
+      const videoTracks = stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
+
+      /** @type {BlobPart[]} */
+      const chunks = [];
+      /** @type {() => void} */
+      let resolveStop = () => {};
+      /** @type {(err: any) => void} */
+      let rejectStop = () => {};
+      const stopPromise = new Promise((resolve, reject) => {
+        resolveStop = () => resolve(undefined);
+        rejectStop = reject;
+      });
+
+      let recorder;
+      const recorderOpts = {
+        mimeType,
+        videoBitsPerSecond: typeof options.videoBitsPerSecond === 'number' && options.videoBitsPerSecond > 0
+          ? options.videoBitsPerSecond
+          : 8_000_000
+      };
+      try {
+        recorder = new RecorderCtor(stream, recorderOpts);
+      } catch (_) {
+        try {
+          recorder = new RecorderCtor(stream, { mimeType });
+        } catch (__) {
+          recorder = new RecorderCtor(stream);
+        }
+      }
+      activeRecorder = recorder;
+
+      recorder.ondataavailable = (/** @type {any} */ ev) => {
+        if (ev && ev.data && (ev.data.size === undefined || ev.data.size > 0)) {
+          chunks.push(ev.data);
+        }
+      };
+      recorder.onstop = () => {
+        recorderStopped = true;
+        resolveStop();
+      };
+      recorder.onerror = (/** @type {any} */ ev) => {
+        recorderStopped = true;
+        const err = ev?.error || (ev instanceof Error ? ev : new Error('MediaRecorder encountered an error'));
+        rejectStop(err);
+      };
+
+      recorder.start(100);
+
+      const totalFrames = Math.max(2, Math.round(durationSec * fps));
+      const upVec = upAxisController?.getEffectiveUpVector?.()?.clone().normalize() || new THREE.Vector3(0, 1, 0);
+      if (upVec.lengthSq() < 1e-10) upVec.set(0, 1, 0);
+
+      const target = prevTarget ? prevTarget.clone() : new THREE.Vector3(0, 0, 0);
+      const initialOffset = prevCamPos ? prevCamPos.clone().sub(target) : new THREE.Vector3(1, 0.85, 1).normalize().multiplyScalar(100);
+      if (initialOffset.lengthSq() < 1e-10) {
+        const fallbackAxis = Math.abs(upVec.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+        initialOffset.crossVectors(upVec, fallbackAxis).normalize().multiplyScalar(100);
+      }
+      const initialUp = (prevCamUp && prevCamUp.lengthSq() > 1e-10) ? prevCamUp.clone() : upVec.clone();
+
+      onProgress?.(0);
+
+      for (let i = 0; i < totalFrames; i++) {
+        if (cancelled) break;
+
+        const t = totalFrames <= 1 ? 1 : i / (totalFrames - 1);
+        const angle = t * Math.PI * 2;
+        const rotQuat = new THREE.Quaternion().setFromAxisAngle(upVec, angle);
+        const rotatedOffset = initialOffset.clone().applyQuaternion(rotQuat);
+        const rotatedUp = initialUp.clone().applyQuaternion(rotQuat).normalize();
+
+        camera.position.copy(target).add(rotatedOffset);
+        camera.up.copy(rotatedUp);
+        camera.lookAt(target);
+        if (controls?.target?.copy) {
+          controls.target.copy(target);
+        }
+        controls?.update?.();
+
+        if (includeExplode === true && bodies.length > 1 && explodedView && typeof explodedView.setExplodeProgress === 'function') {
+          const s = Math.sin(Math.PI * t);
+          const wave = easeExplode !== false ? s * s * (3 - 2 * s) : s;
+          const pct = Math.max(0, Math.min(85, 85 * wave));
+          explodedView.setExplodeProgress(pct, false);
+          didMutateExplode = true;
+        }
+
+        if (renderFrameForCapture) {
+          await renderFrameForCapture(width, height, { frameIndex: i, totalFrames, t, angle });
+        } else {
+          renderer.setPixelRatio?.(1);
+          renderer.setSize?.(width, height, false);
+          renderer.render(scene, camera);
+        }
+
+        for (let vt = 0; vt < videoTracks.length; vt++) {
+          const trackAny = /** @type {any} */ (videoTracks[vt]);
+          if (trackAny && typeof trackAny.requestFrame === 'function') {
+            trackAny.requestFrame();
+          }
+        }
+
+        renderedFrames = i + 1;
+        onProgress?.(Math.round(((i + 1) / totalFrames) * 100));
+
+        if (cancelled) break;
+        if (i < totalFrames - 1) {
+          await waitNextFrame();
+        }
+        if (cancelled) break;
+      }
+
+      if (!recorderStopped && recorder.state !== 'inactive' && typeof recorder.stop === 'function') {
+        recorder.stop();
+      }
+      stopStreamTracks(stream);
+
+      try {
+        await stopPromise;
+      } catch (err) {
+        if (!cancelled) throw err;
+      }
+
+      if (cancelled) {
+        return {
+          cancelled: true,
+          saved: false,
+          mimeType,
+          frameCount: renderedFrames
+        };
+      }
+
+      const blob = new Blob(chunks, { type: 'video/webm' });
+      const dataUrl = await blobToBase64DataUrl(blob);
+
+      const rawModelName = options.fileName || options.modelName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
+      const baseName = sanitizeFilename(String(rawModelName).replace(/\.[^/.]+$/, ''), 'CAD_Model');
+      const dateStr = (typeof options.date === 'string' && options.date) ? options.date : new Date().toISOString().slice(0, 10);
+      const outFileName = (typeof options.fileName === 'string' && options.fileName.toLowerCase().endsWith('.webm'))
+        ? sanitizeFilename(options.fileName, `${baseName}_360_Turntable_${dateStr}.webm`)
+        : `${baseName}_360_Turntable_${dateStr}.webm`;
+
+      const payload = {
+        type: 'SAVE_FILE',
+        action: 'SAVE_FILE',
+        format: 'webm',
+        encoding: 'base64',
+        mimeType: 'video/webm',
+        fileName: outFileName,
+        data: dataUrl
+      };
+
+      const sent = postHost(deps, payload);
+      let dispatchedVia = 'none';
+      let saved = false;
+      if (sent === true) {
+        dispatchedVia = 'host';
+        saved = true;
+        deps.showToast?.(`Saving ${outFileName}...`);
+      } else {
+        const downloaded = triggerBrowserDownload(dataUrl, outFileName);
+        if (downloaded) {
+          dispatchedVia = 'download';
+          saved = true;
+          deps.showToast?.(`Saved ${outFileName}`);
+        }
+      }
+
+      return {
+        cancelled: false,
+        saved,
+        dispatchedVia,
+        mimeType,
+        fileName: outFileName,
+        dataUrl,
+        frameCount: renderedFrames,
+        durationSec,
+        width,
+        height
+      };
+    } finally {
+      clearPendingFrameWait();
+      stopStreamTracks(activeStream);
+      if (activeRecorder && !recorderStopped && activeRecorder.state !== 'inactive' && typeof activeRecorder.stop === 'function') {
+        try { activeRecorder.stop(); } catch (_) {}
+      }
+      activeRecorder = null;
+      activeStream = null;
+
+      if (controls && prevAutoRotate !== undefined && 'autoRotate' in controls) {
+        controls.autoRotate = prevAutoRotate;
+      }
+
+      if (prevCamPos && camera.position?.copy) camera.position.copy(prevCamPos);
+      if (prevCamUp && camera.up?.copy) camera.up.copy(prevCamUp);
+      if (prevCamQuat && camera.quaternion?.copy) camera.quaternion.copy(prevCamQuat);
+
+      if (prevTarget && controls?.target?.copy) {
+        controls.target.copy(prevTarget);
+        controls.update?.();
+        if (prevCamPos && camera.position?.copy) camera.position.copy(prevCamPos);
+        if (prevCamUp && camera.up?.copy) camera.up.copy(prevCamUp);
+        if (prevCamQuat && camera.quaternion?.copy) camera.quaternion.copy(prevCamQuat);
+      }
+
+      if (prevCamView && prevCamView.enabled && typeof camAny.setViewOffset === 'function') {
+        camAny.setViewOffset(
+          prevCamView.fullWidth,
+          prevCamView.fullHeight,
+          prevCamView.offsetX,
+          prevCamView.offsetY,
+          prevCamView.width,
+          prevCamView.height
+        );
+      } else if (typeof camAny.clearViewOffset === 'function') {
+        camAny.clearViewOffset();
+      } else if (camAny.view) {
+        if (prevCamView) Object.assign(camAny.view, prevCamView);
+        else camAny.view.enabled = false;
+      }
+
+      if (prevCamAspect !== undefined) camAny.aspect = prevCamAspect;
+      if (typeof prevCamZoom === 'number') camAny.zoom = prevCamZoom;
+      if (camAny.isOrthographicCamera) {
+        if (prevCamLeft !== undefined) camAny.left = prevCamLeft;
+        if (prevCamRight !== undefined) camAny.right = prevCamRight;
+        if (prevCamTop !== undefined) camAny.top = prevCamTop;
+        if (prevCamBottom !== undefined) camAny.bottom = prevCamBottom;
+      }
+
+      camera.updateProjectionMatrix?.();
+
+      if ((didMutateExplode || (includeExplode && bodies.length > 1)) && explodedView && typeof explodedView.setExplodeProgress === 'function') {
+        explodedView.setExplodeProgress(prevExplodePct, false);
+      }
+
+      if (renderer) {
+        renderer.setPixelRatio?.(prevPixelRatio);
+        renderer.setSize?.(prevRendererSize.x, prevRendererSize.y, false);
+        if (scene && typeof renderer.render === 'function') {
+          try { renderer.render(scene, camera); } catch (_) {}
+        }
+      }
+
+      deps.requestRender?.(2);
+      recording = false;
+    }
+  }
+
+  return {
+    isRecording,
+    cancel,
+    recordTurntableVideo
+  };
+}

@@ -1,6 +1,7 @@
 /**
- * QuickLook CAD Studio v4 - Tools Subsystem Barrel (Three.js 0.187.0 ESM)
- * Exports clean factory APIs for Measure, CAD Analysis, Blueprint SVG, and 3D Model Export.
+ * QuickLook CAD Studio v4.5 - Tools Subsystem Barrel (Three.js 0.187.0 ESM)
+ * Exports clean factory APIs for Measure, CAD Analysis, Blueprint SVG, 3D Model Export,
+ * 360-Degree Turntable Recorder, and Multi-Angle Client Shot Pack Exporter.
  */
 
 export {
@@ -37,3 +38,19 @@ export {
   serializeModelDirect,
   createModelExportEngine
 } from './modelExportEngine.js';
+
+export {
+  TURNTABLE_CODEC_CANDIDATES,
+  selectSupportedWebmMimeType,
+  blobToBase64DataUrl,
+  createTurntableRecorder
+} from './turntableRecorder.js';
+
+export {
+  CLIENT_SHOT_PACK_VIEWS,
+  SHOT_PACK_VIEW_FILENAMES,
+  dataUrlToUint8Array,
+  uint8ArrayToBase64,
+  buildShotPackSpecsReadme,
+  exportClientShotPack
+} from './shotPackExporter.js';

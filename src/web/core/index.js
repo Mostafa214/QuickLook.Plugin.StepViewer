@@ -4,3 +4,4 @@ export * from './meshTopology.js';
 export * from './xmlParser.js';
 export * from './sanitize.js';
 export * from './blueprintCore.js';
+export * from './qrEncoder.js';
