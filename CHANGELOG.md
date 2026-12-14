@@ -2,6 +2,22 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.5.1] - 2026-12-14
+
+### Zero-Overlap ISO 7200 Sheets, Turntable Video HUD & Capture Studio Alignment
+- **Zero-Overlap ISO 7200 / ISO 128-30 / ASME Y14.3 Sheets (`src/web/ui/captureOverlays.js`):**
+  - Replaced legacy corner HUD overlays with deterministic zero-overlap grid geometry (`computeSheetLayoutSpec`), `architectural_strip` docked bottom footer, `floating_card`, and `clean_studio` sheet modes across `light_paper`, `dark_studio`, and `match` sheet themes.
+  - Added 3 HUD scale tiers (`compact`, `standard`, `large`), calibrated scale bars inside the `TOP` view margin, ISO 128-30 1st-angle (`ISO-E`) vs ASME Y14.3 3rd-angle (`ASME-A`) projection symbols, luminance-aware logo backing pills (`detectDarkLogoNeedsLightBacking`), Col 3 clip-and-wrap protection for long multi-material designations, and smart unit mass formatting (`formatSmartMassDisplay`).
+- **4-Up Orthographic Alignment, Safe-Zone Framing & Capture UI (`src/web/ui/captureStudioEngine.js`, `Assets/viewer.html`, `Assets/css/viewer.css`):**
+  - Synchronized 4-View Contact Sheet quadrant arrangement to ISO-E (`Front | Left | Top | Isometric`) and ASME-A (`Top | Right | Front | Isometric`) standards with shared locked ISO 5455 orthographic scaling, ortho floor/shadow suppression on orthographic panels while keeping RealView Studio reflections on Isometric, and calibrated overall dimensions (`snapAutoOverallDims`).
+  - Added `setViewOffset` safe-zone camera framing for single Hero renders (`architectural_strip` and `floating_card`), `light_paper` true white capture backdrop, live `#capture-strip-guide` preview, and UI controls for Projection Standard, Sheet Layout Style, HUD Size, Sheet Theme, Auto Overall Dims, and Video HUD Mode.
+- **Turntable Video HUD, Shot Pack & Blueprint Sync (`src/web/tools/turntableRecorder.js`, `src/web/tools/shotPackExporter.js`, `src/web/core/blueprintCore.js`, `src/web/tools/blueprintSvgEngine.js`, `src/web/main.js`):**
+  - Integrated synchronized top telemetry pills and bottom `architectural_strip` ISO 7200 footer rendering directly into 360-degree turntable WebM capture with safe-zone framing and offscreen WebGL viewport allocation.
+  - Forwarded `projectionStandard`, `layoutStyle`, `hudScale`, `sheetTheme`, and `autoOverallDims` uniformly across Shot Pack exports, synced 2D Blueprint Studio ISO-E/ASME-A labels (`ISOMETRIC (3D REALVIEW)`), isolated RealView isometric insets from corner QR leakage, and resolved live multi-body assembly mass directly from `materialsEngine.getAssemblyMassBreakdown()` and `computePhysicalProperties()`.
+- **Release Media & Verification:**
+  - Purged legacy `v4_*` and `quicklook_spacebar_demo.gif` assets from `docs/images/` and published live WebGL2 `v45_*` screenshots plus H.264 MP4 and animated GIF turntable media.
+  - Verified `0` TypeScript check errors, `41/41` Node test suites (including `107/107` STL E2E tests), `525/525` C# xUnit tests (`net48`), Release build, and `.qlplugin` packaging.
+
 ## [4.5.0] - 2026-12-14
 
 ### Added & Upgraded

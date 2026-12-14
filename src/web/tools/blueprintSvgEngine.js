@@ -414,11 +414,39 @@ export function createBlueprintSvgEngine(deps = {}) {
         massGrams = massVal * 1000;
       }
     }
+    if (massGrams <= 0 && deps.materialsEngine && typeof deps.materialsEngine.getAssemblyMassBreakdown === 'function') {
+      const rows = deps.materialsEngine.getAssemblyMassBreakdown();
+      if (Array.isArray(rows) && rows.length > 0) {
+        massGrams = rows.reduce((acc, row) => acc + (Number(row?.massGrams) || 0), 0);
+      }
+    }
+    if (massGrams <= 0 && deps.materialsEngine && typeof deps.materialsEngine.computePhysicalProperties === 'function') {
+      const storePhys = store.get('modelPhysicalProps');
+      const volMm3 = Number(storePhys?.volumeMm3 || 0);
+      const selectedMat =
+        typeof deps.materialsEngine.getSelectedMaterial === 'function'
+          ? deps.materialsEngine.getSelectedMaterial()
+          : null;
+      const density = Number(selectedMat?.density || 0);
+      if (volMm3 > 0 && density > 0) {
+        const props = deps.materialsEngine.computePhysicalProperties({
+          volumeMm3: volMm3,
+          densityGPerCm3: density,
+          unit
+        });
+        if (props && Number.isFinite(props.massGrams) && props.massGrams > 0) {
+          massGrams = props.massGrams;
+        }
+      }
+    }
     const rawMassText = formatMass(massGrams, unit);
 
     let rawMatName = 'Structural Steel / As-Machined';
     if (deps.materialsEngine && typeof deps.materialsEngine.getSelectedMaterialName === 'function') {
       rawMatName = deps.materialsEngine.getSelectedMaterialName();
+    } else if (deps.materialsEngine && typeof deps.materialsEngine.getSelectedMaterial === 'function') {
+      const selectedMat = deps.materialsEngine.getSelectedMaterial();
+      if (selectedMat && selectedMat.name) rawMatName = String(selectedMat.name);
     }
 
     return {

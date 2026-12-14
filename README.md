@@ -1,9 +1,9 @@
-# QuickLook.Plugin.StepViewer (v4.5.0)
+# QuickLook.Plugin.StepViewer (v4.5.1)
 
 > **High-Performance 3D CAD, SolidWorks & Mesh Inspection Studio directly inside Windows Explorer.**  
 > Built for [QuickLook](https://github.com/QL-Win/QuickLook): select any supported CAD or mesh file (`.step`, `.stp`, `.p21`, `.iges`, `.igs`, `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, `.gltf`) and press **Spacebar** for instant local-first inspection.
 
-[![Version: 4.5.0](https://img.shields.io/badge/Version-4.5.0-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
+[![Version: 4.5.1](https://img.shields.io/badge/Version-4.5.1-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![QuickLook Plugin](https://img.shields.io/badge/QuickLook-Plugin-2ea44f?style=flat-square&logo=windows)](https://github.com/QL-Win/QuickLook)
 [![Formats: 11 Families (14 Extensions)](https://img.shields.io/badge/Formats-11%20Families%20(14%20Ext)-0EA5E9.svg?style=flat-square)](#-supported-formats-11-families-14-extensions)
@@ -12,15 +12,20 @@
 
 ---
 
-![QuickLook StepViewer v4.0.0 Interactive CAD Studio Tour](docs/images/quicklook_spacebar_demo.gif)
+![QuickLook StepViewer v4.5.1 360-Degree Exploded Turntable & ISO 7200 Overlay](docs/images/v45_turntable_preview.gif)
 
-*Live v4.0.0 capture on a 78-body Cycloidal Drive STEP assembly: RealView Studio reflections, grounded Radial Exploded View, Dual-Plane Quarter Cut (`X + Y`), and 3-Mode Capture Studio.*  
-**Full HD Video Tours:** [Watch / Download `v4_demo.mp4` (Workbench Tour)](docs/images/v4_demo.mp4) | [Watch / Download `v4_tools_tour.mp4` (Smart Measure v2 Tour)](docs/images/v4_tools_tour.mp4)
+*Live v4.5.1 capture on a 6-body Planetary Actuator STEP assembly: RealView PBR Studio reflections, Axial-Y Exploded View animation, synchronized telemetry HUD pills, and docked ISO 7200 architectural strip.*  
+**720p H.264 Video Demo:** [Watch / Download `v45_turntable_demo.mp4` (360° Turntable & Exploded HUD)](docs/images/v45_turntable_demo.mp4)
 
 ---
 
-## What's New in Version 4.5.0
+## What's New in Version 4.5.1 (Builds on v4.5.0)
 
+* **Zero-Overlap ISO 7200 / ISO 128-30 / ASME Y14.3 Capture Sheets:** Deterministic docked `architectural_strip`, `floating_card`, and `clean_studio` sheet modes (`light_paper`, `dark_studio`, `match`), 3 HUD scale tiers (`compact`, `standard`, `large`), calibrated scale bars inside the `TOP` view margin, ISO-E 1st-angle vs ASME-A 3rd-angle symbols, luminance-aware logo backing pills, wrapped multi-material designations, and smart unit mass formatting (`g` / `kg` / `lb`).
+* **True ISO-E / ASME-A 4-Up Sheets & Safe-Zone Framing:** Reorders 4-View quadrants automatically to ISO-E (`Front | Left | Top | Isometric`) or ASME-A (`Top | Right | Front | Isometric`), locks shared ISO 5455 orthographic scaling, suppresses floor planes on ortho panels while preserving RealView reflections on Isometric, draws calibrated overall dimensions, and applies `setViewOffset` safe-zone framing for unobstructed Hero PNGs and live `#capture-strip-guide` previews.
+* **Synchronized Turntable Video HUD & Multi-View Shot Pack:** Composites real-time angle/explode telemetry pills and the bottom ISO 7200 architectural footer directly into 360-degree `.webm` captures (exported alongside H.264 `.mp4` / `.gif`), forwards layout options across `.zip` Client Shot Packs, and keeps 2D Blueprint Studio's RealView Isometric inset cleanly isolated with live multi-material assembly mass readout.
+
+### v4.5.0 Foundation Highlights
 * **Free CAD Trackball Orbit, Zoom-to-Cursor & Non-Destructive Up-Axis Frame:** Gimbal-free quaternion rotation (`Free` / `Turntable`), cursor-anchored zoom, `Normal To` (`N`) face alignment, interactive 3D ViewCube + triad, and `Auto / Y-Up / Z-Up / Flip` floor alignment preserving true raw CAD metrology.
 * **RealView Studio v3 & Kawase Blur Reflector:** 5 procedural HDR PMREM environments (`Studio`, `Showroom`, `Dark Steel`, `Warm Workshop`, `Technical White`), environment rotation, Kawase floor blur and reflectivity controls, and WebGL2 GTAO / bilateral SSAO.
 * **Dedicated 2D Blueprint Studio (`D`), True Vector PDF 1.4 & Layered R12 `.DXF`:** Fullscreen pan/zoom drawing studio supporting A4/A3/A2 sheets, circular hole `diameter` centermarks and callouts, Hybrid RealView isometric inset, editable ISO 7200 title block with offline `uqr` QR passport, Vector PDF 1.4, and layered AutoCAD R12 `.DXF`.
@@ -29,7 +34,7 @@
 
 ---
 
-## Architecture & Highlights (v4.0.0 - v4.5.0)
+## Architecture & Highlights (v4.0.0 - v4.5.1)
 
 ### 1. Three.js 0.187.0 ESM Architecture, AgX + MSAA SSAO & Persistent WebView2
 * **Modular ES2022 + `esbuild` Pipeline (`src/web/`):** Rebuilt the entire viewer from legacy global scripts into JSDoc-checked ES modules (`core/`, `loaders/`, `render/`, `tools/`, `ui/`, `workers/`, and `main.js`) bundled into `Assets/dist/app.bundle.js` with dynamic lazy export chunks (`Assets/dist/chunks/`) and 6 dedicated IIFE Web Workers (`Assets/dist/workers/`).
@@ -37,7 +42,7 @@
 * **Persistent WebView2 Profile & `ModelCache_v8`:** Uses `%LOCALAPPDATA%\QuickLook.Plugin.StepViewer\WebView2_Profile` to retain OpenCASCADE WASM bytecode compilation, split-store `ModelCache_v8` IndexedDB geometry (`{ normal, vertexColors }` intact), and theme/unit preferences across QuickLook restarts.
 * **Instant Viewport & Shadow Synchronization:** Hiding, isolating, ghosting, exploding, or recoloring parts immediately invalidates the shadow map and triggers rendering without moving the camera; removed duplicate sRGB linearization for accurate custom swatches.
 
-![Dark CAD Studio with Native SolidWorks Assembly and RealView Reflections](docs/images/v4_dark_studio_solidworks.png)
+![Industrial Dark CAD Workbench with RealView PBR Studio and Model Tree](docs/images/v45_realview_dark_studio.png)
 
 ---
 
@@ -47,7 +52,7 @@
 * **BOM CSV Export & Copy:** One-click `Export BOM CSV` (`SAVE_FILE` with Topmost-safe `SaveFileDialog`) and `Copy BOM` (`COPY_TEXT`) output part counts, dimensions, volumes, and assembly totals with formula-neutralized cells.
 * **Grounded, Collision-Free Exploded View (`X`):** Supports 2-stage (`0% -> 25% -> 100%`) Radial and Axial (`X`, `Y`, `Z`) explosion with trajectory guide trails, anchoring the lowest floor-resting component (`minY` invariant) and resolving pairwise AABB overlaps automatically.
 
-![Exploded View of 78-Body Cycloidal Drive Assembly with Trajectory Trails](docs/images/v4_cycloidal_exploded.png)
+![Hero Architectural Strip Capture with Zero-Overlap ISO 7200 Footer and Safe-Zone Framing](docs/images/v45_hero_architectural_strip.png)
 
 ---
 
@@ -55,43 +60,35 @@
 * **Direct Whole-Plane & Handle Dragging:** Pointer handlers attach in the `{ capture: true }` phase with relative grab-offset tracking so you can click and drag anywhere on the Primary or Secondary translucent cutting planes (or their top handles) smoothly without fighting `OrbitControls` or causing initial cursor jumps.
 * **Disjoint Stencil Bitmasks (`0x01` / `0x02`):** Eliminates cross-plane cap bleeding during Quarter Cuts, paired with `15°` tilt snapping, numeric offset input, and high-contrast Dark & Light handles (Engineering Orange `#F97316` Primary and Electric Sky Blue `#0EA5E9` Secondary).
 
-![Dual-Plane Quarter-Cut Section in Dark CAD Studio](docs/images/v4_dual_section_dark.png)
+![Studio Light Workbench with Dual-Plane X+Z Quarter-Cut Section and Per-Body Stencil Caps](docs/images/v45_section_explode_dfm.png)
 
 ---
 
 ### 4. Smart Measure v2 & 3D Inspection Overhaul (`M`)
 
-![Smart Measure v2 Live Snapping and 3D CAD Annotations](docs/images/v4_tools_tour.gif)
-
 * **Single-Click Precision Snapping:** Eliminated duplicate pointer listeners and added `depthTest: false` color-coded 3D snap markers scaled dynamically across `10 mm` to `2000 mm` models (Corner, Midpoint, Cylindrical Hole / Boss Center with rim ring, Edge highlight, Planar Face normal).
 * **Live Rubberband & ΔX / ΔY / ΔZ Component Triad:** Moving between Point 1 and Point 2 previews an orange dashed rubberband and viewport-clamped delta readout (`L`, `ΔX`, `ΔY`, `ΔZ`); completed measurements render 3D pins, offset CAD dimension arrows, dashed orthogonal delta triad legs, and persistent camera-tracked `.measure-pin-badge` pills.
 * **Pro Inspection Modes:** Includes **Wall Thickness** (BVH inward ray probe), **Min Clearance** (shortest distance between two bodies), **3-Point Angle**, and **Arc / Fillet Radius**.
 
-![Smart Measure v2 Cylindrical Hole Center to Point Dimension](docs/images/v4_smart_measure_3d.png)
-
 ---
 
-### 5. Draft Analysis (`Pick Face Normal`), Printability & 2D Blueprint Studio (`A`)
+### 5. Draft Analysis (`Pick Face Normal`), Printability & 2D Blueprint Studio (`D`)
 * **Draft Angle Heatmap (`Pick Face Normal`):** Click any model face (even when Draft Heatmap is initially off) to set its world normal as the molding pull vector with a 3D pull arrow and Safe (`> 3°`) / Warning (`0° - 3°`) / Undercut (`< 0°`) color shading.
 * **BVH Exact Mesh Collision & Volumetric CoM:** Upgrades assembly interference detection to AABB broad-phase + `MeshBVH` narrow-phase triangle intersection, paired with signed-tetrahedron volumetric Center of Mass calculation.
 * **3D Printability & Mass/Infill Estimator (`P`):** Overhang heatmap (`15° - 75°`), Open / Non-Manifold boundary edge visualizer, and Mass/Infill presets (`15%`, `20%`, `50%`, `100%`) calculating part mass, 1.75 mm filament length (`m`), UV Resin volume (`mL`), and 1 kg spool usage.
-* **2D Blueprint Studio:** Interactive ISO 5457 / ASME Y14.5 4-view drawing preview with BVH-accelerated Hidden Line Removal (dashed hidden edges), First-Angle / Third-Angle toggle, Metric / Imperial units, and **300 DPI PNG**, **ISO A3 PDF**, and **SVG** export.
+* **2D Blueprint Studio:** Interactive ISO 5457 / ASME Y14.5 4-view drawing preview with BVH-accelerated Hidden Line Removal (dashed hidden edges), First-Angle (`ISO-E`) / Third-Angle (`ASME-A`) toggle, Hybrid RealView 3D shaded inset, live multi-body assembly mass, Metric / Imperial units, and **300 DPI PNG**, **Vector PDF 1.4**, **SVG**, and **Layered R12 DXF** export.
 
-![Studio Light Engineering Workbench with Draft Angle Heatmap and Pick Face Normal](docs/images/v4_light_workbench_draft.png)
-
-![2D Engineering Blueprint Studio with BVH-Accelerated HLR](docs/images/v4_blueprint_hlr_studio.png)
+![2D Drafting & Blueprint Studio with ISO-E Projection, RealView 3D Inset & ISO 7200 Title Block](docs/images/v45_blueprint_2d_studio.png)
 
 ---
 
-### 6. 3-Mode Capture Studio, Model Export (`K`) & `Ctrl+K` Command Palette
-* **3 Dedicated Export Modes:**
-  1. **Studio Render:** Clean `1x` / `2x HD` / `4K Ultra` capture with Transparent, Studio Dark, Tech White, or Blueprint backdrops.
-  2. **Engineering Review Shot:** Calibrated real-world scale bar, active 3D dimensions, and optional callout note.
-  3. **ISO 7200 Spec Sheet:** Engineering title block with multi-unit envelope dimensions, summed assembly mass, optional 2x2 4-View Contact Sheet, and optional QR metadata badge.
-* **Reliable Windows Clipboard & Save Dialogs:** File export supports **PNG**, **JPEG**, and **WebP**, while **Copy Image** automatically converts payloads to PNG for Windows DIB clipboard compatibility and uses a Win32 `CF_DIB` + `PNG` fallback if `OleSetClipboard` returns `0x800401D0`.
+### 6. Capture Studio Pro, 4-Up ISO 7200 Sheets (`K`) & `Ctrl+K` Command Palette
+* **3 Dedicated Export Modes & Sheet Styles:** Switch between **Architectural Strip**, **Floating Card**, and **Clean Studio** across **Light Paper**, **Dark Studio**, and **Match Theme** with `1x` / `2x HD` / `4K Ultra` output.
+* **ISO-E / ASME-A 4-Up Engineering Sheet & Turntable Video HUD:** Shared ISO 5455 orthographic scaling, overall silhouette dimensions, luminance-aware logo backing pills, QR Part Passport, 360-degree `.webm` turntable overlays, and multi-view `.zip` Client Shot Packs.
+* **Reliable Windows Clipboard & Save Dialogs:** File export supports **PNG**, **JPEG**, **WebP**, **WebM**, and **ZIP**, while **Copy Image** automatically converts payloads to PNG for Windows DIB clipboard compatibility and uses a Win32 `CF_DIB` + `PNG` fallback if `OleSetClipboard` returns `0x800401D0`.
 * **3D Format Conversion & `Ctrl+K` Launcher:** Convert any loaded model to **Binary STL**, **OBJ**, or **GLB**, or press `Ctrl+K` to search display modes (**Edges**, **Shaded**, **Wireframe**, **HLR**, **Matcap Studio**, **Zebra Stripes**), camera views, and tools.
 
-![3-Mode Capture Studio in ISO Spec Sheet Mode](docs/images/v4_capture_studio_iso.png)
+![4-View ISO-E Engineering Contact Sheet with Zero-Overlap ISO 7200 Title Block & Calibrated Dimensions](docs/images/v45_4view_iso7200_sheet.png)
 
 ---
 
@@ -110,8 +107,6 @@
 | **Stanford PLY** | `.ply` | `meshWorker.js` | ASCII and Binary Little-Endian vertex/face meshes |
 | **glTF Binary** | `.glb` | `meshWorker.js` | Embedded PBR materials and binary buffers |
 | **glTF JSON** | `.gltf` | `meshWorker.js` | Embedded data URI buffers and PBR materials |
-
-![All 11 CAD and Mesh Formats Live Edge WebGL2 Showcase](docs/images/v4_11_formats_showcase.png)
 
 ---
 

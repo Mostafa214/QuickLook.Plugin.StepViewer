@@ -376,9 +376,15 @@ export function bootstrapCadStudio() {
       return await captureStudio.executeEngineeringExport('memory', '', {
         mode: backdrop,
         useRealView: 'on',
+        sheetTheme: 'match',
+        layoutStyle: 'clean_studio',
         titleBlockMode: 'none',
         includeDims: false,
         includeShadow: true,
+        includeQR: false,
+        includeScaleBar: false,
+        fourView: false,
+        watermark: null,
         scale: 1,
         aspectRatio: '4:3',
         format: 'jpeg'

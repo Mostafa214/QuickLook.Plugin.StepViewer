@@ -1303,24 +1303,26 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
   let brandTextStartY = y0 + padY;
 
   if (opts.logoImage) {
-    const maxLogoH = Math.max(36, Math.round(h * (companyName ? 0.52 : 0.68)));
+    const maxLogoH = Math.max(36, Math.round(h * (companyName ? 0.50 : 0.68)));
     const logoBoxW = c1InnerW;
-    const logoBoxH = Math.min(maxLogoH, h - padY * 2 - (companyName ? Math.round(28 * s) : Math.round(18 * s)));
+    const logoBoxH = Math.max(36, Math.min(maxLogoH, h - padY * 2 - (companyName ? Math.round(30 * s) : Math.round(18 * s))));
     const logoX = c1InnerX;
     const logoY = y0 + padY;
+    const drawRect = computeLogoDrawRect(opts.logoImage, logoX, logoY, logoBoxW, logoBoxH);
 
-    const needsLightBacking = !theme.isLight ? detectDarkLogoNeedsLightBacking(opts.logoImage) : false;
-    if (!theme.isLight && needsLightBacking === true) {
-      ctx.fillStyle = '#FFFFFF';
-      fillRoundedRectSafe(ctx, logoX - 4, logoY - 3, logoBoxW + 8, logoBoxH + 6, Math.round(6 * s));
-    } else if (!theme.isLight && needsLightBacking === null) {
-      ctx.fillStyle = 'rgba(248, 250, 252, 0.12)';
-      fillRoundedRectSafe(ctx, logoX - 4, logoY - 3, logoBoxW + 8, logoBoxH + 6, Math.round(6 * s));
-    }
-
-    hasLogo = drawAspectContainedLogo(ctx, opts.logoImage, logoX, logoY, logoBoxW, Math.max(36, logoBoxH));
-    if (hasLogo) {
-      brandTextStartY = logoY + Math.max(36, logoBoxH) + Math.round(8 * s);
+    if (drawRect) {
+      const needsLightBacking = !theme.isLight ? detectDarkLogoNeedsLightBacking(opts.logoImage) : false;
+      if (!theme.isLight && needsLightBacking === true) {
+        ctx.fillStyle = '#FFFFFF';
+        fillRoundedRectSafe(ctx, drawRect.dx - 4, drawRect.dy - 3, drawRect.drawW + 8, drawRect.drawH + 6, Math.round(5 * s));
+      } else if (!theme.isLight && needsLightBacking === null) {
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.12)';
+        fillRoundedRectSafe(ctx, drawRect.dx - 4, drawRect.dy - 3, drawRect.drawW + 8, drawRect.drawH + 6, Math.round(5 * s));
+      }
+      hasLogo = drawAspectContainedLogo(ctx, opts.logoImage, logoX, logoY, logoBoxW, logoBoxH);
+      if (hasLogo) {
+        brandTextStartY = drawRect.dy + drawRect.drawH + Math.round(7 * s);
+      }
     }
   }
 
@@ -1383,10 +1385,16 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
     ctx.fillText(noteLines[i], c2InnerX, notesLabelY + labelFontPx + Math.round(4 * s) + i * (noteFontPx + Math.round(3 * s)));
   }
 
-  // --- Col 3: Metrology & Material (Zero Truncation!) ---
+  // --- Col 3: Metrology & Material (Zero Truncation on Mass/Envelope + Safe Wrapping on Long Multi-Material) ---
   const c3InnerX = c3X + padX;
   const c3InnerW = Math.max(60, w3 - padX * 2);
-  const rowStep3 = Math.round((h - padY * 2) / 3);
+
+  ctx.save();
+  if (typeof ctx.clip === 'function') {
+    ctx.beginPath();
+    ctx.rect(c3X + 2, y0 + 2, w3 - 4, h - 4);
+    ctx.clip();
+  }
 
   // Row 3.1: Material
   const r31Y = y0 + padY;
@@ -1403,10 +1411,21 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
     Math.round(8.5 * s),
     (px) => `600 ${px}px "Inter", "Segoe UI", sans-serif`
   );
-  ctx.fillText(matFit.text, c3InnerX, r31Y + labelFontPx + Math.round(2 * s));
+  if (matFit.width <= c3InnerW) {
+    ctx.fillText(matFit.text, c3InnerX, r31Y + labelFontPx + Math.round(2 * s));
+  } else {
+    const matLines = wrapLinesToWidth(ctx, matText, c3InnerW, 2, matFit.fontPx);
+    for (let i = 0; i < matLines.length; i++) {
+      ctx.fillText(
+        matLines[i],
+        c3InnerX,
+        r31Y + labelFontPx + Math.round(2 * s) + i * (matFit.fontPx + Math.round(2 * s))
+      );
+    }
+  }
 
   // Row 3.2: Mass (Prominent, Untruncated)
-  const r32Y = y0 + padY + rowStep3;
+  const r32Y = y0 + Math.round(h * 0.43);
   ctx.fillStyle = theme.labelText;
   ctx.font = `700 ${labelFontPx}px "JetBrains Mono", Consolas, monospace`;
   ctx.fillText('MASS', c3InnerX, r32Y);
@@ -1423,7 +1442,7 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
   ctx.fillText(massFit.text, c3InnerX, r32Y + labelFontPx + Math.round(2 * s));
 
   // Row 3.3: Envelope
-  const r33Y = y0 + padY + rowStep3 * 2;
+  const r33Y = y0 + Math.round(h * 0.71);
   ctx.fillStyle = theme.labelText;
   ctx.font = `700 ${labelFontPx}px "JetBrains Mono", Consolas, monospace`;
   ctx.fillText(`ENVELOPE (${unitId.toUpperCase()})`, c3InnerX, r33Y);
@@ -1437,6 +1456,7 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
     (px) => `600 ${px}px "JetBrains Mono", Consolas, monospace`
   );
   ctx.fillText(envFit.text, c3InnerX, r33Y + labelFontPx + Math.round(2 * s));
+  ctx.restore();
 
   // --- Col 4: Standard, Projection Symbol & Metadata ---
   const c4InnerX = c4X + padX;
@@ -1901,6 +1921,28 @@ export function drawQrPassportCornerBadge(ctx, w, h, qrPayload, themeOrMode, met
 }
 
 /**
+ * Compute aspect-contained draw rectangle for a logo inside `(boxX, boxY, boxW, boxH)`.
+ * @param {any} img
+ * @param {number} boxX
+ * @param {number} boxY
+ * @param {number} boxW
+ * @param {number} boxH
+ */
+function computeLogoDrawRect(img, boxX, boxY, boxW, boxH) {
+  if (!img) return null;
+  const rawW = Number(img.naturalWidth || img.videoWidth || img.width || 0);
+  const rawH = Number(img.naturalHeight || img.videoHeight || img.height || 0);
+  if (!(rawW > 0 && rawH > 0)) return null;
+
+  const scale = Math.min(boxW / rawW, boxH / rawH);
+  const drawW = Math.max(1, Math.round(rawW * scale));
+  const drawH = Math.max(1, Math.round(rawH * scale));
+  const dx = Math.round(boxX + (boxW - drawW) * 0.5);
+  const dy = Math.round(boxY + (boxH - drawH) * 0.5);
+  return { dx, dy, drawW, drawH };
+}
+
+/**
  * Draw an aspect-preserved image inside `(boxX, boxY, boxW, boxH)`.
  * @param {CanvasRenderingContext2D} ctx
  * @param {any} img
@@ -1911,16 +1953,9 @@ export function drawQrPassportCornerBadge(ctx, w, h, qrPayload, themeOrMode, met
  */
 function drawAspectContainedLogo(ctx, img, boxX, boxY, boxW, boxH) {
   if (!img || typeof ctx.drawImage !== 'function') return false;
-  const rawW = Number(img.naturalWidth || img.videoWidth || img.width || 0);
-  const rawH = Number(img.naturalHeight || img.videoHeight || img.height || 0);
-  if (!(rawW > 0 && rawH > 0)) return false;
-
-  const scale = Math.min(boxW / rawW, boxH / rawH);
-  const drawW = Math.max(1, Math.round(rawW * scale));
-  const drawH = Math.max(1, Math.round(rawH * scale));
-  const dx = Math.round(boxX + (boxW - drawW) * 0.5);
-  const dy = Math.round(boxY + (boxH - drawH) * 0.5);
-  ctx.drawImage(img, dx, dy, drawW, drawH);
+  const rect = computeLogoDrawRect(img, boxX, boxY, boxW, boxH);
+  if (!rect) return false;
+  ctx.drawImage(img, rect.dx, rect.dy, rect.drawW, rect.drawH);
   return true;
 }
 

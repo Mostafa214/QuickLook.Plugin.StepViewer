@@ -2,7 +2,7 @@
 
 ## 1. Project Overview & Architecture
 - **Repository:** `Mostafa214/QuickLook.Plugin.StepViewer` (Public on GitHub)
-- **Current Release:** `v4.5.0` (Free CAD Trackball Orbit, Non-Destructive Up-Axis Frame, RealView Studio v3, Dedicated 2D Blueprint Studio + Vector PDF/DXF, Capture Studio Pro + Turntable WebM/Shot Pack ZIP, SolidWorks FeatureManager/Mates/Configs, Wall Thickness DFM, Hardened Host Multi-Format Export & Shell Integration)
+- **Current Release:** `v4.5.1` (Zero-Overlap ISO 7200 Sheet Engine, ISO-E/ASME-A 4-View Orthographic Alignment, Turntable Video HUD & Shot Pack Sync, Capture Studio Safe-Zone Framing, Live Blueprint Mass & RealView Inset Isolation)
 - **Stack:** C# .NET Framework 4.8, WPF, Microsoft Edge WebView2 (Persistent Profile), ES2022 Modules (`src/web/`), `esbuild` 0.28.2, TypeScript 7.0 (`checkJs`), Three.js 0.187.0, `three-mesh-bvh` 0.10.0, `fflate` 0.8.3, OpenCASCADE.js WebAssembly (OCCT 7.7 MB).
 - **Core Pattern:** QuickLook Plugin Architecture (`IViewer`), Virtual Host HTTPS Mapping (`https://step-viewer.local/` & `https://cad-stream.local/`), 6 Standalone IIFE Web Workers (`Assets/dist/workers/*.js`), Split-Store IndexedDB Geometry Cache (`ModelCache_v8`) & WASM Bytecode Cache.
 
@@ -18,12 +18,13 @@
 | **34** | v4.0.0 Wave 1B–2: Core ESM, Loaders, Render & Tools | DONE | `src/web/{core,loaders,render,tools,workers}/*`, Three.js 0.187.0, AgX + MSAA SSAO, Dual-Plane Stencil Bitmasks, `ModelCache_v8` | `npm run check && npm run build` | 2026-11-26 |
 | **35** | v4.0.0 Wave 3: ESM Workbench UI & Hierarchical Esc | DONE | `src/web/ui/*`, all 8 toolbar controls & pro tools, Capture Studio framing, strict CSP `Assets/viewer.html` | `node tests/test_v4_ui_wiring.js` | 2026-11-26 |
 | **36** | v4.0.0 Wave 4: Unified `main.js`, Legacy Cleanup, CI & Docs | DONE | `src/web/main.js`, deleted `Assets/js/` & root workers, `.github/workflows/ci.yml`, full Node + C# test migration & docs sync | Full CI verification matrix | 2026-11-26 |
-| **37–41** | v4.5.0 Waves 1–5: Orbit/Up-Axis, RealView v3, 2D Blueprint Studio, Capture Pro, SW Intelligence, DFM & Host Upgrades | DONE | `cadOrbitController.js`, `upAxisFrame.js`, `realViewEngine.js`, `blueprintPdfVector.js`, `blueprintDxfExporter.js`, `turntableRecorder.js`, `shotPackExporter.js`, `solidworksFeatureTree.js`, `solidworksProperties.js`, `wallThicknessEngine.js`, `SnapshotExportService.cs`, `StepMetadataParser.cs` | 41 Node suites + 525 C# tests + `pack-plugin.ps1` | 2026-12-14 |
+| **37–41** | v4.5.0 Waves 1–5: Orbit/Up-Axis, RealView v3, 2D Blueprint Studio, Capture Pro, SW Intelligence, DFM & Host Upgrades | DONE | `cadOrbitController.js`, `upAxisFrame.js`, `realViewEngine.js`, `blueprintPdfVector.js`, `blueprintDxfExporter.js`, `turntableRecorder.js`, `shotPackExporter.js`, `solidworksFeatureTree.js`, `solidworksProperties.js`, `wallThicknessEngine.js`, `SnapshotExportService.cs`, `StepMetadataParser.cs` | 40 Node suites + 525 C# tests + `pack-plugin.ps1` | 2026-12-14 |
+| **42** | v4.5.1 Wave 6 (`T16–T19`): Zero-Overlap ISO 7200 Sheets, Turntable Video HUD, ISO-E/ASME-A 4-View Alignment & Live WebGL2 Media | DONE | `captureOverlays.js`, `turntableRecorder.js`, `shotPackExporter.js`, `captureStudioEngine.js`, `blueprintCore.js`, `blueprintSvgEngine.js`, `viewer.html`, `viewer.css`, `docs/images/v45_*` | 41 Node suites + 525 C# tests + `pack-plugin.ps1` | 2026-12-14 |
 
 ---
 
 ## 3. Current State & Active Context
-- **Version Synchronized at `v4.5.0`** across `QuickLook.Plugin.StepViewer.csproj`, `QuickLook.Plugin.Metadata.config`, `package.json`, `src/web/core/cadStore.js`, and `Assets/viewer.html` (enforced by `tests/test_version_sync.js` and `pack-plugin.ps1`).
+- **Version Synchronized at `v4.5.1`** across `QuickLook.Plugin.StepViewer.csproj`, `QuickLook.Plugin.Metadata.config`, `package.json`, `src/web/core/cadStore.js`, and `Assets/viewer.html` (enforced by `tests/test_version_sync.js` and `pack-plugin.ps1`).
 - **Build & Bundle Layout:**
   - `npm run check`: `tsc --noEmit` over `src/web/**/*.js` (0 errors).
   - `npm run build`: `scripts/build-web.mjs` emits `Assets/dist/app.bundle.js`, lazy chunks (`Assets/dist/chunks/*`), and 6 IIFE workers (`Assets/dist/workers/{step,stl,solidworks,mesh,blueprint,export}Worker.js`).
