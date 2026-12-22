@@ -174,7 +174,9 @@ function createInitialState() {
     theme: 'dark', displayMode: 'shaded_edges', analysisMode: null,
     upAxisMode: 'auto', effectiveUpAxis: 'Y', upAxisFlipped: false,
     orbitMode: 'free', gridVisible: true, contactShadowVisible: true, originAxesVisible: false,
-    viewCubeVisible: true, triadVisible: true, edgeStyle: 'auto', cameraBookmarks: []
+    viewCubeVisible: true, triadVisible: true, edgeStyle: 'auto', cameraBookmarks: [],
+    swMetadata: null, featureTree: null, formatProfile: null, sourceUnitScale: 'mm',
+    stepHeaderMetadata: null, activeHoleId: null, isTurntableRecording: false
   };
 }
 
@@ -198,7 +200,9 @@ const PER_MODEL_KEYS = [
   'selectedFaceGroup', 'previewFaceGroup', 'selectedFaceInfo', 'faceHighlightMesh', 'measurePoints',
   'modelEdgeFeatures', 'modelCadVertices', 'hoverEdgeMesh', 'currentHoverTarget', 'selectedCadEntities',
   'currentMeasuredValue', 'modelPhysicalProps', 'currentExplodePercent', 'explodeAnimId', 'explodeAnchorBodyId',
-  'isExplodeInitialized', 'explodeFrameState', 'analysisMode', 'cameraBookmarks'
+  'isExplodeInitialized', 'explodeFrameState', 'analysisMode', 'cameraBookmarks',
+  'swMetadata', 'featureTree', 'formatProfile', 'sourceUnitScale',
+  'stepHeaderMetadata', 'activeHoleId', 'isTurntableRecording'
 ];
 
 /**

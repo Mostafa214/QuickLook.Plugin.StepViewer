@@ -20,9 +20,42 @@ const MAX_RADIAL_RESIDUAL_RATIO = 0.035;
 const MIN_LOOP_VERTICES = 12;
 const MAX_CHORD_TURN_COS = 0.766044443118978; // cos(40 deg)
 const MAX_CHORD_SPAN_RATIO = 0.7653668647301796; // 2*sin(22.5 deg)
+const FULL_CIRCLE_MIN_SWEEP_DEG = 300;
 const MAX_DFS_DEPTH = 128;
 const MAX_DFS_STEPS = 2048;
 const MAX_TOTAL_DFS_STEPS = 48000;
+
+/**
+ * Compute angular coverage (0..360 deg) of 2D projected points around (cu, cv).
+ * @param {ArrayLike<number>} uCoords
+ * @param {ArrayLike<number>} vCoords
+ * @param {number} cu
+ * @param {number} cv
+ * @returns {number}
+ */
+function computeAngularSweepDeg(uCoords, vCoords, cu, cv) {
+  const n = uCoords.length;
+  if (n < 2) return 0;
+  const angles = new Float64Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const du = uCoords[i] - cu;
+    const dv = vCoords[i] - cv;
+    if (du * du + dv * dv <= 1e-18) continue;
+    angles[count++] = Math.atan2(dv, du);
+  }
+  if (count < 2) return 0;
+  const used = angles.subarray(0, count);
+  used.sort();
+  let maxGap = 0;
+  for (let i = 0; i < count - 1; i++) {
+    const gap = used[i + 1] - used[i];
+    if (gap > maxGap) maxGap = gap;
+  }
+  const wrapGap = (used[0] + Math.PI * 2) - used[count - 1];
+  if (wrapGap > maxGap) maxGap = wrapGap;
+  return Math.max(0, Math.min(360, 360 - maxGap * (180 / Math.PI)));
+}
 
 /** @param {any} input */
 function extractGeometryData(input) {
@@ -383,6 +416,8 @@ export function fitCircleToLoop(loop, uniquePositions, tols) {
     center: center3D,
     normal: [nx, ny, nz],
     isClosed: true,
+    isFullCircle: true,
+    arcSpanDeg: 360,
     isHole: true,
     points: pointsFlat
   };
@@ -431,7 +466,7 @@ function classifyCircleIsHole(loopEdges, center3D, loopNormal, eU, eV, eTri1, eT
     }
   }
 
-  if (wallSamples === 0) return true;
+  if (wallSamples === 0) return false;
   return (radialDotSum / wallSamples) < 0;
 }
 
@@ -523,11 +558,15 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
       let vCount = 0;
       const uSamples = [];
       const vSamples = [];
+      const seenVertIds = new Set();
 
       for (let i = 0; i < compLen; i += stride) {
         const t = comp[i];
         for (let c = 0; c < 3; c++) {
-          const p3 = triIndices[t * 3 + c] * 3;
+          const vId = triIndices[t * 3 + c];
+          if (seenVertIds.has(vId)) continue;
+          seenVertIds.add(vId);
+          const p3 = vId * 3;
           const dx = uniquePositions[p3] - cx0;
           const dy = uniquePositions[p3 + 1] - cy0;
           const dz = uniquePositions[p3 + 2] - cz0;
@@ -578,7 +617,8 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
               const rr = Math.abs(Math.hypot(uSamples[i] - cU, vSamples[i] - cV) - R);
               if (rr > maxRes) maxRes = rr;
             }
-            if (maxRes <= 0.04 * R) {
+            const maxResTol = Math.min(0.04 * R, Math.max(0.4, 0.015 * R));
+            if (maxRes <= maxResTol) {
               const midAx = 0.5 * (minAx + maxAx);
               const cylCenter = [
                 cx0 + cU * ux + cV * vx + midAx * ax,
@@ -608,6 +648,10 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
               }
 
               if (checkedFaces > 0 && badNorms <= checkedFaces * 0.05) {
+                const arcSpanDeg = computeAngularSweepDeg(uSamples, vSamples, cU, cV);
+                const isHole = radAlignSum < 0;
+                const isFullCircle = arcSpanDeg >= FULL_CIRCLE_MIN_SWEEP_DEG;
+                const featureKind = isFullCircle ? (isHole ? 'hole' : 'cylinder') : (isHole ? 'concave_arc' : 'convex_arc');
                 return {
                   surfaceType: 'cylinder',
                   cylinder: {
@@ -616,7 +660,10 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
                     radius: R,
                     diameter: R * 2.0,
                     depth,
-                    isHole: radAlignSum < 0
+                    isHole,
+                    arcSpanDeg,
+                    isFullCircle,
+                    featureKind
                   }
                 };
               }
@@ -935,18 +982,20 @@ export function detectFeatures(input, preWelded) {
     ? cachedTopo.edgeTable
     : buildEdgeTable(triIndices, numTriangles, triValid);
 
-  const { edgeCount, eU, eV, eT1: eTri1, eT2: eTri2, eCount: eTriCount } = edgeTable;
+  const { edgeCount, eU, eV, eT1: eTri1, eT2: eTri2, eCount: eTriCount, eSameDir } = edgeTable;
 
   // Build per-triangle edge lookup (`triEdges`) in O(edgeCount)
   const triEdges = new Int32Array(numTriangles * 3).fill(-1);
   const triEdgeFill = new Uint8Array(numTriangles);
   let openBoundaryEdges = 0;
   let nonManifoldEdges = 0;
+  let inconsistentOrientationEdgeCount = 0;
 
   for (let e = 0; e < edgeCount; e++) {
     const cnt = eTriCount[e];
     if (cnt === 1) openBoundaryEdges++;
     else if (cnt > 2) nonManifoldEdges++;
+    if (eSameDir && eSameDir[e] > 0) inconsistentOrientationEdgeCount++;
 
     const t1 = eTri1[e];
     if (t1 >= 0 && triEdgeFill[t1] < 3) {
@@ -1300,7 +1349,7 @@ export function detectFeatures(input, preWelded) {
 
     if (isEntirePatchPlanar) {
       brepFaces.push({
-        id: brepFaces.length,
+        id: brepFaces.length + 1,
         surfaceType: 'plane',
         areaMm2: patchArea,
         centroid: finalCentroid,
@@ -1320,7 +1369,7 @@ export function detectFeatures(input, preWelded) {
     if (analytic) {
       /** @type {Record<string, any>} */
       const faceObj = {
-        id: brepFaces.length,
+        id: brepFaces.length + 1,
         surfaceType: analytic.surfaceType,
         areaMm2: patchArea,
         centroid: finalCentroid,
@@ -1339,7 +1388,7 @@ export function detectFeatures(input, preWelded) {
 
     // Freeform curved patch: preserve as a single 'freeform' B-Rep face instead of exploding into 1-tri planes
     brepFaces.push({
-      id: brepFaces.length,
+      id: brepFaces.length + 1,
       surfaceType: 'freeform',
       areaMm2: patchArea,
       centroid: finalCentroid,
@@ -1367,8 +1416,10 @@ export function detectFeatures(input, preWelded) {
     topology: {
       isWatertight: hasEdges && openBoundaryEdges === 0 && nonManifoldEdges === 0,
       isManifold: hasEdges && nonManifoldEdges === 0,
+      openEdgeCount: openBoundaryEdges,
       openBoundaryEdgeCount: openBoundaryEdges,
-      nonManifoldEdgeCount: nonManifoldEdges
+      nonManifoldEdgeCount: nonManifoldEdges,
+      inconsistentOrientationEdgeCount
     }
   };
 }

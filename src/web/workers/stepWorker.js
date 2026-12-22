@@ -368,6 +368,40 @@ function solveLinear4x4(M) {
  * @param {number} modelRadius
  * @param {ArrayLike<number>} [normArray]
  */
+export const FULL_CIRCLE_MIN_SWEEP_DEG = 300;
+
+/**
+ * Compute angular coverage (0..360 deg) of 2D projected points around (cu, cv).
+ * @param {ArrayLike<number>} uCoords
+ * @param {ArrayLike<number>} vCoords
+ * @param {number} cu
+ * @param {number} cv
+ * @returns {number}
+ */
+export function computeAngularSweepDeg(uCoords, vCoords, cu, cv) {
+  const n = uCoords.length;
+  if (n < 2) return 0;
+  const angles = new Float64Array(n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const du = uCoords[i] - cu;
+    const dv = vCoords[i] - cv;
+    if (du * du + dv * dv <= 1e-18) continue;
+    angles[count++] = Math.atan2(dv, du);
+  }
+  if (count < 2) return 0;
+  const used = angles.subarray(0, count);
+  used.sort();
+  let maxGap = 0;
+  for (let i = 0; i < count - 1; i++) {
+    const gap = used[i + 1] - used[i];
+    if (gap > maxGap) maxGap = gap;
+  }
+  const wrapGap = (used[0] + Math.PI * 2) - used[count - 1];
+  if (wrapGap > maxGap) maxGap = wrapGap;
+  return Math.max(0, Math.min(360, 360 - maxGap * (180 / Math.PI)));
+}
+
 export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArray) {
   if (!edgeIndices || edgeIndices.length === 0) return [];
 
@@ -380,7 +414,7 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
   const minLineLength = Math.max(1e-4, radiusScale * 5e-4);
 
   const ptToNode = new Map();
-  /** @type {Array<{ id: number, pt: number[], origIdx: number }>} */
+  /** @type {Array<{ id: number, key: string, pt: number[], origIdx: number, origIndices: number[] }>} */
   const nodes = [];
   /** @param {number} idx */
   function getNode(idx) {
@@ -391,8 +425,10 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
     let nId = ptToNode.get(k);
     if (nId === undefined) {
       nId = nodes.length;
-      nodes.push({ id: nId, pt: [x, y, z], origIdx: idx });
+      nodes.push({ id: nId, key: k, pt: [x, y, z], origIdx: idx, origIndices: [idx] });
       ptToNode.set(k, nId);
+    } else if (!nodes[nId].origIndices.includes(idx)) {
+      nodes[nId].origIndices.push(idx);
     }
     return nId;
   }
@@ -437,8 +473,8 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
 
     if (loop.length < 2) continue;
 
-    // 1. Check if loop is a planar 3D circle or circular hole rim
-    if (loop.length >= 6) {
+    // 1. Check if loop is a closed planar 3D circle or circular hole rim
+    if (isClosed && loop.length >= 12) {
       let cx = 0, cy = 0, cz = 0;
       for (let k = 0; k < loop.length; k++) {
         const pt = nodes[loop[k]].pt;
@@ -446,17 +482,21 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
       }
       cx /= loop.length; cy /= loop.length; cz /= loop.length;
 
-      // Newell plane normal
+      // Newell plane normal and polygon perimeter for circularity check
       let nx = 0, ny = 0, nz = 0;
+      let perimeter = 0;
       for (let k = 0; k < loop.length; k++) {
         const pA = nodes[loop[k]].pt;
         const pB = nodes[loop[(k + 1) % loop.length]].pt;
         nx += (pA[1] - pB[1]) * (pA[2] + pB[2]);
         ny += (pA[2] - pB[2]) * (pA[0] + pB[0]);
         nz += (pA[0] - pB[0]) * (pA[1] + pB[1]);
+        perimeter += Math.hypot(pB[0] - pA[0], pB[1] - pA[1], pB[2] - pA[2]);
       }
       const nLen = Math.hypot(nx, ny, nz);
-      if (nLen > 1e-9) {
+      const polyArea = 0.5 * nLen;
+      const circularity = perimeter > 1e-12 ? (4 * Math.PI * polyArea) / (perimeter * perimeter) : 0;
+      if (nLen > 1e-9 && circularity >= 0.96) {
         nx /= nLen; ny /= nLen; nz /= nLen;
 
         let minR = Infinity, maxR = -Infinity, sumR = 0;
@@ -476,28 +516,53 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
         const planarTol = Math.max(1e-3, avgR * 0.05);
 
         if (avgR >= minCircleRadius && rVar <= 0.08 && maxPlaneDist <= planarTol) {
-          // Classify isHole using vertex normals along the rim when available
-          let isHole = true;
+          // Classify isHole using adjacent wall normals (never default to true when no wall sample exists)
+          let isHole = false;
+          let isHoleUncertain = true;
           if (normArray && normArray.length > 0) {
             let radialDotSum = 0;
             let wallSamples = 0;
-            for (let k = 0; k < loop.length; k++) {
-              const nd = nodes[loop[k]];
-              const o3 = nd.origIdx * 3;
-              if (o3 + 2 < normArray.length) {
-                const vnx = normArray[o3], vny = normArray[o3 + 1], vnz = normArray[o3 + 2];
-                if (Math.abs(vnx * nx + vny * ny + vnz * nz) < 0.7) {
-                  const rx = nd.pt[0] - cx, ry = nd.pt[1] - cy, rz = nd.pt[2] - cz;
-                  const rl = Math.hypot(rx, ry, rz);
-                  if (rl > 1e-9) {
-                    radialDotSum += (vnx * rx + vny * ry + vnz * rz) / rl;
-                    wallSamples++;
-                  }
+            /** @param {number} origIdx @param {number[]} pt */
+            const sampleNormal = (origIdx, pt) => {
+              const o3 = origIdx * 3;
+              if (o3 + 2 >= normArray.length) return;
+              const vnx = normArray[o3], vny = normArray[o3 + 1], vnz = normArray[o3 + 2];
+              if (Math.abs(vnx * nx + vny * ny + vnz * nz) < 0.7) {
+                const rx = pt[0] - cx, ry = pt[1] - cy, rz = pt[2] - cz;
+                const rl = Math.hypot(rx, ry, rz);
+                if (rl > 1e-9) {
+                  radialDotSum += (vnx * rx + vny * ry + vnz * rz) / rl;
+                  wallSamples++;
                 }
               }
+            };
+
+            for (let k = 0; k < loop.length; k++) {
+              const nd = nodes[loop[k]];
+              for (let oi = 0; oi < nd.origIndices.length; oi++) {
+                sampleNormal(nd.origIndices[oi], nd.pt);
+              }
             }
+
+            // Fallback when weldToOrig picked only flat cap vertices at split seams
+            if (wallSamples === 0) {
+              /** @type {Map<string, number[]>} */
+              const loopKeyToPt = new Map();
+              for (let k = 0; k < loop.length; k++) {
+                loopKeyToPt.set(nodes[loop[k]].key, nodes[loop[k]].pt);
+              }
+              const totalVerts = Math.floor(Math.min(posArray.length, normArray.length) / 3);
+              for (let vi = 0; vi < totalVerts; vi++) {
+                const v3 = vi * 3;
+                const vk = Math.round(posArray[v3] * invTol) + '_' + Math.round(posArray[v3 + 1] * invTol) + '_' + Math.round(posArray[v3 + 2] * invTol);
+                const pt = loopKeyToPt.get(vk);
+                if (pt) sampleNormal(vi, pt);
+              }
+            }
+
             if (wallSamples > 0) {
               isHole = (radialDotSum / wallSamples) < 0;
+              isHoleUncertain = false;
             }
           }
 
@@ -508,16 +573,21 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
             pts[k * 3 + 1] = pt[1];
             pts[k * 3 + 2] = pt[2];
           }
-          features.push({
+          /** @type {Record<string, any>} */
+          const circleFeat = {
             type: 'circle',
             radius: avgR,
             diameter: avgR * 2,
             center: [cx, cy, cz],
             normal: [nx, ny, nz],
-            isClosed,
+            isClosed: true,
+            isFullCircle: true,
+            arcSpanDeg: 360,
             isHole,
             points: pts
-          });
+          };
+          if (isHoleUncertain) circleFeat.isHoleUncertain = true;
+          features.push(circleFeat);
           continue;
         }
       }
@@ -722,7 +792,8 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
   const R = sumR / vCount;
   if (R < minRadius || R > maxRadius) return null;
 
-  // 4. Verify radial fit and determine isHole via radial normal alignment
+  // 4. Verify radial fit, angular sweep, and determine isHole via radial normal alignment
+  const radialTol = Math.min(0.05 * R + radialAbsTol, Math.max(0.5, 0.02 * R + radialAbsTol));
   let validCount = 0;
   let radAlignSum = 0;
   let alignedNorms = 0;
@@ -730,7 +801,7 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
     const du = pu[i] - cu;
     const dv = pv[i] - cv;
     const dist = Math.hypot(du, dv);
-    if (Math.abs(dist - R) <= 0.06 * R + radialAbsTol) validCount++;
+    if (Math.abs(dist - R) <= radialTol) validCount++;
     if (dist > 1e-9) {
       const nu = faceNorms[i][0] * ux + faceNorms[i][1] * uy + faceNorms[i][2] * uz;
       const nv = faceNorms[i][0] * vx + faceNorms[i][1] * vy + faceNorms[i][2] * vz;
@@ -741,9 +812,14 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
   }
   if (validCount / vCount < 0.85 || alignedNorms / vCount < 0.80) return null;
 
+  const arcSpanDeg = computeAngularSweepDeg(pu, pv, cu, cv);
+  const isHole = radAlignSum < 0;
+  const isFullCircle = arcSpanDeg >= FULL_CIRCLE_MIN_SWEEP_DEG;
+  const featureKind = isFullCircle ? (isHole ? 'hole' : 'cylinder') : (isHole ? 'concave_arc' : 'convex_arc');
+
   const midH = (minH + maxH) * 0.5;
   return {
-    isHole: radAlignSum < 0,
+    isHole,
     radius: R,
     diameter: R * 2,
     depth: maxH - minH,
@@ -752,7 +828,10 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
       uy * cu + vy * cv + ay * midH,
       uz * cu + vz * cv + az * midH
     ],
-    axis: [ax, ay, az]
+    axis: [ax, ay, az],
+    arcSpanDeg,
+    isFullCircle,
+    featureKind
   };
 }
 
