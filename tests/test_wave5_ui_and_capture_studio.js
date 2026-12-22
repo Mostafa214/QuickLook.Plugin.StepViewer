@@ -807,7 +807,7 @@ async function run() {
 
   await test('v3.1 Layout & Styling Audit: viewer.css protects #info-badge, anchors Capture Viewfinder pill top-left & styles #cad-context-menu + #sec-drag-hud-pill', () => {
     assert.ok(viewerCss.includes('body.drawer-open #info-badge'), 'viewer.css must constrain #info-badge when body.drawer-open is active');
-    assert.ok(viewerCss.includes('calc(100vw - var(--token-drawer-width) - 355px)'), 'viewer.css must prevent #info-badge collision with #hud-top-right at 1024x768');
+    assert.ok(/calc\(100vw - var\(--token-drawer-width\) - (?:3[5-9]\d|4\d\d)px\)/.test(viewerCss), 'viewer.css must prevent #info-badge collision with #hud-top-right at 1024x768');
     assert.ok(viewerCss.includes('.capture-viewfinder-box .capture-frame-badge') &&
       viewerCss.includes('top: 10px;') && viewerCss.includes('left: 10px;') && viewerCss.includes('right: auto;'),
       'viewer.css must anchor Capture Studio viewfinder pill to top-left');

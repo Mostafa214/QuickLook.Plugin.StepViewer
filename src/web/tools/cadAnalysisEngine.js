@@ -1033,7 +1033,7 @@ export function createCadAnalysisEngine(deps = {}) {
 
     if (collisionResults.length === 0) {
       container.innerHTML = `
-        <div style="padding: 10px; color: #94a3b8; font-size: 11px; text-align: center; border: 1px dashed rgba(255,255,255,0.1); border-radius: 6px;">
+        <div style="padding: 10px; color: var(--token-text-muted); font-size: 11px; text-align: center; border: 1px dashed var(--token-border-subtle); border-radius: 6px;">
           No collisions detected. Click "Scan Interferences" to audit assembly clearance.
         </div>
       `;
@@ -1047,15 +1047,15 @@ export function createCadAnalysisEngine(deps = {}) {
         ? deps.formatVol(c.overlapVolMm3)
         : `${c.overlapVolMm3.toFixed(1)} mm³`;
       const isFocused = idx === focusedCollisionPairIndex;
-      const borderCol = isFocused ? 'var(--token-accent, #EA580C)' : 'rgba(239,68,68,0.3)';
+      const borderCol = isFocused ? 'var(--token-accent, #EA580C)' : 'var(--token-status-error-border)';
       html += `
-        <button type="button" class="collision-pair-row collision-item${isFocused ? ' active' : ''}" data-pair-index="${idx}" style="width: 100%; text-align: left; cursor: pointer; background: rgba(239,68,68,0.12); border: 1px solid ${borderCol}; border-radius: 6px; padding: 8px; color: inherit;">
-          <div style="display: flex; justify-content: space-between; font-weight: 600; font-size: 11.5px; color: #fca5a5;">
+        <button type="button" class="collision-pair-row collision-item${isFocused ? ' active' : ''}" data-pair-index="${idx}" style="display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 100%; text-align: left; cursor: pointer; background: var(--token-status-error-bg); border: 1px solid ${borderCol}; border-radius: 6px; padding: 8px; color: var(--token-text-primary);">
+          <div style="display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 8px; font-weight: 600; font-size: 11.5px; color: var(--token-status-error-text);">
             <span>#${idx + 1} Interference</span>
-            <span>Vol: ${escapeHtml(volFormatted)}</span>
+            <span style="font-variant-numeric: tabular-nums; white-space: nowrap;">Vol: ${escapeHtml(volFormatted)}</span>
           </div>
-          <div style="font-size: 10.5px; color: #e2e8f0; margin-top: 3px;">
-            ${escapeHtml(c.nameA)} <span style="color:#ef4444;">&lt;-&gt;</span> ${escapeHtml(c.nameB)}
+          <div style="font-size: 10.5px; color: var(--token-text-primary); word-break: break-word; line-height: 1.35;">
+            ${escapeHtml(c.nameA)} <span style="color: var(--token-status-error-text);">&lt;-&gt;</span> ${escapeHtml(c.nameB)}
           </div>
         </button>
       `;

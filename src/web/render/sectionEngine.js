@@ -634,6 +634,7 @@ export function createSectionEngine(ctx = {}) {
     else normal.set(0, 0, secondarySectionFlipped ? 1 : -1);
     secondaryPlane.normal.copy(normal);
     secondaryPlane.constant = secondarySectionFlipped ? -pos : pos;
+    cachedCutAreaKey = '';
   }
 
   function syncCapCrossClipUniforms() {
@@ -794,6 +795,7 @@ export function createSectionEngine(ctx = {}) {
     cachedCutAreaKey = '';
     syncCapCrossClipUniforms();
     updateSectionGizmos();
+    updateSectionAreaReadout();
 
     const renderer = ctx.getRenderer ? ctx.getRenderer() : null;
     if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
@@ -1200,6 +1202,7 @@ export function createSectionEngine(ctx = {}) {
 
   function syncSectionStencilTransforms() {
     if (!isSectionActive) return;
+    cachedCutAreaKey = '';
     for (const child of sectionStencilGroup.children) {
       const src = child.userData?.sourceMesh;
       if (src) {
@@ -1209,6 +1212,7 @@ export function createSectionEngine(ctx = {}) {
         child.updateMatrixWorld(true);
       }
     }
+    updateSectionAreaReadout();
     requestRender(2);
   }
 
@@ -1330,6 +1334,7 @@ export function createSectionEngine(ctx = {}) {
   /** @param {boolean} [enable] */
   function toggleSectionView(enable) {
     isSectionActive = enable !== undefined ? Boolean(enable) : !isSectionActive;
+    cachedCutAreaKey = '';
     if (isSectionActive) {
       updateSectionPlane();
       rebuildSectionStencilMeshes();
@@ -1342,6 +1347,7 @@ export function createSectionEngine(ctx = {}) {
     }
     applyClippingPlanes();
     store.set('isSectionActive', isSectionActive, { silent: true });
+    syncDomFromState();
     store.emit('sectionChanged', getState());
     requestRender(3);
     return isSectionActive;
@@ -1357,6 +1363,7 @@ export function createSectionEngine(ctx = {}) {
     const nextState = typeof enable === 'boolean' ? enable : !isDualSectionActive;
     isDualSectionActive = nextState;
     secondarySectionAxis = getOrthogonalSecondaryAxis(sectionAxis, secAxis || secondarySectionAxis);
+    cachedCutAreaKey = '';
 
     if (isDualSectionActive && !isSectionActive) {
       // Activate section mode first, then ensure dual planes & stencils are built cleanly
@@ -1369,6 +1376,7 @@ export function createSectionEngine(ctx = {}) {
       rebuildSectionStencilMeshes();
     }
     applyClippingPlanes();
+    syncDomFromState();
 
     const state = getState();
     store.emit('sectionChanged', state);
@@ -1495,33 +1503,18 @@ export function createSectionEngine(ctx = {}) {
   }
 
   /**
-   * Compute approximate cross-sectional cut area in mm^2 on the active primary plane
-   * using Stokes / signed-loop integration across all visible opaque body triangles.
+   * Compute cross-sectional cut area in mm^2 on `cutPlane`, optionally clipped to the kept
+   * half-space `clipPlane.distanceToPoint(p) >= -1e-6`.
+   * Placing `originRef` on `cutPlane ∩ clipPlane` makes Stokes contributions along any missing
+   * closing chord on the intersection line vanish identically.
+   * @param {THREE.Mesh[]} meshes
+   * @param {THREE.Plane} cutPlane
+   * @param {THREE.Plane | null} [clipPlane]
    * @returns {number}
    */
-  function computeApproximateCutAreaMm2() {
-    if (!isSectionActive) return 0;
-    const n = primaryPlane.normal;
-    const c = primaryPlane.constant;
-    const sig = `${n.x.toFixed(5)},${n.y.toFixed(5)},${n.z.toFixed(5)},${c.toFixed(4)}|${isSectionActive}`;
-    if (cachedCutAreaKey === sig) return cachedCutAreaMm2;
-
-    const bodies = ctx.getModelBodies ? ctx.getModelBodies() : (store.get('modelBodies') || []);
-    const meshes = [];
-    for (let i = 0; i < bodies.length; i++) {
-      const b = bodies[i];
-      if (!b || !b.mesh || !b.mesh.geometry || !b.mesh.visible) continue;
-      if (isBodyGhostedOrTransparent(b)) continue;
-      meshes.push(b.mesh);
-    }
-    if (meshes.length === 0) {
-      const mg = ctx.getModelGroup ? ctx.getModelGroup() : null;
-      if (mg && typeof mg.traverse === 'function') {
-        mg.traverse((/** @type {any} */ child) => {
-          if (child.isMesh && child.visible && child.name !== 'solidworks_edges') meshes.push(child);
-        });
-      }
-    }
+  function computePlaneCutAreaMm2(meshes, cutPlane, clipPlane = null) {
+    const n = cutPlane.normal;
+    const c = cutPlane.constant;
 
     const v0 = new THREE.Vector3();
     const v1 = new THREE.Vector3();
@@ -1532,14 +1525,46 @@ export function createSectionEngine(ctx = {}) {
     const edgeDir = new THREE.Vector3();
     const pA = new THREE.Vector3();
     const pB = new THREE.Vector3();
+    const pClip = new THREE.Vector3();
     const segVec = new THREE.Vector3();
     const relA = new THREE.Vector3();
     const relB = new THREE.Vector3();
     const crossAB = new THREE.Vector3();
     const originRef = new THREE.Vector3();
 
-    const perturbDist = (d) => (Math.abs(d) < 1e-7 ? 1e-7 : d);
-    const interpEdge = (va, da, vb, db, out) => {
+    let fixedOriginOnClipLine = false;
+    if (clipPlane) {
+      const n2 = clipPlane.normal;
+      const c2 = clipPlane.constant;
+      const dot12 = n.dot(n2);
+      const denom = 1 - dot12 * dot12;
+      if (denom > 1e-8) {
+        const a = (-c + c2 * dot12) / denom;
+        const b = (-c2 + c * dot12) / denom;
+        originRef.set(
+          a * n.x + b * n2.x,
+          a * n.y + b * n2.y,
+          a * n.z + b * n2.z
+        );
+        if (!sectionBox.isEmpty()) {
+          const lineDir = new THREE.Vector3().crossVectors(n, n2).normalize();
+          const boxCenter = sectionBox.getCenter(new THREE.Vector3());
+          const proj = boxCenter.sub(originRef).dot(lineDir);
+          originRef.addScaledVector(lineDir, proj);
+        }
+        fixedOriginOnClipLine = true;
+      }
+    }
+
+    const CLIP_EPS = 1e-6;
+    const perturbDist = (/** @type {number} */ d) => (Math.abs(d) < 1e-7 ? 1e-7 : d);
+    const interpEdge = (
+      /** @type {THREE.Vector3} */ va,
+      /** @type {number} */ da,
+      /** @type {THREE.Vector3} */ vb,
+      /** @type {number} */ db,
+      /** @type {THREE.Vector3} */ out
+    ) => {
       const t = da / (da - db);
       out.copy(va).lerp(vb, t);
     };
@@ -1557,7 +1582,7 @@ export function createSectionEngine(ctx = {}) {
       const matWorld = mesh.matrixWorld;
 
       let signedArea = 0;
-      let hasRef = false;
+      let hasRef = fixedOriginOnClipLine;
 
       for (let t = 0; t < triCount; t++) {
         const base = t * 3;
@@ -1584,18 +1609,33 @@ export function createSectionEngine(ctx = {}) {
         if (s2 !== s0 && got < 2) { interpEdge(v2, d2, v0, d0, got === 0 ? pA : pB); got++; }
         if (got < 2) continue;
 
-        if (!hasRef) {
-          originRef.copy(pA);
-          hasRef = true;
-        }
-
         e1.subVectors(v1, v0);
         e2.subVectors(v2, v0);
         triN.crossVectors(e1, e2);
         edgeDir.crossVectors(n, triN);
         segVec.subVectors(pB, pA);
+        const isForward = segVec.dot(edgeDir) >= 0;
 
-        if (segVec.dot(edgeDir) >= 0) {
+        if (clipPlane) {
+          const clipA = clipPlane.distanceToPoint(pA);
+          const clipB = clipPlane.distanceToPoint(pB);
+          if (clipA < -CLIP_EPS && clipB < -CLIP_EPS) continue;
+          if (clipA < -CLIP_EPS || clipB < -CLIP_EPS) {
+            const denomClip = clipA - clipB;
+            if (Math.abs(denomClip) <= 1e-12) continue;
+            const frac = Math.max(0, Math.min(1, clipA / denomClip));
+            pClip.copy(pA).lerp(pB, frac);
+            if (clipA < -CLIP_EPS) pA.copy(pClip);
+            else pB.copy(pClip);
+          }
+        }
+
+        if (!hasRef) {
+          originRef.copy(pA);
+          hasRef = true;
+        }
+
+        if (isForward) {
           relA.subVectors(pA, originRef);
           relB.subVectors(pB, originRef);
         } else {
@@ -1609,9 +1649,69 @@ export function createSectionEngine(ctx = {}) {
       totalArea += Math.abs(signedArea);
     }
 
+    return totalArea;
+  }
+
+  /**
+   * Compute approximate cross-sectional cut area in mm^2 across all visible opaque bodies.
+   * In Dual-Plane Quarter Cut, sums primary area clipped by secondary plus secondary area
+   * clipped by primary to report total exposed cut area.
+   * @returns {number}
+   */
+  function computeApproximateCutAreaMm2() {
+    if (!isSectionActive) return 0;
+    const n = primaryPlane.normal;
+    const c = primaryPlane.constant;
+    const sn = secondaryPlane.normal;
+    const sc = secondaryPlane.constant;
+    const sig = isDualSectionActive
+      ? `${n.x.toFixed(5)},${n.y.toFixed(5)},${n.z.toFixed(5)},${c.toFixed(4)}|1|${sn.x.toFixed(5)},${sn.y.toFixed(5)},${sn.z.toFixed(5)},${sc.toFixed(4)}`
+      : `${n.x.toFixed(5)},${n.y.toFixed(5)},${n.z.toFixed(5)},${c.toFixed(4)}|0`;
+    if (cachedCutAreaKey === sig) return cachedCutAreaMm2;
+
+    const bodies = ctx.getModelBodies ? ctx.getModelBodies() : (store.get('modelBodies') || []);
+    /** @type {THREE.Mesh[]} */
+    const meshes = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b || !b.mesh || !b.mesh.geometry || !b.mesh.visible) continue;
+      if (isBodyGhostedOrTransparent(b)) continue;
+      meshes.push(b.mesh);
+    }
+    if (meshes.length === 0) {
+      const mg = ctx.getModelGroup ? ctx.getModelGroup() : null;
+      if (mg && typeof mg.traverse === 'function') {
+        mg.traverse((/** @type {any} */ child) => {
+          if (child.isMesh && child.visible && child.name !== 'solidworks_edges') meshes.push(child);
+        });
+      }
+    }
+
+    const totalArea = isDualSectionActive
+      ? (
+          computePlaneCutAreaMm2(meshes, primaryPlane, secondaryPlane) +
+          computePlaneCutAreaMm2(meshes, secondaryPlane, primaryPlane)
+        )
+      : computePlaneCutAreaMm2(meshes, primaryPlane, null);
+
     cachedCutAreaMm2 = totalArea;
     cachedCutAreaKey = sig;
     return totalArea;
+  }
+
+  function updateSectionAreaReadout() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const areaReadout = document.getElementById('sec-area-readout');
+    if (!areaReadout) return;
+    if (!isSectionActive) {
+      areaReadout.textContent = 'Area: -';
+      return;
+    }
+    const unitMeta = getUnitMeta(store.get('currentUnit'));
+    const areaMm2 = computeApproximateCutAreaMm2();
+    const factorSq = unitMeta.factor * unitMeta.factor;
+    const converted = areaMm2 * factorSq;
+    areaReadout.textContent = `Area: ${converted.toFixed(unitMeta.areaDecimals)} ${unitMeta.label}²`;
   }
 
   /** @param {number} ratio  [0..1] or [0..100] */
@@ -1623,11 +1723,28 @@ export function createSectionEngine(ctx = {}) {
       updateSecondaryPlane();
       syncCapCrossClipUniforms();
       updateSectionGizmos();
+      syncDomFromState();
       const renderer = ctx.getRenderer ? ctx.getRenderer() : null;
       if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
       requestRender(3);
     }
     return secondarySectionRatio;
+  }
+
+  /** @param {'x' | 'y' | 'z'} axis */
+  function setSecondaryAxis(axis) {
+    if (axis !== 'x' && axis !== 'y' && axis !== 'z') return secondarySectionAxis;
+    secondarySectionAxis = getOrthogonalSecondaryAxis(sectionAxis, axis);
+    cachedCutAreaKey = '';
+    if (isSectionActive && isDualSectionActive) {
+      updateSecondaryPlane();
+      rebuildSectionStencilMeshes();
+      applyClippingPlanes();
+    }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(3);
+    return secondarySectionAxis;
   }
 
   /** @param {boolean} [flipped] */
@@ -1638,6 +1755,7 @@ export function createSectionEngine(ctx = {}) {
       rebuildSectionStencilMeshes();
       applyClippingPlanes();
     }
+    syncDomFromState();
     store.emit('sectionChanged', getState());
     return sectionFlipped;
   }
@@ -1650,6 +1768,7 @@ export function createSectionEngine(ctx = {}) {
       rebuildSectionStencilMeshes();
       applyClippingPlanes();
     }
+    syncDomFromState();
     store.emit('sectionChanged', getState());
     return secondarySectionFlipped;
   }
@@ -1666,6 +1785,7 @@ export function createSectionEngine(ctx = {}) {
       rebuildSectionStencilMeshes();
       applyClippingPlanes();
     }
+    syncDomFromState();
     store.emit('sectionChanged', getState());
     return sectionAxis;
   }
@@ -1676,6 +1796,7 @@ export function createSectionEngine(ctx = {}) {
     const step = (options && typeof options === 'object' && typeof options.step === 'number') ? options.step : 15;
     sectionTiltDeg = snap ? snapSectionTilt(degrees, step) : clampSectionTilt(degrees);
     if (isSectionActive) updateSectionPlane();
+    syncDomFromState();
     store.emit('sectionChanged', getState());
     return sectionTiltDeg;
   }
@@ -1684,6 +1805,7 @@ export function createSectionEngine(ctx = {}) {
   function setSectionBox(box) {
     if (!box || box.isEmpty()) return;
     sectionBox.copy(box);
+    cachedCutAreaKey = '';
     if (isSectionActive) {
       updateSectionPlane();
       rebuildSectionStencilMeshes();
@@ -1820,7 +1942,7 @@ export function createSectionEngine(ctx = {}) {
     }
 
     const dualSlider = /** @type {HTMLInputElement | null} */ (document.getElementById('sec-dual-slider'));
-    if (dualSlider) {
+    if (dualSlider && document.activeElement !== dualSlider) {
       dualSlider.value = String(Math.round(secondarySectionRatio * 1000) / 10);
     }
 
@@ -1829,17 +1951,7 @@ export function createSectionEngine(ctx = {}) {
       dualOffsetVal.textContent = `${Math.round(secondarySectionRatio * 100)}%`;
     }
 
-    const areaReadout = document.getElementById('sec-area-readout');
-    if (areaReadout) {
-      if (!isSectionActive) {
-        areaReadout.textContent = 'Area: -';
-      } else {
-        const areaMm2 = computeApproximateCutAreaMm2();
-        const factorSq = unitMeta.factor * unitMeta.factor;
-        const converted = areaMm2 * factorSq;
-        areaReadout.textContent = `Area: ${converted.toFixed(unitMeta.areaDecimals)} ${unitMeta.label}²`;
-      }
-    }
+    updateSectionAreaReadout();
 
     const activePill = document.getElementById('btn-section-active-toggle');
     if (activePill && activePill.classList) {
@@ -2216,12 +2328,20 @@ export function createSectionEngine(ctx = {}) {
   );
   unsubscribers.push(
     store.on('visibilityChanged', () => {
-      if (isSectionActive) rebuildSectionStencilMeshes();
+      cachedCutAreaKey = '';
+      if (isSectionActive) {
+        rebuildSectionStencilMeshes();
+        updateSectionAreaReadout();
+      }
     })
   );
   unsubscribers.push(
     store.on('ghostChanged', () => {
-      if (isSectionActive) rebuildSectionStencilMeshes();
+      cachedCutAreaKey = '';
+      if (isSectionActive) {
+        rebuildSectionStencilMeshes();
+        updateSectionAreaReadout();
+      }
     })
   );
   unsubscribers.push(
@@ -2259,6 +2379,7 @@ export function createSectionEngine(ctx = {}) {
     nudgeOffsetMm,
     setSecondaryOffset,
     setSecondarySectionOffset: setSecondaryOffset,
+    setSecondaryAxis,
     flipPrimaryPlane,
     flipSecondaryPlane,
     setSectionTilt,
@@ -2269,6 +2390,7 @@ export function createSectionEngine(ctx = {}) {
     setCapStyle,
     getCapStyle: () => capStyle,
     computeApproximateCutAreaMm2,
+    updateSectionAreaReadout,
     setPlaneHelperVisible,
     isPlaneHelperVisible,
     centerSectionPlane,

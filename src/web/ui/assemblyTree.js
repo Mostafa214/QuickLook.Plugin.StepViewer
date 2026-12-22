@@ -1226,31 +1226,57 @@ export function createAssemblyTree(deps = {}) {
         axisVec.normalize();
 
         const diamMm = rawDiam * scale;
-        const dup = rawItems.some((existing) => {
+        const efDepthMm = Number(ef.depth || 0) * scale;
+        const matchedExisting = rawItems.find((existing) => {
           if (existing.bodyId !== b.id) return false;
-          if (Math.abs(existing.diameterMm - diamMm) > Math.max(0.15, diamMm * 0.03)) return false;
+          if (Math.abs(existing.diameterMm - diamMm) > Math.max(0.2, diamMm * 0.03)) return false;
+          const axisDot = Math.abs(existing.axis.dot(axisVec));
           if (existing.brepFace) {
             const diff = centerVec.clone().sub(existing.center);
             const axial = Math.abs(diff.dot(existing.axis));
             const radial = diff.sub(existing.axis.clone().multiplyScalar(diff.dot(existing.axis))).length();
             return radial < Math.max(0.25, diamMm * 0.1) && axial <= existing.depthMm + 0.5;
           }
-          return existing.center.distanceTo(centerVec) < 0.05;
+          if (existing.center.distanceTo(centerVec) < 0.05) return true;
+          // Coaxial deduplication for mesh formats (merges top rim, bottom rim, and cylinder wall centroid)
+          if (axisDot > 0.96 && existing.isHole === (ef.isHole !== false)) {
+            const diff = centerVec.clone().sub(existing.center);
+            const proj = diff.dot(existing.axis);
+            const radial = diff.sub(existing.axis.clone().multiplyScalar(proj)).length();
+            return radial < Math.max(0.3, diamMm * 0.1);
+          }
+          return false;
         });
-        if (dup) continue;
+        if (matchedExisting) {
+          // Update coaxial span & centered midpoint for merged mesh hole/cylinder
+          if (!matchedExisting.brepFace) {
+            const proj = centerVec.dot(matchedExisting.axis);
+            matchedExisting._minProj = Math.min(matchedExisting._minProj, proj);
+            matchedExisting._maxProj = Math.max(matchedExisting._maxProj, proj);
+            const span = matchedExisting._maxProj - matchedExisting._minProj;
+            matchedExisting.depthMm = Math.max(matchedExisting.depthMm, efDepthMm, span);
+            const midProj = 0.5 * (matchedExisting._minProj + matchedExisting._maxProj);
+            const curProj = matchedExisting.center.dot(matchedExisting.axis);
+            matchedExisting.center.addScaledVector(matchedExisting.axis, midProj - curProj);
+          }
+          continue;
+        }
 
+        const initProj = centerVec.dot(axisVec);
         rawItems.push({
           id: `hole-${rawItems.length + 1}`,
           bodyId: b.id,
           bodyName: b.name || `Body ${bIdx + 1}`,
           diameterMm: diamMm,
           radiusMm: diamMm * 0.5,
-          depthMm: Number(ef.depth || 0) * scale,
+          depthMm: efDepthMm,
           isHole: ef.isHole !== false,
           center: centerVec,
           axis: axisVec,
           brepFace: null,
-          edgeFeature: ef
+          edgeFeature: ef,
+          _minProj: initProj,
+          _maxProj: initProj
         });
       }
     }
@@ -1265,15 +1291,38 @@ export function createAssemblyTree(deps = {}) {
       const cArr = Array.isArray(ef.center) ? ef.center : [0, 0, 0];
       const nArr = Array.isArray(ef.normal) ? ef.normal : [0, 0, 1];
       const centerVec = new THREE.Vector3(cArr[0] || 0, cArr[1] || 0, cArr[2] || 0);
-      const axisVec = new THREE.Vector3(nArr[0] || 0, nArr[1] || 0, nArr[2] || 0).normalize();
+      const axisVec = new THREE.Vector3(nArr[0] || 0, nArr[1] || 0, nArr[2] || 0);
       if (axisVec.lengthSq() < 1e-10) axisVec.set(0, 0, 1);
+      axisVec.normalize();
 
-      const dup = rawItems.some((existing) =>
-        Math.abs(existing.diameterMm - rawDiam) <= Math.max(0.15, rawDiam * 0.03) &&
-        existing.center.distanceTo(centerVec) < 0.05
-      );
-      if (dup) continue;
+      const matchedGlobal = rawItems.find((existing) => {
+        if (Math.abs(existing.diameterMm - rawDiam) > Math.max(0.2, rawDiam * 0.03)) return false;
+        if (existing.center.distanceTo(centerVec) < 0.05) return true;
+        if (Math.abs(existing.axis.dot(axisVec)) > 0.96 && existing.isHole === (ef.isHole !== false)) {
+          const diff = centerVec.clone().sub(existing.center);
+          const proj = diff.dot(existing.axis);
+          const radial = diff.sub(existing.axis.clone().multiplyScalar(proj)).length();
+          return radial < Math.max(0.3, rawDiam * 0.1);
+        }
+        return false;
+      });
+      if (matchedGlobal) {
+        if (!matchedGlobal.brepFace) {
+          const proj = centerVec.dot(matchedGlobal.axis);
+          if (typeof matchedGlobal._minProj === 'number') {
+            matchedGlobal._minProj = Math.min(matchedGlobal._minProj, proj);
+            matchedGlobal._maxProj = Math.max(matchedGlobal._maxProj, proj);
+            const span = matchedGlobal._maxProj - matchedGlobal._minProj;
+            matchedGlobal.depthMm = Math.max(matchedGlobal.depthMm, Number(ef.depth || 0), span);
+            const midProj = 0.5 * (matchedGlobal._minProj + matchedGlobal._maxProj);
+            const curProj = matchedGlobal.center.dot(matchedGlobal.axis);
+            matchedGlobal.center.addScaledVector(matchedGlobal.axis, midProj - curProj);
+          }
+        }
+        continue;
+      }
       const ownerBody = (typeof ef.bodyIndex === 'number' && bodies[ef.bodyIndex]) ? bodies[ef.bodyIndex] : bodies[0];
+      const initProj = centerVec.dot(axisVec);
       rawItems.push({
         id: `hole-${rawItems.length + 1}`,
         bodyId: ownerBody ? ownerBody.id : 0,
@@ -1285,7 +1334,9 @@ export function createAssemblyTree(deps = {}) {
         center: centerVec,
         axis: axisVec,
         brepFace: null,
-        edgeFeature: ef
+        edgeFeature: ef,
+        _minProj: initProj,
+        _maxProj: initProj
       });
     }
 
@@ -1349,28 +1400,53 @@ export function createAssemblyTree(deps = {}) {
     const uVec = (Math.abs(axis.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(axis).normalize();
     const vVec = new THREE.Vector3().crossVectors(axis, uVec).normalize();
 
-    const segs = 48;
-    const pts = [];
-    for (let i = 0; i <= segs; i++) {
-      const a = (i / segs) * Math.PI * 2;
-      pts.push(
-        holeItem.center.clone()
-          .addScaledVector(uVec, Math.cos(a) * r)
-          .addScaledVector(vVec, Math.sin(a) * r)
-      );
-    }
-    const ringGeom = new THREE.BufferGeometry().setFromPoints(pts);
-    const ringMat = new THREE.LineBasicMaterial({ color: 0xea580c, depthTest: false });
-    const ringLine = new THREE.Line(ringGeom, ringMat);
-    ringLine.renderOrder = 1002;
-    grp.add(ringLine);
+    const sleeveHeight = Math.max(holeItem.depthMm || 0, r * 0.45);
+    const halfAxis = Math.max(sleeveHeight * 0.5, r * 0.75);
 
-    const halfAxis = Math.max((holeItem.depthMm || r * 2) * 0.5, r * 0.75);
+    // Translucent Engineering Orange cylinder sleeve (high visibility on both B-Rep and mesh parts)
+    if (typeof THREE.CylinderGeometry === 'function') {
+      const sleeveGeom = new THREE.CylinderGeometry(r, r, sleeveHeight, 40, 1, true);
+      const sleeveMat = new THREE.MeshBasicMaterial({
+        color: 0xea580c,
+        transparent: true,
+        opacity: 0.34,
+        side: THREE.DoubleSide,
+        depthTest: false,
+        depthWrite: false
+      });
+      const sleeveMesh = new THREE.Mesh(sleeveGeom, sleeveMat);
+      sleeveMesh.position.copy(holeItem.center);
+      sleeveMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+      sleeveMesh.renderOrder = 1001;
+      grp.add(sleeveMesh);
+    }
+
+    // Crisp rim rings at top & bottom (or single center ring for shallow circles)
+    const ringOffsets = holeItem.depthMm > 0.2 ? [-holeItem.depthMm * 0.5, holeItem.depthMm * 0.5] : [0];
+    const segs = 48;
+    for (const off of ringOffsets) {
+      const pts = [];
+      const ringCenter = holeItem.center.clone().addScaledVector(axis, off);
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        pts.push(
+          ringCenter.clone()
+            .addScaledVector(uVec, Math.cos(a) * r)
+            .addScaledVector(vVec, Math.sin(a) * r)
+        );
+      }
+      const ringGeom = new THREE.BufferGeometry().setFromPoints(pts);
+      const ringMat = new THREE.LineBasicMaterial({ color: 0xf97316, depthTest: false });
+      const ringLine = new THREE.Line(ringGeom, ringMat);
+      ringLine.renderOrder = 1002;
+      grp.add(ringLine);
+    }
+
     const axisGeom = new THREE.BufferGeometry().setFromPoints([
-      holeItem.center.clone().addScaledVector(axis, -halfAxis),
-      holeItem.center.clone().addScaledVector(axis, halfAxis)
+      holeItem.center.clone().addScaledVector(axis, -halfAxis * 1.15),
+      holeItem.center.clone().addScaledVector(axis, halfAxis * 1.15)
     ]);
-    const axisLine = new THREE.Line(axisGeom, new THREE.LineBasicMaterial({ color: 0xf97316, depthTest: false }));
+    const axisLine = new THREE.Line(axisGeom, new THREE.LineBasicMaterial({ color: 0xfb923c, depthTest: false }));
     axisLine.renderOrder = 1002;
     grp.add(axisLine);
 
@@ -1459,14 +1535,24 @@ export function createAssemblyTree(deps = {}) {
         itemBtn.className = 'hole-instance-btn' + (activeHoleId === item.id ? ' active' : '');
         itemBtn.dataset.holeId = item.id;
         const depthPart = item.depthMm > 0.05 ? ` · D ${formatLength(item.depthMm, unit)}` : '';
+        const fmtCoord = (/** @type {number} */ v) => (Math.abs(v) < 0.05 ? 0 : v).toFixed(1);
         itemBtn.innerHTML =
           `<span class="hole-inst-name">${escapeHtml(item.bodyName)} #${i + 1}</span>` +
-          `<span class="hole-inst-meta selectable-text">(${item.center.x.toFixed(1)}, ${item.center.y.toFixed(1)}, ${item.center.z.toFixed(1)})${escapeHtml(depthPart)}</span>`;
+          `<span class="hole-inst-meta selectable-text">(${fmtCoord(item.center.x)}, ${fmtCoord(item.center.y)}, ${fmtCoord(item.center.z)})${escapeHtml(depthPart)}</span>`;
         itemBtn.addEventListener('click', () => focusHoleFeature(item));
         listEl.appendChild(itemBtn);
       }
 
       headerBtn.addEventListener('click', () => {
+        if (g.items.length === 1) {
+          focusHoleFeature(g.items[0]);
+          if (listEl.style.display === 'none') {
+            listEl.style.display = 'flex';
+            const chev = headerBtn.querySelector('.hole-group-chevron');
+            if (chev) chev.innerHTML = TREE_ICONS.chevronDown;
+          }
+          return;
+        }
         const collapsed = listEl.style.display === 'none';
         listEl.style.display = collapsed ? 'flex' : 'none';
         const chev = headerBtn.querySelector('.hole-group-chevron');

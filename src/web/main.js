@@ -6,6 +6,7 @@
 
 import * as THREE from 'three';
 import { cadStore, APP_CURRENT_VERSION, formatLength, formatMass } from './core/cadStore.js';
+import { createUndoManager } from './core/undoManager.js';
 import {
   ModelCache,
   computeCacheKey,
@@ -535,8 +536,11 @@ export function bootstrapCadStudio() {
     showToast
   });
 
+  const undoManager = createUndoManager({ maxDepth: 50 });
+
   workbenchUi = createWorkbenchUI({
     store: cadStore,
+    undoManager,
     rendererCore,
     getRendererCore: () => rendererCore,
     getScene: () => rendererCore.getScene(),
@@ -1198,11 +1202,11 @@ export function bootstrapCadStudio() {
           if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
           if (!cadStore.get('isSectionActive')) return;
 
-          if (e.code === 'BracketLeft' || e.key === '[') {
+          if (e.code === 'Comma' || e.key === ',') {
             e.preventDefault();
             e.stopImmediatePropagation();
             (/** @type {any} */ (rendererCore.sectionEngine)).nudgeOffsetMm?.(-0.5);
-          } else if (e.code === 'BracketRight' || e.key === ']') {
+          } else if (e.code === 'Period' || e.key === '.') {
             e.preventDefault();
             e.stopImmediatePropagation();
             (/** @type {any} */ (rendererCore.sectionEngine)).nudgeOffsetMm?.(0.5);
@@ -1234,6 +1238,78 @@ export function bootstrapCadStudio() {
   setupCachePurgeButton();
   wireWave4ProControls(rendererCore.getRenderer()?.domElement || container);
 
+  // Workspace Undo/Redo state snapshot tracker (Visibility, Ghost, Section, Explode)
+  /** @returns {Array<{ id: any, visible: boolean, isHidden: boolean, isGhosted: boolean }>} */
+  function captureVisibilitySnapshot() {
+    return rendererCore.getModelBodies().map((b) => ({
+      id: b.id,
+      visible: b.mesh ? b.mesh.visible !== false : !b.isHidden,
+      isHidden: Boolean(b.isHidden),
+      isGhosted: Boolean(b.isGhosted)
+    }));
+  }
+
+  /** @param {Array<{ id: any, visible: boolean, isHidden: boolean, isGhosted: boolean }>} snap @param {any} isolatedId */
+  function applyVisibilitySnapshot(snap, isolatedId) {
+    const bodies = rendererCore.getModelBodies();
+    const byId = new Map(snap.map((s) => [s.id, s]));
+    for (const b of bodies) {
+      const target = byId.get(b.id);
+      if (!target) continue;
+      if (typeof assemblyTree.setBodyVisibility === 'function') {
+        assemblyTree.setBodyVisibility(b.id, target.visible, { silent: true });
+      } else {
+        b.isHidden = target.isHidden;
+        if (b.mesh) b.mesh.visible = target.visible;
+      }
+      if (typeof assemblyTree.setBodyGhostMode === 'function' && Boolean(b.isGhosted) !== target.isGhosted) {
+        assemblyTree.setBodyGhostMode(b.id, target.isGhosted);
+      }
+    }
+    cadStore.set('isolatedBodyId', isolatedId ?? null);
+    assemblyTree.updateAllTreeNodes();
+    renderMassBreakdownUi();
+    workbenchUi.syncToolActiveStateUi?.();
+    rendererCore.requestRender(2);
+  }
+
+  let lastVisSnap = captureVisibilitySnapshot();
+  let lastIsolatedId = cadStore.get('isolatedBodyId') ?? null;
+  let lastSectionUndoKey = 'off:x:false';
+
+  cadStore.on('modelLoaded', () => {
+    undoManager.clear();
+    lastVisSnap = captureVisibilitySnapshot();
+    lastIsolatedId = cadStore.get('isolatedBodyId') ?? null;
+    lastSectionUndoKey = 'off:x:false';
+  });
+
+  function recordVisibilityDelta() {
+    if (undoManager.isReplaying()) return;
+    const nextSnap = captureVisibilitySnapshot();
+    const nextIsolated = cadStore.get('isolatedBodyId') ?? null;
+    const prevStr = JSON.stringify({ s: lastVisSnap, iso: lastIsolatedId });
+    const nextStr = JSON.stringify({ s: nextSnap, iso: nextIsolated });
+    if (prevStr === nextStr || nextSnap.length === 0) return;
+    const prevSnap = lastVisSnap;
+    const prevIso = lastIsolatedId;
+    lastVisSnap = nextSnap;
+    lastIsolatedId = nextIsolated;
+    undoManager.push({
+      label: nextIsolated !== prevIso ? 'Body Isolation' : 'Body Visibility',
+      undo: () => {
+        applyVisibilitySnapshot(prevSnap, prevIso);
+        lastVisSnap = prevSnap;
+        lastIsolatedId = prevIso;
+      },
+      redo: () => {
+        applyVisibilitySnapshot(nextSnap, nextIsolated);
+        lastVisSnap = nextSnap;
+        lastIsolatedId = nextIsolated;
+      }
+    });
+  }
+
   cadStore.on('unitChanged', () => {
     updateHudDimensions();
     measureEngine.refreshPinnedUnits();
@@ -1242,11 +1318,46 @@ export function bootstrapCadStudio() {
     (/** @type {any} */ (assemblyTree)).renderPropertiesTab?.();
   });
   cadStore.on('analysisModeChanged', () => syncWallThicknessUi());
-  cadStore.on('sectionChanged', (st) => syncSectionProUi(st));
+  cadStore.on('sectionChanged', (st) => {
+    syncSectionProUi(st);
+    if (!undoManager.isReplaying()) {
+      const secSt = st || (/** @type {any} */ (rendererCore.sectionEngine)).getState?.() || {};
+      const active = Boolean(secSt.isSectionActive ?? cadStore.get('isSectionActive'));
+      const axis = String(secSt.sectionAxis || 'x');
+      const dual = Boolean(secSt.isDualSectionActive);
+      const nextKey = `${active ? 'on' : 'off'}:${axis}:${dual}`;
+      if (nextKey !== lastSectionUndoKey) {
+        const prevKey = lastSectionUndoKey;
+        const [pAct, pAxis, pDual] = prevKey.split(':');
+        const applySec = (/** @type {boolean} */ a, /** @type {string} */ ax, /** @type {boolean} */ d) => {
+          const se = /** @type {any} */ (rendererCore.sectionEngine);
+          se.toggleSectionView?.(a);
+          if (a) {
+            se.setSectionAxis?.(ax);
+            if (Boolean(se.getState?.()?.isDualSectionActive) !== d) {
+              se.toggleDualSectionPlane?.(d);
+            }
+          }
+          lastSectionUndoKey = `${a ? 'on' : 'off'}:${ax}:${d}`;
+        };
+        lastSectionUndoKey = nextKey;
+        undoManager.push({
+          label: active ? `Section (${axis.toUpperCase()})` : 'Disable Section',
+          undo: () => applySec(pAct === 'on', pAxis, pDual === 'true'),
+          redo: () => applySec(active, axis, dual)
+        });
+      }
+    }
+  });
   cadStore.on('explodeChanged', (payload) => syncExplodePlayUi(Boolean(payload?.playing)));
   cadStore.on('visibilityChanged', () => {
     assemblyTree.updateAllTreeNodes();
     renderMassBreakdownUi();
+    recordVisibilityDelta();
+  });
+  cadStore.on('ghostChanged', () => {
+    assemblyTree.updateAllTreeNodes();
+    recordVisibilityDelta();
   });
 
   if (typeof window !== 'undefined') {
@@ -1256,6 +1367,7 @@ export function bootstrapCadStudio() {
     win.QuickLookCadStudio = {
       version: APP_CURRENT_VERSION,
       store: cadStore,
+      undoManager,
       cache: ModelCache,
       rendererCore,
       measureEngine,

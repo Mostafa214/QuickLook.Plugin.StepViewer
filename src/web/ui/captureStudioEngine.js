@@ -290,20 +290,42 @@ function formatEstimatedBytes(bytes) {
  * Extract normalized SolidWorks/CAD metadata fields when present in cadStore.
  * @param {any} swMeta
  */
-function extractSwMetadataSeeds(swMeta) {
+export function extractSwMetadataSeeds(swMeta) {
   if (!swMeta || typeof swMeta !== 'object') return {};
-  const custom = swMeta.customProperties && typeof swMeta.customProperties === 'object' ? swMeta.customProperties : {};
+  /** @type {Record<string, string>} */
+  const customMap = {};
+  if (Array.isArray(swMeta.customProperties)) {
+    for (const entry of swMeta.customProperties) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rawName = String(entry.name || entry.key || '').trim();
+      const rawVal = entry.value !== undefined && entry.value !== null ? String(entry.value).trim() : '';
+      if (!rawName || !rawVal) continue;
+      if (!customMap[rawName]) customMap[rawName] = rawVal;
+      const lower = rawName.toLowerCase();
+      if (!customMap[lower]) customMap[lower] = rawVal;
+    }
+  } else if (swMeta.customProperties && typeof swMeta.customProperties === 'object') {
+    for (const [k, v] of Object.entries(swMeta.customProperties)) {
+      if (v === undefined || v === null) continue;
+      const s = String(v).trim();
+      if (!s) continue;
+      customMap[k] = s;
+      customMap[k.toLowerCase()] = s;
+    }
+  }
   const pick = (/** @type {string[]} */ keys) => {
     for (const k of keys) {
-      const v = swMeta[k] !== undefined ? swMeta[k] : custom[k];
-      if (typeof v === 'string' && v.trim()) return v.trim();
+      const direct = swMeta[k];
+      if (typeof direct === 'string' && direct.trim()) return direct.trim();
+      const fromCustom = customMap[k] || customMap[k.toLowerCase()];
+      if (typeof fromCustom === 'string' && fromCustom.trim()) return fromCustom.trim();
     }
     return '';
   };
   return {
-    partName: pick(['partName', 'PartName', 'title', 'Title', 'PartNo', 'DocumentName']),
+    partName: pick(['partName', 'PartName', 'title', 'Title', 'PartNo', 'partNo', 'Number', 'DocumentName']),
     companyName: pick(['companyName', 'CompanyName', 'Company', 'Organization']),
-    engineerName: pick(['engineerName', 'drawnBy', 'DrawnBy', 'Author', 'Engineer']),
+    engineerName: pick(['engineerName', 'drawnBy', 'DrawnBy', 'Author', 'author', 'Engineer']),
     revision: pick(['revision', 'Revision', 'Rev']),
     description: pick(['description', 'Description', 'Subject']),
     material: pick(['material', 'Material'])
@@ -337,7 +359,7 @@ export function createCaptureStudio(deps = {}) {
   let snapQrNoteText = '';
   let snapCompanyName = '';
   let snapEngineerName = '';
-  let snapRevision = 'REV 4.5';
+  let snapRevision = 'REV A';
   let snapCompanyLogoDataUrl = '';
   /** @type {any} */
   let snapLogoImageObj = null;
@@ -418,7 +440,7 @@ export function createCaptureStudio(deps = {}) {
     const seeds = extractSwMetadataSeeds(swMeta);
     if (seeds.companyName && !snapCompanyName) snapCompanyName = seeds.companyName;
     if (seeds.engineerName && !snapEngineerName) snapEngineerName = seeds.engineerName;
-    if (seeds.revision && snapRevision === 'REV 4.5') snapRevision = seeds.revision;
+    if (seeds.revision && (!snapRevision || snapRevision === 'REV A' || snapRevision === 'REV 4.5')) snapRevision = seeds.revision;
     if (seeds.description && !snapReviewCalloutText) snapReviewCalloutText = seeds.description.slice(0, 120);
   }
 
@@ -502,7 +524,7 @@ export function createCaptureStudio(deps = {}) {
       partName: opts.partName || swSeeds.partName || opts.fileName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model',
       companyName: opts.companyName !== undefined ? opts.companyName : snapCompanyName || swSeeds.companyName,
       drawnBy: opts.drawnBy !== undefined ? opts.drawnBy : opts.engineer || snapEngineerName || swSeeds.engineerName,
-      revision: opts.revision !== undefined ? opts.revision : snapRevision || swSeeds.revision || 'REV 4.5',
+      revision: opts.revision !== undefined ? opts.revision : snapRevision || swSeeds.revision || 'REV A',
       logoImage: opts.logoImage !== undefined ? opts.logoImage : snapLogoImageObj,
       includeQR,
       includeScaleBar,
@@ -1516,7 +1538,19 @@ export function createCaptureStudio(deps = {}) {
 
     activePresetId = preset.id;
     if (preset.snapExportMode !== undefined) {
-      snapExportMode = preset.snapExportMode;
+      // Spec Sheet adapts cleanly to active Studio Light theme instead of jarring dark backdrop
+      const activeTheme = String(store.get('theme') || 'dark').toLowerCase();
+      if (preset.id === 'spec_sheet' && activeTheme === 'light') {
+        snapExportMode = 'white';
+        snapSheetTheme = 'light_paper';
+        saveLocal('stepviewer_snap_sheet_theme', snapSheetTheme);
+      } else {
+        snapExportMode = preset.snapExportMode;
+        if (preset.id === 'spec_sheet') {
+          snapSheetTheme = 'match';
+          saveLocal('stepviewer_snap_sheet_theme', snapSheetTheme);
+        }
+      }
       saveLocal('stepviewer_snap_mode', snapExportMode);
     }
     if (preset.snapTitleBlockMode !== undefined) {
@@ -1756,7 +1790,7 @@ export function createCaptureStudio(deps = {}) {
         unit: store.get('currentUnit') || 'mm',
         companyName: snapCompanyName || swSeeds.companyName,
         drawnBy: snapEngineerName || swSeeds.engineerName,
-        revision: snapRevision || swSeeds.revision || 'REV 4.5',
+        revision: snapRevision || swSeeds.revision || 'REV A',
         logoImage: snapLogoImageObj,
         includeQR: Boolean(snapExportIncludeQR),
         includeMat: Boolean(snapExportIncludeMat),
@@ -2426,7 +2460,7 @@ export function createCaptureStudio(deps = {}) {
       saveLocal('stepviewer_snap_engineer', snapEngineerName);
     });
     document.getElementById('snap-brand-revision')?.addEventListener('input', (e) => {
-      snapRevision = /** @type {HTMLInputElement} */ (e.target).value || 'REV 4.5';
+      snapRevision = /** @type {HTMLInputElement} */ (e.target).value || 'REV A';
       saveLocal('stepviewer_snap_revision', snapRevision);
     });
     document.getElementById('snap-btn-logo-upload')?.addEventListener('click', () => {
@@ -2593,7 +2627,7 @@ export function createCaptureStudio(deps = {}) {
       if (partial.snapQrNoteText !== undefined) snapQrNoteText = String(partial.snapQrNoteText || '');
       if (partial.snapCompanyName !== undefined) snapCompanyName = String(partial.snapCompanyName || '');
       if (partial.snapEngineerName !== undefined) snapEngineerName = String(partial.snapEngineerName || '');
-      if (partial.snapRevision !== undefined) snapRevision = String(partial.snapRevision || 'REV 4.5');
+      if (partial.snapRevision !== undefined) snapRevision = String(partial.snapRevision || 'REV A');
       if (partial.snapCompanyLogoDataUrl !== undefined) syncLogoImageCache(String(partial.snapCompanyLogoDataUrl || ''));
       if (partial.snapWatermarkEnabled !== undefined) snapWatermarkEnabled = Boolean(partial.snapWatermarkEnabled);
       if (partial.snapWatermarkText !== undefined) snapWatermarkText = String(partial.snapWatermarkText || '');

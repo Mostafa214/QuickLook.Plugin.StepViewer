@@ -510,11 +510,72 @@ export function createWorkbenchUI(deps = {}) {
     if (open) {
       setViewPopoverOpen(false);
       setRealViewPopoverOpen(false);
+      setDockOverflowOpen(false);
     }
     popover.classList?.toggle('open', open);
     popover.setAttribute?.('aria-hidden', open ? 'false' : 'true');
     btn?.setAttribute?.('aria-expanded', open ? 'true' : 'false');
     return open;
+  }
+
+  function positionRealViewPopover() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const popover = document.getElementById('realview-studio-popover');
+    const btnMenu = document.getElementById('btn-realview-menu');
+    const btnRv = document.getElementById('btn-realview');
+    if (!popover || !popover.classList?.contains('open')) return;
+    const anchor = (btnMenu && btnMenu.getBoundingClientRect?.().width > 0) ? btnMenu : btnRv;
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return;
+    const rect = anchor.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const vw = window.innerWidth || 1280;
+    const popW = popover.offsetWidth || 292;
+    const rightBound = (isDrawerOpen ? vw - getDrawerWidthPx() : vw) - 12;
+    const idealLeft = rect.left + rect.width * 0.5 - popW * 0.5;
+    const clampedLeft = Math.max(12, Math.min(idealLeft, Math.max(12, rightBound - popW)));
+    popover.style.left = `${Math.round(clampedLeft)}px`;
+    popover.style.bottom = '66px';
+  }
+
+  function positionViewPopover() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const popover = document.getElementById('view-controls-popover');
+    const btn = document.getElementById('btn-view-menu');
+    if (!popover || !popover.classList?.contains('open') || !btn || typeof btn.getBoundingClientRect !== 'function') return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const btnRect = btn.getBoundingClientRect();
+    if (!btnRect || btnRect.width <= 0) return;
+
+    const popW = popover.offsetWidth || 304;
+    const rightBound = (isDrawerOpen ? vw - getDrawerWidthPx() : vw) - 12;
+    let left = Math.max(12, Math.min(btnRect.right - popW, rightBound - popW));
+    let top = Math.round(btnRect.bottom + 6);
+
+    // Prevent overlap with top-left #info-badge on compact widths (e.g. 1024x768 with drawer open)
+    const infoBadge = document.getElementById('info-badge');
+    if (infoBadge && typeof infoBadge.getBoundingClientRect === 'function') {
+      const badgeRect = infoBadge.getBoundingClientRect();
+      if (badgeRect.width > 0 && badgeRect.height > 0) {
+        const overlapsX = left < badgeRect.right + 8 && left + popW > badgeRect.left - 8;
+        const overlapsY = top < badgeRect.bottom + 6;
+        if (overlapsX && overlapsY) {
+          // Prefer shifting right if space permits before pushing below badge
+          const shiftedLeft = badgeRect.right + 10;
+          if (shiftedLeft + popW <= rightBound) {
+            left = shiftedLeft;
+          } else {
+            top = Math.ceil(badgeRect.bottom + 8);
+          }
+        }
+      }
+    }
+
+    popover.style.position = 'fixed';
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.right = 'auto';
+    popover.style.top = `${Math.round(top)}px`;
+    popover.style.maxHeight = `${Math.max(200, vh - top - 16)}px`;
   }
 
   /** @param {boolean} isOpen */
@@ -527,11 +588,13 @@ export function createWorkbenchUI(deps = {}) {
     if (next) {
       setViewPopoverOpen(false);
       setUnitPopoverOpen(false);
+      setDockOverflowOpen(false);
     }
     popover.classList?.toggle('open', next);
     popover.setAttribute?.('aria-hidden', next ? 'false' : 'true');
     btnMenu?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
     btnMenu?.classList?.toggle('active', next);
+    if (next) positionRealViewPopover();
     return next;
   }
 
@@ -543,6 +606,7 @@ export function createWorkbenchUI(deps = {}) {
     if (!popover) return false;
     const next = Boolean(isOpen);
     if (next) {
+      setDockOverflowOpen(false);
       const unitPop = document.getElementById('unit-menu-popover');
       if (unitPop?.classList?.contains('open')) {
         unitPop.classList.remove('open');
@@ -561,7 +625,185 @@ export function createWorkbenchUI(deps = {}) {
     popover.setAttribute?.('aria-hidden', next ? 'false' : 'true');
     btn?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
     btn?.classList?.toggle('active', next);
+    if (next) positionViewPopover();
     return next;
+  }
+
+  // Responsive Overflow Dock Manager (Zero silent clipping on 1024x768 / 800x600)
+  /** @type {Array<{ id: string, btn: HTMLElement, homeParent: HTMLElement, nextSibling: Node | null }>} */
+  const dockOverflowRegistry = [];
+  let dockOverflowInitialized = false;
+
+  const DOCK_OVERFLOW_PRIORITY_IDS = [
+    'btn-blueprint-dock',
+    'btn-snapshot',
+    'btn-props',
+    'btn-tree',
+    'btn-analysis',
+    'btn-measure',
+    'btn-explode',
+    'btn-section',
+    'btn-autorotate',
+    'btn-realview-menu',
+    'btn-realview',
+    'btn-wireframe',
+    'btn-edges',
+    'btn-view-right',
+    'btn-view-front',
+    'btn-view-top'
+  ];
+
+  function positionDockOverflowPopover() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const pop = document.getElementById('dock-overflow-popover');
+    const moreBtn = document.getElementById('btn-dock-more');
+    if (!pop || !pop.classList?.contains('open') || !moreBtn || typeof moreBtn.getBoundingClientRect !== 'function') return;
+    const rect = moreBtn.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const vw = window.innerWidth || 1280;
+    const popW = pop.offsetWidth || 260;
+    const rightBound = (isDrawerOpen ? vw - getDrawerWidthPx() : vw) - 12;
+    const left = Math.max(12, Math.min(rect.right - popW, rightBound - popW));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.bottom = '66px';
+  }
+
+  /** @param {boolean} isOpen */
+  function setDockOverflowOpen(isOpen) {
+    if (typeof document === 'undefined') return false;
+    const pop = document.getElementById('dock-overflow-popover');
+    const moreBtn = document.getElementById('btn-dock-more');
+    if (!pop) return false;
+    const next = Boolean(isOpen);
+    if (next) {
+      setViewPopoverOpen(false);
+      setUnitPopoverOpen(false);
+      setRealViewPopoverOpen(false);
+    }
+    pop.classList?.toggle('open', next);
+    pop.setAttribute?.('aria-hidden', next ? 'false' : 'true');
+    moreBtn?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
+    moreBtn?.classList?.toggle('active', next);
+    if (next) positionDockOverflowPopover();
+    return next;
+  }
+
+  function syncDockOverflowActiveHighlight() {
+    if (typeof document === 'undefined') return;
+    const pop = document.getElementById('dock-overflow-popover');
+    const moreBtn = document.getElementById('btn-dock-more');
+    if (!pop || !moreBtn) return;
+    const hasActiveChild = Boolean(pop.querySelector?.('.btn.active'));
+    moreBtn.classList?.toggle('has-active-tool', hasActiveChild);
+  }
+
+  function initDockOverflowRegistry() {
+    if (dockOverflowInitialized || typeof document === 'undefined') return;
+    dockOverflowInitialized = true;
+    for (const id of DOCK_OVERFLOW_PRIORITY_IDS) {
+      const btn = document.getElementById(id);
+      if (btn && btn.parentElement) {
+        dockOverflowRegistry.push({
+          id,
+          btn,
+          homeParent: btn.parentElement,
+          nextSibling: btn.nextSibling
+        });
+      }
+    }
+    const moreBtn = /** @type {any} */ (document.getElementById('btn-dock-more'));
+    if (moreBtn && !moreBtn._v4OverflowBound) {
+      moreBtn._v4OverflowBound = true;
+      moreBtn.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        const pop = document.getElementById('dock-overflow-popover');
+        setDockOverflowOpen(!Boolean(pop?.classList?.contains('open')));
+      });
+    }
+    const pop = /** @type {any} */ (document.getElementById('dock-overflow-popover'));
+    if (pop && !pop._v4OverflowBound) {
+      pop._v4OverflowBound = true;
+      pop.addEventListener('click', (/** @type {any} */ e) => {
+        const t = /** @type {HTMLElement | null} */ (e?.target || null);
+        if (t && typeof t.closest === 'function' && t.closest('button')) {
+          setDockOverflowOpen(false);
+        }
+      });
+    }
+  }
+
+  function reflowToolbarDock() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const toolbar = document.getElementById('toolbar-dock');
+    const pop = document.getElementById('dock-overflow-popover');
+    const moreBtn = document.getElementById('btn-dock-more');
+    if (!toolbar || !pop || !moreBtn) return;
+    initDockOverflowRegistry();
+    if (dockOverflowRegistry.length === 0) return;
+
+    // 1. Restore all buttons back to their home segments in original order
+    for (let i = dockOverflowRegistry.length - 1; i >= 0; i--) {
+      const entry = dockOverflowRegistry[i];
+      if (entry.btn.parentElement !== entry.homeParent) {
+        if (entry.nextSibling && entry.nextSibling.parentNode === entry.homeParent) {
+          entry.homeParent.insertBefore(entry.btn, entry.nextSibling);
+        } else {
+          entry.homeParent.appendChild(entry.btn);
+        }
+      }
+    }
+    // Restore segment & divider visibility
+    toolbar.querySelectorAll?.('.toolbar-segment, .toolbar-divider')?.forEach((el) => {
+      /** @type {HTMLElement} */ (el).style.display = '';
+    });
+    moreBtn.style.display = 'none';
+
+    const availW = toolbar.clientWidth;
+    if (!availW || availW <= 0) return; // Safe no-op in headless/mock DOM environments
+
+    // Compute strict available width relative to viewport & bottom-right HUD cluster
+    const vw = window.innerWidth || 1280;
+    const drawerW = isDrawerOpen ? getDrawerWidthPx() : 0;
+    const bottomHud = document.getElementById('bottom-hud-cluster');
+    const bottomHudW = bottomHud?.getBoundingClientRect ? Math.ceil(bottomHud.getBoundingClientRect().width) : 96;
+    const maxDockW = Math.max(180, vw - drawerW - bottomHudW - 36);
+    toolbar.style.maxWidth = `${Math.floor(maxDockW)}px`;
+
+    let movedCount = 0;
+    if (toolbar.scrollWidth > Math.floor(maxDockW) + 1) {
+      moreBtn.style.display = 'flex';
+      for (const entry of dockOverflowRegistry) {
+        if (toolbar.scrollWidth <= Math.floor(maxDockW) + 1) break;
+        pop.insertBefore(entry.btn, pop.firstChild);
+        movedCount++;
+        // Hide emptied segment and its preceding divider
+        const seg = entry.homeParent;
+        if (seg && seg.querySelectorAll('button').length === 0) {
+          seg.style.display = 'none';
+          const prev = /** @type {HTMLElement | null} */ (seg.previousElementSibling);
+          if (prev && prev.classList?.contains('toolbar-divider')) {
+            prev.style.display = 'none';
+          }
+        }
+      }
+    }
+
+    const countEl = document.getElementById('dock-more-count');
+    if (countEl) countEl.textContent = movedCount > 0 ? `+${movedCount}` : 'More';
+    moreBtn.title = movedCount > 0 ? `More Tools (${movedCount})` : 'More Tools';
+    if (movedCount === 0) {
+      moreBtn.style.display = 'none';
+      setDockOverflowOpen(false);
+    } else if (pop.classList?.contains('open')) {
+      positionDockOverflowPopover();
+    }
+    syncDockOverflowActiveHighlight();
+  }
+
+  function repositionOpenPopovers() {
+    positionRealViewPopover();
+    positionViewPopover();
+    positionDockOverflowPopover();
   }
 
   // =========================================================================
@@ -1295,6 +1537,11 @@ export function createWorkbenchUI(deps = {}) {
       btnToggle.classList?.toggle('active', pct > 0);
       btnToggle.textContent = pct < 20 ? 'Explode 25%' : pct < 90 ? 'Explode 100%' : 'Collapse 0%';
     }
+    if (pct > 0) {
+      const sec = document.getElementById('tree-explode-section');
+      sec?.classList?.remove('collapsed');
+      document.getElementById('btn-explode-collapse')?.setAttribute?.('aria-expanded', 'true');
+    }
   }
 
   // =========================================================================
@@ -1377,6 +1624,9 @@ export function createWorkbenchUI(deps = {}) {
       { id: 'tool-explode-axial-y', category: 'Workbench Tools', label: 'Explode Mode: Axial Y', shortcut: '', action: () => selectExplodeMode('axial_y') },
       { id: 'tool-explode-axial-z', category: 'Workbench Tools', label: 'Explode Mode: Axial Z', shortcut: '', action: () => selectExplodeMode('axial_z') },
       { id: 'tool-bbox', category: 'Workbench Tools', label: 'Toggle 3D Bounding Envelope', shortcut: 'B', action: () => toggleBoundingBox() },
+      { id: 'tool-undo', category: 'Workbench Tools', label: 'Undo Last Workspace Action', shortcut: 'Ctrl+Z', action: () => triggerUndo() },
+      { id: 'tool-redo', category: 'Workbench Tools', label: 'Redo Last Workspace Action', shortcut: 'Ctrl+Y', action: () => triggerRedo() },
+      { id: 'tool-reset-all', category: 'Workbench Tools', label: 'Reset All Active Tools & Overlays', shortcut: '', action: () => resetWorkspaceTools() },
 
       { id: 'cap-quick-copy', category: 'Capture Studio', label: 'Quick Copy 2× Studio Render to Clipboard', shortcut: 'Ctrl+Shift+C', action: () => getCaptureStudio()?.quickCopyStudioRender?.() },
       { id: 'cap-mode-studio', category: 'Capture Studio', label: 'Capture Studio: Mode 1: Studio Render', shortcut: '', action: () => { openDrawer('export'); document.getElementById('snap-tb-none')?.click(); } },
@@ -1668,6 +1918,11 @@ export function createWorkbenchUI(deps = {}) {
         setViewPopoverOpen(false);
         return 'view-popover';
       }
+      const dockPop = document.getElementById('dock-overflow-popover');
+      if (dockPop && dockPop.classList?.contains('open')) {
+        setDockOverflowOpen(false);
+        return 'dock-overflow-popover';
+      }
     }
 
     // 3. Modals
@@ -1931,6 +2186,8 @@ export function createWorkbenchUI(deps = {}) {
     if (!options || options.persist !== false) {
       savePreferences({ drawerWidthPx: w });
     }
+    reflowToolbarDock();
+    repositionOpenPopovers();
     return w;
   }
 
@@ -1981,6 +2238,8 @@ export function createWorkbenchUI(deps = {}) {
       analysis: isAnalysisOn
     };
     Object.entries(dotStates).forEach(([tabName, isActiveTool]) => {
+      const tabBtn = document.querySelector?.(`.drawer-tab[data-tab="${tabName}"]`);
+      tabBtn?.classList?.toggle('tool-active', Boolean(isActiveTool));
       const dot = document.querySelector?.(`.drawer-tab[data-tab="${tabName}"] .drawer-tab-dot`);
       dot?.classList?.toggle('tool-active', Boolean(isActiveTool));
     });
@@ -1997,6 +2256,238 @@ export function createWorkbenchUI(deps = {}) {
         (btnId === 'btn-analysis' && isAnalysisOn);
       btn.classList?.toggle('active', btnId === targetToolId || toolLive);
     });
+    syncDockOverflowActiveHighlight();
+    syncActiveToolsStrip();
+  }
+
+  function resetWorkspaceTools() {
+    if (store.get('isSectionActive')) {
+      getSectionEngine()?.toggleSectionView?.(false);
+      store.set('isSectionActive', false);
+    }
+    const meas = getMeasureEngine();
+    if (meas) {
+      meas.clearAllPins?.();
+      meas.clearActiveMeasurement?.(true);
+      if (store.get('isMeasureActive')) {
+        meas.toggleMeasureMode?.(false);
+        store.set('isMeasureActive', false);
+      }
+    }
+    if (Number(store.get('currentExplodePercent')) > 0) {
+      getExplodedView()?.animateExplodeTo?.(0);
+    }
+    const analysis = /** @type {any} */ (getCadAnalysis());
+    if (analysis) {
+      if (analysis.isWallThicknessActive?.()) analysis.toggleWallThicknessHeatmap?.(false);
+      if (analysis.isDraftActive?.()) analysis.toggleDraftAngle?.(false);
+      if (analysis.isOverhangActive?.()) analysis.toggleOverhangHeatmap?.(false);
+      if (analysis.isManifoldActive?.()) analysis.toggleManifoldEdges?.(false);
+      if (analysis.isComActive?.()) analysis.toggleCenterOfMass?.(false);
+      analysis.clearCollisionHighlights?.();
+    }
+    const tree = getAssemblyTree();
+    tree?.showAllBodies?.();
+    tree?.clearHoleHighlight?.();
+    if (isBoundingBoxActive) toggleBoundingBox(false);
+    syncToolActiveStateUi();
+    toast('Workspace reset: all active overlays cleared');
+  }
+
+  function syncActiveToolsStrip() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const strip = document.getElementById('active-tools-strip');
+    if (!strip || typeof document.createElement !== 'function') return;
+
+    /** @type {Array<{ id: string, label: string, onDismiss: () => void }>} */
+    const chips = [];
+
+    if (store.get('isSectionActive')) {
+      const secSt = getSectionEngine()?.getState?.() || {};
+      const axisLbl = secSt.isDualSectionActive
+        ? `Quarter ${(secSt.sectionAxis || 'X').toUpperCase()}+${(secSt.secondarySectionAxis || 'Y').toUpperCase()}`
+        : `Section ${(secSt.sectionAxis || 'X').toUpperCase()}`;
+      chips.push({
+        id: 'section',
+        label: axisLbl,
+        onDismiss: () => {
+          userPausedSection = true;
+          getSectionEngine()?.toggleSectionView?.(false);
+          store.set('isSectionActive', false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    const pinnedList = getMeasureEngine()?.getPinnedMeasurements?.();
+    const pinCount = Array.isArray(pinnedList) ? pinnedList.length : 0;
+    const isMeasOn = Boolean(store.get('isMeasureActive'));
+    if (isMeasOn || pinCount > 0) {
+      chips.push({
+        id: 'measure',
+        label: pinCount > 0 ? `Measure (${pinCount} pin${pinCount > 1 ? 's' : ''})` : 'Measure',
+        onDismiss: () => {
+          userPausedMeasure = true;
+          getMeasureEngine()?.clearAllPins?.();
+          getMeasureEngine()?.clearActiveMeasurement?.(true);
+          getMeasureEngine()?.toggleMeasureMode?.(false);
+          store.set('isMeasureActive', false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    const explodePct = Math.round(Number(store.get('currentExplodePercent')) || 0);
+    if (explodePct > 0) {
+      chips.push({
+        id: 'explode',
+        label: `Explode ${explodePct}%`,
+        onDismiss: () => {
+          getExplodedView()?.animateExplodeTo?.(0);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    const analysis = /** @type {any} */ (getCadAnalysis());
+    if (analysis?.isWallThicknessActive?.()) {
+      chips.push({
+        id: 'wall',
+        label: 'Wall DFM',
+        onDismiss: () => {
+          analysis.toggleWallThicknessHeatmap?.(false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+    if (analysis?.isDraftActive?.()) {
+      chips.push({
+        id: 'draft',
+        label: 'Draft Angle',
+        onDismiss: () => {
+          analysis.toggleDraftAngle?.(false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+    if (analysis?.isOverhangActive?.()) {
+      chips.push({
+        id: 'overhang',
+        label: 'Overhangs',
+        onDismiss: () => {
+          analysis.toggleOverhangHeatmap?.(false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+    if (analysis?.isComActive?.()) {
+      chips.push({
+        id: 'com',
+        label: 'CoM Gizmo',
+        onDismiss: () => {
+          analysis.toggleCenterOfMass?.(false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    const bodies = getModelBodies();
+    const hiddenCount = bodies.filter((b) => b && (b.isHidden === true || b.mesh?.visible === false)).length;
+    const isolatedId = store.get('isolatedBodyId');
+    const isIsolated = isolatedId !== null && isolatedId !== undefined && isolatedId !== -1;
+    if (hiddenCount > 0 && !isIsolated) {
+      chips.push({
+        id: 'hidden',
+        label: `Hidden: ${hiddenCount}`,
+        onDismiss: () => {
+          getAssemblyTree()?.showAllBodies?.();
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    strip.textContent = '';
+    if (chips.length === 0) {
+      strip.style.display = 'none';
+      return;
+    }
+
+    for (const c of chips) {
+      const chipEl = document.createElement('span');
+      chipEl.className = 'active-tool-chip';
+      chipEl.dataset.toolChip = c.id;
+
+      const dot = document.createElement('span');
+      dot.className = 'active-tool-chip-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const lbl = document.createElement('span');
+      lbl.textContent = c.label;
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'active-tool-chip-close';
+      closeBtn.textContent = '×';
+      closeBtn.title = `Turn off ${c.label}`;
+      closeBtn.setAttribute('aria-label', `Turn off ${c.label}`);
+      closeBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        c.onDismiss();
+      });
+
+      chipEl.appendChild(dot);
+      chipEl.appendChild(lbl);
+      chipEl.appendChild(closeBtn);
+      strip.appendChild(chipEl);
+    }
+
+    if (chips.length >= 2) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.id = 'btn-reset-workspace-tools';
+      resetBtn.className = 'active-tool-reset-btn';
+      resetBtn.textContent = 'Reset All';
+      resetBtn.title = 'Clear all active overlays and restore visibility';
+      resetBtn.addEventListener('click', (ev) => {
+        ev?.stopPropagation?.();
+        resetWorkspaceTools();
+      });
+      strip.appendChild(resetBtn);
+    }
+
+    strip.style.display = 'flex';
+  }
+
+  function triggerUndo() {
+    const mgr = deps.undoManager || null;
+    if (mgr && typeof mgr.undo === 'function') {
+      const res = mgr.undo();
+      if (res && res.ok) {
+        toast(`Undo: ${res.label || 'Last Action'}`);
+        syncToolActiveStateUi();
+        return true;
+      }
+      toast('Nothing to undo');
+      return false;
+    }
+    if (typeof deps.onUndo === 'function') return Boolean(deps.onUndo());
+    return false;
+  }
+
+  function triggerRedo() {
+    const mgr = deps.undoManager || null;
+    if (mgr && typeof mgr.redo === 'function') {
+      const res = mgr.redo();
+      if (res && res.ok) {
+        toast(`Redo: ${res.label || 'Action'}`);
+        syncToolActiveStateUi();
+        return true;
+      }
+      toast('Nothing to redo');
+      return false;
+    }
+    if (typeof deps.onRedo === 'function') return Boolean(deps.onRedo());
+    return false;
   }
 
   /** @param {boolean} openState @param {boolean} [immediate] */
@@ -2138,6 +2629,8 @@ export function createWorkbenchUI(deps = {}) {
     notifyViewportInset(!isCleanHudMode, false);
     switchDrawerTab(tabName);
     syncDrawerEdgeAndResizeUi();
+    reflowToolbarDock();
+    repositionOpenPopovers();
   }
 
   function closeDrawer() {
@@ -2162,6 +2655,8 @@ export function createWorkbenchUI(deps = {}) {
     }
     syncDrawerEdgeAndResizeUi();
     syncToolActiveStateUi();
+    reflowToolbarDock();
+    repositionOpenPopovers();
     reportInputFocus(false);
   }
 
@@ -2552,6 +3047,18 @@ export function createWorkbenchUI(deps = {}) {
       });
     });
 
+    // Collapsible Exploded View header toggle (keeps tree list above fold at 768px)
+    const btnExplodeCollapse = /** @type {any} */ (document.getElementById('btn-explode-collapse'));
+    if (btnExplodeCollapse && !btnExplodeCollapse._v4Bound) {
+      btnExplodeCollapse._v4Bound = true;
+      btnExplodeCollapse.addEventListener('click', () => {
+        const sec = document.getElementById('tree-explode-section');
+        if (!sec) return;
+        const collapsed = sec.classList?.toggle('collapsed');
+        btnExplodeCollapse.setAttribute?.('aria-expanded', collapsed ? 'false' : 'true');
+      });
+    }
+
     // BOM export buttons
     const btnCsv = /** @type {any} */ (document.getElementById('btn-export-bom-csv'));
     if (btnCsv && !btnCsv._v4Bound) {
@@ -2700,6 +3207,18 @@ export function createWorkbenchUI(deps = {}) {
       const viewWrap = document.getElementById('view-menu-wrap');
       if (viewPop?.classList?.contains('open') && (!viewWrap || !target || !viewWrap.contains?.(target))) {
         setViewPopoverOpen(false);
+      }
+      const dockPop = document.getElementById('dock-overflow-popover');
+      const moreBtn = document.getElementById('btn-dock-more');
+      if (
+        dockPop?.classList?.contains('open') &&
+        target &&
+        target !== dockPop &&
+        target !== moreBtn &&
+        !dockPop.contains?.(target) &&
+        !moreBtn?.contains?.(target)
+      ) {
+        setDockOverflowOpen(false);
       }
     });
   }
@@ -3065,15 +3584,7 @@ export function createWorkbenchUI(deps = {}) {
     const count = meshCount !== undefined ? meshCount : getModelBodies().length;
     const isSingleStl = isSingleBodyStlModel(format, count);
 
-    if (isSingleStl) {
-      btnExplode.disabled = true;
-      btnExplode.setAttribute('disabled', 'true');
-      btnExplode.classList.add('disabled');
-      btnExplode.style.opacity = '0.4';
-      btnExplode.style.pointerEvents = 'none';
-      btnExplode.style.cursor = 'not-allowed';
-      btnExplode.title = 'Exploded view requires a multi-body assembly';
-    } else if (count > 1) {
+    if (count > 1) {
       btnExplode.disabled = false;
       btnExplode.removeAttribute('disabled');
       btnExplode.classList.remove('disabled');
@@ -3082,13 +3593,15 @@ export function createWorkbenchUI(deps = {}) {
       btnExplode.style.cursor = 'pointer';
       btnExplode.title = 'Exploded Assembly View [X]';
     } else {
-      btnExplode.disabled = false;
-      btnExplode.removeAttribute('disabled');
-      btnExplode.classList.remove('disabled');
-      btnExplode.style.opacity = '0.45';
-      btnExplode.style.pointerEvents = 'auto';
-      btnExplode.style.cursor = 'pointer';
-      btnExplode.title = 'Exploded View (Requires Assembly with 2+ parts)';
+      btnExplode.disabled = true;
+      btnExplode.setAttribute('disabled', 'true');
+      btnExplode.classList.add('disabled');
+      btnExplode.style.opacity = isSingleStl ? '0.4' : '0.45';
+      btnExplode.style.pointerEvents = 'none';
+      btnExplode.style.cursor = 'not-allowed';
+      btnExplode.title = isSingleStl
+        ? 'Exploded view requires a multi-body assembly'
+        : 'Exploded View (Requires Assembly with 2+ parts)';
     }
   }
 
@@ -3120,9 +3633,24 @@ export function createWorkbenchUI(deps = {}) {
         return;
       }
 
+      // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Non-destructive Workspace Undo / Redo
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !isEditableElement(e.target)) {
+        if ((code === 'KeyZ' || normKey === 'z') && !e.shiftKey) {
+          e.preventDefault?.();
+          triggerUndo();
+          return;
+        }
+        if ((code === 'KeyY' || normKey === 'y') || ((code === 'KeyZ' || normKey === 'z') && e.shiftKey)) {
+          e.preventDefault?.();
+          triggerRedo();
+          return;
+        }
+      }
+
       // Hierarchical Escape (works even when input is focused inside palette/modals)
       if (code === 'Escape' || rawKey === 'Escape') {
         e.preventDefault?.();
+        e.stopPropagation?.();
         handleEscapeKey();
         return;
       }
@@ -3184,8 +3712,28 @@ export function createWorkbenchUI(deps = {}) {
         return;
       }
 
-      // Space: Immediate QuickLook close unless in text input
+      // Space: Immediate QuickLook close unless focus is on an activatable control (button/checkbox/link)
       if (code === 'Space' || rawKey === ' ') {
+        const tgt = /** @type {any} */ (e.target);
+        const tag = tgt?.tagName ? String(tgt.tagName).toUpperCase() : '';
+        const inputType = tag === 'INPUT' ? String(tgt.type || tgt.getAttribute?.('type') || '').toLowerCase() : '';
+        const role = typeof tgt?.getAttribute === 'function' ? String(tgt.getAttribute('role') || '').toLowerCase() : '';
+        const isSpaceActivatable =
+          tag === 'BUTTON' ||
+          tag === 'A' ||
+          tag === 'SUMMARY' ||
+          inputType === 'checkbox' ||
+          inputType === 'radio' ||
+          inputType === 'button' ||
+          inputType === 'submit' ||
+          inputType === 'reset' ||
+          role === 'button' ||
+          role === 'tab' ||
+          role === 'menuitem' ||
+          role === 'menuitemradio' ||
+          role === 'switch' ||
+          role === 'checkbox';
+        if (isSpaceActivatable) return;
         e.preventDefault?.();
         postHost({ type: 'REQUEST_CLOSE_PREVIEW', action: 'REQUEST_CLOSE_PREVIEW' });
         return;
@@ -3421,6 +3969,16 @@ export function createWorkbenchUI(deps = {}) {
       })
     );
     unsubscribers.push(
+      store.on('visibilityChanged', () => {
+        syncToolActiveStateUi();
+      })
+    );
+    unsubscribers.push(
+      store.on('analysisModeChanged', () => {
+        syncToolActiveStateUi();
+      })
+    );
+    unsubscribers.push(
       store.on('change', (/** @type {any} */ payload) => {
         const k = payload?.key;
         if (!k) return;
@@ -3525,6 +4083,16 @@ export function createWorkbenchUI(deps = {}) {
     restoreSavedPreferences();
     setupHostMessageListeners();
     updateExplodeToolState();
+    initDockOverflowRegistry();
+    reflowToolbarDock();
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onResizeLayout = () => {
+        reflowToolbarDock();
+        repositionOpenPopovers();
+      };
+      window.addEventListener('resize', onResizeLayout);
+      unsubscribers.push(() => window.removeEventListener('resize', onResizeLayout));
+    }
     getAutoUpdater()?.bindDomListeners?.();
     getCadInteractions()?.init?.();
   }
@@ -3592,6 +4160,12 @@ export function createWorkbenchUI(deps = {}) {
     setBadgeCollapsed,
     syncInfoBadgeMetadata,
     syncToolActiveStateUi,
+    syncActiveToolsStrip,
+    resetWorkspaceTools,
+    reflowToolbarDock,
+    setDockOverflowOpen,
+    triggerUndo,
+    triggerRedo,
     syncViewControlsUi,
     setGridVisibleState,
     setContactShadowVisibleState,

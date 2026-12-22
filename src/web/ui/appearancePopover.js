@@ -111,9 +111,11 @@ export function createAppearancePopover(deps = {}) {
 
     const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
     const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
-    const popW = popover.offsetWidth || 284;
-    const popH = popover.offsetHeight || 520;
     const margin = 10;
+
+    // Reset maxHeight before measuring so content height is evaluated accurately
+    popover.style.maxHeight = `${Math.max(220, vh - 24)}px`;
+    const popW = popover.offsetWidth || 288;
 
     const drawer = document.getElementById('inspector-drawer');
     const isDrawerOpen = Boolean(drawer?.classList?.contains('open'));
@@ -140,9 +142,29 @@ export function createAppearancePopover(deps = {}) {
     }
 
     left = Math.max(margin, Math.min(left, Math.max(margin, vw - popW - margin)));
-    top = Math.max(60, Math.min(top, Math.max(60, vh - popH - margin)));
+
+    // Keep clear of top-right ViewCube when horizontally overlapping it
+    let minTop = 64;
+    const vc = document.getElementById('viewcube-container');
+    if (vc && typeof vc.getBoundingClientRect === 'function') {
+      const vcRect = vc.getBoundingClientRect();
+      if (vcRect.width > 0 && vcRect.height > 0) {
+        const overlapsX = left < vcRect.right + 8 && left + popW > vcRect.left - 8;
+        if (overlapsX) {
+          minTop = Math.max(minTop, Math.ceil(vcRect.bottom + 8));
+        }
+      }
+    }
+
+    const availMaxH = Math.max(220, vh - minTop - margin);
+    popover.style.maxHeight = `${availMaxH}px`;
+    const popH = Math.min(popover.offsetHeight || 520, availMaxH);
+    top = Math.max(minTop, Math.min(top, Math.max(minTop, vh - popH - margin)));
+    // Final guarantee: popover bottom never overflows viewport
+    popover.style.maxHeight = `${Math.max(200, vh - top - margin)}px`;
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
+    popover.style.right = 'auto';
   }
 
   /** @param {any} b */

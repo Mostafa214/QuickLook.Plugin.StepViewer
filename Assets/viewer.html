@@ -147,16 +147,16 @@
         </div>
       </button>
 
-      <button id="btn-update-info" class="btn-update-info" title="View update highlights">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+      <button id="btn-update-info" class="btn-update-info" title="View update highlights" aria-label="View update highlights">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <circle cx="12" cy="12" r="10"></circle>
           <line x1="12" y1="16" x2="12" y2="12"></line>
           <line x1="12" y1="8" x2="12.01" y2="8"></line>
         </svg>
       </button>
 
-      <button id="btn-update-dismiss" class="btn-update-dismiss" title="Dismiss update notification">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+      <button id="btn-update-dismiss" class="btn-update-dismiss" title="Dismiss update notification" aria-label="Dismiss update notification">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <line x1="18" y1="6" x2="6" y2="18"></line>
           <line x1="6" y1="6" x2="18" y2="18"></line>
         </svg>
@@ -164,8 +164,10 @@
     </div>
 
     <div id="update-highlights-drawer" class="update-highlights-drawer" style="display: none;">
-      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" class="update-highlight-icon">
-        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="update-highlight-icon" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/>
+        <polyline points="12 16 12 8"/>
+        <polyline points="8.5 11.5 12 8 15.5 11.5"/>
       </svg>
       <span id="update-highlights-text" class="update-highlights-text">Highlights: Hardware-accelerated WASM cache, multi-CAD support &amp; 3D section tools</span>
     </div>
@@ -211,6 +213,9 @@
       <div class="progress-fill"></div>
     </div>
   </div>
+
+  <!-- Active Tools HUD Strip (Dismissible Chips for Live Overlays + 1-Click Reset) -->
+  <div id="active-tools-strip" class="active-tools-strip" role="region" aria-label="Active Viewport Tools" style="display: none;"></div>
 
   <!-- Bottom-Left Floating Compact Tool Dock -->
   <div class="toolbar" id="toolbar-dock" role="toolbar" aria-label="Engineering Workbench Toolbar">
@@ -285,7 +290,7 @@
         </svg>
         <span>RealView</span>
       </button>
-      <button class="btn btn-realview-caret" id="btn-realview-menu" title="RealView v2 Studio Scenes &amp; SSAO" aria-haspopup="true" aria-expanded="false" aria-controls="realview-studio-popover">
+      <button class="btn btn-realview-caret" id="btn-realview-menu" title="RealView Studio Scenes &amp; GTAO" aria-label="RealView Studio Scene Options" aria-haspopup="true" aria-expanded="false" aria-controls="realview-studio-popover">
         <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="3 7.5 6 4.5 9 7.5"/>
         </svg>
@@ -370,7 +375,20 @@
         <span>Drawing</span>
       </button>
     </div>
+
+    <!-- Responsive Overflow Menu Trigger (Only visible when narrow viewport/drawer clamps dock width) -->
+    <button type="button" class="btn btn-dock-more" id="btn-dock-more" style="display: none;" title="More Tools" aria-label="More Workbench Tools" aria-expanded="false" aria-controls="dock-overflow-popover">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <circle cx="5" cy="12" r="1.5" fill="currentColor"/>
+        <circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+        <circle cx="19" cy="12" r="1.5" fill="currentColor"/>
+      </svg>
+      <span id="dock-more-count">More</span>
+    </button>
   </div>
+
+  <!-- Responsive Overflow Dock Popover -->
+  <div id="dock-overflow-popover" class="dock-overflow-popover" role="region" aria-label="Overflow Workbench Tools" aria-hidden="true"></div>
 
   <!-- RealView Studio Scene, Lighting & GTAO Quick Controls Popover -->
   <div id="realview-studio-popover" class="realview-studio-popover" role="region" aria-label="RealView Studio Controls" aria-hidden="true">
@@ -701,16 +719,20 @@
 
           <!-- 4-Sub-Tab Segmented Navigation -->
           <div id="tree-subtab-bar" class="tree-subtab-bar" role="tablist" aria-label="Model Tree Sub-Tabs">
-            <button type="button" id="btn-tree-tab-bodies" class="tree-subtab-btn active" role="tab" aria-selected="true" data-tree-tab="bodies">Bodies</button>
-            <button type="button" id="btn-tree-tab-sw" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="sw">
-              <span>SW Features</span>
+            <button type="button" id="btn-tree-tab-bodies" class="tree-subtab-btn active" role="tab" aria-selected="true" data-tree-tab="bodies" title="Model Bodies &amp; Assemblies">
+              <span class="tree-subtab-label">Bodies</span>
+            </button>
+            <button type="button" id="btn-tree-tab-sw" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="sw" title="SolidWorks FeatureManager Tree">
+              <span class="tree-subtab-label">Features</span>
               <span id="tree-sw-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
-            <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes">
-              <span>Holes &amp; Faces</span>
+            <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes" title="Holes &amp; Cylindrical Faces">
+              <span class="tree-subtab-label">Holes</span>
               <span id="tree-holes-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
-            <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props">Properties</button>
+            <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props" title="CAD Document &amp; SolidWorks Properties">
+              <span class="tree-subtab-label">Props</span>
+            </button>
           </div>
 
           <!-- Sub-Pane 1: Bodies & Assemblies -->
@@ -785,13 +807,14 @@
             <!-- Interactive Exploded View Section -->
             <div id="tree-explode-section" class="tree-explode-section" style="display: none;">
               <div class="tree-explode-header">
-                <span class="tree-explode-title">
+                <button type="button" id="btn-explode-collapse" class="tree-explode-collapse-btn" aria-expanded="true" aria-controls="tree-explode-controls" title="Collapse or expand Exploded View controls">
+                  <svg class="tree-explode-chevron" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l4 4-4 4M20 8l-4 4 4 4M12 4v4M12 16v4M8 12h8"/></svg>
-                  <span>Exploded View</span>
-                </span>
+                  <span class="tree-explode-title">Exploded View</span>
+                </button>
                 <span id="explode-percent-label" class="explode-percent-label">0%</span>
               </div>
-              <div class="tree-explode-controls">
+              <div id="tree-explode-controls" class="tree-explode-controls">
                 <input type="range" id="explode-slider" min="0" max="100" value="0" class="explode-slider" title="Drag to explode assembly" aria-label="Explode percentage">
                 <div class="tree-explode-btns">
                   <button type="button" id="btn-explode-toggle" class="btn-explode-action" title="Toggle Auto-Explode / Collapse [X]">Explode</button>
@@ -907,7 +930,9 @@
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>
               <span>Flip</span>
             </button>
-            <button type="button" class="btn-sm" id="btn-sec-align-face" title="Click any planar face to align section plane parallel to it">Align to Face</button>
+          </div>
+          <div class="tool-group sec-align-row">
+            <button type="button" class="btn-sm btn-sec-align-full" id="btn-sec-align-face" title="Click any planar face to align section plane parallel to it">Align to Face</button>
           </div>
 
           <div class="sec-divider"></div>
@@ -925,7 +950,7 @@
           </div>
 
           <div class="sec-slider-row">
-            <input type="range" id="sec-slider" min="0" max="100" step="0.1" value="50" class="sec-slider" title="Slice Position (0% to 100%, [ / ] to nudge 0.5 mm)" />
+            <input type="range" id="sec-slider" min="0" max="100" step="0.1" value="50" class="sec-slider" title="Slice Position (0% to 100%, , / . to nudge 0.5 mm)" />
             <div class="sec-offset-input-wrap">
               <input type="number" id="sec-offset-input" class="sec-offset-input" step="0.5" value="0.00" aria-label="Section plane offset" title="Exact offset along active axis" />
               <span id="sec-offset-unit" class="sec-offset-unit">mm</span>
@@ -1111,7 +1136,7 @@
       <!-- Tab 5: CAD Analysis -->
       <div id="drawer-tab-analysis" class="drawer-tab-content drawer-tab-pane" data-tab="analysis" style="display: none;">
         <div class="analysis-panel" id="analysis-panel">
-          <div class="analysis-section-title">ENGINEERING CAD ANALYSIS (v4.5.1)</div>
+          <div class="analysis-section-title">ENGINEERING CAD ANALYSIS (v4.6.0)</div>
           <div class="analysis-card">
             <div class="analysis-row">
               <span class="analysis-label">Interference Check</span>
@@ -1574,7 +1599,7 @@
                 </div>
                 <div class="snap-input-group">
                   <label class="snap-sub-label" for="snap-brand-revision">REVISION</label>
-                  <input type="text" id="snap-brand-revision" class="snap-text-input" value="REV 4.5" maxlength="24" />
+                  <input type="text" id="snap-brand-revision" class="snap-text-input" value="REV A" maxlength="24" />
                 </div>
               </div>
 
@@ -1685,7 +1710,7 @@
         </svg>
         <span id="color-popover-body-name">Body Appearance</span>
       </div>
-      <button id="btn-close-color-popover" class="btn-copy">✕</button>
+      <button type="button" id="btn-close-color-popover" class="btn-copy" aria-label="Close Appearance Popover" title="Close Appearance Popover">✕</button>
     </div>
 
     <div class="color-popover-section">
@@ -1867,8 +1892,8 @@
     <div id="hints-bar-items" class="hints-bar-items">
       <span>Left: Pan</span><span class="hint-sep">|</span>
       <span>Middle: Rotate</span><span class="hint-sep">|</span>
-      <span>Right: Menu</span><span class="hint-sep">|</span>
-      <span>G: Grid</span><span class="hint-sep">|</span>
+      <span class="hint-drawer-compact">Right: Menu</span><span class="hint-sep hint-drawer-compact">|</span>
+      <span class="hint-drawer-compact">G: Grid</span><span class="hint-sep hint-drawer-compact">|</span>
       <span class="hint-secondary">N: Normal To</span><span class="hint-sep hint-secondary-sep">|</span>
       <span class="hint-secondary">D: Drawing</span><span class="hint-sep hint-secondary-sep">|</span>
       <span class="hint-secondary">H: Clean</span><span class="hint-sep hint-secondary-sep">|</span>
@@ -1898,10 +1923,12 @@
   <!-- Bottom-Right Floating HUD Cluster (Stacked Update & Shortcuts Toggle) -->
   <div class="bottom-hud-cluster" id="bottom-hud-cluster" role="region" aria-label="QuickLook HUD Controls">
     <button id="btn-check-update" class="hud-pill-btn hud-update-btn" title="Check for updates on GitHub" aria-label="Check for updates">
-      <svg class="hud-pill-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0">
-        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+      <svg class="hud-pill-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"/>
+        <polyline points="12 16 12 8"/>
+        <polyline points="8.5 11.5 12 8 15.5 11.5"/>
       </svg>
-      <span id="hint-version-text" class="hud-pill-text">v4.5.1</span>
+      <span id="hint-version-text" class="hud-pill-text">v4.6.0</span>
     </button>
 
     <button id="btn-toggle-shortcuts" class="hud-pill-btn hud-shortcuts-btn" title="Toggle Keyboard Shortcuts [?]" aria-expanded="true" aria-controls="hints-bar">
@@ -2202,6 +2229,8 @@
         <div class="shortcuts-category">
           <div class="shortcuts-cat-title">Workbench &amp; Drawing</div>
           <div class="shortcut-row"><kbd>Tab</kbd> / <kbd>]</kbd><span>Toggle Inspector Drawer</span></div>
+          <div class="shortcut-row"><kbd>,</kbd> / <kbd>.</kbd><span>Nudge Active Section (-/+0.5 mm)</span></div>
+          <div class="shortcut-row"><kbd>Ctrl+Z</kbd> / <kbd>Y</kbd><span>Undo / Redo Workspace Action</span></div>
           <div class="shortcut-row"><kbd>T</kbd> / <kbd>M</kbd> / <kbd>S</kbd><span>Tree / Measure / Section</span></div>
           <div class="shortcut-row"><kbd>X</kbd> / <kbd>A</kbd> / <kbd>P</kbd> / <kbd>K</kbd><span>Explode / Analysis / Mass / Capture</span></div>
           <div class="shortcut-row"><kbd>D</kbd><span>2D Engineering Drawing Studio</span></div>

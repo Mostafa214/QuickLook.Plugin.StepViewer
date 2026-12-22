@@ -20,6 +20,7 @@ export const INV_SQRT2 = 1.0 / Math.SQRT2;
 export const INV_SQRT6 = 1.0 / Math.sqrt(6.0);
 /** Short version label for the title block, e.g. "v4.0". */
 export const TITLE_BLOCK_VERSION = APP_CURRENT_VERSION.replace(/^(v?\d+\.\d+).*$/, '$1');
+export const TITLE_BLOCK_HEIGHT = 154;
 
 export const PAPER_SIZES = Object.freeze({
   A4: Object.freeze({
@@ -519,7 +520,7 @@ export function buildViewsSpec(projection, center, size, unitMeta, layoutOpts = 
     ...(layoutOpts.enabledViews || {})
   };
   const showLeft = enabledViews.left === true;
-  const tbH = 152;
+  const tbH = TITLE_BLOCK_HEIGHT;
   const tbY = paperSpec.svgHeight - 25 - tbH;
   const pos = computeViewPositions(projection, paperSpec, showLeft, tbY);
   const basis = resolveDraftingBasis(layoutOpts.upAxis, layoutOpts.frontDir);
@@ -703,14 +704,18 @@ function extractViewHoles(edgeFeatures, view, viewScale, clip) {
   return raw;
 }
 
+const HOLE_CALLOUT_SECTOR_ANGLES_DEG = [-135, -45, 135, 45, -155, -25];
+
 /**
  * Group identical-diameter holes (within 0.05 mm) and place non-overlapping leader callouts.
+ * Concentric or nearby hole groups fan out across distinct angular sectors, and labels on
+ * the same horizontal side are separated vertically by at least 16px inside the view box.
  * @param {Array<{ cx: number, cy: number, rPx: number, diameter: number }>} holes
  * @param {{ minPx: number, maxPx: number, minPy: number, maxPy: number, midX: number, midY: number }} bounds
  * @param {any} view
  * @param {Record<string, any>} unitMeta
  */
-function buildHoleCalloutGroups(holes, bounds, view, unitMeta) {
+export function buildHoleCalloutGroups(holes, bounds, view, unitMeta) {
   /** @type {Array<{ diameter: number, holes: typeof holes }>} */
   const groups = [];
   for (let i = 0; i < holes.length; i++) {
@@ -724,43 +729,155 @@ function buildHoleCalloutGroups(holes, bounds, view, unitMeta) {
   }
 
   groups.sort((a, b) => (b.holes.length - a.holes.length) || (b.diameter - a.diameter));
+  const selected = groups.slice(0, 6);
   const halfW = view.w * 0.5;
   const halfH = view.h * 0.5;
   const boxLeft = view.cx - halfW + 18;
   const boxRight = view.cx + halfW - 18;
   const boxTop = view.cy - halfH + 28;
   const boxBottom = view.cy + halfH - 22;
+  const labelMinY = Math.min(boxTop + 10, boxBottom - 10);
+  const labelMaxY = Math.max(boxTop + 10, boxBottom - 10);
+  const minLabelGapY = 16;
 
-  return groups.slice(0, 6).map((g, idx) => {
-    // Prefer a hole biased toward top-left so leader stays clear of bottom/right overall dimensions.
+  // Prefer a hole biased toward top-left per group, then cluster concentric / nearby centers.
+  const items = selected.map((g, idx) => {
     const rep = g.holes.slice().sort((a, b) => (a.cx + a.cy) - (b.cx + b.cy))[0];
-    let dx = rep.cx - bounds.midX;
-    let dy = rep.cy - bounds.midY;
-    if (Math.hypot(dx, dy) < 2) {
-      dx = -1;
-      dy = -1;
-    }
-    // Bias away from bottom/right dimension bars when near center.
-    if (dx > 0 && rep.cx < bounds.maxPx - (bounds.maxPx - bounds.minPx) * 0.25) dx = -Math.abs(dx);
-    if (dy > 0 && rep.cy < bounds.maxPy - (bounds.maxPy - bounds.minPy) * 0.25) dy = -Math.abs(dy);
+    return { g, idx, rep, clusterIndex: -1, clusterSlot: 0 };
+  });
 
-    const len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len;
-    const uy = dy / len;
+  /** @type {Array<{ cx: number, cy: number, count: number }>} */
+  const clusters = [];
+  const nearbyCenterRadius = 14;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    let match = -1;
+    for (let c = 0; c < clusters.length; c++) {
+      if (Math.hypot(it.rep.cx - clusters[c].cx, it.rep.cy - clusters[c].cy) <= nearbyCenterRadius) {
+        match = c;
+        break;
+      }
+    }
+    if (match === -1) {
+      match = clusters.length;
+      clusters.push({ cx: it.rep.cx, cy: it.rep.cy, count: 0 });
+    }
+    it.clusterIndex = match;
+    it.clusterSlot = clusters[match].count;
+    clusters[match].count += 1;
+  }
+
+  /** @type {{ left: number[], right: number[] }} */
+  const placedYBySide = { left: [], right: [] };
+
+  /**
+   * Shift colliding callout labels vertically by at least minLabelGapY inside [labelMinY, labelMaxY].
+   * @param {number} desiredY
+   * @param {number[]} placed
+   * @param {number} prefDir
+   */
+  const resolveNonOverlappingY = (desiredY, placed, prefDir) => {
+    const clamped = Math.max(labelMinY, Math.min(labelMaxY, desiredY));
+    const isClear = (/** @type {number} */ cand) => {
+      for (let j = 0; j < placed.length; j++) {
+        if (Math.abs(cand - placed[j]) < minLabelGapY - 1e-6) return false;
+      }
+      return true;
+    };
+    if (isClear(clamped)) return clamped;
+
+    /** @type {number[]} */
+    const candidates = [];
+    for (let step = 1; step <= 16; step++) {
+      candidates.push(clamped + prefDir * step * minLabelGapY);
+      candidates.push(clamped - prefDir * step * minLabelGapY);
+    }
+    for (let j = 0; j < placed.length; j++) {
+      candidates.push(placed[j] + prefDir * minLabelGapY);
+      candidates.push(placed[j] - prefDir * minLabelGapY);
+    }
+
+    /** @type {number | null} */
+    let bestY = null;
+    let bestDist = Infinity;
+    for (let k = 0; k < candidates.length; k++) {
+      const cand = candidates[k];
+      if (cand < labelMinY - 1e-6 || cand > labelMaxY + 1e-6) continue;
+      const y = Math.max(labelMinY, Math.min(labelMaxY, cand));
+      if (!isClear(y)) continue;
+      const d = Math.abs(y - clamped);
+      if (d < bestDist - 1e-6 || (Math.abs(d - bestDist) <= 1e-6 && (y - clamped) * prefDir > 0)) {
+        bestDist = d;
+        bestY = y;
+      }
+    }
+    if (bestY !== null) return bestY;
+
+    let fallbackY = clamped;
+    let bestMinSep = -1;
+    for (let s = 0; s <= 24; s++) {
+      const y = labelMinY + ((labelMaxY - labelMinY) * s) / 24;
+      let minSep = Infinity;
+      for (let j = 0; j < placed.length; j++) {
+        minSep = Math.min(minSep, Math.abs(y - placed[j]));
+      }
+      if (minSep > bestMinSep) {
+        bestMinSep = minSep;
+        fallbackY = y;
+      }
+    }
+    return fallbackY;
+  };
+
+  return items.map(({ g, idx, rep, clusterIndex, clusterSlot }) => {
+    const clusterSize = clusters[clusterIndex].count;
+    let ux;
+    let uy;
+
+    if (clusterSize > 1) {
+      const deg = HOLE_CALLOUT_SECTOR_ANGLES_DEG[clusterSlot % HOLE_CALLOUT_SECTOR_ANGLES_DEG.length];
+      const rad = (deg * Math.PI) / 180;
+      ux = Math.cos(rad);
+      uy = Math.sin(rad);
+    } else {
+      let dx = rep.cx - bounds.midX;
+      let dy = rep.cy - bounds.midY;
+      if (Math.hypot(dx, dy) < 2) {
+        const deg = HOLE_CALLOUT_SECTOR_ANGLES_DEG[idx % HOLE_CALLOUT_SECTOR_ANGLES_DEG.length];
+        const rad = (deg * Math.PI) / 180;
+        ux = Math.cos(rad);
+        uy = Math.sin(rad);
+      } else {
+        // Bias away from bottom/right dimension bars when near center.
+        if (dx > 0 && rep.cx < bounds.maxPx - (bounds.maxPx - bounds.minPx) * 0.25) dx = -Math.abs(dx);
+        if (dy > 0 && rep.cy < bounds.maxPy - (bounds.maxPy - bounds.minPy) * 0.25) dy = -Math.abs(dy);
+        const len = Math.hypot(dx, dy) || 1;
+        ux = dx / len;
+        uy = dy / len;
+      }
+    }
+
     const startX = rep.cx + ux * rep.rPx;
     const startY = rep.cy + uy * rep.rPx;
 
-    const clearDist = Math.max(rep.rPx + 20, Math.min(48, Math.max(halfW, halfH) * 0.35)) + idx * 14;
+    const ringStep = clusterSize > 1 ? Math.floor(clusterSlot / 2) * 8 : idx * 10;
+    const clearDist = Math.max(rep.rPx + 20, Math.min(48, Math.max(halfW, halfH) * 0.35)) + ringStep;
     let elbowX = rep.cx + ux * clearDist;
-    let elbowY = rep.cy + uy * clearDist - idx * 8;
+    let elbowY = rep.cy + uy * clearDist;
+
     // Push outside silhouette bounds vertically if still inside box interior.
     if (elbowY >= bounds.minPy - 8 && elbowY <= bounds.maxPy + 8 && elbowX >= bounds.minPx - 8 && elbowX <= bounds.maxPx + 8) {
-      elbowY = uy <= 0 ? bounds.minPy - 16 - idx * 14 : bounds.maxPy + 14;
+      const outOffset = 16 + (clusterSize > 1 ? Math.floor(clusterSlot / 2) * minLabelGapY : Math.floor(idx / 2) * minLabelGapY);
+      elbowY = uy <= 0 ? bounds.minPy - outOffset : bounds.maxPy + outOffset;
     }
     elbowX = Math.max(boxLeft + 34, Math.min(boxRight - 34, elbowX));
-    elbowY = Math.max(boxTop + 8, Math.min(boxBottom - 8, elbowY));
 
     const dirSign = elbowX >= bounds.midX ? 1 : -1;
+    const sideKey = dirSign > 0 ? 'right' : 'left';
+    const prefDir = uy <= 0 ? -1 : 1;
+    elbowY = resolveNonOverlappingY(elbowY, placedYBySide[sideKey], prefDir);
+    placedYBySide[sideKey].push(elbowY);
+
     const shoulderX = Math.max(boxLeft + 8, Math.min(boxRight - 8, elbowX + dirSign * 14));
     const diaStr = (g.diameter * unitMeta.factor).toFixed(unitMeta.decimals);
     const unitSuffix = unitMeta.id === 'mm' ? '' : ` ${unitMeta.label}`;
@@ -1148,7 +1265,7 @@ ${calloutSvg.join('')}    </g>
 
   const qrColW = includeQR ? 86 : 0;
   const tbW = includeQR ? Math.min(466, W - 56) : Math.min(390, W - 56);
-  const tbH = 152;
+  const tbH = TITLE_BLOCK_HEIGHT;
   const tbX = W - 25 - tbW;
   const tbY = H - 25 - tbH;
   const contentW = tbW - qrColW;
@@ -1158,19 +1275,34 @@ ${calloutSvg.join('')}    </g>
   const symX = Math.max(colSplit + 106, contentW - 44);
   const botCol1 = Math.round(contentW * 0.36);
   const botCol2 = Math.round(contentW * 0.68);
+  const tbRow1 = 32;
+  const tbRow2 = 64;
+  const tbRow3 = 96;
+  const tbRow4 = 128;
+  const tbCompanyY = 21;
+  const tbDwgNoY = 12;
+  const tbProjY = 25;
+  const tbSymY = 2;
+  const tbRow2LblY = 44;
+  const tbRow2ValY = 58;
+  const tbRow3LblY = 76;
+  const tbRow3ValY = 90;
+  const tbRow4LblY = 107;
+  const tbRow4ValY = 121;
+  const tbRow5Y = 143;
 
   layers.rects.push({ x: tbX, y: tbY, w: tbW, h: tbH, fill: theme.tbBg, stroke: theme.border, strokeWidth: 1.8, layer: 'titleblock' });
   const pushTbLine = (/** @type {number} */ lx1, /** @type {number} */ ly1, /** @type {number} */ lx2, /** @type {number} */ ly2) => {
     pushBorder(tbX + lx1, tbY + ly1, tbX + lx2, tbY + ly2, 1.1, theme.border);
   };
-  pushTbLine(0, 34, contentW, 34);
-  pushTbLine(0, 68, contentW, 68);
-  pushTbLine(0, 102, contentW, 102);
-  pushTbLine(0, 128, contentW, 128);
-  pushTbLine(colSplit, 0, colSplit, 102);
-  pushTbLine(scaleSplit, 68, scaleSplit, 102);
-  pushTbLine(botCol1, 102, botCol1, tbH);
-  pushTbLine(botCol2, 102, botCol2, tbH);
+  pushTbLine(0, tbRow1, contentW, tbRow1);
+  pushTbLine(0, tbRow2, contentW, tbRow2);
+  pushTbLine(0, tbRow3, contentW, tbRow3);
+  pushTbLine(0, tbRow4, contentW, tbRow4);
+  pushTbLine(colSplit, 0, colSplit, tbRow3);
+  pushTbLine(scaleSplit, tbRow2, scaleSplit, tbRow3);
+  pushTbLine(botCol1, tbRow3, botCol1, tbH);
+  pushTbLine(botCol2, tbRow3, botCol2, tbH);
   if (includeQR) {
     pushTbLine(contentW, 0, contentW, tbH);
   }
@@ -1183,7 +1315,7 @@ ${calloutSvg.join('')}    </g>
   const logoX = 6;
   const logoY = 3;
   const logoW = 36;
-  const logoH = 28;
+  const logoH = 26;
   let logoSvg = '';
   const companyX = hasLogo ? (logoX + logoW + 8) : 12;
   if (hasLogo) {
@@ -1231,60 +1363,61 @@ ${calloutSvg.join('')}    </g>
   const matFontSize = fitTbFontSize(rawMaterial, colSplit - 18, 9.5, 6.5);
   const massFontSize = fitTbFontSize(rawMassText, scaleSplit - (colSplit + 8) - 6, 9.5, 6.5);
   const scaleFontSize = fitTbFontSize(scaleStr, contentW - (scaleSplit + 8) - 6, 9.5, 6.5);
-  const dateRevFontSize = fitTbFontSize(dateRevText, botCol1 - 18, 8.8, 6.2);
+  const dateRevFontSize = fitTbFontSize(dateRevText, botCol1 - 18, 8.5, 6.2);
   const drawnChkFontSize = fitTbFontSize(drawnChkText, botCol2 - (botCol1 + 8) - 6, 8.5, 6.2);
   const finishTolFontSize = fitTbFontSize(finishTolText, contentW - (botCol2 + 8) - 6, 8.2, 6.2);
   const notesFontSize = fitTbFontSize(notesDisplay, botCol2 - (botCol1 + 42) - 6, 8, 6.0);
   const unitsFontSize = fitTbFontSize(unitsText, contentW - (botCol2 + 40) - 6, 8.2, 6.2);
 
-  pushTbText(companyX, 22, rawCompany, companyFontSize, true, theme.fg);
-  pushTbText(colSplit + 8, 14, dwgNoText, dwgNoFontSize, true, theme.muted);
-  pushTbText(colSplit + 8, 26, projText, projFontSize, true, theme.muted);
-  pushTbText(12, 48, 'PART TITLE / DESIGNATION:', 8, true, theme.muted);
-  pushTbText(12, 61, rawTitle, titleFontSize, true, theme.accent);
-  pushTbText(colSplit + 8, 48, 'BOUNDS (X × Y × Z):', 8, true, theme.muted);
-  pushTbText(colSplit + 8, 61, boundsText, boundsFontSize, true, theme.fg);
-  pushTbText(12, 82, 'MATERIAL / SPECIFICATION:', 8, true, theme.muted);
-  pushTbText(12, 95, rawMaterial, matFontSize, true, theme.fg);
-  pushTbText(colSplit + 8, 82, 'EST. MASS:', 8, true, theme.muted);
-  pushTbText(colSplit + 8, 95, rawMassText, massFontSize, true, theme.fg);
-  pushTbText(scaleSplit + 8, 82, 'SCALE:', 8, true, theme.muted);
-  pushTbText(scaleSplit + 8, 95, scaleStr, scaleFontSize, true, theme.fg);
-  pushTbText(12, 113, 'DATE / REVISION:', 7.5, true, theme.muted);
-  pushTbText(12, 123, dateRevText, dateRevFontSize, true, theme.fg);
-  pushTbText(botCol1 + 8, 113, 'DRAWN / CHECKED:', 7.5, true, theme.muted);
-  pushTbText(botCol1 + 8, 123, drawnChkText, drawnChkFontSize, false, theme.fg);
-  pushTbText(botCol2 + 8, 113, 'FINISH / TOLERANCE:', 7.5, true, theme.muted);
-  pushTbText(botCol2 + 8, 123, finishTolText, finishTolFontSize, false, theme.fg);
-  pushTbText(12, 138, 'STATUS:', 7.5, true, theme.muted);
-  pushTbText(52, 138, rawStatus, 8.5, true, theme.statusOk);
-  pushTbText(botCol1 + 8, 138, 'NOTES:', 7.5, true, theme.muted);
-  pushTbText(botCol1 + 42, 138, notesDisplay, notesFontSize, false, theme.fg);
-  pushTbText(botCol2 + 8, 138, 'UNITS:', 7.5, true, theme.muted);
-  pushTbText(botCol2 + 40, 138, unitsText, unitsFontSize, true, theme.fg);
+  pushTbText(companyX, tbCompanyY, rawCompany, companyFontSize, true, theme.fg);
+  pushTbText(colSplit + 8, tbDwgNoY, dwgNoText, dwgNoFontSize, true, theme.muted);
+  pushTbText(colSplit + 8, tbProjY, projText, projFontSize, true, theme.muted);
+  pushTbText(12, tbRow2LblY, 'PART TITLE / DESIGNATION:', 7.5, true, theme.muted);
+  pushTbText(12, tbRow2ValY, rawTitle, titleFontSize, true, theme.accent);
+  pushTbText(colSplit + 8, tbRow2LblY, 'BOUNDS (X × Y × Z):', 7.5, true, theme.muted);
+  pushTbText(colSplit + 8, tbRow2ValY, boundsText, boundsFontSize, true, theme.fg);
+  pushTbText(12, tbRow3LblY, 'MATERIAL / SPECIFICATION:', 7.5, true, theme.muted);
+  pushTbText(12, tbRow3ValY, rawMaterial, matFontSize, true, theme.fg);
+  pushTbText(colSplit + 8, tbRow3LblY, 'EST. MASS:', 7.5, true, theme.muted);
+  pushTbText(colSplit + 8, tbRow3ValY, rawMassText, massFontSize, true, theme.fg);
+  pushTbText(scaleSplit + 8, tbRow3LblY, 'SCALE:', 7.5, true, theme.muted);
+  pushTbText(scaleSplit + 8, tbRow3ValY, scaleStr, scaleFontSize, true, theme.fg);
+  pushTbText(12, tbRow4LblY, 'DATE / REVISION:', 7.2, true, theme.muted);
+  pushTbText(12, tbRow4ValY, dateRevText, dateRevFontSize, true, theme.fg);
+  pushTbText(botCol1 + 8, tbRow4LblY, 'DRAWN / CHECKED:', 7.2, true, theme.muted);
+  pushTbText(botCol1 + 8, tbRow4ValY, drawnChkText, drawnChkFontSize, false, theme.fg);
+  pushTbText(botCol2 + 8, tbRow4LblY, 'FINISH / TOLERANCE:', 7.2, true, theme.muted);
+  pushTbText(botCol2 + 8, tbRow4ValY, finishTolText, finishTolFontSize, false, theme.fg);
+  pushTbText(12, tbRow5Y, 'STATUS:', 7.5, true, theme.muted);
+  pushTbText(52, tbRow5Y, rawStatus, 8.5, true, theme.statusOk);
+  pushTbText(botCol1 + 8, tbRow5Y, 'NOTES:', 7.5, true, theme.muted);
+  pushTbText(botCol1 + 42, tbRow5Y, notesDisplay, notesFontSize, false, theme.fg);
+  pushTbText(botCol2 + 8, tbRow5Y, 'UNITS:', 7.5, true, theme.muted);
+  pushTbText(botCol2 + 40, tbRow5Y, unitsText, unitsFontSize, true, theme.fg);
 
   // Projection symbol circles & centerlines into Vector IR
+  const symCy = tbY + tbSymY + 14;
   if (isThird) {
-    layers.circles.push({ cx: tbX + symX + 10, cy: tbY + 18, r: 3.5, w: 1.0, layer: 'border', color: theme.fg });
-    layers.circles.push({ cx: tbX + symX + 10, cy: tbY + 18, r: 6.5, w: 1.0, layer: 'border', color: theme.fg });
-    pushBorder(tbX + symX + 22, tbY + 14.5, tbX + symX + 34, tbY + 11.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 34, tbY + 11.5, tbX + symX + 34, tbY + 24.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 34, tbY + 24.5, tbX + symX + 22, tbY + 21.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 22, tbY + 21.5, tbX + symX + 22, tbY + 14.5, 1.0, theme.fg);
+    layers.circles.push({ cx: tbX + symX + 10, cy: symCy, r: 3.5, w: 1.0, layer: 'border', color: theme.fg });
+    layers.circles.push({ cx: tbX + symX + 10, cy: symCy, r: 6.5, w: 1.0, layer: 'border', color: theme.fg });
+    pushBorder(tbX + symX + 22, tbY + tbSymY + 10.5, tbX + symX + 34, tbY + tbSymY + 7.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 34, tbY + tbSymY + 7.5, tbX + symX + 34, tbY + tbSymY + 20.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 34, tbY + tbSymY + 20.5, tbX + symX + 22, tbY + tbSymY + 17.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 22, tbY + tbSymY + 17.5, tbX + symX + 22, tbY + tbSymY + 10.5, 1.0, theme.fg);
   } else {
-    layers.circles.push({ cx: tbX + symX + 28, cy: tbY + 18, r: 3.5, w: 1.0, layer: 'border', color: theme.fg });
-    layers.circles.push({ cx: tbX + symX + 28, cy: tbY + 18, r: 6.5, w: 1.0, layer: 'border', color: theme.fg });
-    pushBorder(tbX + symX + 2, tbY + 11.5, tbX + symX + 14, tbY + 14.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 14, tbY + 14.5, tbX + symX + 14, tbY + 21.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 14, tbY + 21.5, tbX + symX + 2, tbY + 24.5, 1.0, theme.fg);
-    pushBorder(tbX + symX + 2, tbY + 24.5, tbX + symX + 2, tbY + 11.5, 1.0, theme.fg);
+    layers.circles.push({ cx: tbX + symX + 28, cy: symCy, r: 3.5, w: 1.0, layer: 'border', color: theme.fg });
+    layers.circles.push({ cx: tbX + symX + 28, cy: symCy, r: 6.5, w: 1.0, layer: 'border', color: theme.fg });
+    pushBorder(tbX + symX + 2, tbY + tbSymY + 7.5, tbX + symX + 14, tbY + tbSymY + 10.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 14, tbY + tbSymY + 10.5, tbX + symX + 14, tbY + tbSymY + 17.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 14, tbY + tbSymY + 17.5, tbX + symX + 2, tbY + tbSymY + 20.5, 1.0, theme.fg);
+    pushBorder(tbX + symX + 2, tbY + tbSymY + 20.5, tbX + symX + 2, tbY + tbSymY + 7.5, 1.0, theme.fg);
   }
 
   let qrSvg = '';
   if (includeQR) {
     const qrSize = 72;
     const qrX = contentW + Math.round((qrColW - qrSize) / 2);
-    const qrY = 20;
+    const qrY = 22;
     const qrPayload = buildPartPassportPayload({
       customText: meta.qrText,
       partName: rawTitle,
@@ -1305,41 +1438,41 @@ ${calloutSvg.join('')}    </g>
 
   svg.push(`  <g id="iso-title-block" transform="translate(${tbX}, ${tbY})">
     <rect width="${tbW}" height="${tbH}" fill="${theme.tbBg}" stroke="${theme.border}" stroke-width="1.8" />
-    <line x1="0" y1="34" x2="${contentW}" y2="34" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="0" y1="68" x2="${contentW}" y2="68" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="0" y1="102" x2="${contentW}" y2="102" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="0" y1="128" x2="${contentW}" y2="128" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="${colSplit}" y1="0" x2="${colSplit}" y2="102" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="${scaleSplit}" y1="68" x2="${scaleSplit}" y2="102" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="${botCol1}" y1="102" x2="${botCol1}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
-    <line x1="${botCol2}" y1="102" x2="${botCol2}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="0" y1="${tbRow1}" x2="${contentW}" y2="${tbRow1}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="0" y1="${tbRow2}" x2="${contentW}" y2="${tbRow2}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="0" y1="${tbRow3}" x2="${contentW}" y2="${tbRow3}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="0" y1="${tbRow4}" x2="${contentW}" y2="${tbRow4}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="${colSplit}" y1="0" x2="${colSplit}" y2="${tbRow3}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="${scaleSplit}" y1="${tbRow2}" x2="${scaleSplit}" y2="${tbRow3}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="${botCol1}" y1="${tbRow3}" x2="${botCol1}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
+    <line x1="${botCol2}" y1="${tbRow3}" x2="${botCol2}" y2="${tbH}" stroke="${theme.border}" stroke-width="1.2" />
     ${logoSvg}
-    <text x="${companyX}" y="22" font-size="${companyFontSize}" font-weight="800" fill="${theme.fg}" letter-spacing="0.4">${escapeXml(rawCompany)}</text>
-    <text x="${colSplit + 8}" y="14" font-size="${dwgNoFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(dwgNoText)}</text>
-    <text x="${colSplit + 8}" y="26" font-size="${projFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(projText)}</text>
-    ${buildProjectionSymbolSvg(isThird, symX, 4, theme)}
-    <text x="12" y="48" font-size="8" font-weight="700" fill="${theme.muted}">PART TITLE / DESIGNATION:</text>
-    <text x="12" y="61" font-size="${titleFontSize}" font-weight="700" fill="${theme.accent}">${escapeXml(rawTitle)}</text>
-    <text x="${colSplit + 8}" y="48" font-size="8" font-weight="700" fill="${theme.muted}">BOUNDS (X × Y × Z):</text>
-    <text x="${colSplit + 8}" y="61" font-size="${boundsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(boundsText)}</text>
-    <text x="12" y="82" font-size="8" font-weight="700" fill="${theme.muted}">MATERIAL / SPECIFICATION:</text>
-    <text x="12" y="95" font-size="${matFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMaterial)}</text>
-    <text x="${colSplit + 8}" y="82" font-size="8" font-weight="700" fill="${theme.muted}">EST. MASS:</text>
-    <text x="${colSplit + 8}" y="95" font-size="${massFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMassText)}</text>
-    <text x="${scaleSplit + 8}" y="82" font-size="8" font-weight="700" fill="${theme.muted}">SCALE:</text>
-    <text x="${scaleSplit + 8}" y="95" font-size="${scaleFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(scaleStr)}</text>
-    <text x="12" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">DATE / REVISION:</text>
-    <text x="12" y="123" font-size="${dateRevFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(dateRevText)}</text>
-    <text x="${botCol1 + 8}" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">DRAWN / CHECKED:</text>
-    <text x="${botCol1 + 8}" y="123" font-size="${drawnChkFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(drawnChkText)}</text>
-    <text x="${botCol2 + 8}" y="113" font-size="7.5" font-weight="700" fill="${theme.muted}">FINISH / TOLERANCE:</text>
-    <text x="${botCol2 + 8}" y="123" font-size="${finishTolFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(finishTolText)}</text>
-    <text x="12" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">STATUS:</text>
-    <text x="52" y="138" font-size="8.5" font-weight="800" fill="${theme.statusOk}">${escapeXml(rawStatus)}</text>
-    <text x="${botCol1 + 8}" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">NOTES:</text>
-    <text x="${botCol1 + 42}" y="138" font-size="${notesFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(notesDisplay)}</text>
-    <text x="${botCol2 + 8}" y="138" font-size="7.5" font-weight="700" fill="${theme.muted}">UNITS:</text>
-    <text x="${botCol2 + 40}" y="138" font-size="${unitsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(unitsText)}</text>
+    <text x="${companyX}" y="${tbCompanyY}" font-size="${companyFontSize}" font-weight="800" fill="${theme.fg}" letter-spacing="0.4">${escapeXml(rawCompany)}</text>
+    <text x="${colSplit + 8}" y="${tbDwgNoY}" font-size="${dwgNoFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(dwgNoText)}</text>
+    <text x="${colSplit + 8}" y="${tbProjY}" font-size="${projFontSize}" font-weight="600" fill="${theme.muted}">${escapeXml(projText)}</text>
+    ${buildProjectionSymbolSvg(isThird, symX, tbSymY, theme)}
+    <text x="12" y="${tbRow2LblY}" font-size="7.5" font-weight="700" fill="${theme.muted}">PART TITLE / DESIGNATION:</text>
+    <text x="12" y="${tbRow2ValY}" font-size="${titleFontSize}" font-weight="700" fill="${theme.accent}">${escapeXml(rawTitle)}</text>
+    <text x="${colSplit + 8}" y="${tbRow2LblY}" font-size="7.5" font-weight="700" fill="${theme.muted}">BOUNDS (X × Y × Z):</text>
+    <text x="${colSplit + 8}" y="${tbRow2ValY}" font-size="${boundsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(boundsText)}</text>
+    <text x="12" y="${tbRow3LblY}" font-size="7.5" font-weight="700" fill="${theme.muted}">MATERIAL / SPECIFICATION:</text>
+    <text x="12" y="${tbRow3ValY}" font-size="${matFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMaterial)}</text>
+    <text x="${colSplit + 8}" y="${tbRow3LblY}" font-size="7.5" font-weight="700" fill="${theme.muted}">EST. MASS:</text>
+    <text x="${colSplit + 8}" y="${tbRow3ValY}" font-size="${massFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(rawMassText)}</text>
+    <text x="${scaleSplit + 8}" y="${tbRow3LblY}" font-size="7.5" font-weight="700" fill="${theme.muted}">SCALE:</text>
+    <text x="${scaleSplit + 8}" y="${tbRow3ValY}" font-size="${scaleFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(scaleStr)}</text>
+    <text x="12" y="${tbRow4LblY}" font-size="7.2" font-weight="700" fill="${theme.muted}">DATE / REVISION:</text>
+    <text x="12" y="${tbRow4ValY}" font-size="${dateRevFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(dateRevText)}</text>
+    <text x="${botCol1 + 8}" y="${tbRow4LblY}" font-size="7.2" font-weight="700" fill="${theme.muted}">DRAWN / CHECKED:</text>
+    <text x="${botCol1 + 8}" y="${tbRow4ValY}" font-size="${drawnChkFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(drawnChkText)}</text>
+    <text x="${botCol2 + 8}" y="${tbRow4LblY}" font-size="7.2" font-weight="700" fill="${theme.muted}">FINISH / TOLERANCE:</text>
+    <text x="${botCol2 + 8}" y="${tbRow4ValY}" font-size="${finishTolFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(finishTolText)}</text>
+    <text x="12" y="${tbRow5Y}" font-size="7.5" font-weight="700" fill="${theme.muted}">STATUS:</text>
+    <text x="52" y="${tbRow5Y}" font-size="8.5" font-weight="800" fill="${theme.statusOk}">${escapeXml(rawStatus)}</text>
+    <text x="${botCol1 + 8}" y="${tbRow5Y}" font-size="7.5" font-weight="700" fill="${theme.muted}">NOTES:</text>
+    <text x="${botCol1 + 42}" y="${tbRow5Y}" font-size="${notesFontSize}" font-weight="600" fill="${theme.fg}">${escapeXml(notesDisplay)}</text>
+    <text x="${botCol2 + 8}" y="${tbRow5Y}" font-size="7.5" font-weight="700" fill="${theme.muted}">UNITS:</text>
+    <text x="${botCol2 + 40}" y="${tbRow5Y}" font-size="${unitsFontSize}" font-weight="700" fill="${theme.fg}">${escapeXml(unitsText)}</text>
     ${qrSvg}
   </g>
 </svg>

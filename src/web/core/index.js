@@ -5,3 +5,4 @@ export * from './xmlParser.js';
 export * from './sanitize.js';
 export * from './blueprintCore.js';
 export * from './qrEncoder.js';
+export * from './undoManager.js';
