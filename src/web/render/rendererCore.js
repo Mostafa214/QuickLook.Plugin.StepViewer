@@ -16,6 +16,7 @@ import * as THREE from 'three';
 import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from 'three-mesh-bvh';
 
 import { cadStore } from '../core/cadStore.js';
+import { buildFormatProfile } from '../core/formatProfile.js';
 import { createCadOrbitController } from './cadOrbitController.js';
 import { createUpAxisController, computeFloorFrameForBox } from './upAxisFrame.js';
 import { createCameraFraming } from './cameraFraming.js';
@@ -26,6 +27,7 @@ import { createSectionEngine } from './sectionEngine.js';
 import { createExplodedView } from './explodedView.js';
 import { createViewCubeEngine } from './viewCubeEngine.js';
 import { createMaterialsEngine } from './materialsEngine.js';
+import { createMaterialPipeline } from './materialPipeline.js';
 
 /** @typedef {'auto' | 'dark' | 'light' | 'subtle'} EdgeStyle */
 
@@ -263,8 +265,12 @@ export function createRendererCore(options = {}) {
   const measureGroup = new THREE.Group();
   const explodeTrailsGroup = new THREE.Group();
   const sectionStencilGroup = new THREE.Group();
+  sectionStencilGroup.name = 'sectionStencilGroup';
+  sectionStencilGroup.userData = { isViewportHelper: true };
   const originAxesGroup = new THREE.Group();
   originAxesGroup.name = 'origin_axes_triad';
+  originAxesGroup.userData = { isViewportHelper: true };
+  originAxesGroup.renderOrder = 900;
 
   let gridVisible = store.get('gridVisible') !== undefined ? Boolean(store.get('gridVisible')) : true;
   let contactShadowVisible = store.get('contactShadowVisible') !== undefined ? Boolean(store.get('contactShadowVisible')) : true;
@@ -407,8 +413,18 @@ export function createRendererCore(options = {}) {
     };
   }
 
+  const SOURCE_UNIT_FACTORS = Object.freeze({ mm: 1, cm: 10, m: 1000, in: 25.4 });
+  /** @type {'mm'|'cm'|'m'|'in'} */
+  let currentSourceUnitScale = 'mm';
+  /** @type {{ volumeMm3: number, areaMm2: number, bbox: { x: number, y: number, z: number }, triangles: number } | null} */
+  let rawModelPhysicalProps = null;
+
   // Sub-engines
-  const ssaoPipeline = createSsaoPipeline({ store, requestRender });
+  const materialPipeline = createMaterialPipeline({
+    store,
+    getBodies: () => modelBodies,
+    requestRender
+  });
   const materialsEngine = createMaterialsEngine({ store, requestRender });
 
   const sectionEngine = createSectionEngine({
@@ -419,6 +435,13 @@ export function createRendererCore(options = {}) {
     getModelGroup: () => modelGroup,
     getModelBodies: () => modelBodies,
     getSectionStencilGroup: () => sectionStencilGroup,
+    getMaterialPipeline: () => materialPipeline,
+    requestRender
+  });
+
+  const ssaoPipeline = createSsaoPipeline({
+    store,
+    getActiveSectionPlanes: () => sectionEngine.getActiveSectionPlanes(),
     requestRender
   });
 
@@ -434,6 +457,7 @@ export function createRendererCore(options = {}) {
     getContactShadowMesh: () => contactShadowMesh,
     getStudioEnvTexture: () => studioEnvTexture,
     getDisplayMode: () => displayModes.getDisplayMode(),
+    getMaterialPipeline: () => materialPipeline,
     onSsaoEvaluate: () => {
       const props = store.get('modelPhysicalProps');
       ssaoPipeline.evaluateAutoSsao(props ? props.triangles || 0 : 0, realViewEngine.isActive());
@@ -448,7 +472,27 @@ export function createRendererCore(options = {}) {
     getGridHelper: () => gridHelper,
     getContactShadowMesh: () => contactShadowMesh,
     getRenderer: () => renderer,
+    getMaterialPipeline: () => materialPipeline,
     isRealViewActive: () => realViewEngine.isActive(),
+    onRealViewDisplayModeSync: (mode) => {
+      if (!scene) return;
+      const isLight = store.get('theme') === 'light';
+      const isHlr = mode === 'hlr';
+      const rvFloorNames = ['realview_floor_disc', 'realview_ground_shadow_plane', 'realview_floor_reflector'];
+      for (const nm of rvFloorNames) {
+        const obj = scene.getObjectByName(nm);
+        if (obj) obj.visible = realViewEngine.isActive() && !isHlr;
+      }
+      if (isHlr) {
+        scene.background = new THREE.Color(isLight ? 0xf8fafc : 0x111317);
+      } else if (realViewEngine.isActive()) {
+        if (typeof realViewEngine.updateThemeLighting === 'function') {
+          realViewEngine.updateThemeLighting(isLight);
+        }
+      } else {
+        scene.background = new THREE.Color(isLight ? 0xf1f4f9 : 0x111317);
+      }
+    },
     requestRender
   });
 
@@ -580,10 +624,17 @@ export function createRendererCore(options = {}) {
         new THREE.Vector3(0, 0, 0),
         new THREE.Vector3(s.dir[0], s.dir[1], s.dir[2])
       ]);
-      const mat = new THREE.LineBasicMaterial({ color: s.color, transparent: true, opacity: 0.92, depthTest: true });
+      const mat = new THREE.LineBasicMaterial({
+        color: s.color,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false,
+        depthWrite: false
+      });
       const line = new THREE.Line(geom, mat);
       line.name = 'origin_axis_' + s.axis;
-      line.userData = { axis: s.axis };
+      line.renderOrder = 900;
+      line.userData = { axis: s.axis, isViewportHelper: true };
       originAxesGroup.add(line);
     }
     originAxesGroup.visible = originAxesVisible;
@@ -690,34 +741,21 @@ export function createRendererCore(options = {}) {
         if (gridHelper.material && !Array.isArray(gridHelper.material)) gridHelper.material.dispose();
       }
       const gridSize = Math.max(frame.span * 2.5, maxDim * 2.5, 20);
-      gridHelper = new THREE.GridHelper(gridSize, 20, 0x2d3340, 0x1f232c);
+      const isLight = store.get('theme') === 'light';
+      gridHelper = new THREE.GridHelper(
+        gridSize,
+        20,
+        isLight ? 0x94a3b8 : 0x2d3340,
+        isLight ? 0xcbd5e1 : 0x1f232c
+      );
       gridHelper.position.copy(frame.position).addScaledVector(frame.normal, -0.02);
       gridHelper.quaternion.copy(frame.quaternion);
+      gridHelper.userData = { ...(gridHelper.userData || {}), isViewportHelper: true };
       gridHelper.visible = gridVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
       scene.add(gridHelper);
     }
 
-    if (realViewEngine.isActive()) {
-      realViewEngine.updateRealViewFloor(true);
-      if (scene) {
-        const rvDisc = scene.getObjectByName('realview_floor_disc');
-        const rvShadow = scene.getObjectByName('realview_ground_shadow_plane');
-        const rvReflector = scene.getObjectByName('realview_floor_reflector');
-        if (rvDisc) {
-          rvDisc.position.copy(frame.position).addScaledVector(frame.normal, -0.010);
-          rvDisc.quaternion.copy(frame.quaternion);
-        }
-        if (rvShadow) {
-          rvShadow.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
-          rvShadow.quaternion.copy(frame.quaternion);
-        }
-        if (rvReflector) {
-          rvReflector.position.copy(frame.position).addScaledVector(frame.normal, -0.015);
-          const reflQ = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), frame.normal);
-          rvReflector.quaternion.copy(reflQ);
-        }
-      }
-    } else {
+    if (!realViewEngine.isActive()) {
       updateGroundContactShadow(box, center, size, frame);
     }
 
@@ -762,7 +800,7 @@ export function createRendererCore(options = {}) {
     contactShadowMesh.quaternion.copy(frame.quaternion);
     contactShadowMesh.receiveShadow = true;
     contactShadowMesh.name = 'ground_contact_shadow';
-    contactShadowMesh.userData = { baseSize: shadowW };
+    contactShadowMesh.userData = { baseSize: shadowW, isViewportHelper: true };
     contactShadowMesh.visible = contactShadowVisible && !realViewEngine.isActive() && displayModes.getDisplayMode() !== 'hlr';
     scene.add(contactShadowMesh);
   }
@@ -1122,6 +1160,9 @@ export function createRendererCore(options = {}) {
         bodyId: i,
         name: mesh.name,
         originalColor: meshColor.clone(),
+        originalOpacity: materialOpacity,
+        originalTransparent: hasOpticalTransparency,
+        brepFaces: Array.isArray(m.brepFaces) ? m.brepFaces : [],
         hasOriginalFaceColors,
         isGhosted: false,
         isHidden: Boolean(m.isHidden),
@@ -1156,7 +1197,7 @@ export function createRendererCore(options = {}) {
 
       modelGroup.add(mesh);
 
-      modelBodies.push({
+      const bodyEntry = {
         id: i,
         name: mesh.name,
         mesh,
@@ -1170,7 +1211,9 @@ export function createRendererCore(options = {}) {
         customColor: null,
         materialPreset: null,
         materialDensity: null
-      });
+      };
+      modelBodies.push(bodyEntry);
+      materialPipeline.registerBody(bodyEntry);
 
       if (Array.isArray(m.edgeFeatures)) {
         for (const ef of m.edgeFeatures) {
@@ -1183,12 +1226,56 @@ export function createRendererCore(options = {}) {
 
     const box = new THREE.Box3().setFromObject(modelGroup);
     const size = box.isEmpty() ? new THREE.Vector3() : box.getSize(new THREE.Vector3());
-    store.set('modelPhysicalProps', {
+    rawModelPhysicalProps = {
       volumeMm3: totalVolMm3,
       areaMm2: totalAreaMm2,
       bbox: { x: size.x, y: size.y, z: size.z },
       triangles: totalTriangles
-    }, { silent: true });
+    };
+    currentSourceUnitScale = 'mm';
+    store.set('sourceUnitScale', 'mm', { silent: true });
+    store.set('modelPhysicalProps', { ...rawModelPhysicalProps, bbox: { ...rawModelPhysicalProps.bbox } }, { silent: true });
+
+    let totalBrepFaces = 0;
+    let analyticFaceCount = 0;
+    let hasTextures = false;
+    let openEdgeCount = 0;
+    let invertedNormalEdges = 0;
+    let allWatertight = true;
+    for (const b of modelBodies) {
+      const bm = b && b.data ? b.data : {};
+      if (Array.isArray(bm.brepFaces)) {
+        totalBrepFaces += bm.brepFaces.length;
+        for (const bf of bm.brepFaces) {
+          if (bf && (bf.surfaceType === 'cylinder' || bf.surfaceType === 'sphere' || bf.surfaceType === 'cone')) {
+            analyticFaceCount++;
+          }
+        }
+      }
+      if (bm.isWatertight === false) allWatertight = false;
+      if (typeof bm.openEdgeCount === 'number') openEdgeCount += bm.openEdgeCount;
+      if (typeof bm.inconsistentOrientationEdgeCount === 'number') invertedNormalEdges += bm.inconsistentOrientationEdgeCount;
+      if (b && b.material && (b.material.map || b.material.normalMap || b.material.roughnessMap)) hasTextures = true;
+    }
+    const swMeta = data.swMetadata || store.get('swMetadata') || null;
+    const stepMeta = data.stepMetadata || store.get('stepHeaderMetadata') || null;
+    const formatProfile = buildFormatProfile({
+      format: activeCadFormat,
+      bodyCount: modelBodies.length,
+      hasBrepFaces: totalBrepFaces > 0,
+      analyticFaceCount,
+      hasSwFeatures: Array.isArray(data.featureTree) && data.featureTree.length > 0,
+      hasSwMetadata: Boolean(swMeta),
+      hasSwSavedMass: Boolean(swMeta && (swMeta.massGrams > 0 || swMeta.mass > 0)),
+      hasSwConfigs: Array.isArray(data.configurations) && data.configurations.length > 0,
+      missingSwPartsCount: Array.isArray(data.missingParts) ? data.missingParts.length : 0,
+      isWatertight: allWatertight,
+      openEdgeCount,
+      invertedNormalEdges,
+      hasTextures,
+      hasStepHeaderMeta: Boolean(stepMeta)
+    });
+    store.set('formatProfile', formatProfile, { silent: true });
 
     ssaoPipeline.evaluateAutoSsao(totalTriangles, realViewEngine.isActive());
     if (realViewEngine.isActive() && typeof realViewEngine.refreshModelMaterials === 'function') {
@@ -1202,9 +1289,15 @@ export function createRendererCore(options = {}) {
     }
     setEdgeStyle(currentEdgeStyle);
 
-    // Default to Orthographic Camera on model load
-    if (camera && !/** @type {any} */ (camera).isOrthographicCamera) {
-      cameraFraming.setProjectionMode('ortho');
+    // Respect saved defaultCameraMode preference instead of forcibly snapping to ortho
+    const preferredCam = store.get('defaultCameraMode') === 'persp' ? 'persp' : 'ortho';
+    if (camera) {
+      const isOrthoNow = Boolean(/** @type {any} */ (camera).isOrthographicCamera);
+      if (preferredCam === 'ortho' && !isOrthoNow) {
+        cameraFraming.setProjectionMode('ortho');
+      } else if (preferredCam === 'persp' && isOrthoNow) {
+        cameraFraming.setProjectionMode('persp');
+      }
     }
 
     // STEP 2: Sequence multi-body drawer auto-open BEFORE autoFitCamera() so models never start tucked under the drawer!
@@ -1239,12 +1332,63 @@ export function createRendererCore(options = {}) {
     return { meshCount, triangles: totalTriangles, bodies: modelBodies };
   }
 
+  /**
+   * Non-destructively scale unitless mesh models (STL/OBJ/PLY) without mutating raw files.
+   * @param {'mm'|'cm'|'m'|'in'} unit
+   */
+  function setSourceUnitScale(unit) {
+    const key = /** @type {'mm'|'cm'|'m'|'in'} */ (String(unit || 'mm').trim().toLowerCase());
+    const factor = Object.prototype.hasOwnProperty.call(SOURCE_UNIT_FACTORS, key)
+      ? SOURCE_UNIT_FACTORS[key]
+      : 1;
+    currentSourceUnitScale = Object.prototype.hasOwnProperty.call(SOURCE_UNIT_FACTORS, key) ? key : 'mm';
+    modelGroup.scale.set(factor, factor, factor);
+    modelGroup.updateMatrixWorld?.(true);
+
+    if (rawModelPhysicalProps) {
+      const scaledProps = {
+        volumeMm3: rawModelPhysicalProps.volumeMm3 * factor * factor * factor,
+        areaMm2: rawModelPhysicalProps.areaMm2 * factor * factor,
+        bbox: {
+          x: rawModelPhysicalProps.bbox.x * factor,
+          y: rawModelPhysicalProps.bbox.y * factor,
+          z: rawModelPhysicalProps.bbox.z * factor
+        },
+        triangles: rawModelPhysicalProps.triangles
+      };
+      store.set('modelPhysicalProps', scaledProps, { silent: true });
+    }
+    store.set('sourceUnitScale', currentSourceUnitScale, { silent: true });
+
+    if (modelGroup.children.length > 0) {
+      const box = new THREE.Box3().setFromObject(modelGroup);
+      if (!box.isEmpty()) {
+        sectionEngine.setSectionBox(box);
+        const sz = box.getSize(new THREE.Vector3());
+        ssaoPipeline.setModelRadius(Math.max(sz.x, sz.y, sz.z, 1) * 0.5);
+        syncFloorAndLightToUpAxis(box);
+      }
+      if (camera && controls) {
+        cameraFraming.autoFitCamera();
+      }
+    }
+
+    store.emit('sourceUnitScaleChanged', { unit: currentSourceUnitScale, factor });
+    requestRender(3);
+    return { unit: currentSourceUnitScale, factor };
+  }
+
   function clearModel() {
     explodedView.resetExplodedView();
     if (sectionEngine.getState().isSectionActive) {
       sectionEngine.toggleSectionView(false);
     }
     realViewEngine.disposeRealViewFloor();
+    materialPipeline.unregisterAll();
+    currentSourceUnitScale = 'mm';
+    rawModelPhysicalProps = null;
+    modelGroup.scale.set(1, 1, 1);
+    store.set('sourceUnitScale', 'mm', { silent: true });
 
     if (contactShadowMesh && scene) {
       scene.remove(contactShadowMesh);
@@ -1281,6 +1425,7 @@ export function createRendererCore(options = {}) {
 
     ssaoPipeline.evaluateAutoSsao(0, realViewEngine.isActive());
     if (renderer && renderer.renderLists) renderer.renderLists.dispose();
+    store.emit('modelCleared', {});
     requestRender(2);
   }
 
@@ -1566,7 +1711,10 @@ export function createRendererCore(options = {}) {
     setContactShadowVisible,
     setOriginAxesVisible,
     setEdgeStyle,
+    setSourceUnitScale,
+    getSourceUnitScale: () => currentSourceUnitScale,
     // Sub-engine APIs
+    materialPipeline,
     cameraFraming,
     ssaoPipeline,
     realViewEngine,

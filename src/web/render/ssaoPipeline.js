@@ -216,12 +216,12 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
  */
 export function shouldBypassSsaoForDisplayMode(displayMode) {
   const mode = String(displayMode || '').toLowerCase();
-  return mode === 'wireframe' || mode === 'hlr';
+  return mode === 'wireframe' || mode === 'hlr' || mode === 'xray_all' || mode === 'zebra' || mode === 'matcap';
 }
 
 /**
  * Create a self-contained WebGL2 MSAA + AgX + Normal-Aware SSAO pipeline.
- * @param {{ store?: typeof cadStore, requestRender?: (frames?: number) => void }} [deps]
+ * @param {{ store?: typeof cadStore, getActiveSectionPlanes?: () => THREE.Plane[], requestRender?: (frames?: number) => void }} [deps]
  */
 export function createSsaoPipeline(deps = {}) {
   const store = deps.store || cadStore;
@@ -508,13 +508,17 @@ export function createSsaoPipeline(deps = {}) {
     if (!renderer || !scene || !camera) return false;
 
     const displayMode = options.displayMode || store.get('displayMode') || 'shaded_edges';
-    const activeClips = Array.isArray(renderer.clippingPlanes) ? renderer.clippingPlanes : [];
+    const customClipInput = /** @type {any} */ (options).clippingPlanes;
+    const rendererClips = Array.isArray(renderer.clippingPlanes) ? renderer.clippingPlanes : [];
+    const activeClips = Array.isArray(customClipInput)
+      ? customClipInput
+      : (typeof deps.getActiveSectionPlanes === 'function' ? (deps.getActiveSectionPlanes() || []) : rendererClips);
     const hasSectionClips = activeClips.some((p) => p && Math.abs(p.constant) < 1e8);
     const shouldBypass = Boolean(
       options.bypass ||
       shouldBypassSsaoForDisplayMode(displayMode) ||
-      hasSectionClips ||
-      (!enabled && !options.forceSsao)
+      (!enabled && !options.forceSsao) ||
+      (hasSectionClips && !Array.isArray(customClipInput) && typeof deps.getActiveSectionPlanes !== 'function')
     );
 
     const outTarget = options.target !== undefined ? options.target : renderer.getRenderTarget();
@@ -562,8 +566,8 @@ export function createSsaoPipeline(deps = {}) {
 
     const prevOverride = scene.overrideMaterial;
     const prevBackground = scene.background;
-    const customClips = Array.isArray(/** @type {any} */ (options).clippingPlanes)
-      ? /** @type {any} */ (options).clippingPlanes
+    const customClips = Array.isArray(customClipInput)
+      ? customClipInput
       : (activeClips.length > 0 ? activeClips : null);
     if (depthOverrideMaterial) depthOverrideMaterial.clippingPlanes = customClips;
     if (normalOverrideMaterial) normalOverrideMaterial.clippingPlanes = customClips;
@@ -583,13 +587,15 @@ export function createSsaoPipeline(deps = {}) {
         const anyObj = /** @type {any} */ (obj);
         const nm = typeof obj.name === 'string' ? obj.name : '';
         const isHelperOrFloor =
+          Boolean(anyObj.userData && anyObj.userData.isViewportHelper === true) ||
           Boolean(anyObj.isReflector) ||
           Boolean(anyObj.isGridHelper) ||
           Boolean(anyObj.isLine) ||
           Boolean(anyObj.isLineSegments) ||
           nm.startsWith('realview_') ||
           nm === 'ground_contact_shadow' ||
-          nm === 'world_origin_axes';
+          nm === 'world_origin_axes' ||
+          nm === 'sectionStencilGroup';
         if (isHelperOrFloor) {
           hiddenPrepassObjs.push({ obj, visible: obj.visible });
           obj.visible = false;

@@ -668,7 +668,8 @@ describe('v3.1 RealView v2: Triplanar Micro-Textures, Active Framing & Auto-Thre
     const dualRes = env.window.SectionEngine.toggleDualSectionPlane(true, 'y');
     assertEqual(dualRes.active, true, 'Dual-Plane Quarter Cut enabled');
     assertEqual(dualRes.secondaryAxis, 'y', 'Secondary orthogonal axis set to Y');
-    assertEqual(env.context.renderer.clippingPlanes.length, 2, 'renderer.clippingPlanes holds [plane1, plane2]');
+    assertEqual(env.context.renderer.clippingPlanes.length, 0, 'Global renderer.clippingPlanes must remain empty under local-clip');
+    assertEqual(env.window.SectionEngine.getActiveSectionPlanes().length, 2, 'SectionEngine tracks [plane1, plane2] locally');
     const primaryCap = env.context.sectionStencilGroup.children.find(c => c.name === 'sectionCapMeshPrimary');
     const secondaryCap = env.context.sectionStencilGroup.children.find(c => c.name === 'sectionCapMeshSecondary');
     assertTrue(!!primaryCap && !!secondaryCap, 'Synchronized dual stencil cap meshes created');

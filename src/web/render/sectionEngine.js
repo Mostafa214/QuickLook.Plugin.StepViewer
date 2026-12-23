@@ -15,8 +15,8 @@
 import * as THREE from 'three';
 import { cadStore, convertFromMm, convertToMm, formatLength, getUnitMeta } from '../core/cadStore.js';
 
-export const STENCIL_MASK_PRIMARY = 0x01;
-export const STENCIL_MASK_SECONDARY = 0x02;
+export const STENCIL_MASK_PRIMARY = 0x0F;
+export const STENCIL_MASK_SECONDARY = 0xF0;
 export const SECTION_CAP_STYLES = Object.freeze(['hatch', 'solid', 'per_body']);
 
 const PER_BODY_CAP_FALLBACK_HEX = [
@@ -493,6 +493,7 @@ function isBodyGhostedOrTransparent(b) {
  *   getModelGroup?: () => (THREE.Object3D | null),
  *   getModelBodies?: () => any[],
  *   getSectionStencilGroup?: () => THREE.Group,
+ *   getMaterialPipeline?: () => (any | null),
  *   requestRender?: (frames?: number) => void
  * }} [ctx]
  */
@@ -596,7 +597,15 @@ export function createSectionEngine(ctx = {}) {
     const activePlanes = getActiveSectionPlanes();
     const renderer = ctx.getRenderer ? ctx.getRenderer() : null;
     if (renderer) {
-      renderer.clippingPlanes = activePlanes.slice();
+      // NEVER mutate global renderer.clippingPlanes — keep floor, grid, axes, and measure overlays unclipped!
+      renderer.localClippingEnabled = true;
+      if (Array.isArray(renderer.clippingPlanes) && renderer.clippingPlanes.length > 0) {
+        renderer.clippingPlanes = [];
+      }
+    }
+    const pipeline = typeof ctx.getMaterialPipeline === 'function' ? ctx.getMaterialPipeline() : null;
+    if (pipeline && typeof pipeline.setClippingPlanes === 'function') {
+      pipeline.setClippingPlanes(activePlanes.length > 0 ? activePlanes.slice() : null);
     }
     const modelGroup = ctx.getModelGroup ? ctx.getModelGroup() : null;
     if (modelGroup) {
@@ -608,7 +617,9 @@ export function createSectionEngine(ctx = {}) {
         if (!isSectionActive && mesh.name === 'solidworks_edges') {
           mesh.renderOrder = 1;
         }
-        if (mesh.material) {
+        // Apply local clipping planes to edge lines (and body meshes when standalone without MaterialPipeline)
+        const isEdgeLine = mesh.isLineSegments || mesh.name === 'solidworks_edges';
+        if (mesh.material && (isEdgeLine || !pipeline)) {
           const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
           for (const m of mats) {
             if (!m) continue;
@@ -622,10 +633,23 @@ export function createSectionEngine(ctx = {}) {
 
   function updateSecondaryPlane() {
     if (sectionBox.isEmpty()) return;
+    const clamped = Number.isFinite(secondarySectionRatio) ? Math.max(0, Math.min(1, secondarySectionRatio)) : 0.5;
+    if (customBaseNormal) {
+      // Build a guaranteed-orthogonal secondary normal perpendicular to customBaseNormal / primaryPlane.normal
+      const pNorm = primaryPlane.normal.lengthSq() > 1e-8 ? primaryPlane.normal : customBaseNormal;
+      const ref = Math.abs(pNorm.y) < 0.85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+      const ortho = new THREE.Vector3().crossVectors(pNorm, ref).normalize();
+      if (secondarySectionFlipped) ortho.negate();
+      secondaryPlane.normal.copy(ortho);
+      const proj = projectBoxOntoDirection(sectionBox, ortho);
+      const targetProj = proj.minProj + proj.span * (secondarySectionFlipped ? clamped : (1 - clamped));
+      secondaryPlane.constant = -targetProj;
+      cachedCutAreaKey = '';
+      return;
+    }
     secondarySectionAxis = getOrthogonalSecondaryAxis(sectionAxis, secondarySectionAxis);
     const min = sectionBox.min;
     const max = sectionBox.max;
-    const clamped = Number.isFinite(secondarySectionRatio) ? Math.max(0, Math.min(1, secondarySectionRatio)) : 0.5;
     const range = max[secondarySectionAxis] - min[secondarySectionAxis];
     const pos = min[secondarySectionAxis] + range * clamped;
     const normal = new THREE.Vector3();
@@ -1048,7 +1072,7 @@ export function createSectionEngine(ctx = {}) {
         continue;
       }
 
-      const order = baseOrder + idx * 0.01;
+      const order = baseOrder + idx * 0.001;
       const matBack = createSectionStencilPassMaterial(plane, THREE.BackSide, THREE.IncrementWrapStencilOp, bitMask, isDualSectionActive);
       const meshBack = new THREE.Mesh(b.mesh.geometry, matBack);
       meshBack.userData = { sharedBodyGeometry: true, sourceMesh: b.mesh, sourceBodyId: b.id, stencilPlaneIndex: planeIndex, stencilBitMask: bitMask };
@@ -1073,7 +1097,7 @@ export function createSectionEngine(ctx = {}) {
       const capMesh = new THREE.Mesh(sharedCapGeom, capMat);
       capMesh.name = `sectionCapMeshPerBody_${planeIndex}_${b.id ?? idx}`;
       capMesh.userData = { isPerBodyCap: true, bodyId: b.id, sharedCapGeometry: true };
-      capMesh.renderOrder = order + 0.005;
+      capMesh.renderOrder = order + 0.0005;
       sectionStencilGroup.add(capMesh);
       outCapMeshes.push(capMesh);
 
@@ -1160,17 +1184,18 @@ export function createSectionEngine(ctx = {}) {
       primaryVisuals = createPlaneVisualBundle(palette, false);
       primaryHelperMesh = new THREE.Mesh(helperGeom, primaryVisuals.glassIdle);
       primaryHelperMesh.name = 'sectionPrecisionGlassPlane';
-      primaryHelperMesh.userData = { role: 'glass_plane', planeRole: 'primary' };
+      primaryHelperMesh.userData = { role: 'glass_plane', planeRole: 'primary', isViewportHelper: true };
 
       const edgeGeom = new THREE.EdgesGeometry(helperGeom);
       const edgeLine = new THREE.LineSegments(edgeGeom, primaryVisuals.borderIdle);
       edgeLine.name = 'sectionPrecisionFrameBorder';
-      edgeLine.userData = { role: 'frame_border', planeRole: 'primary' };
+      edgeLine.userData = { role: 'frame_border', planeRole: 'primary', isViewportHelper: true };
       primaryHelperMesh.add(edgeLine);
       primaryHelperMesh.renderOrder = 4;
       sectionStencilGroup.add(primaryHelperMesh);
 
       gizmoMesh = createGizmo(boxSize, dims, false, primaryVisuals);
+      gizmoMesh.userData = { ...(gizmoMesh.userData || {}), isViewportHelper: true };
       sectionStencilGroup.add(gizmoMesh);
 
       if (isDualSectionActive) {
@@ -1179,22 +1204,26 @@ export function createSectionEngine(ctx = {}) {
         secondaryVisuals = createPlaneVisualBundle(palette, true);
         secondaryHelperMesh = new THREE.Mesh(secHelperGeom, secondaryVisuals.glassIdle);
         secondaryHelperMesh.name = 'sectionSecondaryGlassPlane';
-        secondaryHelperMesh.userData = { role: 'glass_plane', planeRole: 'secondary' };
+        secondaryHelperMesh.userData = { role: 'glass_plane', planeRole: 'secondary', isViewportHelper: true };
         const secEdgeLine = new THREE.LineSegments(
           new THREE.EdgesGeometry(secHelperGeom),
           secondaryVisuals.borderIdle
         );
         secEdgeLine.name = 'sectionSecondaryFrameBorder';
-        secEdgeLine.userData = { role: 'frame_border', planeRole: 'secondary' };
+        secEdgeLine.userData = { role: 'frame_border', planeRole: 'secondary', isViewportHelper: true };
         secondaryHelperMesh.add(secEdgeLine);
         secondaryHelperMesh.renderOrder = 4;
         sectionStencilGroup.add(secondaryHelperMesh);
 
         secondaryGizmoMesh = createGizmo(boxSize, secDims, true, secondaryVisuals);
+        secondaryGizmoMesh.userData = { ...(secondaryGizmoMesh.userData || {}), isViewportHelper: true };
         sectionStencilGroup.add(secondaryGizmoMesh);
       }
     }
 
+    sectionStencilGroup.userData = { ...(sectionStencilGroup.userData || {}), isViewportHelper: true };
+    const activeDm = String(store.get('displayMode') || 'shaded_edges').toLowerCase();
+    sectionStencilGroup.visible = isSectionActive && activeDm !== 'wireframe' && activeDm !== 'hlr' && activeDm !== 'xray_all';
     syncCapCrossClipUniforms();
     updateSectionGizmos();
     requestRender(2);
@@ -1903,12 +1932,16 @@ export function createSectionEngine(ctx = {}) {
     const btnX = document.getElementById('btn-sec-x');
     const btnY = document.getElementById('btn-sec-y');
     const btnZ = document.getElementById('btn-sec-z');
-    if (btnX && btnX.classList) btnX.classList.toggle('active', sectionAxis === 'x');
-    if (btnY && btnY.classList) btnY.classList.toggle('active', sectionAxis === 'y');
-    if (btnZ && btnZ.classList) btnZ.classList.toggle('active', sectionAxis === 'z');
+    const isFaceAligned = Boolean(customBaseNormal);
+    if (btnX && btnX.classList) btnX.classList.toggle('active', !isFaceAligned && sectionAxis === 'x');
+    if (btnY && btnY.classList) btnY.classList.toggle('active', !isFaceAligned && sectionAxis === 'y');
+    if (btnZ && btnZ.classList) btnZ.classList.toggle('active', !isFaceAligned && sectionAxis === 'z');
 
     const btnFlip = document.getElementById('btn-sec-flip');
     if (btnFlip && btnFlip.classList) btnFlip.classList.toggle('active', Boolean(sectionFlipped));
+
+    const btnDualFlip = document.getElementById('btn-sec-dual-flip');
+    if (btnDualFlip && btnDualFlip.classList) btnDualFlip.classList.toggle('active', Boolean(secondarySectionFlipped));
 
     const btnCap = document.getElementById('btn-sec-cap');
     if (btnCap && btnCap.classList) btnCap.classList.toggle('active', Boolean(isCappingActive));
@@ -2002,10 +2035,32 @@ export function createSectionEngine(ctx = {}) {
   }
 
   function centerSectionPlane() {
+    customAnchorPoint = null;
     sectionRatio = 0.5;
     if (isSectionActive) {
       updateSectionPlane();
     }
+    syncDomFromState();
+    store.emit('sectionChanged', getState());
+    requestRender(2);
+    return sectionRatio;
+  }
+
+  /**
+   * Nudge primary section offset by an intelligent model-scaled step (direction: +1 or -1).
+   * @param {number} [direction=1]
+   */
+  function nudgeOffsetStep(direction = 1) {
+    if (sectionBox.isEmpty()) return sectionRatio;
+    const sz = sectionBox.getSize(new THREE.Vector3());
+    const span = Math.max(sz.x, sz.y, sz.z, 1);
+    const stepMm = Math.max(0.1, Math.min(5.0, span * 0.005));
+    const proj = projectBoxOntoDirection(sectionBox, primaryPlane.normal);
+    if (proj.span <= 1e-6) return sectionRatio;
+    const dirSign = direction >= 0 ? 1 : -1;
+    customAnchorPoint = null;
+    sectionRatio = Math.max(0, Math.min(1, sectionRatio + (dirSign * stepMm) / proj.span));
+    if (isSectionActive) updateSectionPlane();
     syncDomFromState();
     store.emit('sectionChanged', getState());
     requestRender(2);
@@ -2156,11 +2211,18 @@ export function createSectionEngine(ctx = {}) {
       /** @param {THREE.Intersection[]} hits */
       const pickBestSectionHit = (hits) => {
         if (!Array.isArray(hits) || hits.length === 0) return null;
+        // Handle-only pointer capture: let clicks pass through the giant translucent glass plane
         const handleHit = hits.find((h) => {
           const role = h?.object?.userData?.role;
-          return role === 'handle_body' || role === 'hit_proxy' || role === 'handle_chevron' || role === 'handle_accent';
+          return (
+            role === 'handle_body' ||
+            role === 'hit_proxy' ||
+            role === 'handle_chevron' ||
+            role === 'handle_accent' ||
+            role === 'gizmo_ring'
+          );
         });
-        return handleHit || hits[0];
+        return handleHit || null;
       };
 
       const onPointerDown = (ev) => {
@@ -2281,24 +2343,37 @@ export function createSectionEngine(ctx = {}) {
     const u = getUnitMeta(unit || store.get('currentUnit')).id;
     const offsetMm = convertToMm(valueInUnit, u);
     const center = sectionBox.getCenter(new THREE.Vector3());
-    const min = sectionBox.min[sectionAxis];
-    const max = sectionBox.max[sectionAxis];
-    const range = max - min;
-    if (range <= 1e-6) return false;
-    sectionRatio = Math.max(0, Math.min(1, (center[sectionAxis] + offsetMm - min) / range));
+    customAnchorPoint = null;
+    if (customBaseNormal || Math.abs(sectionTiltDeg) > 1e-6) {
+      const proj = projectBoxOntoDirection(sectionBox, primaryPlane.normal);
+      if (proj.span <= 1e-6) return false;
+      const midProj = proj.minProj + proj.span * 0.5;
+      const desiredProj = midProj + offsetMm;
+      const normAlong = (desiredProj - proj.minProj) / proj.span;
+      sectionRatio = Math.max(0, Math.min(1, sectionFlipped ? normAlong : (1 - normAlong)));
+    } else {
+      const min = sectionBox.min[sectionAxis];
+      const max = sectionBox.max[sectionAxis];
+      const range = max - min;
+      if (range <= 1e-6) return false;
+      sectionRatio = Math.max(0, Math.min(1, (center[sectionAxis] + offsetMm - min) / range));
+    }
     if (isSectionActive) updateSectionPlane();
     return true;
   }
 
   function getState() {
     const cutAreaMm2 = isSectionActive ? computeApproximateCutAreaMm2() : 0;
+    const faceAligned = Boolean(customBaseNormal);
     return {
       isSectionActive: Boolean(isSectionActive),
       active: Boolean(isDualSectionActive),
       dual: Boolean(isDualSectionActive),
+      isDualSectionActive: Boolean(isDualSectionActive),
       sectionAxis,
       primaryAxis: sectionAxis,
-      isCustomFaceAligned: Boolean(customBaseNormal),
+      isCustomFaceAligned: faceAligned,
+      isFaceAligned: faceAligned,
       sectionFlipped: Boolean(sectionFlipped),
       sectionRatio,
       offsetMm: getCurrentOffsetMm(),
@@ -2322,8 +2397,25 @@ export function createSectionEngine(ctx = {}) {
     })
   );
   unsubscribers.push(
+    store.on('displayModeChanged', (payload) => {
+      const mode = String((payload && (payload.value || payload.displayMode)) || store.get('displayMode') || 'shaded_edges').toLowerCase();
+      const hideCaps = mode === 'wireframe' || mode === 'hlr' || mode === 'xray_all';
+      if (sectionStencilGroup) {
+        sectionStencilGroup.visible = isSectionActive && !hideCaps;
+      }
+      requestRender(2);
+    })
+  );
+  unsubscribers.push(
     store.on('explodeChanged', () => {
-      if (isSectionActive) syncSectionStencilTransforms();
+      if (isSectionActive) {
+        const mg = ctx.getModelGroup ? ctx.getModelGroup() : null;
+        if (mg && mg.children && mg.children.length > 0) {
+          const expBox = new THREE.Box3().setFromObject(mg);
+          if (!expBox.isEmpty()) sectionBox.copy(expBox);
+        }
+        syncSectionStencilTransforms();
+      }
     })
   );
   unsubscribers.push(
@@ -2372,6 +2464,7 @@ export function createSectionEngine(ctx = {}) {
     setSectionBox,
     toggleSectionView,
     toggleDualSectionPlane,
+    nudgeOffsetStep,
     setSectionAxis,
     alignToFace,
     setPrimaryOffset,

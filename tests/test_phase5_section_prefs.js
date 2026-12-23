@@ -434,7 +434,8 @@ test('v3.1 Dual-Plane Quarter Cut, Tilt Angle 15° snap, zero cyan, and HUD drag
   const dual = sandbox.SectionEngine.toggleDualSectionPlane(true, 'z');
   assert.strictEqual(dual.active, true);
   assert.strictEqual(dual.secondaryAxis, 'z');
-  assert.strictEqual(sandbox.renderer.clippingPlanes.length, 2);
+  assert.strictEqual(sandbox.renderer.clippingPlanes.length, 0, 'Global renderer.clippingPlanes must remain empty under local-clip');
+  assert.strictEqual(sandbox.SectionEngine.getActiveSectionPlanes().length, 2);
 
   // Tilt Angle & 15° snap
   assert.strictEqual(sandbox.SectionEngine.snapSectionTilt(14), 15);

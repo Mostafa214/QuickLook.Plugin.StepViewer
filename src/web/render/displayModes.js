@@ -376,7 +376,7 @@ export function getXrayDisplayMaterial(isLight = false) {
 
 /** @param {boolean} isLight */
 export function getHlrDisplayMaterial(isLight) {
-  const bgHex = isLight ? 0xf8fafc : 0x191c22;
+  const bgHex = isLight ? 0xf8fafc : 0x111317;
   if (!_hlrMaterial) {
     _hlrMaterial = new THREE.MeshBasicMaterial({
       color: new THREE.Color(bgHex),
@@ -386,8 +386,10 @@ export function getHlrDisplayMaterial(isLight) {
       polygonOffsetUnits: 1
     });
     _hlrMaterial.userData.isHlrDisplayMaterial = true;
+    _hlrMaterial.userData.isDisplayModeOverride = true;
   } else {
     _hlrMaterial.color.setHex(bgHex);
+    _hlrMaterial.userData.isDisplayModeOverride = true;
   }
   return _hlrMaterial;
 }
@@ -443,6 +445,7 @@ export function applyBodyColor(body, colorInput) {
  *   getGridHelper?: () => (THREE.Object3D | null),
  *   getContactShadowMesh?: () => (THREE.Object3D | null),
  *   getRenderer?: () => (THREE.WebGLRenderer | null),
+ *   getMaterialPipeline?: () => (any | null),
  *   isRealViewActive?: () => boolean,
  *   onRealViewDisplayModeSync?: (mode: DisplayMode) => void,
  *   requestRender?: (frames?: number) => void
@@ -451,6 +454,7 @@ export function applyBodyColor(body, colorInput) {
 export function createDisplayModes(deps = {}) {
   const store = deps.store || cadStore;
   const requestRender = deps.requestRender || (() => {});
+  const getMaterialPipeline = () => (typeof deps.getMaterialPipeline === 'function' ? deps.getMaterialPipeline() : null);
 
   /** @type {DisplayMode} */
   let currentMode = /** @type {DisplayMode} */ (store.get('displayMode') || 'shaded_edges');
@@ -493,7 +497,8 @@ export function createDisplayModes(deps = {}) {
 
   /**
    * Configure Zebra curvature stripe frequency & reflection orientation.
-   * @param {{ frequency?: number, orientation?: ZebraOrientation }} [opts]
+   * Accepts both `orientation` and `direction` aliases.
+   * @param {{ frequency?: number, orientation?: ZebraOrientation, direction?: ZebraOrientation }} [opts]
    * @returns {{ frequency: number, orientation: ZebraOrientation }}
    */
   function setZebraOptions(opts = {}) {
@@ -501,8 +506,9 @@ export function createDisplayModes(deps = {}) {
       if (typeof opts.frequency === 'number' && Number.isFinite(opts.frequency)) {
         zebraFrequency = Math.max(4.0, Math.min(80.0, opts.frequency));
       }
-      if (opts.orientation === 'horizontal' || opts.orientation === 'vertical') {
-        zebraOrientation = opts.orientation;
+      const nextOrient = opts.orientation || opts.direction;
+      if (nextOrient === 'horizontal' || nextOrient === 'vertical') {
+        zebraOrientation = nextOrient;
       }
     }
     getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation });
@@ -545,39 +551,58 @@ export function createDisplayModes(deps = {}) {
       ? override.bodies
       : (deps.getModelBodies ? deps.getModelBodies() : (store.get('modelBodies') || []));
 
+    const pipeline = getMaterialPipeline();
+    if (pipeline && typeof pipeline.setDisplayModeProvider === 'function' && !Array.isArray(override.bodies)) {
+      if (targetMode === 'xray_all') {
+        pipeline.setDisplayModeProvider('xray_all', () => getXrayDisplayMaterial(isLight));
+      } else if (targetMode === 'matcap') {
+        pipeline.setDisplayModeProvider('matcap', () => getMatcapDisplayMaterial(activeMatcapPreset));
+      } else if (targetMode === 'zebra') {
+        pipeline.setDisplayModeProvider('zebra', () => getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation }));
+      } else if (targetMode === 'hlr') {
+        pipeline.setDisplayModeProvider('hlr', () => getHlrDisplayMaterial(isLight));
+      } else if (targetMode === 'wireframe') {
+        pipeline.setDisplayModeProvider('wireframe', null);
+      } else {
+        pipeline.setDisplayModeProvider(targetMode, null);
+      }
+    }
+
     for (const b of bodies) {
       if (!b || !b.mesh) continue;
       const baseMat = b.material || b.mesh.material;
       const edgeLines = b.edgeMesh || b.edgeLines || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
       const edgesMat = b.edgesMat || (edgeLines && edgeLines.material) || null;
 
-      // Ensure custom hex colors on baseMat are always valid THREE.Color instances (never black)
-      if (baseMat && b.customColor && baseMat.color) {
-        const resolved = resolveThreeColor(b.customColor);
-        baseMat.color.copy(resolved);
-      }
+      if (!pipeline || Array.isArray(override.bodies)) {
+        // Fallback path when running standalone without MaterialPipeline
+        if (baseMat && b.customColor && baseMat.color) {
+          const resolved = resolveThreeColor(b.customColor);
+          baseMat.color.copy(resolved);
+        }
 
-      if (targetMode === 'xray_all') {
-        const xrayMat = getXrayDisplayMaterial(isLight);
-        xrayMat.clippingPlanes = activeClips;
-        b.mesh.material = xrayMat;
-      } else if (targetMode === 'matcap' && !b.isGhosted) {
-        const matcapMat = getMatcapDisplayMaterial(activeMatcapPreset);
-        matcapMat.clippingPlanes = activeClips;
-        b.mesh.material = matcapMat;
-      } else if (targetMode === 'zebra' && !b.isGhosted) {
-        const zebraMat = getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation });
-        zebraMat.clippingPlanes = activeClips;
-        b.mesh.material = zebraMat;
-      } else if (targetMode === 'hlr' && !b.isGhosted) {
-        const hlrMat = getHlrDisplayMaterial(isLight);
-        hlrMat.clippingPlanes = activeClips;
-        b.mesh.material = hlrMat;
-      } else if (baseMat) {
-        baseMat.wireframe = isWireframeActive;
-        baseMat.clippingPlanes = activeClips;
-        baseMat.needsUpdate = true;
-        b.mesh.material = baseMat;
+        if (targetMode === 'xray_all') {
+          const xrayMat = getXrayDisplayMaterial(isLight);
+          xrayMat.clippingPlanes = activeClips;
+          b.mesh.material = xrayMat;
+        } else if (targetMode === 'matcap' && !b.isGhosted) {
+          const matcapMat = getMatcapDisplayMaterial(activeMatcapPreset);
+          matcapMat.clippingPlanes = activeClips;
+          b.mesh.material = matcapMat;
+        } else if (targetMode === 'zebra' && !b.isGhosted) {
+          const zebraMat = getZebraDisplayMaterial({ frequency: zebraFrequency, orientation: zebraOrientation });
+          zebraMat.clippingPlanes = activeClips;
+          b.mesh.material = zebraMat;
+        } else if (targetMode === 'hlr' && !b.isGhosted) {
+          const hlrMat = getHlrDisplayMaterial(isLight);
+          hlrMat.clippingPlanes = activeClips;
+          b.mesh.material = hlrMat;
+        } else if (baseMat) {
+          baseMat.wireframe = isWireframeActive;
+          baseMat.clippingPlanes = activeClips;
+          baseMat.needsUpdate = true;
+          b.mesh.material = baseMat;
+        }
       }
 
       if (edgeLines) {
@@ -599,11 +624,13 @@ export function createDisplayModes(deps = {}) {
     const rvActive = deps.isRealViewActive ? Boolean(deps.isRealViewActive()) : false;
     const gridHelper = deps.getGridHelper ? deps.getGridHelper() : null;
     if (gridHelper) {
-      gridHelper.visible = !rvActive && targetMode !== 'hlr';
+      const userGridVis = store.get('gridVisible') !== undefined ? Boolean(store.get('gridVisible')) : true;
+      gridHelper.visible = !rvActive && userGridVis && targetMode !== 'hlr';
     }
     const contactShadow = deps.getContactShadowMesh ? deps.getContactShadowMesh() : null;
     if (contactShadow && !rvActive) {
-      contactShadow.visible = targetMode !== 'hlr';
+      const userShadowVis = store.get('contactShadowVisible') !== undefined ? Boolean(store.get('contactShadowVisible')) : true;
+      contactShadow.visible = userShadowVis && targetMode !== 'hlr';
     }
 
     if (deps.onRealViewDisplayModeSync) {
@@ -620,9 +647,47 @@ export function createDisplayModes(deps = {}) {
     return currentMode;
   }
 
+  /** @param {boolean} isLight */
+  function refreshForTheme(isLight) {
+    if (currentMode === 'hlr') {
+      getHlrDisplayMaterial(isLight);
+    } else if (currentMode === 'xray_all') {
+      getXrayDisplayMaterial(isLight);
+    }
+    const bodies = deps.getModelBodies ? deps.getModelBodies() : (store.get('modelBodies') || []);
+    for (const b of bodies) {
+      if (!b || !b.mesh) continue;
+      const edgeLines = b.edgeMesh || b.edgeLines || (b.mesh.userData && b.mesh.userData.edgeLines) || null;
+      const edgesMat = b.edgesMat || (edgeLines && edgeLines.material) || null;
+      if (currentMode === 'hlr' && edgesMat && edgesMat.color) {
+        edgesMat.color.setHex(isLight ? 0x0f172a : 0xe2e8f0);
+        edgesMat.needsUpdate = true;
+      }
+    }
+    if (currentMode === 'hlr' || currentMode === 'xray_all') {
+      const pipeline = getMaterialPipeline();
+      if (pipeline && typeof pipeline.setDisplayModeProvider === 'function') {
+        if (currentMode === 'hlr') pipeline.setDisplayModeProvider('hlr', () => getHlrDisplayMaterial(isLight));
+        else pipeline.setDisplayModeProvider('xray_all', () => getXrayDisplayMaterial(isLight));
+      }
+      requestRender(2);
+    }
+  }
+
+  const unsubTheme = store.on('themeChanged', (payload) => {
+    const t = payload && (payload.value || payload.theme);
+    refreshForTheme(t === 'light');
+  });
+
+  function dispose() {
+    if (typeof unsubTheme === 'function') unsubTheme();
+    disposeDisplayModeMaterials();
+  }
+
   return {
     MATCAP_PRESETS,
     setDisplayMode,
+    refreshForTheme,
     getDisplayMode: () => currentMode,
     isWireframeActive: () => isWireframeActive,
     isEdgesActive: () => isEdgesActive,
@@ -632,6 +697,6 @@ export function createDisplayModes(deps = {}) {
     getZebraOptions,
     getXrayDisplayMaterial,
     applyBodyColor,
-    dispose: disposeDisplayModeMaterials
+    dispose
   };
 }

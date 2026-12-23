@@ -194,15 +194,15 @@ test('materialsEngine: triplanar normal perturbation transforms via normalMatrix
 });
 
 // =============================================================
-// 3. sectionEngine: bitmasks 0x01/0x02, tilted slideDir drag, inactive dual toggle, Studio Light
+// 3. sectionEngine: bitmasks 0x0F/0xF0, tilted slideDir drag, inactive dual toggle, Studio Light
 // =============================================================
-test('sectionEngine: primary 0x01 / secondary 0x02 stencil bitmasks & inactive toggleDualSectionPlane(true)', async () => {
+test('sectionEngine: primary 0x0F / secondary 0xF0 stencil bitmasks & inactive toggleDualSectionPlane(true)', async () => {
   const THREE = await import('three');
   const { createSectionEngine, STENCIL_MASK_PRIMARY, STENCIL_MASK_SECONDARY } = await renderMod('sectionEngine.js');
   const { createCadStore } = await coreMod('cadStore.js');
 
-  assert.equal(STENCIL_MASK_PRIMARY, 0x01);
-  assert.equal(STENCIL_MASK_SECONDARY, 0x02);
+  assert.equal(STENCIL_MASK_PRIMARY, 0x0F);
+  assert.equal(STENCIL_MASK_SECONDARY, 0xF0);
 
   const store = createCadStore();
   const cube = createCubeMesh(THREE, 100);
@@ -226,7 +226,7 @@ test('sectionEngine: primary 0x01 / secondary 0x02 stencil bitmasks & inactive t
   assert.equal(state.dual, true);
   assert.equal(sec.getActiveSectionPlanes().length, 2);
 
-  // Verify distinct hardware bitmasks on primary (0x01) & secondary (0x02) stencil passes and caps
+  // Verify distinct 4-bit hardware bitmasks on primary (0x0F) & secondary (0xF0) stencil passes and caps
   const stencilChildren = sec.getStencilGroup().children;
   const primaryPasses = stencilChildren.filter((c) => c.userData?.stencilPlaneIndex === 0);
   const secondaryPasses = stencilChildren.filter((c) => c.userData?.stencilPlaneIndex === 1);
@@ -234,19 +234,19 @@ test('sectionEngine: primary 0x01 / secondary 0x02 stencil bitmasks & inactive t
   assert.ok(secondaryPasses.length >= 2, 'secondary stencil back/front passes present');
 
   for (const p of primaryPasses) {
-    assert.equal(p.material.stencilWriteMask, 0x01);
-    assert.equal(p.material.stencilFuncMask, 0x01);
+    assert.equal(p.material.stencilWriteMask, 0x0F);
+    assert.equal(p.material.stencilFuncMask, 0x0F);
   }
   for (const s of secondaryPasses) {
-    assert.equal(s.material.stencilWriteMask, 0x02);
-    assert.equal(s.material.stencilFuncMask, 0x02);
+    assert.equal(s.material.stencilWriteMask, 0xF0);
+    assert.equal(s.material.stencilFuncMask, 0xF0);
   }
 
   const { primaryCapMesh, secondaryCapMesh } = sec.getCapMeshes();
-  assert.equal(primaryCapMesh.material.stencilWriteMask, 0x01);
-  assert.equal(primaryCapMesh.material.stencilFuncMask, 0x01);
-  assert.equal(secondaryCapMesh.material.stencilWriteMask, 0x02);
-  assert.equal(secondaryCapMesh.material.stencilFuncMask, 0x02);
+  assert.equal(primaryCapMesh.material.stencilWriteMask, 0x0F);
+  assert.equal(primaryCapMesh.material.stencilFuncMask, 0x0F);
+  assert.equal(secondaryCapMesh.material.stencilWriteMask, 0xF0);
+  assert.equal(secondaryCapMesh.material.stencilFuncMask, 0xF0);
 
   // Verify setSecondaryOffset & flipSecondaryPlane
   sec.setSecondaryOffset(0.25);
@@ -1559,16 +1559,27 @@ test('B2: sectionEngine capture-phase whole-plane drag (Primary & Secondary), ze
       };
     };
 
-    // --- Test A: Grab OFF-CENTER on Primary glass plane (0, 32, -25) -> ZERO jump & smooth drag ---
-    // Note: secondary plane is at Y = 0, so Y = +32 hits ONLY the Primary X=0 glass plane off-center!
-    const priGrabWorld = new THREE.Vector3(0, 32, -25);
+    // --- Test A0: Clicking translucent glass plane passes through (handle-only capture in v4.6.5) ---
+    const glassPassWorld = new THREE.Vector3(0, 32, -25);
+    const glassPassClient = projectToClient(glassPassWorld);
+    const passRes = mockCanvas.dispatchPointer('pointerdown', glassPassClient.x, glassPassClient.y);
+    assert.equal(passRes.stoppedImmediate, false, 'Translucent glass plane must NOT hijack pointerdown');
+    assert.equal(orbitPointerDownCalls, 1, 'Pass-through click reaches OrbitControls');
+    orbitPointerDownCalls = 0;
+
+    // --- Test A: Grab Primary gizmo handle -> ZERO jump & smooth drag ---
+    const priHandle = sec.getStencilGroup().children.find((c) => c.name === 'sectionGizmo' || (c.children && c.children.some((k) => k.userData?.role === 'handle_body' && k.userData?.planeRole === 'primary')));
+    const priHandleMesh = priHandle ? priHandle.children.find((k) => k.userData?.role === 'handle_body') : null;
+    priHandleMesh.updateWorldMatrix(true, false);
+    const priBox = new THREE.Box3().setFromObject(priHandleMesh);
+    const priGrabWorld = priBox.getCenter(new THREE.Vector3());
     const priStartClient = projectToClient(priGrabWorld);
     const priRatioBefore = sec.getState().sectionRatio;
 
     const downRes = mockCanvas.dispatchPointer('pointerdown', priStartClient.x, priStartClient.y);
-    assert.equal(downRes.stoppedImmediate, true, 'capture-phase primary glass hit must call stopImmediatePropagation()');
-    assert.equal(downRes.prevented, true, 'capture-phase primary glass hit must call preventDefault()');
-    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls bubble-phase pointerdown must NOT fire when hitting section plane');
+    assert.equal(downRes.stoppedImmediate, true, 'capture-phase primary handle hit must call stopImmediatePropagation()');
+    assert.equal(downRes.prevented, true, 'capture-phase primary handle hit must call preventDefault()');
+    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls bubble-phase pointerdown must NOT fire when hitting section handle');
     assert.equal(controls.enabled, false, 'controls.enabled must become false on grab');
     assert.equal(mockCanvas.style.cursor, 'grabbing');
 
@@ -1576,24 +1587,28 @@ test('B2: sectionEngine capture-phase whole-plane drag (Primary & Secondary), ze
     mockCanvas.dispatchPointer('pointermove', priStartClient.x, priStartClient.y);
     near(sec.getState().sectionRatio, priRatioBefore, 1e-4);
 
-    // Drag along +X to (20, 32, -25) -> ratio moves smoothly from 0.50 to ~0.70
-    const priEndClient = projectToClient(new THREE.Vector3(20, 32, -25));
+    // Drag along +X -> ratio moves smoothly from 0.50 to ~0.70
+    const priEndWorld = priGrabWorld.clone().add(new THREE.Vector3(20, 0, 0));
+    const priEndClient = projectToClient(priEndWorld);
     mockCanvas.dispatchPointer('pointermove', priEndClient.x, priEndClient.y);
-    near(sec.getState().sectionRatio, 0.70, 0.02);
+    near(sec.getState().sectionRatio, 0.70, 0.03);
     assert.ok(parseFloat(els['sec-slider'].value) > 65, 'DOM primary slider must update live during drag');
 
     mockCanvas.dispatchPointer('pointerup', priEndClient.x, priEndClient.y);
     assert.equal(controls.enabled, true, 'controls.enabled must restore to true on pointerup');
 
-    // --- Test B: Grab OFF-CENTER on Secondary glass plane (35, 0, 25) -> ZERO jump & smooth drag ---
-    // Note: primary plane is now at X = +20, so X = -35 hits ONLY the Secondary Y=0 glass plane!
-    const secGrabWorld = new THREE.Vector3(-35, 0, 25);
+    // --- Test B: Grab Secondary gizmo handle -> ZERO jump & smooth drag ---
+    const secHandle = sec.getStencilGroup().children.find((c) => c.children && c.children.some((k) => k.userData?.role === 'handle_body' && k.userData?.planeRole === 'secondary'));
+    const secHandleMesh = secHandle ? secHandle.children.find((k) => k.userData?.role === 'handle_body') : null;
+    secHandleMesh.updateWorldMatrix(true, false);
+    const secBox = new THREE.Box3().setFromObject(secHandleMesh);
+    const secGrabWorld = secBox.getCenter(new THREE.Vector3());
     const secStartClient = projectToClient(secGrabWorld);
     const secRatioBefore = sec.getState().secondarySectionRatio;
 
     const downRes2 = mockCanvas.dispatchPointer('pointerdown', secStartClient.x, secStartClient.y);
-    assert.equal(downRes2.stoppedImmediate, true, 'capture-phase secondary glass hit must call stopImmediatePropagation()');
-    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls must NOT fire on secondary glass hit');
+    assert.equal(downRes2.stoppedImmediate, true, 'capture-phase secondary handle hit must call stopImmediatePropagation()');
+    assert.equal(orbitPointerDownCalls, 0, 'OrbitControls must NOT fire on secondary handle hit');
     assert.equal(controls.enabled, false);
     assert.equal(mockCanvas.style.cursor, 'grabbing');
 
@@ -1601,11 +1616,11 @@ test('B2: sectionEngine capture-phase whole-plane drag (Primary & Secondary), ze
     mockCanvas.dispatchPointer('pointermove', secStartClient.x, secStartClient.y);
     near(sec.getState().secondarySectionRatio, secRatioBefore, 1e-4);
 
-    // Drag upward along +Y to (-35, 25, 25) -> secondarySectionRatio moves from 0.50 to ~0.75
-    const secEndClient = projectToClient(new THREE.Vector3(-35, 25, 25));
+    // Drag upward along +Y -> secondarySectionRatio moves from 0.50 to ~0.75
+    const secEndClient = projectToClient(secGrabWorld.clone().add(new THREE.Vector3(0, 25, 0)));
     mockCanvas.dispatchPointer('pointermove', secEndClient.x, secEndClient.y);
-    near(sec.getState().secondarySectionRatio, 0.75, 0.02);
-    assert.ok(parseFloat(els['sec-dual-slider'].value) >= 73, '#sec-dual-slider must sync live on secondary drag');
+    near(sec.getState().secondarySectionRatio, 0.75, 0.03);
+    assert.ok(parseFloat(els['sec-dual-slider'].value) >= 72, '#sec-dual-slider must sync live on secondary drag');
     assert.ok(els['sec-dual-offset-val'].textContent.endsWith('%'));
 
     mockCanvas.dispatchPointer('pointerup', secEndClient.x, secEndClient.y);

@@ -547,20 +547,33 @@ export class Reflector extends THREE.Mesh {
       blurRenderTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
       scope.visible = false;
 
-      // Temporarily hide sibling floor overlays sitting above the reflector so they never occlude the reflection
+      // Temporarily hide sibling floor overlays, viewport helpers, and section stencil caps
+      // so they never occlude or appear as giant unmasked shapes in the reflection pass.
       /** @type {Array<{ obj: THREE.Object3D, visible: boolean }>} */
       const hiddenFloorSiblings = [];
-      if (Array.isArray(scene.children)) {
+      /** @param {THREE.Object3D} obj */
+      const shouldHideInReflection = (obj) => {
+        if (!obj || obj === scope || obj === scene || !obj.visible) return false;
+        if (obj.userData && obj.userData.isViewportHelper === true) return true;
+        const nm = obj.name;
+        return (
+          nm === 'realview_floor_disc' ||
+          nm === 'realview_ground_shadow_plane' ||
+          nm === 'ground_contact_shadow' ||
+          nm === 'sectionStencilGroup'
+        );
+      };
+      if (typeof scene.traverse === 'function') {
+        scene.traverse((ch) => {
+          if (shouldHideInReflection(ch)) {
+            hiddenFloorSiblings.push({ obj: ch, visible: ch.visible });
+            ch.visible = false;
+          }
+        });
+      } else if (Array.isArray(scene.children)) {
         for (let ci = 0; ci < scene.children.length; ci++) {
           const ch = scene.children[ci];
-          if (
-            ch &&
-            ch !== scope &&
-            ch.visible &&
-            (ch.name === 'realview_floor_disc' ||
-              ch.name === 'realview_ground_shadow_plane' ||
-              ch.name === 'ground_contact_shadow')
-          ) {
+          if (shouldHideInReflection(ch)) {
             hiddenFloorSiblings.push({ obj: ch, visible: ch.visible });
             ch.visible = false;
           }

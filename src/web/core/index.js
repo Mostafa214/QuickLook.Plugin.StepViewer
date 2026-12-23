@@ -6,3 +6,6 @@ export * from './sanitize.js';
 export * from './blueprintCore.js';
 export * from './qrEncoder.js';
 export * from './undoManager.js';
+export * from './formatProfile.js';
+export * from './brandingStore.js';
+export * from './activeStateRegistry.js';

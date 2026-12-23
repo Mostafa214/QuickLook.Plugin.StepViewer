@@ -558,6 +558,7 @@ function snapshotOriginalMaterialAttrs(mat) {
  *   getContactShadowMesh?: () => (THREE.Mesh | null),
  *   getStudioEnvTexture?: () => (THREE.Texture | null),
  *   getDisplayMode?: () => string,
+ *   getMaterialPipeline?: () => (any | null),
  *   onSsaoEvaluate?: () => void,
  *   requestRender?: (frames?: number) => void
  * }} ctx
@@ -565,6 +566,7 @@ function snapshotOriginalMaterialAttrs(mat) {
 export function createRealViewEngine(ctx) {
   const store = ctx.store || cadStore;
   const requestRender = ctx.requestRender || (() => {});
+  const getMaterialPipeline = () => (typeof ctx.getMaterialPipeline === 'function' ? ctx.getMaterialPipeline() : null);
 
   let isRealViewActive = false;
   let activeRealViewScene = 'industrial_dark';
@@ -780,7 +782,9 @@ export function createRealViewEngine(ctx) {
     const contactShadow = ctx.getContactShadowMesh ? ctx.getContactShadowMesh() : null;
     if (!active) {
       disposeFloor();
-      if (contactShadow) contactShadow.visible = true;
+      const userShadowVisible = store.get('contactShadowVisible') !== undefined ? Boolean(store.get('contactShadowVisible')) : true;
+      const dm = ctx.getDisplayMode ? ctx.getDisplayMode() : (store.get('displayMode') || 'shaded_edges');
+      if (contactShadow) contactShadow.visible = userShadowVisible && dm !== 'hlr';
       requestRender(2);
       return;
     }
@@ -993,6 +997,27 @@ export function createRealViewEngine(ctx) {
   }
 
   function upgradeMaterialsToPhysical() {
+    const pipeline = getMaterialPipeline();
+    if (pipeline && typeof pipeline.setRealViewProvider === 'function') {
+      pipeline.setRealViewProvider((body, effectiveL1Mat) => {
+        if (!effectiveL1Mat || effectiveL1Mat.isShaderMaterial) return effectiveL1Mat;
+        const origAttrs = snapshotOriginalMaterialAttrs(effectiveL1Mat);
+        /** @type {THREE.MeshPhysicalMaterial} */
+        let physMat;
+        if (effectiveL1Mat.isMeshPhysicalMaterial && effectiveL1Mat.userData && effectiveL1Mat.userData._rvPipelineOwned) {
+          physMat = effectiveL1Mat;
+        } else {
+          physMat = new THREE.MeshPhysicalMaterial();
+          copyMaterialPropsToPhysical(effectiveL1Mat, physMat);
+          physMat.userData._rvPipelineOwned = true;
+          physMat.userData._rvUpgraded = true;
+        }
+        applyPhysicalPbrTuning(physMat, origAttrs, body?.mesh, body);
+        return physMat;
+      });
+      return;
+    }
+
     // Prune stale records belonging to disposed/cleared models before re-tuning
     for (let idx = upgradedMaterialRecords.length - 1; idx >= 0; idx--) {
       const rec = upgradedMaterialRecords[idx];
@@ -1067,6 +1092,10 @@ export function createRealViewEngine(ctx) {
   }
 
   function restoreMaterialsFromPhysical() {
+    const pipeline = getMaterialPipeline();
+    if (pipeline && typeof pipeline.setRealViewProvider === 'function') {
+      pipeline.setRealViewProvider(null);
+    }
     while (upgradedMaterialRecords.length > 0) {
       const rec = upgradedMaterialRecords.pop();
       if (!rec) continue;
@@ -1175,6 +1204,12 @@ export function createRealViewEngine(ctx) {
 
     activeRealViewScene = normalized;
     userSelectedScene = true;
+    // Reset per-preset floor overrides so newly chosen scenes show their calibrated defaults
+    floorReflectivityOverride = null;
+    floorBlurOverride = null;
+    const preset = REALVIEW_SCENE_PRESETS[normalized];
+    store.set('realViewFloorReflectivity', preset.reflectivity, { silent: true });
+    store.set('realViewFloorBlur', preset.floorBlur, { silent: true });
 
     if (options.enableRealView && !isRealViewActive) {
       toggleRealViewMode(true);
@@ -1241,7 +1276,13 @@ export function createRealViewEngine(ctx) {
     }
 
     if (gridHelper) {
-      gridHelper.visible = !isRealViewActive && displayMode !== 'hlr';
+      const userGridVisible = store.get('gridVisible') !== undefined ? Boolean(store.get('gridVisible')) : true;
+      gridHelper.visible = !isRealViewActive && userGridVisible && displayMode !== 'hlr';
+    }
+    const contactShadow = ctx.getContactShadowMesh ? ctx.getContactShadowMesh() : null;
+    if (contactShadow) {
+      const userShadowVisible = store.get('contactShadowVisible') !== undefined ? Boolean(store.get('contactShadowVisible')) : true;
+      contactShadow.visible = !isRealViewActive && userShadowVisible && displayMode !== 'hlr';
     }
 
     if (renderer) {
@@ -1530,6 +1571,8 @@ export function createRealViewEngine(ctx) {
         activeRealViewScene = isLight ? 'sw_studio_light' : 'industrial_dark';
       }
       savedLights = { ambient: baseAmbient, key: baseKey, rim: baseRim };
+      // Keep saved background synced with the active theme so RealView OFF restores the right canvas!
+      realViewSavedBackground = new THREE.Color(isLight ? 0xf1f4f9 : 0x111317);
       // Refresh RealView gradient & lighting (never overwrite with flat solid color!)
       applyPresetVisuals(activeRealViewScene);
     } else {
@@ -1545,12 +1588,12 @@ export function createRealViewEngine(ctx) {
         contactShadow.material.opacity = isLight ? 0.22 : 0.30;
       }
       if (scene && !alphaShadowCatcherEnabled) {
-        scene.background = new THREE.Color(isLight ? 0xf1f5f9 : 0x191c22);
+        scene.background = new THREE.Color(isLight ? 0xf1f4f9 : 0x111317);
       }
     }
 
     if (displayMode === 'hlr' && scene && !alphaShadowCatcherEnabled) {
-      scene.background = new THREE.Color(isLight ? 0xf8fafc : 0x0b0f17);
+      scene.background = new THREE.Color(isLight ? 0xf8fafc : 0x111317);
     }
     requestRender(3);
   }
