@@ -1116,7 +1116,8 @@ await runTest('v4 Track A: postHost returning false falls back cleanly and mater
     assert.equal(matEng.getInfill(), 50);
     assert.equal(dom.byId.get('infill-val').textContent, '50%');
     assert.equal(btn50.classList.contains('active'), true);
-    assert.equal(dom.byId.get('print-est-mass').textContent, '6.20 g');
+    // Shell-aware FDM: shell + 50% core = 6.94 g
+    assert.equal(dom.byId.get('print-est-mass').textContent, '6.94 g');
     cleanup();
 
     // Browser fallback when postHostMessage returns false

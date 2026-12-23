@@ -146,6 +146,7 @@ export function closestPointsBetweenSegments(p1, q1, p2, q2) {
  * @property {() => number} [getModelDistance]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
  * @property {any} [sectionEngine]
+ * @property {any} [wallThicknessEngine]
  * @property {any} [cameraFraming]
  * @property {(payload: Record<string, any>) => boolean | void} [postHostMessage]
  * @property {() => void} [requestRender]
@@ -264,25 +265,33 @@ export function createMeasureEngine(deps = {}) {
   }
 
   function _getMeasureGroup() {
+    /** @type {THREE.Group | null} */
+    let group = null;
     if (typeof deps.getMeasureGroup === 'function') {
-      const g = deps.getMeasureGroup();
-      if (g) return g;
+      group = deps.getMeasureGroup() || null;
+    } else if (deps.measureGroup) {
+      group = deps.measureGroup;
+    } else {
+      group = store.get('measureGroup') || null;
     }
-    if (deps.measureGroup) return deps.measureGroup;
-    const storeGroup = store.get('measureGroup');
-    if (storeGroup) return storeGroup;
-    const scene = _getScene();
-    if (scene) {
-      if (!fallbackMeasureGroup) {
-        fallbackMeasureGroup = new THREE.Group();
-        fallbackMeasureGroup.name = 'measure_group_fallback';
+    if (!group) {
+      const scene = _getScene();
+      if (scene) {
+        if (!fallbackMeasureGroup) {
+          fallbackMeasureGroup = new THREE.Group();
+          fallbackMeasureGroup.name = 'measure_group_fallback';
+        }
+        if (fallbackMeasureGroup.parent !== scene) {
+          scene.add(fallbackMeasureGroup);
+        }
+        group = fallbackMeasureGroup;
       }
-      if (fallbackMeasureGroup.parent !== scene) {
-        scene.add(fallbackMeasureGroup);
-      }
-      return fallbackMeasureGroup;
     }
-    return null;
+    if (group) {
+      group.userData = group.userData || {};
+      group.userData.isViewportHelper = true;
+    }
+    return group;
   }
 
   function _getModelBodies() {
@@ -646,22 +655,47 @@ export function createMeasureEngine(deps = {}) {
     if (item.mesh && item.mesh.isMesh) return item.mesh;
     if (item._mesh && item._mesh.isMesh) return item._mesh;
     const bodies = _getModelBodies();
-    const bIdx = typeof item.bodyIndex === 'number' ? item.bodyIndex
-      : (typeof item._bodyIndex === 'number' ? item._bodyIndex : -1);
-    if (bIdx >= 0 && bIdx < bodies.length && bodies[bIdx] && bodies[bIdx].mesh) {
-      return bodies[bIdx].mesh;
-    }
-    if (item.feature) {
-      if (item.feature._mesh && item.feature._mesh.isMesh) return item.feature._mesh;
-      const fbIdx = typeof item.feature._bodyIndex === 'number' ? item.feature._bodyIndex : -1;
-      if (fbIdx >= 0 && fbIdx < bodies.length && bodies[fbIdx] && bodies[fbIdx].mesh) {
-        return bodies[fbIdx].mesh;
+    const resolveById = (idVal) => {
+      if (typeof idVal !== 'number' && (typeof idVal !== 'string' || idVal === '')) return null;
+      const byMatch = bodies.find((b) => b && b.id === idVal);
+      if (byMatch && byMatch.mesh) return byMatch.mesh;
+      if (typeof idVal === 'number' && idVal >= 0 && idVal < bodies.length && bodies[idVal] && bodies[idVal].mesh) {
+        return bodies[idVal].mesh;
       }
+      return null;
+    };
+    const directId = item.bodyId !== undefined ? item.bodyId
+      : (item.bodyIndex !== undefined ? item.bodyIndex : item._bodyIndex);
+    const directMesh = resolveById(directId);
+    if (directMesh) return directMesh;
+    if (item.feature) {
+      if (item.feature.mesh && item.feature.mesh.isMesh) return item.feature.mesh;
+      if (item.feature._mesh && item.feature._mesh.isMesh) return item.feature._mesh;
+      const featId = item.feature.bodyId !== undefined ? item.feature.bodyId
+        : (item.feature.bodyIndex !== undefined ? item.feature.bodyIndex : item.feature._bodyIndex);
+      const featMesh = resolveById(featId);
+      if (featMesh) return featMesh;
     }
     if (bodies.length === 1 && bodies[0] && bodies[0].mesh) {
       return bodies[0].mesh;
     }
     return null;
+  }
+
+  function _isFeatureHidden(item) {
+    const mesh = _getFeatureMesh(item);
+    if (mesh && mesh.visible === false) return true;
+    const bodies = _getModelBodies();
+    const idVal = item?.bodyId ?? item?.bodyIndex ?? item?._bodyIndex
+      ?? item?.feature?.bodyId ?? item?.feature?.bodyIndex ?? item?.feature?._bodyIndex;
+    if (idVal !== undefined && idVal !== -1) {
+      const body = bodies.find((b) => b && (b.id === idVal || b.mesh === mesh));
+      if (body && (body.isHidden === true || body.visible === false)) return true;
+    } else if (mesh) {
+      const body = bodies.find((b) => b && b.mesh === mesh);
+      if (body && (body.isHidden === true || body.visible === false)) return true;
+    }
+    return false;
   }
 
   function _getFeatureMatrixWorld(item) {
@@ -801,6 +835,9 @@ export function createMeasureEngine(deps = {}) {
   // CAD Vertex Indexing
   // =========================================================================
   function indexModelVertices(meshes) {
+    const resolvedMeshes = (Array.isArray(meshes) && meshes.length > 0)
+      ? meshes
+      : _getModelBodies().map((b) => b && b.mesh).filter(Boolean);
     const verts = [];
     const seen = new Set();
     /** @type {Array<{center: THREE.Vector3, radius: number, bodyIndex: number}>} */
@@ -818,13 +855,14 @@ export function createMeasureEngine(deps = {}) {
         label,
         feature: feat,
         bodyIndex,
+        bodyId: bodyIndex,
         mesh: meshObj || null
       });
     }
 
-    if (meshes && Array.isArray(meshes)) {
-      for (let i = 0; i < meshes.length; i++) {
-        const m = meshes[i];
+    if (resolvedMeshes && Array.isArray(resolvedMeshes)) {
+      for (let i = 0; i < resolvedMeshes.length; i++) {
+        const m = resolvedMeshes[i];
         const mEdgeFeats = m && Array.isArray(m.edgeFeatures) ? m.edgeFeatures : [];
         const meshObj = (m && m.isMesh) ? m : null;
         for (let j = 0; j < mEdgeFeats.length; j++) {
@@ -837,8 +875,10 @@ export function createMeasureEngine(deps = {}) {
     const edgeFeatures = _getModelEdgeFeatures();
     for (let i = 0; i < edgeFeatures.length; i++) {
       const feat = edgeFeatures[i];
-      const bIdx = typeof feat._bodyIndex === 'number' ? feat._bodyIndex : -1;
-      const mObj = feat._mesh || null;
+      const bIdx = typeof feat._bodyIndex === 'number'
+        ? feat._bodyIndex
+        : (typeof feat.bodyId === 'number' ? feat.bodyId : -1);
+      const mObj = feat._mesh || feat.mesh || null;
       if (feat.type === 'line') {
         const p1 = new THREE.Vector3(feat.start[0], feat.start[1], feat.start[2]);
         const p2 = new THREE.Vector3(feat.end[0], feat.end[1], feat.end[2]);
@@ -852,14 +892,15 @@ export function createMeasureEngine(deps = {}) {
       }
     }
 
-    if (meshes && Array.isArray(meshes)) {
-      for (let i = 0; i < meshes.length; i++) {
-        const m = meshes[i];
+    if (resolvedMeshes && Array.isArray(resolvedMeshes)) {
+      for (let i = 0; i < resolvedMeshes.length; i++) {
+        const m = resolvedMeshes[i];
         const meshObj = (m && m.isMesh) ? m : null;
         const faces = (m && m.brepFaces) || (m && m.userData && m.userData.brepFaces) || [];
         for (let f = 0; f < faces.length; f++) {
           if (faces[f].surfaceType === 'cylinder' && faces[f].cylinder) {
             const cyl = faces[f].cylinder;
+            if (cyl.isFullCircle === false) continue;
             const c = new THREE.Vector3(cyl.center[0], cyl.center[1], cyl.center[2]);
             const axis = new THREE.Vector3(cyl.axis[0], cyl.axis[1], cyl.axis[2]).normalize();
 
@@ -1114,13 +1155,22 @@ export function createMeasureEngine(deps = {}) {
     }
     if (!intersects || intersects.length === 0) return null;
 
+    const bodiesRef = _getModelBodies();
     let hit = null;
+    let firstGhostedHit = null;
     for (let i = 0; i < intersects.length; i++) {
-      if (!_isPointClippedBySection(intersects[i].point)) {
-        hit = intersects[i];
-        break;
+      const cand = intersects[i];
+      if (_isPointClippedBySection(cand.point)) continue;
+      const hitBody = bodiesRef.find((b) => b && b.mesh === cand.object);
+      const isGhostedHit = Boolean(hitBody?.isGhosted || cand.object?.userData?.isGhosted);
+      if (isGhostedHit) {
+        if (!firstGhostedHit) firstGhostedHit = cand;
+        continue;
       }
+      hit = cand;
+      break;
     }
+    if (!hit) hit = firstGhostedHit;
     if (!hit) return null;
 
     let matchedBrepFace = null;
@@ -1143,6 +1193,30 @@ export function createMeasureEngine(deps = {}) {
       const cyl = matchedBrepFace.cylinder;
       const worldCenter = new THREE.Vector3(cyl.center[0], cyl.center[1], cyl.center[2]).applyMatrix4(hit.object.matrixWorld);
       const worldAxis = new THREE.Vector3(cyl.axis[0], cyl.axis[1], cyl.axis[2]).transformDirection(hit.object.matrixWorld).normalize();
+      const isPartialArc = cyl.isFullCircle === false || (typeof cyl.arcSpanDeg === 'number' && cyl.arcSpanDeg < 300);
+
+      if (isPartialArc) {
+        return {
+          type: 'arc_surface',
+          subType: cyl.isHole ? 'concave_arc' : 'convex_arc',
+          point: hit.point,
+          normal: worldNormal,
+          localNormal,
+          center: worldCenter,
+          axis: worldAxis,
+          radius: cyl.radius * scaleFactor,
+          diameter: cyl.diameter * scaleFactor,
+          depth: (cyl.depth || 0) * scaleFactor,
+          arcSpanDeg: cyl.arcSpanDeg,
+          isFullCircle: false,
+          isHole: false,
+          areaMm2: (matchedBrepFace.areaMm2 || 0) * scaleFactor * scaleFactor,
+          faceIndex: hit.faceIndex,
+          brepFace: matchedBrepFace,
+          mesh: hit.object,
+          label: cyl.isHole ? 'Fillet / Concave Arc' : 'Fillet / Convex Arc'
+        };
+      }
 
       return {
         type: 'cylinder',
@@ -1155,6 +1229,8 @@ export function createMeasureEngine(deps = {}) {
         radius: cyl.radius * scaleFactor,
         diameter: cyl.diameter * scaleFactor,
         depth: (cyl.depth || 0) * scaleFactor,
+        arcSpanDeg: typeof cyl.arcSpanDeg === 'number' ? cyl.arcSpanDeg : 360,
+        isFullCircle: true,
         isHole: cyl.isHole,
         areaMm2: (matchedBrepFace.areaMm2 || 0) * scaleFactor * scaleFactor,
         faceIndex: hit.faceIndex,
@@ -1282,6 +1358,13 @@ export function createMeasureEngine(deps = {}) {
     const mouseY = e.clientY;
     const edgeFeatures = _getModelEdgeFeatures();
 
+    // Wall Thickness probe MUST snap directly to surfaces (never fail on a vertex/edge with no face normal)
+    if (isWallThicknessMode) {
+      const wallSurface = findSurfaceTarget(e, { computeArea: false });
+      if (!wallSurface) return null;
+      return wallSurface;
+    }
+
     // Priority 1: CAD Vertex / Endpoint / Corner / Center (within 12px)
     let bestVertex = null;
     let bestWorldPt = null;
@@ -1289,6 +1372,7 @@ export function createMeasureEngine(deps = {}) {
 
     for (let i = 0; i < modelCadVertices.length; i++) {
       const v = modelCadVertices[i];
+      if (_isFeatureHidden(v)) continue;
       const worldPt = _transformPointByItem(v.point, v);
       if (!worldPt || _isPointClippedBySection(worldPt)) continue;
 
@@ -1327,6 +1411,7 @@ export function createMeasureEngine(deps = {}) {
 
     for (let i = 0; i < edgeFeatures.length; i++) {
       const feat = edgeFeatures[i];
+      if (_isFeatureHidden(feat)) continue;
       const featMat = _getFeatureMatrixWorld(feat);
 
       if (feat.type === 'circle') {
@@ -2118,18 +2203,20 @@ export function createMeasureEngine(deps = {}) {
       } else if (pin.badgeEl) {
         pin.badgeEl.innerText = updatedText;
       }
-      if (pin.group) {
-        const oldSprite = pin.group.children.find((/** @type {any} */ c) => c && c.isSprite);
-        if (oldSprite) {
-          pin.group.remove(oldSprite);
-          _disposeObject3D(oldSprite);
-        }
-        const newSprite = _createSafeTextSprite(updatedText, pin.anchorPoint);
-        if (newSprite) {
-          newSprite.position.copy(pin.anchorPoint);
-          newSprite.renderOrder = 1001;
-          pin.group.add(newSprite);
-        }
+    }
+    // Also refresh active unpinned measurement readout in #measure-card on unitChanged
+    if (lastActiveMeasurement && lastActiveMeasurement.canonical && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const updatedActive = _formatCanonicalPinText(lastActiveMeasurement.canonical, lastActiveMeasurement.valueText);
+      lastActiveMeasurement.valueText = updatedActive;
+      currentMeasuredValue = updatedActive;
+      store.set('currentMeasuredValue', updatedActive, { silent: true });
+      const distEl = document.getElementById('measure-dist');
+      if (distEl) distEl.innerText = updatedActive;
+      const deltasEl = document.getElementById('measure-deltas');
+      if (deltasEl && lastActiveMeasurement.canonical.kind === 'length' && lastActiveMeasurement.points?.length >= 2) {
+        const p1 = lastActiveMeasurement.points[0];
+        const p2 = lastActiveMeasurement.points[1];
+        deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.axisXCss}">\u0394X:</span> ${_formatCoord(Math.abs(p2.x - p1.x))} &nbsp;|&nbsp; <span style="color:${MEASURE_COLORS.axisYCss}">\u0394Y:</span> ${_formatCoord(Math.abs(p2.y - p1.y))} &nbsp;|&nbsp; <span style="color:${MEASURE_COLORS.axisZCss}">\u0394Z:</span> ${_formatCoord(Math.abs(p2.z - p1.z))}`;
       }
     }
     _renderPinnedListDom();
@@ -2360,8 +2447,8 @@ export function createMeasureEngine(deps = {}) {
         ev?.stopPropagation?.();
         const txt = pin.valueText || '';
         if (txt) {
-          _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: txt });
-          if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          const sentIpc = _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: txt });
+          if (!sentIpc && typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
             navigator.clipboard.writeText(txt).catch(() => {});
           }
           _showToast(`Copied pinned dimension: ${txt}`);
@@ -2424,13 +2511,7 @@ export function createMeasureEngine(deps = {}) {
       pinGroup.add(line);
     }
 
-    const sprite = _createSafeTextSprite(valueText, anchor);
-    if (sprite) {
-      sprite.position.copy(anchor);
-      sprite.renderOrder = 1001;
-      pinGroup.add(sprite);
-    }
-
+    // No redundant 3D Sprite on pinned measurements; interactive DOM .measure-pin-badge owns the label cleanly.
     const rootGroup = _ensurePinnedGroup();
     rootGroup.add(pinGroup);
 
@@ -2524,7 +2605,7 @@ export function createMeasureEngine(deps = {}) {
 
     let output = '';
     if (normalized === 'csv') {
-      const rows = [`ID,Title,Value,Type,Distance_${meta.label},AnchorX_mm,AnchorY_mm,AnchorZ_mm`];
+      const rows = [`ID,Title,Value,Type,Distance_${meta.label},AnchorX_${meta.label},AnchorY_${meta.label},AnchorZ_${meta.label}`];
       for (let i = 0; i < pinnedMeasurements.length; i++) {
         const p = pinnedMeasurements[i];
         const distVal = typeof p.distanceMm === 'number' && Number.isFinite(p.distanceMm)
@@ -2537,21 +2618,21 @@ export function createMeasureEngine(deps = {}) {
           escapeCsv(p.valueText || ''),
           escapeCsv(p.type || 'distance'),
           escapeCsv(distVal),
-          a.x.toFixed(2),
-          a.y.toFixed(2),
-          a.z.toFixed(2)
+          (a.x * meta.factor).toFixed(meta.decimals),
+          (a.y * meta.factor).toFixed(meta.decimals),
+          (a.z * meta.factor).toFixed(meta.decimals)
         ].join(','));
       }
       output = rows.join('\n');
     } else {
       const rows = [
-        '| ID | Title | Value | Type | Anchor (mm) |',
+        `| ID | Title | Value | Type | Anchor (${meta.label}) |`,
         '| --- | --- | --- | --- | --- |'
       ];
       for (let i = 0; i < pinnedMeasurements.length; i++) {
         const p = pinnedMeasurements[i];
         const a = p.anchorPoint || new THREE.Vector3();
-        const anchorStr = `(${a.x.toFixed(2)}, ${a.y.toFixed(2)}, ${a.z.toFixed(2)})`;
+        const anchorStr = `(${(a.x * meta.factor).toFixed(meta.decimals)}, ${(a.y * meta.factor).toFixed(meta.decimals)}, ${(a.z * meta.factor).toFixed(meta.decimals)})`;
         const safeTitle = String(p.title || 'Dimension').replace(/\|/g, '\\|');
         const safeValue = String(p.valueText || '').replace(/\|/g, '\\|');
         rows.push(`| ${p.id} | ${safeTitle} | ${safeValue} | ${p.type || 'distance'} | ${anchorStr} |`);
@@ -2560,9 +2641,19 @@ export function createMeasureEngine(deps = {}) {
     }
 
     if (pinnedMeasurements.length > 0) {
-      const sentIpc = _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: output });
-      if (!sentIpc && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText(output).catch(() => {});
+      if (normalized === 'csv') {
+        const sentSave = _postHost({ type: 'SAVE_FILE', action: 'SAVE_FILE', format: 'csv', fileName: 'dimensions.csv', content: output });
+        if (!sentSave) {
+          _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: output });
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(output).catch(() => {});
+          }
+        }
+      } else {
+        const sentIpc = _postHost({ type: 'COPY_TEXT', action: 'COPY_TEXT', text: output });
+        if (!sentIpc && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(output).catch(() => {});
+        }
       }
       _showToast(`Exported ${pinnedMeasurements.length} pinned dimension(s) (${normalized.toUpperCase()})`);
     } else {
@@ -2676,19 +2767,39 @@ export function createMeasureEngine(deps = {}) {
     }
   }
 
+  /** @returns {'wall' | 'clearance' | 'angle' | 'arc' | null} */
+  function getActiveSubMode() {
+    if (isWallThicknessMode) return 'wall';
+    if (isClearanceMode) return 'clearance';
+    if (isThreePointAngleMode) return 'angle';
+    if (isArcRadiusMode) return 'arc';
+    return null;
+  }
+
+  function exitSubMode() {
+    _resetSubModes(null);
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const titleEl = document.getElementById('measure-card-title');
+      const distEl = document.getElementById('measure-dist');
+      if (titleEl) titleEl.innerText = 'Smart Measure';
+      if (distEl) distEl.innerText = 'Select Point, Edge, or Hole';
+    }
+    return null;
+  }
+
   function toggleWallThicknessMode(enable) {
     isWallThicknessMode = (enable !== undefined) ? Boolean(enable) : !isWallThicknessMode;
     if (isWallThicknessMode) {
       _resetSubModes('wall');
       if (!_getIsMeasureActive()) toggleMeasureMode(true);
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const titleEl = document.getElementById('measure-card-title');
+        const distEl = document.getElementById('measure-dist');
+        if (titleEl) titleEl.innerText = 'Wall Thickness Probe';
+        if (distEl) distEl.innerText = 'Click any surface to probe thickness';
+      }
     } else {
-      _resetSubModes(null);
-    }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      const titleEl = document.getElementById('measure-card-title');
-      const distEl = document.getElementById('measure-dist');
-      if (isWallThicknessMode && titleEl) titleEl.innerText = 'Wall Thickness Probe';
-      if (isWallThicknessMode && distEl) distEl.innerText = 'Click any surface to probe thickness';
+      exitSubMode();
     }
     return isWallThicknessMode;
   }
@@ -2697,6 +2808,19 @@ export function createMeasureEngine(deps = {}) {
     const entry = _toVector3(hitPoint);
     const nVec = _toVector3(faceNormal);
     if (!entry || !nVec || nVec.lengthSq() < 1e-12) return null;
+
+    // Delegate to shared WallThickness v2 5-ray opposing-normal probe when available
+    if (deps.wallThicknessEngine && typeof deps.wallThicknessEngine.probeWallThicknessRay === 'function' && targetMesh) {
+      const wtProbe = deps.wallThicknessEngine.probeWallThicknessRay(entry, nVec, targetMesh);
+      if (wtProbe && wtProbe.hit && typeof wtProbe.thicknessMm === 'number' && wtProbe.thicknessMm > 0) {
+        return {
+          thicknessMm: wtProbe.thicknessMm,
+          entryPoint: entry.clone(),
+          exitPoint: wtProbe.exitPoint ? wtProbe.exitPoint.clone() : entry.clone().addScaledVector(nVec.clone().normalize(), -wtProbe.thicknessMm),
+          mesh: targetMesh
+        };
+      }
+    }
 
     const normal = nVec.clone().normalize();
     const inwardDir = normal.clone().negate();
@@ -2811,16 +2935,20 @@ export function createMeasureEngine(deps = {}) {
     isClearanceMode = (enable !== undefined) ? Boolean(enable) : !isClearanceMode;
     clearanceSelectedMeshes = [];
     if (isClearanceMode) {
+      const visBodies = _getModelBodies().filter((b) => b && !b.isHidden && (!b.mesh || b.mesh.visible !== false));
+      if (visBodies.length < 2) {
+        _showToast('Min Clearance requires 2+ visible bodies');
+      }
       _resetSubModes('clearance');
       if (!_getIsMeasureActive()) toggleMeasureMode(true);
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const titleEl = document.getElementById('measure-card-title');
+        const distEl = document.getElementById('measure-dist');
+        if (titleEl) titleEl.innerText = 'Min Body Clearance';
+        if (distEl) distEl.innerText = 'Click 1st body/mesh';
+      }
     } else {
-      _resetSubModes(null);
-    }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      const titleEl = document.getElementById('measure-card-title');
-      const distEl = document.getElementById('measure-dist');
-      if (isClearanceMode && titleEl) titleEl.innerText = 'Min Body Clearance';
-      if (isClearanceMode && distEl) distEl.innerText = 'Click 1st body/mesh';
+      exitSubMode();
     }
     return isClearanceMode;
   }
@@ -3072,14 +3200,14 @@ export function createMeasureEngine(deps = {}) {
     if (isThreePointAngleMode) {
       _resetSubModes('angle3pt');
       if (!_getIsMeasureActive()) toggleMeasureMode(true);
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const titleEl = document.getElementById('measure-card-title');
+        const distEl = document.getElementById('measure-dist');
+        if (titleEl) titleEl.innerText = '3-Point Angle';
+        if (distEl) distEl.innerText = 'Click Point 1 (Leg A)';
+      }
     } else {
-      _resetSubModes(null);
-    }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      const titleEl = document.getElementById('measure-card-title');
-      const distEl = document.getElementById('measure-dist');
-      if (isThreePointAngleMode && titleEl) titleEl.innerText = '3-Point Angle';
-      if (isThreePointAngleMode && distEl) distEl.innerText = 'Click Point 1 (Leg A)';
+      exitSubMode();
     }
     return isThreePointAngleMode;
   }
@@ -3222,14 +3350,14 @@ export function createMeasureEngine(deps = {}) {
     if (isArcRadiusMode) {
       _resetSubModes('arc3pt');
       if (!_getIsMeasureActive()) toggleMeasureMode(true);
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        const titleEl = document.getElementById('measure-card-title');
+        const distEl = document.getElementById('measure-dist');
+        if (titleEl) titleEl.innerText = 'Partial Arc / Fillet Radius';
+        if (distEl) distEl.innerText = 'Click Point 1 on arc';
+      }
     } else {
-      _resetSubModes(null);
-    }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      const titleEl = document.getElementById('measure-card-title');
-      const distEl = document.getElementById('measure-dist');
-      if (isArcRadiusMode && titleEl) titleEl.innerText = 'Partial Arc / Fillet Radius';
-      if (isArcRadiusMode && distEl) distEl.innerText = 'Click Point 1 on arc';
+      exitSubMode();
     }
     return isArcRadiusMode;
   }
@@ -3595,6 +3723,30 @@ export function createMeasureEngine(deps = {}) {
           points: [wStart.clone(), wEnd.clone()],
           anchorPoint: wStart.clone().add(wEnd).multiplyScalar(0.5)
         };
+      } else if (snap.type === 'arc_surface') {
+        drawPointPin(snap.point, MEASURE_COLORS.accentHex);
+        const kind = snap.label || 'Fillet / Arc';
+        const rad = Number(snap.radius) || 0;
+        const valTxt = `R ${_formatDim(rad)}`;
+        if (titleEl) titleEl.innerText = kind;
+        if (distEl) distEl.innerText = valTxt;
+        if (deltasEl) deltasEl.innerHTML = `Radius (R): <strong>${_formatDim(rad)}</strong>${typeof snap.arcSpanDeg === 'number' ? ` &nbsp;|&nbsp; Sweep: <strong>${Math.round(snap.arcSpanDeg)}&deg;</strong>` : ''}`;
+        if (extraEl) {
+          extraEl.innerHTML = 'Partial cylindrical arc (&lt; 300&deg;) — not a full hole';
+          extraEl.style.display = 'block';
+        }
+        if (angleEl) angleEl.style.display = 'none';
+        currentMeasuredValue = valTxt;
+        store.set('currentMeasuredValue', valTxt, { silent: true });
+        lastActiveMeasurement = {
+          type: 'arc',
+          title: kind,
+          valueText: valTxt,
+          distanceMm: rad,
+          canonical: { kind: 'length', distanceMm: rad, prefix: 'R ' },
+          points: [snap.point.clone()],
+          anchorPoint: snap.point.clone()
+        };
       } else if (isHoleEntity(snap)) {
         const hInfo = getHoleInfo(snap);
         drawPointPin(hInfo.center, MEASURE_COLORS.accentHex);
@@ -3642,10 +3794,20 @@ export function createMeasureEngine(deps = {}) {
           const n = snap.normal ? snap.normal.clone().normalize() : new THREE.Vector3(0, 1, 0);
           drawNormalIndicator(snap.point, n, MEASURE_COLORS.primaryHex);
           let orient = '';
-          if (Math.abs(n.z) > 0.85) orient = n.z > 0 ? 'Top (+Z)' : 'Bottom (-Z)';
-          else if (Math.abs(n.y) > 0.85) orient = n.y > 0 ? 'Front (+Y)' : 'Back (-Y)';
-          else if (Math.abs(n.x) > 0.85) orient = n.x > 0 ? 'Right (+X)' : 'Left (-X)';
-          else orient = `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]`;
+          const upAxisKey = String(store.get('effectiveUpAxis') || 'Y').toUpperCase();
+          const upSign = store.get('upAxisFlipped') ? -1 : 1;
+          if (Math.abs(n.z) > 0.85) {
+            if (upAxisKey === 'Z') orient = n.z * upSign > 0 ? 'Top (+Z)' : 'Bottom (-Z)';
+            else orient = n.z > 0 ? 'Front (+Z)' : 'Back (-Z)';
+          } else if (Math.abs(n.y) > 0.85) {
+            if (upAxisKey === 'Y') orient = n.y * upSign > 0 ? 'Top (+Y)' : 'Bottom (-Y)';
+            else orient = n.y > 0 ? 'Front (+Y)' : 'Back (-Y)';
+          } else if (Math.abs(n.x) > 0.85) {
+            if (upAxisKey === 'X') orient = n.x * upSign > 0 ? 'Top (+X)' : 'Bottom (-X)';
+            else orient = n.x > 0 ? 'Right (+X)' : 'Left (-X)';
+          } else {
+            orient = `[${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]`;
+          }
 
           const areaVal = snap.areaMm2 || 0;
           const areaStr = areaVal > 0.01 ? _formatArea(areaVal) : 'Solid Face';
@@ -4212,9 +4374,24 @@ export function createMeasureEngine(deps = {}) {
         const extraEl = document.getElementById('measure-extra');
         const angleEl = document.getElementById('measure-angle');
         const titleEl = document.getElementById('measure-card-title');
+        const activeSub = getActiveSubMode();
         if (card) card.style.display = 'flex';
-        if (titleEl) titleEl.innerText = 'Smart Measure';
-        if (distEl) distEl.innerText = 'Select Point, Edge, or Hole';
+        if (activeSub === 'wall') {
+          if (titleEl) titleEl.innerText = 'Wall Thickness Probe';
+          if (distEl) distEl.innerText = 'Click any surface to probe thickness';
+        } else if (activeSub === 'clearance') {
+          if (titleEl) titleEl.innerText = 'Min Body Clearance';
+          if (distEl) distEl.innerText = 'Click 1st body/mesh';
+        } else if (activeSub === 'angle') {
+          if (titleEl) titleEl.innerText = '3-Point Angle';
+          if (distEl) distEl.innerText = 'Click Point 1 (Leg A)';
+        } else if (activeSub === 'arc') {
+          if (titleEl) titleEl.innerText = 'Partial Arc / Fillet Radius';
+          if (distEl) distEl.innerText = 'Click Point 1 on arc';
+        } else {
+          if (titleEl) titleEl.innerText = 'Smart Measure';
+          if (distEl) distEl.innerText = 'Select Point, Edge, or Hole';
+        }
         if (deltasEl) deltasEl.innerText = 'Hover over corners, midpoints, edges, or holes';
         if (extraEl) { extraEl.style.display = 'none'; extraEl.innerHTML = ''; }
         if (angleEl) angleEl.style.display = 'none';
@@ -4571,7 +4748,12 @@ export function createMeasureEngine(deps = {}) {
       if (distPx >= DRAG_THRESHOLD_PX) return;
 
       const snap = findSnapTarget(e);
-      if (snap) handleUnifiedClick(snap);
+      if (snap) {
+        handleUnifiedClick(snap);
+      } else if (selectedCadEntities.length > 0 || threePointBuffer.length > 0 || arcPointBuffer.length > 0) {
+        _clearActiveMeasurementInternal(false, true);
+        _showToast('Selection cleared');
+      }
     };
 
     const onPointerLeave = () => {
@@ -4600,6 +4782,7 @@ export function createMeasureEngine(deps = {}) {
   function initMeasureEngine() {
     if (!isInitialized) {
       unsubscribers.push(store.on('unitChanged', refreshPinnedUnits));
+      unsubscribers.push(store.on('modelCleared', clearModel));
       unsubscribers.push(store.on('explodeChanged', () => {
         updatePinnedBadgePositions();
         if (isBoundingEnvelopeActive) _rebuildBoundingEnvelope();
@@ -4710,10 +4893,13 @@ export function createMeasureEngine(deps = {}) {
     clearActiveMeasurement,
     clearModel,
     resetAll,
+    getActiveSubMode,
+    exitSubMode,
     toggleMeasureMode,
     pinMeasurement,
     removePinnedMeasurement,
     clearPinnedMeasurements,
+    clearAllPins: clearPinnedMeasurements,
     getPinnedMeasurements,
     exportPinnedDimensions,
     focusPinnedMeasurement,

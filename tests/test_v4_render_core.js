@@ -996,7 +996,8 @@ test('materialsEngine: updatePhysicalPropertiesCard & initMassPanel wire DOM & c
     els['infill-slider'].value = '50';
     els['infill-slider'].dispatch('input');
     assert.equal(els['infill-val'].textContent, '50%');
-    assert.equal(els['print-est-mass'].textContent, '250.00 g');
+    // Shell-aware FDM: shell + 50% core for 100cm^3 block at 5.0 g/cm^3 = 280.00 g
+    assert.equal(els['print-est-mass'].textContent, '280.00 g');
     assert.ok(els['print-est-spool'].textContent.includes('% of 1kg spool'));
 
     cleanup();

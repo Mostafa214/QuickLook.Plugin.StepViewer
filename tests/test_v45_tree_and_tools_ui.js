@@ -759,8 +759,8 @@ test('T13-3: End-to-end bootstrapCadStudio Wave 4 controls (Wall Thickness, Sect
     postHostMessage: (m) => { posted.push(m); return true; }
   });
 
-  // Wall Thickness UI stats + legend + thresholds
-  analysis.toggleWallThicknessHeatmap(true, { minMm: 5.0, targetMm: 8.0 });
+  // Wall Thickness UI stats + legend + thresholds (sync:true for deterministic headless test)
+  analysis.toggleWallThicknessHeatmap(true, { minMm: 5.0, targetMm: 8.0, sync: true });
   assert.equal(dom.byId.get('wall-thickness-legend').style.display, 'flex');
   assert.ok(dom.byId.get('wt-legend-thin-label').textContent.includes('5.0'));
   assert.ok(dom.byId.get('wall-thickness-stats').textContent.includes('Min:'));

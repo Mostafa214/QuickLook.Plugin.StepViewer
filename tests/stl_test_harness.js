@@ -1006,9 +1006,9 @@ function createCadEnvironment(options = {}) {
         const m = materialsEngine.getSelectedMaterial ? materialsEngine.getSelectedMaterial() : matMod.STANDARD_MATERIALS[0];
         return m ? m.name : '';
       },
-      selectMaterial: (id) => {
+      selectMaterial: (id, opts) => {
         const found = materialsEngine.findMaterial ? materialsEngine.findMaterial(id) : matMod.STANDARD_MATERIALS.find((m) => m.id === id || m.name === id);
-        return materialsEngine.selectMaterial(found ? found.id : matMod.STANDARD_MATERIALS[0].id);
+        return materialsEngine.selectMaterial(found ? found.id : matMod.STANDARD_MATERIALS[0].id, opts);
       },
       getPrintMetrics: () => {
         const props = store.get('modelPhysicalProps');

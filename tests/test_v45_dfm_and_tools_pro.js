@@ -229,7 +229,7 @@ test('T12-3: measureEngine Face-to-Face (parallel distance & dihedral angle), ac
   // 4. Export pinned CSV & Markdown + focusPinnedMeasurement
   const csv = me.exportPinnedDimensions('csv');
   assert.ok(csv.includes('ID,Title,Value') && csv.includes(pin1.id) && csv.includes('10.00 mm'));
-  assert.equal(postedIpc.at(-1).type, 'COPY_TEXT');
+  assert.equal(postedIpc.at(-1).type, 'SAVE_FILE');
 
   const md = me.exportPinnedDimensions('markdown');
   assert.ok(md.includes('| ID | Title | Value |') && md.includes(pin2.id));

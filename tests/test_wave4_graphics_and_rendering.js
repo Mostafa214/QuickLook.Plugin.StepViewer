@@ -276,19 +276,19 @@ describe('Wave 4.3: Color Space Accuracy & 3D PBR Materials Engine', () => {
     env.context.modelBodies = [body];
     env.context.modelPhysicalProps = { volumeMm3: 1000, areaMm2: 600 };
 
-    // Apply Brass (metallic)
-    ME.selectMaterial('brass');
+    // Apply Brass (metallic, explicit applyColor: true per v4.6.5 non-destructive default)
+    ME.selectMaterial('brass', { applyColor: true });
     assertTrue(mesh.material.metalness >= 0.85, 'Brass applies high metalness (>= 0.85)');
     assertTrue(mesh.material.roughness <= 0.30, 'Brass applies realistic low roughness');
 
     // Apply Acrylic/PMMA (transparent with clearcoat)
-    ME.selectMaterial('acrylic');
+    ME.selectMaterial('acrylic', { applyColor: true });
     assertEqual(mesh.material.transparent, true, 'Acrylic/PMMA enables transparent = true');
     assertTrue(mesh.material.opacity < 0.85, 'Acrylic/PMMA sets translucent opacity (< 0.85)');
     assertTrue(mesh.material.clearcoat >= 0.9, 'Acrylic/PMMA sets high clearcoat');
 
     // Apply Machined Steel (restores opaque metallic)
-    ME.selectMaterial('steel_1018');
+    ME.selectMaterial('steel_1018', { applyColor: true });
     assertEqual(mesh.material.transparent, false, 'Machined Steel restores opaque transparent = false');
     assertEqual(mesh.material.opacity, 1.0, 'Machined Steel restores opacity = 1.0');
     assertTrue(mesh.material.metalness >= 0.85, 'Machined Steel sets high metalness');
@@ -473,7 +473,7 @@ describe('v3.1 RealView v2: Triplanar Micro-Textures, Active Framing & Auto-Thre
       ['Delrin', 'matte_polymer']
     ];
     for (const [presetName, expectedSurface] of expectedMapping) {
-      ME.selectMaterial(presetName);
+      ME.selectMaterial(presetName, { applyColor: true });
       assertEqual(mesh.material.userData.triplanarMicroSurface, expectedSurface, `${presetName} attaches ${expectedSurface} triplanar hook`);
       // Invoke onBeforeCompile with mock shader to confirm triplanar GLSL injection works without errors
       const mockShader = {
@@ -488,7 +488,7 @@ describe('v3.1 RealView v2: Triplanar Micro-Textures, Active Framing & Auto-Thre
     }
 
     // Smooth optical material detaches triplanar hook cleanly
-    ME.selectMaterial('Acrylic/PMMA');
+    ME.selectMaterial('Acrylic/PMMA', { applyColor: true });
     assertEqual(mesh.material.userData.triplanarMicroSurface, undefined, 'Acrylic/PMMA detaches triplanar hook');
 
     // Disposal clears cache cleanly
