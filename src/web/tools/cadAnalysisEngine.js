@@ -1343,6 +1343,11 @@ export function createCadAnalysisEngine(deps = {}) {
 
   function renderCollisionResultsUI() {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const clearColBtn = document.getElementById('btn-clear-collision');
+    if (clearColBtn) {
+      const showClear = collisionResults.length > 0 || isCollisionActive;
+      clearColBtn.style.display = showClear ? '' : 'none';
+    }
     const container = document.getElementById('collision-results');
     if (!container) return;
 

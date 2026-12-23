@@ -384,7 +384,10 @@ export function createAssemblyTree(deps = {}) {
       if (activeTreeSubTab === 'holes') renderHolesAndFacesTab();
       if (activeTreeSubTab === 'props') renderPropertiesTab(cachedSwMetadata);
     });
-    store.on('materialsChanged', () => refreshMassDisplayFromEngine('materialsChanged'));
+    store.on('materialsChanged', () => {
+      refreshMassDisplayFromEngine('materialsChanged');
+      updateAllTreeNodes();
+    });
   }
 
   function toast(/** @type {string} */ msg) {
@@ -1601,7 +1604,7 @@ export function createAssemblyTree(deps = {}) {
     activeHoleId = null;
     activeHoleBodyId = null;
     activeHoleOpenedFace = false;
-    store.set('activeHoleId', null, { silent: true });
+    store.set('activeHoleId', null);
 
     if (shouldClearFace) {
       deselectFace();
@@ -1653,7 +1656,7 @@ export function createAssemblyTree(deps = {}) {
     clearHoleHighlight();
     activeHoleId = holeItem.id;
     activeHoleBodyId = holeItem.bodyId;
-    store.set('activeHoleId', holeItem.id, { silent: true });
+    store.set('activeHoleId', holeItem.id);
 
     if (holeItem.brepFace) {
       activeHoleOpenedFace = true;
@@ -1782,6 +1785,8 @@ export function createAssemblyTree(deps = {}) {
       onDismiss: () => clearHoleHighlight(),
       resetOnNewModel: () => clearHoleHighlight()
     });
+    store.set('activeHoleId', holeItem.id);
+    store.emit('selectionChanged', { source: 'holeHighlight', holeId: holeItem.id });
 
     if (typeof document !== 'undefined') {
       document.querySelectorAll('.hole-instance-btn').forEach((el) => {

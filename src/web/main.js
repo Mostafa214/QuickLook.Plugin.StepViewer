@@ -358,6 +358,7 @@ export function bootstrapCadStudio() {
 
   const cadAnalysisEngine = createCadAnalysisEngine({
     store: cadStore,
+    materialPipeline: rendererCore.materialPipeline,
     getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
     getControls: () => rendererCore.getControls(),
@@ -707,6 +708,8 @@ export function bootstrapCadStudio() {
       document.body.classList.remove('format-family-solidworks', 'format-family-brep', 'format-family-mesh_print', 'format-family-pbr_web', 'format-single-body');
       document.body.classList.add(`format-family-${formatProfile.family}`);
       if (!formatProfile.isAssembly) document.body.classList.add('format-single-body');
+      const printDetails = /** @type {HTMLDetailsElement | null} */ (document.getElementById('details-3d-printing'));
+      if (printDetails) printDetails.open = formatProfile.family === 'mesh_print';
     }
     if (typeof brandingStore.seedFromModelMetadata === 'function') {
       brandingStore.seedFromModelMetadata({ fileName: activeFileName, swMetadata, stepMetadata: stepHeaderMeta });

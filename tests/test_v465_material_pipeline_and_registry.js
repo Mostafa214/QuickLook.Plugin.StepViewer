@@ -5,6 +5,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
@@ -512,9 +513,10 @@ test('ASR-1: Strict 10-layer single-step Escape ordering, modal detection, chips
   assert.equal(state.viewport_tool, false);
 });
 
-test('CS-1: cadStore.resetForNewModel resets all 7 v4.6.5 per-model keys and keeps version v4.6.0', async () => {
+test('CS-1: cadStore.resetForNewModel resets all 7 v4.6.5 per-model keys and keeps synced APP_CURRENT_VERSION', async () => {
   const { APP_CURRENT_VERSION, createCadStore } = await coreMod('cadStore.js');
-  assert.equal(APP_CURRENT_VERSION, 'v4.6.0', 'APP_CURRENT_VERSION must remain untouched');
+  const expectedVersion = 'v' + JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+  assert.equal(APP_CURRENT_VERSION, expectedVersion, 'APP_CURRENT_VERSION must stay synced with package.json');
 
   const store = createCadStore();
   const initial = store.get();

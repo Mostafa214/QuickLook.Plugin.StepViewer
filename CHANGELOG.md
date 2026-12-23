@@ -2,6 +2,27 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.6.5] - 2026-12-23
+
+### Unified MaterialPipeline, Angular-Sweep Feature Classifier, Format-Aware UI & Host Synergy
+- **6-Layer `MaterialPipeline` (`src/web/render/materialPipeline.js`):**
+  - Replaced ad-hoc shared material mutations with deterministic layer priority (`L0 CAD Native -> L1 Appearance/Mass -> L2 RealView PBR -> L3 Ghost -> L4 DisplayMode -> L5 Analysis Heatmap`), eliminating stuck Zebra/Draft states, black/disposed meshes, and color-reset `TypeError` crashes.
+  - Added `resolveExportMaterial()` emitting clean `L0+L1` materials for `.GLB` export regardless of active display/analysis overlays.
+- **True `>= 300°` Feature Classifier & Format-Aware UI (`stepWorker.js`, `meshFeatureDetector.js`, `formatProfile.js`):**
+  - Enforced angular-sweep filtering (`arcSpanDeg >= 300°`, `isFullCircle === true`) for Holes & Cylinders so partial-arc fillets, notches, and `< 12`-sided polygons are rejected, and derived `isHole` from inward vs outward cylindrical wall normals.
+  - Adapted inspector tabs and controls by format and body count (`solidworks`, `brep`, `mesh_print`, `pbr_web`), surfacing Mesh Health and Source Unit Scale for meshes and hiding irrelevant assembly controls (`Explode`, `BOM`) on single-body parts.
+- **Local-Clip + 4-Bit Stencil `SectionEngine v2`, Helper Isolation & Render Sync (`sectionEngine.js`, `reflector.js`, `ssaoPipeline.js`, `displayModes.js`):**
+  - Replaced global `renderer.clippingPlanes` with in-place local `material.clippingPlanes` so floor, grid, shadow, and measurement lines are never sliced by section cuts; isolated gizmos/overlays via `userData.isViewportHelper = true`.
+  - Switched Quarter-Cut capping to 4-bit stencil bitmasks (`0x0F` / `0xF0`), unified GTAO behind one synced RealView toggle, and removed hatched planar reflection artifacts.
+- **Measure v2, WallThickness v2, Non-Destructive Mass & Realistic FDM/SLA (`measureEngine.js`, `wallThicknessEngine.js`, `cadAnalysisEngine.js`, `materialsEngine.js`):**
+  - Stopped tab-click auto-activation for Measure/Section; added B-Rep arc distinction, hidden/ghost snap guards, point thickness probing, clean dismissible pins, and async zero-red-band Wall Thickness DFM heatmaps.
+  - Unified all mass/CoM/BOM calculations in `computeAssemblyMassSummary()`, defaulted material selection to non-destructive mode (`applyMaterialColorTo3D = false`) with explicit color toggle and native reset, added custom material create/delete, and upgraded shell-aware FDM Filament / SLA Resin calculators.
+- **Clean Portal Workbench, `ActiveStateRegistry`, Unified Blueprint 4-View & C# Host Synergy:**
+  - Mounted `#view-controls-popover`, `#unit-menu-popover`, and `#realview-studio-popover` as direct `<body>` portals cleanly above `#inspector-drawer` across `1024x768`, `800x600`, and `1440x900`.
+  - Added clickable/dismissible `#active-tools-strip` chips, strict 10-step single-layer `Esc` unwinding, modal shortcut locking, shared `BrandingStore`, merged `3D Shaded Sheet 4-View` inside 2D Blueprint Studio, and streamlined Capture/Turntable/GLB controls.
+  - Extended C# host `InputFocusStateMessage` (`captureSpace`, `captureArrows`) so native QuickLook keys never hijack focused controls or open modals, and forwarded sanitized `stepMetadata` header fields on `LoadModelCommand`.
+- **Verification:** `0` TypeScript errors, `51/51` Node.js suites (incl. 9 `test_v465_*` suites and `test_version_sync.js`), `555/555` C# xUnit tests (`net48`, incl. `V465HostSynergyTests`), Release build (`0` warnings), and `.qlplugin` packaging (`4.7 MB`).
+
 ## [4.5.1] - 2026-12-14
 
 ### Zero-Overlap ISO 7200 Sheets, Turntable Video HUD & Capture Studio Alignment

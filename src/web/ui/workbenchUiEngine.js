@@ -2479,6 +2479,17 @@ export function createWorkbenchUI(deps = {}) {
         }
       });
     }
+    if (analysis?.hasCollisionHighlights?.()) {
+      chips.push({
+        id: 'collision',
+        label: 'Collisions',
+        tab: 'analysis',
+        onDismiss: () => {
+          analysis.clearCollisionHighlights?.({ clearResults: true });
+          syncToolActiveStateUi();
+        }
+      });
+    }
 
     if (isBoundingBoxActive) {
       chips.push({
@@ -4178,7 +4189,8 @@ export function createWorkbenchUI(deps = {}) {
           k === 'isMeasureActive' ||
           k === 'isSectionActive' ||
           k === 'isolatedBodyId' ||
-          k === 'analysisMode'
+          k === 'analysisMode' ||
+          k === 'activeHoleId'
         ) {
           syncToolActiveStateUi();
         } else if (

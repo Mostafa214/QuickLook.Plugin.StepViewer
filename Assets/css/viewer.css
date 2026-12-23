@@ -3721,7 +3721,7 @@ body.drawer-open #wall-thickness-legend.wall-thickness-legend {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 78px 24px 86px 24px;
+  padding: 108px 24px 86px 24px;
   transition: padding-right var(--token-transition-drawer);
 }
 

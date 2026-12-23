@@ -425,7 +425,7 @@ export function createRendererCore(options = {}) {
     getBodies: () => modelBodies,
     requestRender
   });
-  const materialsEngine = createMaterialsEngine({ store, requestRender });
+  const materialsEngine = createMaterialsEngine({ store, requestRender, materialPipeline });
 
   const sectionEngine = createSectionEngine({
     store,

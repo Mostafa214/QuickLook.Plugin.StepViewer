@@ -1,13 +1,13 @@
-# QuickLook.Plugin.StepViewer (v4.5.1)
+# QuickLook.Plugin.StepViewer (v4.6.5)
 
 > **High-Performance 3D CAD, SolidWorks & Mesh Inspection Studio directly inside Windows Explorer.**  
 > Built for [QuickLook](https://github.com/QL-Win/QuickLook): select any supported CAD or mesh file (`.step`, `.stp`, `.p21`, `.iges`, `.igs`, `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, `.gltf`) and press **Spacebar** for instant local-first inspection.
 
-[![Version: 4.5.1](https://img.shields.io/badge/Version-4.5.1-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
+[![Version: 4.6.5](https://img.shields.io/badge/Version-4.6.5-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![QuickLook Plugin](https://img.shields.io/badge/QuickLook-Plugin-2ea44f?style=flat-square&logo=windows)](https://github.com/QL-Win/QuickLook)
 [![Formats: 11 Families (14 Extensions)](https://img.shields.io/badge/Formats-11%20Families%20(14%20Ext)-0EA5E9.svg?style=flat-square)](#-supported-formats-11-families-14-extensions)
-[![Verification: 525 C# + 41 Node Suites](https://img.shields.io/badge/Tests-525%20C%23%20%2B%2041%20Node%20Suites-10B981.svg?style=flat-square&logo=githubactions)](.github/workflows/ci.yml)
+[![Verification: 555 C# + 51 Node Suites](https://img.shields.io/badge/Tests-555%20C%23%20%2B%2051%20Node%20Suites-10B981.svg?style=flat-square&logo=githubactions)](.github/workflows/ci.yml)
 [![Core: .NET 4.8 | Three.js 0.187.0 ESM](https://img.shields.io/badge/Core-.NET%204.8%20%7C%20Three.js%200.187.0%20ESM-512BD4.svg?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 
 ---
@@ -19,7 +19,14 @@
 
 ---
 
-## What's New in Version 4.5.1 (Builds on v4.5.0)
+## What's New in Version 4.6.5
+
+* **Unified 6-Layer `MaterialPipeline` (`L0..L5`):** Eliminates stuck display/analysis modes (`Zebra -> Draft -> Shaded+Edges`), black/disposed meshes, and color-reset `TypeError` failures, with clean `L0+L1` `.GLB` export resolution.
+* **True `>= 300°` Feature Classifier & Format-Aware UI:** Rejects partial-arc fillets/notches and `< 12`-sided polygons from Hole counts, determines `isHole` from cylindrical wall normals, and adapts UI panels by file format (`solidworks`, `brep`, `mesh_print`, `pbr_web`) and body count.
+* **Local-Clip + 4-Bit Stencil `SectionEngine v2` & Clean Reflections:** Replaces global `renderer.clippingPlanes` with local CAD-only clipping, isolates gizmos/overlays (`userData.isViewportHelper = true`), eliminates hatched floor reflection artifacts, and exposes one synced GTAO switch.
+* **`ActiveStateRegistry`, Portal Popovers & Host Accelerator Synergy:** Adds clickable/dismissible `#active-tools-strip` chips, strict 10-step `Esc` unwinding, modal shortcut locking, `<body>` portal popovers layered above `#inspector-drawer`, merged `3D Shaded Sheet 4-View` in 2D Blueprint Studio, non-destructive `Mass` + shell-aware FDM/SLA math, and C# `captureSpace`/`captureArrows` focus synergy plus `stepMetadata` forwarding.
+
+### v4.5.1 Highlights
 
 * **Zero-Overlap ISO 7200 / ISO 128-30 / ASME Y14.3 Capture Sheets:** Deterministic docked `architectural_strip`, `floating_card`, and `clean_studio` sheet modes (`light_paper`, `dark_studio`, `match`), 3 HUD scale tiers (`compact`, `standard`, `large`), calibrated scale bars inside the `TOP` view margin, ISO-E 1st-angle vs ASME-A 3rd-angle symbols, luminance-aware logo backing pills, wrapped multi-material designations, and smart unit mass formatting (`g` / `kg` / `lb`).
 * **True ISO-E / ASME-A 4-Up Sheets & Safe-Zone Framing:** Reorders 4-View quadrants automatically to ISO-E (`Front | Left | Top | Isometric`) or ASME-A (`Top | Right | Front | Isometric`), locks shared ISO 5455 orthographic scaling, suppresses floor planes on ortho panels while preserving RealView reflections on Isometric, draws calibrated overall dimensions, and applies `setViewOffset` safe-zone framing for unobstructed Hero PNGs and live `#capture-strip-guide` previews.
@@ -205,8 +212,8 @@ When a newer release is published on GitHub:
 npm ci
 npm run check                        # tsc --noEmit across src/web/
 node scripts/build-web.mjs --prod    # esbuild bundle + lazy chunks + 6 IIFE workers
-npm test                             # 41 Node.js test suites
-dotnet test                          # 525 C# xUnit tests (net48)
+npm test                             # 51 Node.js test suites
+dotnet test                          # 555 C# xUnit tests (net48)
 powershell -ExecutionPolicy Bypass -File .\pack-plugin.ps1 -Install -RestartQuickLook
 ```
 
@@ -216,7 +223,7 @@ powershell -ExecutionPolicy Bypass -File .\pack-plugin.ps1 -Install -RestartQuic
 
 * **100% Offline & Local-First:** All CAD parsing, geometry tessellation, HLR projection, QR generation, and snapshot rendering execute locally. No CAD file bytes or telemetry leave your machine (GitHub API is queried only for version update checks).
 * **Strict CSP, Shell Guardrails & Sibling Sandboxing:** `script-src` is locked to `'self' https://step-viewer.local` without `'unsafe-inline'`; Windows shell commands (`OPEN_SAVED_FOLDER`, `REVEAL_CURRENT_FILE`, `OPEN_IN_DEFAULT_APP`) ignore untrusted JS paths and allow only validated CAD/export targets; sibling `.SLDASM` part streaming is strictly confined to the active assembly directory.
-* **Verified Test Coverage:** **525 C# xUnit tests** (`tests/QuickLook.Plugin.StepViewer.Tests.csproj`) and **41 Node.js ESM/CJS test suites** (`scripts/run-all-node-tests.mjs`), plus automated release packaging CI on `windows-latest`.
+* **Verified Test Coverage:** **555 C# xUnit tests** (`tests/QuickLook.Plugin.StepViewer.Tests.csproj`) and **51 Node.js ESM/CJS test suites** (`scripts/run-all-node-tests.mjs`), plus automated release packaging CI on `windows-latest`.
 
 ---
 

@@ -292,9 +292,11 @@ export function createAppearancePopover(deps = {}) {
     const fp = store.get('formatProfile');
     const origLabel = fp?.capabilities?.originalColorLabel || 'Original CAD Color';
     const resetBtn = document.getElementById('btn-reset-orig-color');
-    const resetLabelEl = document.getElementById('popover-orig-label') || resetBtn?.querySelector?.('.orig-color-label');
+    const resetLabelEl = document.getElementById('popover-orig-label')
+      || popover.querySelector?.('.cad-orig-title')
+      || resetBtn?.querySelector?.('.orig-color-label');
     if (resetLabelEl) resetLabelEl.textContent = origLabel;
-    else if (resetBtn) resetBtn.title = `Reset to ${origLabel}`;
+    if (resetBtn) resetBtn.title = `Reset to ${origLabel}`;
 
     const mats = getBodyMats(b);
     const firstMat = mats[0] || null;
