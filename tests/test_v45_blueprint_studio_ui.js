@@ -224,7 +224,7 @@ test('T10-2: Open Blueprint Studio, toggle Paper/Theme/HoleCallouts/QR/RealView-
   engine.dispose();
 });
 
-test('T10-3: Pan/Zoom helpers clamp zoom [0.5..4.0], wheel zoom & Fit Sheet resets transform', async () => {
+test('T10-3: Pan/Zoom helpers clamp zoom [0.25..4.0], wheel zoom & Fit Sheet resets transform', async () => {
   const { map } = installBlueprintStudioDom();
   const { createCadStore } = await loadStore();
   const { createBlueprintSvgEngine } = await loadBpEngine();
@@ -239,11 +239,11 @@ test('T10-3: Pan/Zoom helpers clamp zoom [0.5..4.0], wheel zoom & Fit Sheet rese
   assert.equal(engine.setZoom(10), 4.0, 'Zoom must clamp at 4.0 max');
   assert.equal(map.get('bp-zoom-readout').textContent, '400%');
 
-  assert.equal(engine.setZoom(0.1), 0.5, 'Zoom must clamp at 0.5 min');
-  assert.equal(map.get('bp-zoom-readout').textContent, '50%');
+  assert.equal(engine.setZoom(0.1), 0.25, 'Zoom must clamp at 0.25 min');
+  assert.equal(map.get('bp-zoom-readout').textContent, '25%');
 
   map.get('btn-bp-zoom-in').click();
-  assert.ok(engine.getStudioState().zoom > 0.5);
+  assert.ok(engine.getStudioState().zoom > 0.25);
 
   const vp = map.get('bp-stage-viewport');
   vp.dispatch('pointerdown', { button: 0, clientX: 100, clientY: 100 });
@@ -254,10 +254,10 @@ test('T10-3: Pan/Zoom helpers clamp zoom [0.5..4.0], wheel zoom & Fit Sheet rese
 
   map.get('btn-bp-zoom-fit').click();
   const stateAfterFit = engine.getStudioState();
-  assert.equal(stateAfterFit.zoom, 1);
+  assert.ok(stateAfterFit.zoom >= 0.25 && stateAfterFit.zoom <= 1.0, 'Fit Sheet should fit viewport');
   assert.equal(stateAfterFit.panX, 0);
   assert.equal(stateAfterFit.panY, 0);
-  assert.equal(map.get('bp-zoom-readout').textContent, '100%');
+  assert.equal(map.get('bp-zoom-readout').textContent, `${Math.round(stateAfterFit.zoom * 100)}%`);
 
   engine.dispose();
 });

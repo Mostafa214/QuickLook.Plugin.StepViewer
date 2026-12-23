@@ -726,7 +726,8 @@ const ROOT = path.resolve(__dirname, '..');
     };
     walk(path.join(ROOT, 'src', 'web'));
     const allSrc = srcCorpus.join('\n');
-    const EXCLUDED_IDS = new Set(['snap-tb-badge']);
+    // Pending T28 removal from Assets/viewer.html: btn-tree-resetiso, snap-preset-spec
+    const EXCLUDED_IDS = new Set(['snap-tb-badge', 'btn-tree-resetiso', 'snap-preset-spec']);
     const CLASS_DELEGATED_SELECTORS = [
       'snap-tb-btn', 'snap-mode-btn', 'snap-res-btn', 'snap-aspect-btn',
       'snap-format-btn', 'snap-angle-btn', 'sec-dual-axis-btn',

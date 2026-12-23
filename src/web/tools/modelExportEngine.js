@@ -56,12 +56,64 @@ function isTransientOverrideMaterial(mat) {
 }
 
 /**
+ * Extract a numeric RGB hex color from a number, string, or THREE.Color instance.
+ * @param {any} val
+ * @returns {number | null}
+ */
+function resolveColorInt(val) {
+  if (typeof val === 'number' && Number.isFinite(val)) return val & 0xffffff;
+  if (val && typeof val.isColor === 'boolean' && val.isColor && typeof val.getHex === 'function') {
+    return val.getHex();
+  }
+  if (val && typeof val.getHex === 'function') {
+    return val.getHex();
+  }
+  if (typeof val === 'string' && val.trim()) {
+    try {
+      return new THREE.Color(val.trim()).getHex();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
  * Extract clean serializable PBR material descriptor for a mesh, resolving past any active
- * analysis/ghost/selection/display-mode override via `getOriginalMaterial` or `mesh.userData`.
+ * analysis/ghost/selection/display-mode override via `materialPipeline`, `getOriginalMaterial`,
+ * or `mesh.userData`.
  * @param {THREE.Mesh} mesh
  * @param {((mesh: THREE.Mesh) => any)|null} [getOriginalMaterial]
+ * @param {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
  */
-export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null) {
+export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null, materialPipeline = null) {
+  const hasVertexColors = Boolean(mesh && mesh.geometry && mesh.geometry.attributes && mesh.geometry.attributes.color);
+  const pipelineDesc = (materialPipeline && typeof materialPipeline.resolveExportMaterial === 'function')
+    ? materialPipeline.resolveExportMaterial((mesh && mesh.userData && mesh.userData.bodyRef) || mesh)
+    : null;
+  if (pipelineDesc && typeof pipelineDesc === 'object') {
+    const pColor = resolveColorInt(pipelineDesc.colorHex);
+    const pMat = pipelineDesc.material && !isTransientOverrideMaterial(pipelineDesc.material)
+      ? pipelineDesc.material
+      : null;
+    const emissiveHex = (pMat && pMat.emissive && typeof pMat.emissive.getHex === 'function' && !mesh?.userData?.isSelected)
+      ? pMat.emissive.getHex()
+      : 0x000000;
+    const opacity = typeof pipelineDesc.opacity === 'number' && Number.isFinite(pipelineDesc.opacity)
+      ? Math.max(0, Math.min(1, pipelineDesc.opacity))
+      : 1.0;
+    return {
+      color: pColor !== null ? pColor : DEFAULT_EXPORT_COLOR,
+      metalness: typeof pipelineDesc.metalness === 'number' && Number.isFinite(pipelineDesc.metalness) ? pipelineDesc.metalness : 0.25,
+      roughness: typeof pipelineDesc.roughness === 'number' && Number.isFinite(pipelineDesc.roughness) ? pipelineDesc.roughness : 0.45,
+      opacity,
+      transparent: Boolean(pipelineDesc.transparent) && opacity < 0.999,
+      doubleSide: Boolean(pMat && pMat.side === THREE.DoubleSide),
+      emissive: emissiveHex,
+      vertexColors: Boolean(pipelineDesc.hasVertexColors && hasVertexColors)
+    };
+  }
+
   const rawFromStack = typeof getOriginalMaterial === 'function' ? getOriginalMaterial(mesh) : null;
   const rawFromUserData = mesh && mesh.userData ? mesh.userData.originalMaterial : null;
   let candidate = rawFromStack || rawFromUserData || (mesh ? mesh.material : null);
@@ -70,11 +122,11 @@ export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null)
   const isGhostedMesh = Boolean(mesh && mesh.userData && (mesh.userData.isGhosted || mesh.userData.isGhost));
 
   if (!candidate || isTransientOverrideMaterial(candidate)) {
-    const fallbackColor = (mesh && mesh.userData && typeof mesh.userData.originalColor === 'number')
-      ? mesh.userData.originalColor
-      : (mesh && mesh.userData && typeof mesh.userData.baseColor === 'number'
-        ? mesh.userData.baseColor
-        : DEFAULT_EXPORT_COLOR);
+    const origColorInt = mesh && mesh.userData ? resolveColorInt(mesh.userData.originalColor) : null;
+    const baseColorInt = mesh && mesh.userData ? resolveColorInt(mesh.userData.baseColor) : null;
+    const fallbackColor = origColorInt !== null
+      ? origColorInt
+      : (baseColorInt !== null ? baseColorInt : DEFAULT_EXPORT_COLOR);
     return {
       color: fallbackColor,
       metalness: 0.25,
@@ -83,7 +135,7 @@ export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null)
       transparent: false,
       doubleSide: false,
       emissive: 0x000000,
-      vertexColors: Boolean(mesh && mesh.geometry && mesh.geometry.attributes && mesh.geometry.attributes.color)
+      vertexColors: hasVertexColors
     };
   }
 
@@ -107,7 +159,7 @@ export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null)
     transparent,
     doubleSide: candidate.side === THREE.DoubleSide,
     emissive: emissiveHex,
-    vertexColors: Boolean(candidate.vertexColors && mesh.geometry && mesh.geometry.attributes && mesh.geometry.attributes.color)
+    vertexColors: Boolean(candidate.vertexColors && hasVertexColors)
   };
 }
 
@@ -116,10 +168,11 @@ export function extractCleanMaterialDescriptor(mesh, getOriginalMaterial = null)
  * Never returns a ShaderMaterial, clippingPlanes, or ghost/selection/analysis overrides.
  * @param {THREE.Mesh} mesh
  * @param {((mesh: THREE.Mesh) => any)|null} [getOriginalMaterial]
+ * @param {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
  * @returns {THREE.MeshStandardMaterial}
  */
-export function cloneCleanMaterial(mesh, getOriginalMaterial = null) {
-  const md = extractCleanMaterialDescriptor(mesh, getOriginalMaterial);
+export function cloneCleanMaterial(mesh, getOriginalMaterial = null, materialPipeline = null) {
+  const md = extractCleanMaterialDescriptor(mesh, getOriginalMaterial, materialPipeline);
   return new THREE.MeshStandardMaterial({
     color: md.color,
     metalness: md.metalness,
@@ -138,8 +191,9 @@ export function cloneCleanMaterial(mesh, getOriginalMaterial = null) {
  * Caller MUST invoke `dispose()` on the returned wrapper after serialization.
  * @param {THREE.Object3D} modelGroup
  * @param {((mesh: THREE.Mesh) => any)|null} [getOriginalMaterial]
+ * @param {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
  */
-export function buildCleanExportGroup(modelGroup, getOriginalMaterial = null) {
+export function buildCleanExportGroup(modelGroup, getOriginalMaterial = null, materialPipeline = null) {
   const exportGroup = new THREE.Group();
   exportGroup.name = (modelGroup && modelGroup.name) || 'CAD_Model';
   /** @type {THREE.BufferGeometry[]} */
@@ -166,7 +220,7 @@ export function buildCleanExportGroup(modelGroup, getOriginalMaterial = null) {
         }
         geoms.push(geom);
 
-        const cleanMat = cloneCleanMaterial(node, getOriginalMaterial);
+        const cleanMat = cloneCleanMaterial(node, getOriginalMaterial, materialPipeline);
         mats.push(cleanMat);
 
         const cloneMesh = new THREE.Mesh(geom, cleanMat);
@@ -196,8 +250,9 @@ export function buildCleanExportGroup(modelGroup, getOriginalMaterial = null) {
  * Serialize `modelGroup` into transferable buffers for `exportWorker.js`.
  * @param {THREE.Object3D} modelGroup
  * @param {((mesh: THREE.Mesh) => any)|null} [getOriginalMaterial]
+ * @param {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
  */
-function buildWorkerTransferPayload(modelGroup, getOriginalMaterial = null) {
+function buildWorkerTransferPayload(modelGroup, getOriginalMaterial = null, materialPipeline = null) {
   const meshes = [];
   /** @type {Transferable[]} */
   const transferables = [];
@@ -260,7 +315,7 @@ function buildWorkerTransferPayload(modelGroup, getOriginalMaterial = null) {
           uvs,
           colors,
           indices,
-          material: extractCleanMaterialDescriptor(node, getOriginalMaterial)
+          material: extractCleanMaterialDescriptor(node, getOriginalMaterial, materialPipeline)
         });
       } finally {
         geom.dispose();
@@ -287,9 +342,10 @@ function buildWorkerTransferPayload(modelGroup, getOriginalMaterial = null) {
  * @param {'stl'|'obj'|'glb'|string} format
  * @param {THREE.Object3D} modelGroup
  * @param {((mesh: THREE.Mesh) => any)|null} [getOriginalMaterial]
+ * @param {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
  */
-export async function serializeModelDirect(format, modelGroup, getOriginalMaterial = null) {
-  const built = buildCleanExportGroup(modelGroup, getOriginalMaterial);
+export async function serializeModelDirect(format, modelGroup, getOriginalMaterial = null, materialPipeline = null) {
+  const built = buildCleanExportGroup(modelGroup, getOriginalMaterial, materialPipeline);
   try {
     const res = await serializeThreeGroup(format, built.group);
     return {
@@ -309,8 +365,12 @@ export async function serializeModelDirect(format, modelGroup, getOriginalMateri
  * @property {THREE.Object3D|null} [modelGroup]
  * @property {() => THREE.Object3D|null} [getModelGroup]
  * @property {(mesh: THREE.Mesh) => any} [getOriginalMaterial]
+ * @property {{ resolveExportMaterial?: (bodyOrMesh: any) => any } | null} [materialPipeline]
+ * @property {() => any[]} [getModelBodies]
+ * @property {() => number} [getExplodePercent]
+ * @property {() => boolean} [isSectionActive]
  * @property {string} [workerUrl]
- * @property {(payload: any) => void} [postHostMessage]
+ * @property {(payload: any) => boolean | void} [postHostMessage]
  * @property {(msg: string) => void} [showToast]
  */
 
@@ -361,42 +421,113 @@ export function createModelExportEngine(deps = {}) {
   }
 
   /**
+   * Temporarily restore bodies to homePosition so exports use unexploded CAD coordinates.
+   * @template T
+   * @param {boolean} exportExploded
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  async function _withExportTransforms(exportExploded, fn) {
+    const bodies = typeof deps.getModelBodies === 'function' ? (deps.getModelBodies() || []) : [];
+    const explodePct = typeof deps.getExplodePercent === 'function' ? (Number(deps.getExplodePercent()) || 0) : 0;
+    /** @type {Array<{ mesh: THREE.Mesh, pos: THREE.Vector3 }>} */
+    const saved = [];
+
+    if (!exportExploded && explodePct > 0 && bodies.length > 0) {
+      for (let i = 0; i < bodies.length; i++) {
+        const b = bodies[i];
+        if (!b || !b.mesh) continue;
+        if (b.homePosition && typeof b.homePosition.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.copy(b.homePosition);
+          b.mesh.updateMatrixWorld?.(true);
+        }
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      for (let i = 0; i < saved.length; i++) {
+        saved[i].mesh.position.copy(saved[i].pos);
+        saved[i].mesh.updateMatrixWorld?.(true);
+      }
+    }
+  }
+
+  /**
+   * Count visible/hidden bodies in the export group for informative user feedback.
+   * @param {THREE.Object3D} targetGroup
+   */
+  function _countExportBodies(targetGroup) {
+    let visible = 0;
+    let hidden = 0;
+    const bodies = typeof deps.getModelBodies === 'function' ? (deps.getModelBodies() || []) : [];
+    if (bodies.length > 0) {
+      for (let i = 0; i < bodies.length; i++) {
+        const b = bodies[i];
+        if (!b) continue;
+        if (b.isHidden || b.mesh?.visible === false) hidden++;
+        else visible++;
+      }
+      return { visible, hidden };
+    }
+    const walk = (/** @type {any} */ node) => {
+      if (!node) return;
+      if (node.name === 'solidworks_edges' || (node.userData && node.userData._isAnalysisOverlay)) return;
+      if (node.isMesh) {
+        if (node.visible === false) hidden++;
+        else visible++;
+      }
+      if (Array.isArray(node.children)) {
+        for (let i = 0; i < node.children.length; i++) walk(node.children[i]);
+      }
+    };
+    walk(targetGroup);
+    return { visible, hidden };
+  }
+
+  /**
    * Serialize `modelGroup` to `.stl`, `.obj`, or `.glb` (off-thread via worker with in-thread fallback).
    * @param {'stl'|'obj'|'glb'|string} format
    * @param {THREE.Object3D|null} [sourceGroup]
+   * @param {{ exportExploded?: boolean }} [opts]
    */
-  async function serializeModel(format, sourceGroup = null) {
+  async function serializeModel(format, sourceGroup = null, opts = {}) {
     const fmt = String(format || 'stl').trim().toLowerCase();
     const targetGroup = _resolveModelGroup(sourceGroup);
     if (!targetGroup) {
       throw new Error('No modelGroup provided to export');
     }
 
-    const worker = _getExportWorker();
-    if (worker) {
-      try {
-        const { payload, transferables } = buildWorkerTransferPayload(targetGroup, deps.getOriginalMaterial || null);
-        if (payload.meshes.length === 0) {
-          throw new Error('No visible 3D mesh geometry to export');
+    const materialPipeline = deps.materialPipeline || null;
+    return _withExportTransforms(Boolean(opts?.exportExploded), async () => {
+      const worker = _getExportWorker();
+      if (worker) {
+        try {
+          const { payload, transferables } = buildWorkerTransferPayload(targetGroup, deps.getOriginalMaterial || null, materialPipeline);
+          if (payload.meshes.length === 0) {
+            throw new Error('No visible 3D mesh geometry to export');
+          }
+          const msg = await new Promise((resolve, reject) => {
+            const id = ++reqCounter;
+            pendingRequests.set(id, { resolve, reject });
+            worker.postMessage({ type: 'EXPORT_MODEL', id, format: fmt, payload }, transferables);
+          });
+          return {
+            format: msg.format,
+            mimeType: msg.mimeType,
+            buffer: msg.buffer,
+            base64: arrayBufferToBase64(msg.buffer),
+            byteLength: msg.byteLength
+          };
+        } catch (_) {
+          // Clean fallback to in-thread serialization if worker fails
         }
-        const msg = await new Promise((resolve, reject) => {
-          const id = ++reqCounter;
-          pendingRequests.set(id, { resolve, reject });
-          worker.postMessage({ type: 'EXPORT_MODEL', id, format: fmt, payload }, transferables);
-        });
-        return {
-          format: msg.format,
-          mimeType: msg.mimeType,
-          buffer: msg.buffer,
-          base64: arrayBufferToBase64(msg.buffer),
-          byteLength: msg.byteLength
-        };
-      } catch (_) {
-        // Clean fallback to in-thread serialization if worker fails
       }
-    }
 
-    return serializeModelDirect(fmt, targetGroup, deps.getOriginalMaterial || null);
+      return serializeModelDirect(fmt, targetGroup, deps.getOriginalMaterial || null, materialPipeline);
+    });
   }
 
   /**
@@ -404,13 +535,23 @@ export function createModelExportEngine(deps = {}) {
    * @param {'stl'|'obj'|'glb'|string} format
    * @param {string} [baseName]
    * @param {THREE.Object3D|null} [sourceGroup]
+   * @param {{ exportExploded?: boolean }} [opts]
    */
-  async function exportCurrentModel(format, baseName = 'CAD_Model', sourceGroup = null) {
+  async function exportCurrentModel(format, baseName = 'CAD_Model', sourceGroup = null, opts = {}) {
     const fmt = String(format || 'stl').trim().toLowerCase();
     const cleanBase = sanitizeFilename(String(baseName || 'CAD_Model').replace(/\.[^.]+$/, ''), 'CAD_Model');
     const defaultName = `${cleanBase}.${fmt}`;
+    const targetGroup = _resolveModelGroup(sourceGroup);
+    if (!targetGroup) {
+      throw new Error('No modelGroup provided to export');
+    }
 
-    const serialized = await serializeModel(fmt, sourceGroup);
+    const exportExploded = Boolean(opts?.exportExploded);
+    const explodePct = typeof deps.getExplodePercent === 'function' ? (Number(deps.getExplodePercent()) || 0) : 0;
+    const sectionActive = typeof deps.isSectionActive === 'function' ? Boolean(deps.isSectionActive()) : false;
+    const counts = _countExportBodies(targetGroup);
+
+    const serialized = await serializeModel(fmt, targetGroup, { exportExploded });
     const ipcPayload = {
       type: 'EXPORT_MODEL',
       action: 'EXPORT_MODEL',
@@ -419,14 +560,27 @@ export function createModelExportEngine(deps = {}) {
       defaultName
     };
 
-    if (typeof deps.postHostMessage === 'function') {
-      deps.postHostMessage(ipcPayload);
+    /** @type {string[]} */
+    const notes = [];
+    if (!exportExploded && explodePct > 0) notes.push('unexploded CAD coordinates');
+    if (sectionActive) notes.push('section cut ignored');
+    const summaryMsg = (counts.hidden > 0 || notes.length > 0)
+      ? `Exported ${counts.visible} visible ${counts.visible === 1 ? 'body' : 'bodies'}${notes.length ? ` (${notes.join(', ')})` : ''}`
+      : `Exported ${defaultName}`;
+
+    if (typeof deps.postHostMessage === 'function' && deps.postHostMessage(ipcPayload) === true) {
+      if (typeof deps.showToast === 'function' && (counts.hidden > 0 || notes.length > 0)) {
+        deps.showToast(summaryMsg);
+      }
       return serialized;
     }
 
     const win = typeof window !== 'undefined' ? /** @type {any} */ (window) : null;
     if (win && win.chrome && win.chrome.webview && typeof win.chrome.webview.postMessage === 'function') {
       win.chrome.webview.postMessage(ipcPayload);
+      if (typeof deps.showToast === 'function' && (counts.hidden > 0 || notes.length > 0)) {
+        deps.showToast(summaryMsg);
+      }
       return serialized;
     }
 
@@ -443,7 +597,7 @@ export function createModelExportEngine(deps = {}) {
     }
 
     if (typeof deps.showToast === 'function') {
-      deps.showToast(`Exported ${defaultName}`);
+      deps.showToast(summaryMsg);
     }
     return serialized;
   }
@@ -459,7 +613,7 @@ export function createModelExportEngine(deps = {}) {
   return {
     serializeModel,
     exportCurrentModel,
-    cloneCleanMaterial: (/** @type {THREE.Mesh} */ mesh) => cloneCleanMaterial(mesh, deps.getOriginalMaterial || null),
+    cloneCleanMaterial: (/** @type {THREE.Mesh} */ mesh) => cloneCleanMaterial(mesh, deps.getOriginalMaterial || null, deps.materialPipeline || null),
     flipGeometryWinding,
     dispose
   };

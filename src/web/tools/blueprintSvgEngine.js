@@ -20,11 +20,20 @@ import { buildVectorPdfDataUrl } from './blueprintPdfVector.js';
 import { buildBlueprintDxf } from './blueprintDxfExporter.js';
 import { cadStore, formatMass, getUnitMeta } from '../core/cadStore.js';
 import { escapeXml, sanitizeFilename } from '../core/sanitize.js';
+import { createBrandingStore } from '../core/brandingStore.js';
+import {
+  drawArchitecturalFooterBar,
+  drawSheetBorderAndGrid,
+  drawOverallViewDimensions,
+  drawProjectionSymbol,
+  drawQrPassportCornerBadge
+} from '../ui/captureOverlays.js';
 
 export { TITLE_BLOCK_VERSION, escapeXml };
 
-const MIN_STAGE_ZOOM = 0.5;
+const MIN_STAGE_ZOOM = 0.25;
 const MAX_STAGE_ZOOM = 4.0;
+const VECTOR_EXPORT_DISABLED_TOOLTIP = 'Switch to Vector Drawing (HLR) for PDF/SVG/DXF export';
 const BRAND_KEYS = Object.freeze({
   company: 'stepviewer_snap_company',
   engineer: 'stepviewer_snap_engineer',
@@ -165,17 +174,21 @@ function writeLocalPref(key, val) {
 /**
  * @typedef {Object} BlueprintEngineDeps
  * @property {any} [store]
+ * @property {any} [brandingStore]
  * @property {any[]} [modelBodies]
  * @property {() => any[]} [getModelBodies]
  * @property {() => any[]} [getModelEdgeFeatures]
  * @property {() => string} [getLoadedFileName]
  * @property {() => THREE.Plane[]} [getActiveSectionPlanes]
  * @property {() => string} [getUpAxis]
+ * @property {any} [upAxisController]
+ * @property {() => string} [getDisplayMode]
  * @property {any} [sectionEngine]
  * @property {any} [materialsEngine]
  * @property {any} [captureStudio]
  * @property {() => any} [getCaptureStudio]
  * @property {(opts?: Record<string, any>) => Promise<string>} [captureIsoRealViewRender]
+ * @property {(opts?: Record<string, any>) => Promise<string>} [captureShadedFourViewSheet]
  * @property {string} [workerUrl]
  * @property {(payload: any) => boolean | void} [postHostMessage]
  * @property {(msg: string) => void} [showToast]
@@ -187,11 +200,16 @@ function writeLocalPref(key, val) {
  */
 export function createBlueprintSvgEngine(deps = {}) {
   const store = deps.store || cadStore;
+  const brandingStore = deps.brandingStore || createBrandingStore({ store });
   const workerUrl = deps.workerUrl || 'dist/workers/blueprintWorker.js';
 
-  const initialProjection = readLocalPref(BRAND_KEYS.projection) === 'third' ? 'third' : 'first';
+  const initialBrand = brandingStore.get();
+  const initialProjection = initialBrand.projectionStandard === 'asme'
+    ? 'third'
+    : (readLocalPref(BRAND_KEYS.projection) === 'third' ? 'third' : 'first');
 
   const studioState = {
+    sheetStyle: /** @type {'vector_hlr'|'shaded_4view'} */ ('vector_hlr'),
     projection: /** @type {'first'|'third'} */ (initialProjection),
     showHiddenLines: true,
     showCenterlines: true,
@@ -246,6 +264,8 @@ export function createBlueprintSvgEngine(deps = {}) {
   /** @type {any} */
   let lastBlueprintDoc = null;
   /** @type {string} */
+  let lastShadedFourViewDataUrl = '';
+  /** @type {string} */
   let lastGeneratedStateKey = '';
   /** @type {string} */
   let cachedIsoRealViewKey = '';
@@ -265,29 +285,126 @@ export function createBlueprintSvgEngine(deps = {}) {
     return Array.isArray(b) ? b : [];
   }
 
-  function _sanitizeEdgeFeaturesForBlueprint(list) {
-    if (!Array.isArray(list) || list.length === 0) return [];
-    const out = [];
-    for (let i = 0; i < list.length; i++) {
-      const f = list[i];
-      if (!f || typeof f !== 'object' || f.type !== 'circle') continue;
-      const center = Array.isArray(f.center)
-        ? [Number(f.center[0]) || 0, Number(f.center[1]) || 0, Number(f.center[2]) || 0]
-        : (f.center && typeof f.center.x === 'number' ? [Number(f.center.x) || 0, Number(f.center.y) || 0, Number(f.center.z) || 0] : null);
-      const normal = Array.isArray(f.normal)
-        ? [Number(f.normal[0]) || 0, Number(f.normal[1]) || 0, Number(f.normal[2]) || 0]
-        : (f.normal && typeof f.normal.x === 'number' ? [Number(f.normal.x) || 0, Number(f.normal.y) || 0, Number(f.normal.z) || 0] : null);
-      if (!center || !normal) continue;
-      out.push({
-        type: 'circle',
-        isHole: f.isHole !== false,
-        diameter: Number(f.diameter) || 0,
-        radius: Number(f.radius) || 0,
-        center,
-        normal,
-        bodyId: typeof f.bodyId === 'number' || typeof f.bodyId === 'string' ? f.bodyId : undefined
-      });
+  /**
+   * Build lookup map of body objects keyed by id / name / index so features
+   * can resolve their owning mesh visibility and matrixWorld transform.
+   * @param {any[]} bodies
+   */
+  function _buildBodyLookup(bodies) {
+    /** @type {Map<string, any>} */
+    const byKey = new Map();
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b) continue;
+      if (b.id !== undefined && b.id !== null) byKey.set(String(b.id), b);
+      if (b.bodyId !== undefined && b.bodyId !== null) byKey.set(String(b.bodyId), b);
+      if (b.uuid) byKey.set(String(b.uuid), b);
+      if (b.mesh?.uuid) byKey.set(String(b.mesh.uuid), b);
+      if (b.name) byKey.set(String(b.name), b);
     }
+    return byKey;
+  }
+
+  /**
+   * Transform a local-space hole center and normal into world space using `mesh.matrixWorld`.
+   * @param {number[]} center
+   * @param {number[]} normal
+   * @param {any} mesh
+   */
+  function _transformFeatureToWorld(center, normal, mesh) {
+    if (!mesh || !mesh.matrixWorld || typeof mesh.matrixWorld.elements === 'undefined') {
+      return { center, normal };
+    }
+    mesh.updateMatrixWorld?.(true);
+    const cVec = new THREE.Vector3(center[0], center[1], center[2]).applyMatrix4(mesh.matrixWorld);
+    const nVec = new THREE.Vector3(normal[0], normal[1], normal[2]).transformDirection(mesh.matrixWorld);
+    if (nVec.lengthSq() > 1e-12) nVec.normalize();
+    return {
+      center: [cVec.x, cVec.y, cVec.z],
+      normal: [nVec.x, nVec.y, nVec.z]
+    };
+  }
+
+  function _sanitizeEdgeFeaturesForBlueprint(list) {
+    const bodies = _getModelBodies();
+    const bodyByKey = _buildBodyLookup(bodies);
+    const out = [];
+    const tmpCenter = (/** @type {any} */ f) => Array.isArray(f.center)
+      ? [Number(f.center[0]) || 0, Number(f.center[1]) || 0, Number(f.center[2]) || 0]
+      : (f.center && typeof f.center.x === 'number' ? [Number(f.center.x) || 0, Number(f.center.y) || 0, Number(f.center.z) || 0] : null);
+    const tmpNormal = (/** @type {any} */ f) => Array.isArray(f.normal)
+      ? [Number(f.normal[0]) || 0, Number(f.normal[1]) || 0, Number(f.normal[2]) || 0]
+      : (f.normal && typeof f.normal.x === 'number' ? [Number(f.normal.x) || 0, Number(f.normal.y) || 0, Number(f.normal.z) || 0] : null);
+
+    if (Array.isArray(list)) {
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        if (!f || typeof f !== 'object' || f.type !== 'circle') continue;
+        // Strict full-hole filter: reject partial arcs, fillets, outer bosses/shafts, and hex flats.
+        if (f.isHole !== true || f.isClosed === false || f.isFullCircle === false) continue;
+
+        const ownerKey = f.bodyId !== undefined && f.bodyId !== null
+          ? String(f.bodyId)
+          : (f.bodyUuid ? String(f.bodyUuid) : (f.meshUuid ? String(f.meshUuid) : ''));
+        const ownerBody = (ownerKey && bodyByKey.get(ownerKey)) || f.body || null;
+        if (ownerBody && (ownerBody.isHidden === true || ownerBody.mesh?.visible === false)) {
+          continue;
+        }
+        if (ownerBody === null && bodies.length === 1 && (bodies[0]?.isHidden === true || bodies[0]?.mesh?.visible === false)) {
+          continue;
+        }
+
+        const rawCenter = tmpCenter(f);
+        const rawNormal = tmpNormal(f);
+        if (!rawCenter || !rawNormal) continue;
+
+        const ownerMesh = ownerBody?.mesh || (f.isLocalSpace && bodies.length === 1 ? bodies[0]?.mesh : null);
+        const shouldTransform = Boolean(ownerMesh && (f.isLocalSpace === true || f.space === 'local' || ownerMesh.matrixWorld));
+        const worldPair = shouldTransform
+          ? _transformFeatureToWorld(rawCenter, rawNormal, ownerMesh)
+          : { center: rawCenter, normal: rawNormal };
+
+        out.push({
+          type: 'circle',
+          isHole: true,
+          isClosed: true,
+          isFullCircle: true,
+          diameter: Number(f.diameter) || 0,
+          radius: Number(f.radius) || 0,
+          center: worldPair.center,
+          normal: worldPair.normal,
+          bodyId: typeof f.bodyId === 'number' || typeof f.bodyId === 'string' ? f.bodyId : undefined
+        });
+      }
+    }
+
+    // Also include full-circle cylindrical hole faces from body.brepFaces if present.
+    for (let bIdx = 0; bIdx < bodies.length; bIdx++) {
+      const b = bodies[bIdx];
+      if (!b || b.isHidden === true || b.mesh?.visible === false) continue;
+      const faces = Array.isArray(b.brepFaces) ? b.brepFaces : [];
+      for (let fIdx = 0; fIdx < faces.length; fIdx++) {
+        const cyl = faces[fIdx];
+        if (!cyl || (cyl.type !== 'cylinder' && cyl.kind !== 'cylinder')) continue;
+        if (cyl.isFullCircle !== true || cyl.isHole !== true) continue;
+        const rawCenter = tmpCenter(cyl);
+        const rawNormal = tmpNormal({ normal: cyl.axis || cyl.normal });
+        if (!rawCenter || !rawNormal) continue;
+        const worldPair = _transformFeatureToWorld(rawCenter, rawNormal, b.mesh);
+        out.push({
+          type: 'circle',
+          isHole: true,
+          isClosed: true,
+          isFullCircle: true,
+          diameter: Number(cyl.diameter) || (Number(cyl.radius) > 0 ? Number(cyl.radius) * 2 : 0),
+          radius: Number(cyl.radius) || 0,
+          center: worldPair.center,
+          normal: worldPair.normal,
+          bodyId: b.id !== undefined ? b.id : bIdx
+        });
+      }
+    }
+
     return out;
   }
 
@@ -304,7 +421,7 @@ export function createBlueprintSvgEngine(deps = {}) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
   }
 
-  function _getPrimarySectionPlaneSpec() {
+  function _getActiveSectionPlaneSpecs() {
     /** @type {THREE.Plane[]} */
     let planes = [];
     if (typeof deps.getActiveSectionPlanes === 'function') {
@@ -313,10 +430,56 @@ export function createBlueprintSvgEngine(deps = {}) {
       planes = deps.sectionEngine.getActiveSectionPlanes() || [];
     } else if (store.get('isSectionActive') === true && store.get('sectionPlane')) {
       planes = [store.get('sectionPlane')];
+      const sec2 = store.get('secondarySectionPlane');
+      if (sec2) planes.push(sec2);
     }
-    const p = planes.find((pl) => pl && pl.normal && typeof pl.constant === 'number');
-    if (!p) return null;
-    return { normal: [p.normal.x, p.normal.y, p.normal.z], constant: p.constant };
+    const specs = [];
+    for (let i = 0; i < planes.length; i++) {
+      const p = planes[i];
+      if (!p || !p.normal || typeof p.constant !== 'number') continue;
+      specs.push({ normal: [p.normal.x, p.normal.y, p.normal.z], constant: p.constant });
+    }
+    return specs;
+  }
+
+  function _getPrimarySectionPlaneSpec() {
+    const specs = _getActiveSectionPlaneSpecs();
+    return specs.length > 0 ? specs[0] : null;
+  }
+
+  function _computeMaterialHash(bodies) {
+    const parts = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b || b.isHidden === true || b.mesh?.visible === false) continue;
+      const mat = Array.isArray(b.mesh?.material) ? b.mesh.material[0] : b.mesh?.material;
+      const col = mat && mat.color && typeof mat.color.getHexString === 'function' ? mat.color.getHexString() : '';
+      const op = mat && typeof mat.opacity === 'number' ? mat.opacity.toFixed(2) : '1';
+      parts.push(`${i}:${col}:${op}`);
+    }
+    return parts.join(',');
+  }
+
+  function _resolveEffectiveUpVector(upAxisId) {
+    if (String(upAxisId || '').toUpperCase() === 'CUSTOM') {
+      const ctrl = deps.upAxisController || store.get('upAxisController');
+      const v = ctrl && typeof ctrl.getEffectiveUpVector === 'function' ? ctrl.getEffectiveUpVector() : null;
+      if (v && typeof v.x === 'number') return [v.x, v.y, v.z];
+    }
+    return null;
+  }
+
+  function _computeIsoCacheKey(modelKey, meta) {
+    const displayMode = typeof deps.getDisplayMode === 'function'
+      ? deps.getDisplayMode()
+      : (store.get('displayMode') || 'shaded_edges');
+    const explodePct = Number(store.get('currentExplodePercent')) || 0;
+    const sectionSpecs = Array.isArray(meta.sectionPlanes)
+      ? meta.sectionPlanes
+      : (meta.sectionPlane ? [meta.sectionPlane] : []);
+    const sectionSig = sectionSpecs.map((s) => `${s.normal.map((n) => Number(n).toFixed(3)).join(',')}:${Number(s.constant).toFixed(2)}`).join(';');
+    const matHash = _computeMaterialHash(_getModelBodies());
+    return `${modelKey}|${meta.sheetTheme}|${meta.upAxis}|${meta.frontDir || 'auto'}|${displayMode}|${explodePct}|${sectionSig}|${matHash}`;
   }
 
   function _getResolvedModelFileName() {
@@ -336,11 +499,13 @@ export function createBlueprintSvgEngine(deps = {}) {
   }
 
   function _syncBrandingAndSwSeed() {
+    const brand = brandingStore.get();
     const cap = _getCaptureStudio();
     const capState = typeof cap?.getState === 'function' ? cap.getState() : null;
-    const lsCompany = capState?.snapCompanyName || readLocalPref(BRAND_KEYS.company);
-    const lsEngineer = capState?.snapEngineerName || readLocalPref(BRAND_KEYS.engineer);
-    const lsRev = capState?.snapRevision || readLocalPref(BRAND_KEYS.revision);
+    const lsCompany = brand.company || capState?.snapCompanyName || readLocalPref(BRAND_KEYS.company);
+    const lsEngineer = brand.engineer || capState?.snapEngineerName || readLocalPref(BRAND_KEYS.engineer);
+    const lsRev = brand.revision || capState?.snapRevision || readLocalPref(BRAND_KEYS.revision);
+    const lsNotes = brand.notes || '';
 
     const swMeta = store.get('swMetadata');
     const customProps = swMeta && typeof swMeta === 'object' ? (swMeta.customProperties || swMeta.properties || swMeta) : null;
@@ -363,10 +528,10 @@ export function createBlueprintSvgEngine(deps = {}) {
       studioState.titleBlock.drawnBy = lsEngineer || pickSw(['Author', 'DrawnBy', 'Engineer', 'Drawn By']) || '';
     }
     if (!studioState.titleBlock.checkedBy) {
-      studioState.titleBlock.checkedBy = pickSw(['CheckedBy', 'Checked By', 'ApprovedBy']) || '';
+      studioState.titleBlock.checkedBy = brand.checkedBy || pickSw(['CheckedBy', 'Checked By', 'ApprovedBy']) || '';
     }
     if (studioState.titleBlock.revision === TITLE_BLOCK_VERSION) {
-      const seedRev = pickSw(['Revision', 'Rev']) || (lsRev && lsRev !== 'REV 4.5' ? lsRev : '');
+      const seedRev = pickSw(['Revision', 'Rev']) || (lsRev && lsRev !== 'REV 4.5' && lsRev !== 'A' ? lsRev : '');
       if (seedRev) studioState.titleBlock.revision = seedRev;
     }
     const swDwg = pickSw(['PartNo', 'DrawingNo', 'Number', 'DocumentNumber']);
@@ -382,12 +547,16 @@ export function createBlueprintSvgEngine(deps = {}) {
       if (swFinish) studioState.titleBlock.finishRa = swFinish;
     }
     if (!studioState.titleBlock.notes) {
-      const swNotes = pickSw(['Description', 'Notes', 'Comment']);
+      const swNotes = lsNotes || pickSw(['Description', 'Notes', 'Comment']);
       if (swNotes) studioState.titleBlock.notes = swNotes.slice(0, 72);
     }
   }
 
   function _resolveBrandingLogoDataUrl() {
+    const brand = brandingStore.get();
+    if (brand.logoDataUrl && brand.logoDataUrl.startsWith('data:image/')) {
+      return brand.logoDataUrl;
+    }
     const cap = _getCaptureStudio();
     const capState = typeof cap?.getState === 'function' ? cap.getState() : null;
     const raw = capState?.snapCompanyLogoDataUrl || readLocalPref(BRAND_KEYS.logo) || '';
@@ -486,16 +655,30 @@ export function createBlueprintSvgEngine(deps = {}) {
 
     const isoMode = opts.isoMode || studioState.isoMode;
     const sheetTheme = opts.sheetTheme || studioState.sheetTheme;
-    const rvKey = `${_computeModelKey(_getModelBodies())}|${sheetTheme}|${activeUpAxis}`;
+    const sectionPlanes = opts.sectionPlanes !== undefined
+      ? opts.sectionPlanes
+      : (opts.sectionPlane !== undefined
+        ? (opts.sectionPlane ? [opts.sectionPlane] : [])
+        : _getActiveSectionPlaneSpecs());
+    const sectionPlane = sectionPlanes.length > 0 ? sectionPlanes[0] : null;
+    const frontDir = opts.frontDir !== undefined ? opts.frontDir : studioState.frontDir;
+    const rvKey = _computeIsoCacheKey(_computeModelKey(_getModelBodies()), {
+      sheetTheme,
+      upAxis: activeUpAxis,
+      frontDir,
+      sectionPlane,
+      sectionPlanes
+    });
     const resolvedIsoDataUrl = opts.isoRenderDataUrl
       || (isoMode === 'realview' && cachedIsoRealViewKey === rvKey ? cachedIsoRealViewDataUrl : '');
 
     return {
       ...baseMeta,
+      sheetStyle: opts.sheetStyle || studioState.sheetStyle,
       projection: opts.projection === 'third'
         ? 'third'
         : (opts.projection === 'first' ? 'first' : (studioState.projection === 'third' ? 'third' : 'first')),
-      showHiddenLines: opts.showHiddenLines !== undefined ? Boolean(opts.showHiddenLines) : studioState.showHiddenLines,
+      showHiddenLines: opts.showHiddenLines !== undefined ? Boolean(optionsBool(opts.showHiddenLines)) : studioState.showHiddenLines,
       showCenterlines: opts.showCenterlines !== undefined ? Boolean(opts.showCenterlines) : studioState.showCenterlines,
       showDimensions: opts.showDimensions !== undefined ? Boolean(opts.showDimensions) : studioState.showDimensions,
       showHoleCallouts: opts.showHoleCallouts !== undefined ? Boolean(opts.showHoleCallouts) : studioState.showHoleCallouts,
@@ -505,21 +688,28 @@ export function createBlueprintSvgEngine(deps = {}) {
       orientation: opts.orientation || studioState.orientation,
       scaleOverride: opts.scaleOverride !== undefined ? opts.scaleOverride : studioState.scaleOverride,
       upAxis: activeUpAxis,
-      frontDir: opts.frontDir !== undefined ? opts.frontDir : studioState.frontDir,
+      frontDir,
       enabledViews: mergedViews,
       isoMode,
       isoRenderDataUrl: resolvedIsoDataUrl,
       lineWeightPreset: opts.lineWeightPreset || studioState.lineWeightPreset,
       sheetTheme,
-      sectionPlane: opts.sectionPlane !== undefined ? opts.sectionPlane : _getPrimarySectionPlaneSpec(),
+      sectionPlane,
+      sectionPlanes,
       edgeFeatures: Array.isArray(opts.edgeFeatures) ? _sanitizeEdgeFeaturesForBlueprint(opts.edgeFeatures) : _getEdgeFeatures(),
       companyLogoDataUrl: opts.companyLogoDataUrl !== undefined ? opts.companyLogoDataUrl : _resolveBrandingLogoDataUrl(),
       titleBlock: mergedTb
     };
   }
 
+  /** @param {any} v */
+  function optionsBool(v) {
+    return Boolean(v);
+  }
+
   /**
-   * Temporarily subtracts active explode offset without zeroing assembled transforms.
+   * Temporarily restore exact `b.homePosition` (avoiding floor-clamp residual drift)
+   * or subtract active explode offset when `homePosition` is absent.
    * @template T
    * @param {() => T} fn
    * @returns {T}
@@ -534,19 +724,67 @@ export function createBlueprintSvgEngine(deps = {}) {
     for (let i = 0; i < bodies.length; i++) {
       const b = bodies[i];
       if (!b || !b.mesh) continue;
-      if (explodeFactor > 0 && b.explodeOffset && typeof b.explodeOffset.x === 'number') {
-        saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
-        b.mesh.position.set(
-          b.mesh.position.x - b.explodeOffset.x * explodeFactor,
-          b.mesh.position.y - b.explodeOffset.y * explodeFactor,
-          b.mesh.position.z - b.explodeOffset.z * explodeFactor
-        );
+      if (explodeFactor > 0) {
+        if (b.homePosition && typeof b.homePosition.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.copy(b.homePosition);
+        } else if (b.explodeOffset && typeof b.explodeOffset.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.set(
+            b.mesh.position.x - b.explodeOffset.x * explodeFactor,
+            b.mesh.position.y - b.explodeOffset.y * explodeFactor,
+            b.mesh.position.z - b.explodeOffset.z * explodeFactor
+          );
+        }
       }
       b.mesh.updateMatrixWorld(true);
     }
 
     try {
       return fn();
+    } finally {
+      for (let i = 0; i < saved.length; i++) {
+        saved[i].mesh.position.copy(saved[i].pos);
+        saved[i].mesh.updateMatrixWorld(true);
+      }
+    }
+  }
+
+  /**
+   * Async version of `_withAssembledBodyTransforms` so RealView Iso capture and
+   * orthographic HLR share the exact same assembled body positions.
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  async function _withAssembledBodyTransformsAsync(fn) {
+    /** @type {Array<{ mesh: THREE.Mesh, pos: THREE.Vector3 }>} */
+    const saved = [];
+    const explodePct = Number(store.get('currentExplodePercent')) || 0;
+    const explodeFactor = explodePct > 0 ? (explodePct / 100.0) : 0;
+    const bodies = _getModelBodies();
+
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      if (!b || !b.mesh) continue;
+      if (explodeFactor > 0) {
+        if (b.homePosition && typeof b.homePosition.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.copy(b.homePosition);
+        } else if (b.explodeOffset && typeof b.explodeOffset.x === 'number') {
+          saved.push({ mesh: b.mesh, pos: b.mesh.position.clone() });
+          b.mesh.position.set(
+            b.mesh.position.x - b.explodeOffset.x * explodeFactor,
+            b.mesh.position.y - b.explodeOffset.y * explodeFactor,
+            b.mesh.position.z - b.explodeOffset.z * explodeFactor
+          );
+        }
+      }
+      b.mesh.updateMatrixWorld(true);
+    }
+
+    try {
+      return await fn();
     } finally {
       for (let i = 0; i < saved.length; i++) {
         saved[i].mesh.position.copy(saved[i].pos);
@@ -569,7 +807,10 @@ export function createBlueprintSvgEngine(deps = {}) {
     return JSON.stringify({
       modelKey: _computeModelKey(bodies),
       unit: store.get('currentUnit') || 'mm',
-      section: _getPrimarySectionPlaneSpec(),
+      sections: _getActiveSectionPlaneSpecs(),
+      displayMode: typeof deps.getDisplayMode === 'function' ? deps.getDisplayMode() : (store.get('displayMode') || 'shaded_edges'),
+      explode: Number(store.get('currentExplodePercent')) || 0,
+      matHash: _computeMaterialHash(bodies),
       state: studioState
     });
   }
@@ -682,7 +923,8 @@ export function createBlueprintSvgEngine(deps = {}) {
   }
 
   /**
-   * Capture a matching Isometric RealView render once per (modelKey, sheetTheme, upAxis).
+   * Capture a matching Isometric RealView render keyed by model, theme, axis,
+   * front direction, section state, display mode, explode percent, and material hash.
    * @param {Record<string, any>} meta
    * @param {string} modelKey
    */
@@ -692,14 +934,19 @@ export function createBlueprintSvgEngine(deps = {}) {
       return meta.isoRenderDataUrl;
     }
     if (typeof deps.captureIsoRealViewRender !== 'function') return '';
-    const cacheKey = `${modelKey}|${meta.sheetTheme}|${meta.upAxis}`;
+    const cacheKey = _computeIsoCacheKey(modelKey, meta);
     if (cachedIsoRealViewKey === cacheKey && cachedIsoRealViewDataUrl) {
       return cachedIsoRealViewDataUrl;
     }
     try {
       const url = await deps.captureIsoRealViewRender({
         sheetTheme: meta.sheetTheme,
-        upAxis: meta.upAxis
+        upAxis: meta.upAxis,
+        upVector: _resolveEffectiveUpVector(meta.upAxis),
+        frontDir: meta.frontDir,
+        sectionPlane: meta.sectionPlane,
+        sectionPlanes: meta.sectionPlanes,
+        bypassDrawerInset: true
       });
       if (typeof url === 'string' && url.startsWith('data:image/')) {
         cachedIsoRealViewKey = cacheKey;
@@ -713,7 +960,68 @@ export function createBlueprintSvgEngine(deps = {}) {
   }
 
   /**
+   * Render a crisp 4-View RealView 3D Shaded Engineering Sheet using unified brandingStore
+   * and captureOverlays helpers (ISO 5457 border, overall dimensions, ISO 7200 footer).
+   * @param {Record<string, any>} [opts]
+   */
+  async function _renderShadedFourViewDataUrl(opts = {}) {
+    const meta = _buildBlueprintMeta(opts);
+    const projStd = meta.projection === 'third' ? 'asme' : 'iso';
+    const brand = brandingStore.get();
+    const logoDataUrl = meta.companyLogoDataUrl || brand.logoDataUrl || '';
+
+    if (typeof deps.captureShadedFourViewSheet === 'function') {
+      const url = await deps.captureShadedFourViewSheet({
+        ...meta,
+        projectionStandard: projStd,
+        companyName: meta.titleBlock.company,
+        engineer: meta.titleBlock.drawnBy,
+        revision: meta.titleBlock.revision,
+        note: meta.titleBlock.notes,
+        logoDataUrl,
+        overlayHelpers: {
+          drawArchitecturalFooterBar,
+          drawSheetBorderAndGrid,
+          drawOverallViewDimensions,
+          drawProjectionSymbol,
+          drawQrPassportCornerBadge
+        }
+      });
+      if (typeof url === 'string' && url) {
+        lastShadedFourViewDataUrl = url;
+        return url;
+      }
+    }
+
+    const cap = _getCaptureStudio();
+    if (cap && typeof cap.executeEngineeringExport === 'function') {
+      const url = await cap.executeEngineeringExport('memory', '', {
+        fourView: true,
+        titleBlockMode: 'full',
+        projectionStandard: projStd,
+        autoOverallDims: Boolean(meta.showDimensions),
+        includeQR: Boolean(meta.includeQR),
+        sheetTheme: meta.sheetTheme === 'dark' ? 'dark_studio' : 'match',
+        companyName: meta.titleBlock.company,
+        drawnBy: meta.titleBlock.drawnBy,
+        revision: meta.titleBlock.revision,
+        note: meta.titleBlock.notes,
+        logoDataUrl,
+        scale: 2
+      });
+      if (typeof url === 'string' && url) {
+        lastShadedFourViewDataUrl = url;
+        return url;
+      }
+    }
+
+    return '';
+  }
+
+  /**
    * Generate `{ svg, doc }` asynchronously via Web Worker (with sync fallback).
+   * Wraps both RealView Iso capture and HLR serialization inside `_withAssembledBodyTransformsAsync`
+   * so orthographic views and the RealView Iso inset always share identical assembled poses.
    * @param {Record<string, any>} [options]
    */
   async function generateBlueprintDocumentAsync(options = {}) {
@@ -726,53 +1034,56 @@ export function createBlueprintSvgEngine(deps = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const meta = _buildBlueprintMeta(opts);
     const modelKey = _computeModelKey(bodies);
-    if (meta.isoMode === 'realview') {
-      const rvUrl = await _resolveIsoRealViewDataUrl(meta, modelKey);
-      if (rvUrl) meta.isoRenderDataUrl = rvUrl;
-    }
 
-    const worker = _getBlueprintWorker();
-    if (!worker) {
-      return generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl });
-    }
+    return _withAssembledBodyTransformsAsync(async () => {
+      if (meta.isoMode === 'realview') {
+        const rvUrl = await _resolveIsoRealViewDataUrl(meta, modelKey);
+        if (rvUrl) meta.isoRenderDataUrl = rvUrl;
+      }
 
-    const needsGeometry = !modelKey || modelKey !== lastCachedWorkerModelKey;
-    const { serialized, bodyMatrices, transferables } = _serializeBodiesForWorker(needsGeometry);
-    if (bodyMatrices.length === 0) return null;
+      const worker = _getBlueprintWorker();
+      if (!worker) {
+        return generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl });
+      }
 
-    return new Promise((resolve) => {
-      const id = ++bpReqCounter;
-      bpPendingRequests.set(id, {
-        resolve: (/** @type {{ svg: string|null, doc: any }|null} */ res) => {
-          lastCachedWorkerModelKey = modelKey;
-          if (res && res.svg) {
-            lastBlueprintSvg = res.svg;
-            lastBlueprintDoc = res.doc || null;
-            lastGeneratedStateKey = _computeStateSignature(bodies);
+      const needsGeometry = !modelKey || modelKey !== lastCachedWorkerModelKey;
+      const { serialized, bodyMatrices, transferables } = _serializeBodiesForWorker(needsGeometry);
+      if (bodyMatrices.length === 0) return null;
+
+      return new Promise((resolve) => {
+        const id = ++bpReqCounter;
+        bpPendingRequests.set(id, {
+          resolve: (/** @type {{ svg: string|null, doc: any }|null} */ res) => {
+            lastCachedWorkerModelKey = modelKey;
+            if (res && res.svg) {
+              lastBlueprintSvg = res.svg;
+              lastBlueprintDoc = res.doc || null;
+              lastGeneratedStateKey = _computeStateSignature(bodies);
+            }
+            resolve(res);
+          },
+          reject: () => {
+            lastCachedWorkerModelKey = '';
+            resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
           }
-          resolve(res);
-        },
-        reject: () => {
+        });
+        try {
+          worker.postMessage({
+            type: 'GENERATE_BLUEPRINT',
+            id,
+            payload: {
+              modelKey,
+              bodies: needsGeometry ? serialized : undefined,
+              bodyMatrices,
+              meta
+            }
+          }, transferables);
+        } catch (_) {
+          bpPendingRequests.delete(id);
           lastCachedWorkerModelKey = '';
           resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
         }
       });
-      try {
-        worker.postMessage({
-          type: 'GENERATE_BLUEPRINT',
-          id,
-          payload: {
-            modelKey,
-            bodies: needsGeometry ? serialized : undefined,
-            bodyMatrices,
-            meta
-          }
-        }, transferables);
-      } catch (_) {
-        bpPendingRequests.delete(id);
-        lastCachedWorkerModelKey = '';
-        resolve(generateBlueprintDocument({ ...opts, isoRenderDataUrl: meta.isoRenderDataUrl }));
-      }
     });
   }
 
@@ -945,11 +1256,37 @@ export function createBlueprintSvgEngine(deps = {}) {
     if (isExportInProgress) return false;
     isExportInProgress = true;
     try {
+      const ext = String(format || 'png').toLowerCase();
+      const effectiveStyle = (options && options.sheetStyle) || studioState.sheetStyle;
+
+      if (effectiveStyle === 'shaded_4view' && (ext === 'pdf' || ext === 'svg' || ext === 'dxf')) {
+        _showToast(VECTOR_EXPORT_DISABLED_TOOLTIP);
+        return false;
+      }
+
+      const safeFilename = _buildDefaultExportFilename(ext, filename);
+
+      if (effectiveStyle === 'shaded_4view' && ext === 'png') {
+        const pngDataUrl = lastShadedFourViewDataUrl || await _renderShadedFourViewDataUrl(options || {});
+        if (!pngDataUrl) return false;
+        const sent = _postHost({
+          type: 'SAVE_SNAPSHOT',
+          action: 'SAVE_SNAPSHOT',
+          format: 'png',
+          data: pngDataUrl,
+          defaultName: safeFilename
+        });
+        if (sent) {
+          _showToast('Opening Save dialog...');
+        } else {
+          _triggerBrowserDownload(pngDataUrl, safeFilename);
+          _showToast(`Blueprint exported (${safeFilename})`);
+        }
+        return true;
+      }
+
       const result = await _resolveExportDocAndSvg(options);
       if (!result || !result.svg) return false;
-
-      const ext = String(format || 'png').toLowerCase();
-      const safeFilename = _buildDefaultExportFilename(ext, filename);
 
       if (ext === 'dxf') {
         const dxfString = buildBlueprintDxf(result.doc);
@@ -962,13 +1299,16 @@ export function createBlueprintSvgEngine(deps = {}) {
           data: dxfString,
           mimeType: 'application/dxf'
         };
-        if (!_postHost(hostMsg)) {
+        const sent = _postHost(hostMsg);
+        if (sent) {
+          _showToast('Opening Save dialog...');
+        } else {
           const dxfUrl = typeof Blob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
             ? URL.createObjectURL(new Blob([dxfString], { type: 'application/dxf' }))
             : 'data:application/dxf;charset=utf-8,' + encodeURIComponent(dxfString);
           _triggerBrowserDownload(dxfUrl, safeFilename);
+          _showToast(`CAD DXF exported (${safeFilename})`);
         }
-        _showToast(`CAD DXF exported (${safeFilename})`);
         return true;
       }
 
@@ -990,11 +1330,13 @@ export function createBlueprintSvgEngine(deps = {}) {
         defaultName: safeFilename
       };
 
-      if (!_postHost(hostMsg)) {
+      const sent = _postHost(hostMsg);
+      if (sent) {
+        _showToast('Opening Save dialog...');
+      } else {
         _triggerBrowserDownload(payloadDataUrl, safeFilename);
+        _showToast(`Blueprint exported (${safeFilename})`);
       }
-
-      _showToast(`Blueprint exported (${safeFilename})`);
       return true;
     } finally {
       isExportInProgress = false;
@@ -1010,10 +1352,17 @@ export function createBlueprintSvgEngine(deps = {}) {
     if (isExportInProgress) return false;
     isExportInProgress = true;
     try {
-      const result = await _resolveExportDocAndSvg(options);
-      if (!result || !result.svg) return false;
+      const effectiveStyle = (options && options.sheetStyle) || studioState.sheetStyle;
+      let pngDataUrl = '';
+      if (effectiveStyle === 'shaded_4view') {
+        pngDataUrl = lastShadedFourViewDataUrl || await _renderShadedFourViewDataUrl(options || {});
+      } else {
+        const result = await _resolveExportDocAndSvg(options);
+        if (!result || !result.svg) return false;
+        pngDataUrl = await convertSvgToPngDataUrl(result.svg, result.doc);
+      }
+      if (!pngDataUrl) return false;
 
-      const pngDataUrl = await convertSvgToPngDataUrl(result.svg, result.doc);
       const sent = _postHost({
         type: 'COPY_SNAPSHOT_CLIPBOARD',
         action: 'COPY_SNAPSHOT_CLIPBOARD',
@@ -1021,7 +1370,7 @@ export function createBlueprintSvgEngine(deps = {}) {
         data: pngDataUrl
       });
       if (sent) {
-        _showToast('Blueprint PNG copied to clipboard');
+        _showToast('Copying Blueprint PNG...');
         return true;
       }
 
@@ -1042,8 +1391,15 @@ export function createBlueprintSvgEngine(deps = {}) {
     }
   }
 
+  function _clampPanBounds() {
+    const maxPan = 900 * Math.max(1, studioState.zoom);
+    studioState.panX = Math.max(-maxPan, Math.min(maxPan, studioState.panX));
+    studioState.panY = Math.max(-maxPan, Math.min(maxPan, studioState.panY));
+  }
+
   /** Apply zoom/pan transform to `#blueprint-preview-stage` and update `#bp-zoom-readout`. */
   function _applyStageTransform() {
+    _clampPanBounds();
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
     const stage = document.getElementById('blueprint-preview-stage');
     if (stage && stage.style) {
@@ -1056,7 +1412,7 @@ export function createBlueprintSvgEngine(deps = {}) {
   }
 
   /**
-   * Clamp and apply canvas zoom (`0.5 .. 4.0`). Optionally zooms smoothly around `(clientX, clientY)`.
+   * Clamp and apply canvas zoom (`0.25 .. 4.0`). Optionally zooms smoothly around `(clientX, clientY)`.
    * @param {number} nextZoom
    * @param {number} [anchorClientX]
    * @param {number} [anchorClientY]
@@ -1088,12 +1444,26 @@ export function createBlueprintSvgEngine(deps = {}) {
     return setZoom(studioState.zoom / 1.2);
   }
 
+  /** Fit the active sheet cleanly inside `#bp-stage-viewport` (distinct from true 100% 1:1 CSS scale). */
   function resetZoomAndPan() {
-    studioState.zoom = 1;
+    let fitZoom = 1;
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const vp = document.getElementById('bp-stage-viewport');
+      if (vp && typeof vp.getBoundingClientRect === 'function') {
+        const rect = vp.getBoundingClientRect();
+        const paper = resolvePaperSpec(studioState.paperSize, studioState.orientation);
+        if (rect.width > 40 && rect.height > 40 && paper.svgWidth > 0 && paper.svgHeight > 0) {
+          const padW = Math.max(20, rect.width - 32);
+          const padH = Math.max(20, rect.height - 32);
+          fitZoom = Math.max(MIN_STAGE_ZOOM, Math.min(1.0, Math.min(padW / paper.svgWidth, padH / paper.svgHeight)));
+        }
+      }
+    }
+    studioState.zoom = fitZoom;
     studioState.panX = 0;
     studioState.panY = 0;
     _applyStageTransform();
-    return { zoom: 1, panX: 0, panY: 0 };
+    return { zoom: fitZoom, panX: 0, panY: 0 };
   }
 
   function setZoomActualSize() {
@@ -1121,6 +1491,19 @@ export function createBlueprintSvgEngine(deps = {}) {
       const el = /** @type {HTMLInputElement|HTMLSelectElement|null} */ (document.getElementById(id));
       if (el && el.value !== val) el.value = val;
     };
+
+    const isShaded4View = studioState.sheetStyle === 'shaded_4view';
+    setSeg('btn-bp-style-vector', !isShaded4View);
+    setSeg('btn-bp-style-shaded', isShaded4View);
+
+    const vectorExportIds = ['btn-bp-export-pdf', 'btn-bp-export-svg', 'btn-bp-export-dxf'];
+    for (const id of vectorExportIds) {
+      const btn = /** @type {HTMLButtonElement|null} */ (document.getElementById(id));
+      if (btn) {
+        btn.disabled = isShaded4View;
+        btn.title = isShaded4View ? VECTOR_EXPORT_DISABLED_TOOLTIP : '';
+      }
+    }
 
     const isThird = studioState.projection === 'third';
     setSeg('btn-bp-proj-first', !isThird);
@@ -1203,7 +1586,13 @@ export function createBlueprintSvgEngine(deps = {}) {
    */
   function setStudioOptions(overrides) {
     if (!overrides || typeof overrides !== 'object') return;
-    if (overrides.projection === 'first' || overrides.projection === 'third') studioState.projection = overrides.projection;
+    if (overrides.sheetStyle === 'vector_hlr' || overrides.sheetStyle === 'shaded_4view') {
+      studioState.sheetStyle = overrides.sheetStyle;
+    }
+    if (overrides.projection === 'first' || overrides.projection === 'third') {
+      studioState.projection = overrides.projection;
+      brandingStore.set({ projectionStandard: overrides.projection === 'third' ? 'asme' : 'iso' });
+    }
     if (typeof overrides.showHiddenLines === 'boolean') studioState.showHiddenLines = overrides.showHiddenLines;
     if (typeof overrides.showCenterlines === 'boolean') studioState.showCenterlines = overrides.showCenterlines;
     if (typeof overrides.showDimensions === 'boolean') studioState.showDimensions = overrides.showDimensions;
@@ -1250,10 +1639,36 @@ export function createBlueprintSvgEngine(deps = {}) {
     syncStudioControls();
 
     const stage = typeof document !== 'undefined' ? document.getElementById('blueprint-preview-stage') : null;
+    if (studioState.sheetStyle === 'shaded_4view') {
+      const seq = ++previewSeq;
+      _setCanvasLoading(true, '');
+      return _renderShadedFourViewDataUrl()
+        .then((url) => {
+          if (seq !== previewSeq) return url;
+          _setCanvasLoading(false, url ? '' : 'Unable to render 3D shaded 4-view sheet.');
+          if (url && stage) {
+            stage.innerHTML = `<img src="${escapeXml(url)}" alt="3D Shaded 4-View Engineering Sheet" style="max-width:100%;height:auto;display:block;" />`;
+          }
+          syncStudioControls();
+          return url || null;
+        })
+        .catch((err) => {
+          if (seq === previewSeq) {
+            _setCanvasLoading(false, err instanceof Error ? err.message : 'Shaded sheet generation failed');
+          }
+          return null;
+        });
+    }
+
     const activeUpAxis = studioState.upAxis !== 'auto'
       ? studioState.upAxis
       : (typeof deps.getUpAxis === 'function' ? deps.getUpAxis() : (store.get('effectiveUpAxis') || 'Y'));
-    const rvKey = `${_computeModelKey(_getModelBodies())}|${studioState.sheetTheme}|${activeUpAxis}`;
+    const rvKey = _computeIsoCacheKey(_computeModelKey(_getModelBodies()), {
+      sheetTheme: studioState.sheetTheme,
+      upAxis: activeUpAxis,
+      frontDir: studioState.frontDir,
+      sectionPlanes: _getActiveSectionPlaneSpecs()
+    });
     const needsAsyncRealView = studioState.isoMode === 'realview'
       && typeof deps.captureIsoRealViewRender === 'function'
       && !(cachedIsoRealViewKey === rvKey && cachedIsoRealViewDataUrl);
@@ -1308,6 +1723,13 @@ export function createBlueprintSvgEngine(deps = {}) {
       studioState.sidebarCollapsed = !studioState.sidebarCollapsed;
       syncStudioControls();
     });
+    bindClick('btn-bp-close', () => closeBlueprintPreview());
+    bindClick('btn-bp-style-vector', () => refreshBlueprintPreview({ sheetStyle: 'vector_hlr' }));
+    bindClick('btn-bp-style-shaded', () => refreshBlueprintPreview({ sheetStyle: 'shaded_4view' }));
+    bindClick('btn-bp-proj-first', () => refreshBlueprintPreview({ projection: 'first' }));
+    bindClick('btn-bp-proj-third', () => refreshBlueprintPreview({ projection: 'third' }));
+    bindClick('btn-bp-hlr-dashed', () => refreshBlueprintPreview({ showHiddenLines: true }));
+    bindClick('btn-bp-hlr-clean', () => refreshBlueprintPreview({ showHiddenLines: false }));
 
     bindClick('btn-bp-paper-a4', () => refreshBlueprintPreview({ paperSize: 'A4' }));
     bindClick('btn-bp-paper-a3', () => refreshBlueprintPreview({ paperSize: 'A3' }));
@@ -1345,7 +1767,17 @@ export function createBlueprintSvgEngine(deps = {}) {
     ];
     for (const [id, key] of viewMap) {
       on(document.getElementById(id), 'change', (/** @type {any} */ e) => {
-        refreshBlueprintPreview({ enabledViews: { [key]: Boolean(e?.target?.checked) } });
+        const nextChecked = Boolean(e?.target?.checked);
+        if (!nextChecked) {
+          const activeCount = Object.values(studioState.enabledViews).filter(Boolean).length;
+          const wasOn = Boolean(studioState.enabledViews[/** @type {keyof typeof studioState.enabledViews} */ (key)]);
+          if (wasOn && activeCount <= 1) {
+            if (e?.target) e.target.checked = true;
+            _showToast('At least 1 view is required');
+            return;
+          }
+        }
+        refreshBlueprintPreview({ enabledViews: { [key]: nextChecked } });
       });
     }
 
@@ -1388,12 +1820,46 @@ export function createBlueprintSvgEngine(deps = {}) {
       on(document.getElementById(id), 'input', (/** @type {any} */ e) => {
         const val = String(e?.target?.value ?? '');
         studioState.titleBlock[/** @type {keyof typeof studioState.titleBlock} */ (field)] = val;
-        if (field === 'company') writeLocalPref(BRAND_KEYS.company, val);
-        if (field === 'drawnBy') writeLocalPref(BRAND_KEYS.engineer, val);
-        if (field === 'revision') writeLocalPref(BRAND_KEYS.revision, val);
+        if (field === 'company') {
+          writeLocalPref(BRAND_KEYS.company, val);
+          brandingStore.set({ company: val });
+        }
+        if (field === 'drawnBy') {
+          writeLocalPref(BRAND_KEYS.engineer, val);
+          brandingStore.set({ engineer: val });
+        }
+        if (field === 'revision') {
+          writeLocalPref(BRAND_KEYS.revision, val);
+          brandingStore.set({ revision: val });
+        }
+        if (field === 'notes') {
+          brandingStore.set({ notes: val });
+        }
         scheduleTitleBlockRefresh();
       });
     }
+
+    bindClick('btn-bp-logo-upload', () => {
+      document.getElementById('bp-brand-logo-input')?.click?.();
+    });
+    on(document.getElementById('bp-brand-logo-input'), 'change', (/** @type {any} */ e) => {
+      const file = e?.target?.files?.[0];
+      if (!file || typeof FileReader === 'undefined') return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string' && reader.result.startsWith('data:image/')) {
+          brandingStore.set({ logoDataUrl: reader.result });
+          writeLocalPref(BRAND_KEYS.logo, reader.result);
+          refreshBlueprintPreview();
+        }
+      };
+      reader.readAsDataURL(file);
+    });
+    bindClick('btn-bp-logo-clear', () => {
+      brandingStore.clearLogo();
+      writeLocalPref(BRAND_KEYS.logo, '');
+      refreshBlueprintPreview();
+    });
 
     bindClick('btn-bp-zoom-out', () => zoomOut());
     bindClick('btn-bp-zoom-in', () => zoomIn());
@@ -1401,6 +1867,9 @@ export function createBlueprintSvgEngine(deps = {}) {
     bindClick('btn-bp-zoom-100', () => setZoomActualSize());
 
     bindClick('btn-bp-copy-png', () => { copyBlueprintPng(); });
+    bindClick('btn-bp-export-png', () => { downloadBlueprint('png'); });
+    bindClick('btn-bp-export-pdf', () => { downloadBlueprint('pdf'); });
+    bindClick('btn-bp-export-svg', () => { downloadBlueprint('svg'); });
     bindClick('btn-bp-export-dxf', () => { downloadBlueprint('dxf'); });
 
     const viewport = document.getElementById('bp-stage-viewport');
@@ -1412,13 +1881,27 @@ export function createBlueprintSvgEngine(deps = {}) {
       }, { passive: false });
 
       let dragging = false;
+      let activePointerId = -1;
       let startX = 0;
       let startY = 0;
       let startPanX = 0;
       let startPanY = 0;
+      const stopDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        if (activePointerId >= 0 && typeof viewport.releasePointerCapture === 'function') {
+          try { viewport.releasePointerCapture(activePointerId); } catch (_) {}
+        }
+        activePointerId = -1;
+        viewport.classList?.remove('is-panning');
+      };
       on(viewport, 'pointerdown', (/** @type {PointerEvent} */ e) => {
         if (e.button !== 0) return;
         dragging = true;
+        activePointerId = typeof e.pointerId === 'number' ? e.pointerId : -1;
+        if (activePointerId >= 0 && typeof viewport.setPointerCapture === 'function') {
+          try { viewport.setPointerCapture(activePointerId); } catch (_) {}
+        }
         startX = e.clientX;
         startY = e.clientY;
         startPanX = studioState.panX;
@@ -1431,11 +1914,8 @@ export function createBlueprintSvgEngine(deps = {}) {
         studioState.panY = startPanY + (e.clientY - startY);
         _applyStageTransform();
       });
-      on(window, 'pointerup', () => {
-        if (!dragging) return;
-        dragging = false;
-        viewport.classList?.remove('is-panning');
-      });
+      on(window, 'pointerup', stopDrag);
+      on(window, 'pointercancel', stopDrag);
     }
   }
 
@@ -1472,6 +1952,7 @@ export function createBlueprintSvgEngine(deps = {}) {
     lastCachedWorkerModelKey = '';
     cachedIsoRealViewKey = '';
     cachedIsoRealViewDataUrl = '';
+    lastShadedFourViewDataUrl = '';
     lastBlueprintSvg = null;
     lastBlueprintDoc = null;
     lastGeneratedStateKey = '';
@@ -1514,6 +1995,33 @@ export function createBlueprintSvgEngine(deps = {}) {
     studioState.titleBlock.title = '';
     studioState.titleBlock.material = '';
     clearWorkerCache();
+  }));
+  unsubscribers.push(brandingStore.subscribe((snap, changedKeys) => {
+    let dirty = false;
+    if (changedKeys.includes('company') && studioState.titleBlock.company !== snap.company) {
+      studioState.titleBlock.company = snap.company;
+      dirty = true;
+    }
+    if (changedKeys.includes('engineer') && studioState.titleBlock.drawnBy !== snap.engineer) {
+      studioState.titleBlock.drawnBy = snap.engineer;
+      dirty = true;
+    }
+    if (changedKeys.includes('revision') && studioState.titleBlock.revision !== snap.revision) {
+      studioState.titleBlock.revision = snap.revision;
+      dirty = true;
+    }
+    if (changedKeys.includes('notes') && studioState.titleBlock.notes !== snap.notes) {
+      studioState.titleBlock.notes = snap.notes;
+      dirty = true;
+    }
+    if (changedKeys.includes('projectionStandard')) {
+      const nextProj = snap.projectionStandard === 'asme' ? 'third' : 'first';
+      if (studioState.projection !== nextProj) {
+        studioState.projection = nextProj;
+        dirty = true;
+      }
+    }
+    if (dirty) syncStudioControls();
   }));
 
   return {

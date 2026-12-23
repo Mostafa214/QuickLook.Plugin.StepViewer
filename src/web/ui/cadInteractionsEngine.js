@@ -151,13 +151,24 @@ function roundTo(num, decimals) {
   return Math.round(n * factor) / factor;
 }
 
-/** @param {any} body */
-function computeBodyUnitMassG(body) {
+/** @param {any} body @param {any} [materialsEngine] */
+function computeBodyUnitMassG(body, materialsEngine = null) {
   if (!body) return 0;
   if (typeof body.massG === 'number' && isFinite(body.massG) && body.massG >= 0) return body.massG;
   if (body.data && typeof body.data.massG === 'number' && isFinite(body.data.massG) && body.data.massG >= 0) return body.data.massG;
   const volMm3 = (body.data && Number(body.data.volumeMm3)) || Number(body.volumeMm3) || 0;
-  const density = Number(body.materialDensity) || (body.data && Number(body.data.materialDensity)) || 0;
+  let density = Number(body.materialDensity) || (body.data && Number(body.data.materialDensity)) || 0;
+  if (!(isFinite(density) && density > 0)) {
+    const engine = materialsEngine || cadStore.get('materialsEngine') || null;
+    if (engine && typeof engine.getBodyDensity === 'function') {
+      const engD = Number(engine.getBodyDensity(body));
+      if (isFinite(engD) && engD > 0) density = engD;
+    }
+  }
+  if (!(isFinite(density) && density > 0)) {
+    const selD = Number(cadStore.get('selectedMaterialDensity'));
+    if (isFinite(selD) && selD > 0) density = selD;
+  }
   if (isFinite(volMm3) && volMm3 !== 0 && isFinite(density) && density > 0) {
     return (Math.abs(volMm3) / 1000.0) * density;
   }
@@ -182,13 +193,14 @@ function isBodyHidden(body) {
 
 /**
  * Build grouped Assembly BOM rows with multi-unit dimensions via cadStore.
- * @param {{ bodies?: any[], unit?: string }} [options]
+ * @param {{ bodies?: any[], unit?: string, materialsEngine?: any }} [options]
  */
 export function buildBomRows(options = {}) {
   const bodies = Array.isArray(options.bodies) ? options.bodies : (cadStore.get('modelBodies') || []);
   const meta = getUnitMeta(options.unit || cadStore.get('currentUnit') || 'mm');
   const activeUnit = meta.id;
   const decimals = meta.decimals;
+  const matEngine = options.materialsEngine || cadStore.get('materialsEngine') || null;
 
   const groupMap = new Map();
   /** @type {any[]} */
@@ -202,9 +214,10 @@ export function buildBomRows(options = {}) {
     const material = getBodyMaterialLabel(b);
     const visible = !isBodyHidden(b);
     const envMm = computeBodyEnvelopeMm(b);
-    const unitMassG = computeBodyUnitMassG(b);
+    const unitMassG = computeBodyUnitMassG(b, matEngine);
 
-    const groupKey = `${name}\u0000${material}\u0000${visible ? '1' : '0'}`;
+    const envKey = `${Math.round(envMm.length * 10)}x${Math.round(envMm.width * 10)}x${Math.round(envMm.height * 10)}`;
+    const groupKey = `${name}\u0000${material}\u0000${visible ? '1' : '0'}\u0000${envKey}`;
     let entry = groupMap.get(groupKey);
     if (!entry) {
       entry = {
@@ -807,8 +820,8 @@ export function createCadInteractions(deps = {}) {
     } else if (actionId === 'copy-name') {
       copyTextHostFirst(body.name ? String(body.name) : 'Unnamed Part');
     } else if (actionId === 'explode-anchor') {
-      if (typeof deps.explodedView?.setExplodeAnchor === 'function') {
-        deps.explodedView.setExplodeAnchor(body.id);
+      if (typeof deps.explodedView?.setAnchorBody === 'function') {
+        deps.explodedView.setAnchorBody(body.id);
       } else {
         store.set('explodeAnchorBodyId', body.id);
       }
@@ -896,7 +909,9 @@ export function createCadInteractions(deps = {}) {
       { id: 'appearance', label: 'Change Appearance...', icon: ICONS.appearance },
       { id: 'copy-name', label: 'Copy Part Name', icon: ICONS.copy }
     ];
-    if (getBodies().length > 1) {
+    const fp = store.get('formatProfile');
+    const isAsm = fp ? Boolean(fp.isAssembly) : getBodies().length > 1;
+    if (isAsm && getBodies().length > 1) {
       bodyActions.push({ id: 'explode-anchor', label: 'Set as Explode Anchor', icon: ICONS.anchor });
     }
     for (const act of bodyActions) {
@@ -963,11 +978,18 @@ export function createCadInteractions(deps = {}) {
   }
 
   // =========================================================================
-  // 2. Alt + Hover X-Ray Ghost
+  // 2. Alt + Hover X-Ray Ghost (routes through MaterialPipeline when present)
   // =========================================================================
   /** @param {any} body */
   function applyHoverGhost(body) {
     if (!body || body.isGhosted === true || isBodyHidden(body)) return false;
+    const pipe = deps.materialPipeline || deps.getMaterialPipeline?.() || store.get('materialPipeline') || null;
+    if (pipe && typeof pipe.setGhostState === 'function') {
+      pipe.setGhostState(body.id, true);
+      activeHoverGhostedBody = body;
+      reqRender(2);
+      return true;
+    }
     const mats = getBodyMaterials(body);
     if (mats.length === 0) return false;
     for (const mat of mats) {
@@ -993,6 +1015,12 @@ export function createCadInteractions(deps = {}) {
     if (!activeHoverGhostedBody) return false;
     const body = activeHoverGhostedBody;
     activeHoverGhostedBody = null;
+    const pipe = deps.materialPipeline || deps.getMaterialPipeline?.() || store.get('materialPipeline') || null;
+    if (pipe && typeof pipe.setGhostState === 'function') {
+      if (!body.isGhosted) pipe.setGhostState(body.id, false);
+      reqRender(2);
+      return true;
+    }
     const mats = getBodyMaterials(body);
     for (const mat of mats) {
       if (!mat) continue;
@@ -1033,7 +1061,7 @@ export function createCadInteractions(deps = {}) {
   // =========================================================================
   /** @param {{ rows?: any[], bodies?: any[], unit?: string, modelName?: string }} [options] */
   function exportBomCsv(options = {}) {
-    const rows = Array.isArray(options.rows) ? options.rows : buildBomRows(options);
+    const rows = Array.isArray(options.rows) ? options.rows : buildBomRows({ materialsEngine: deps.materialsEngine, ...options });
     const hasPartRows = rows.some((r) => r && !r.isTotal);
     if (!hasPartRows) {
       toast('No model bodies loaded to export BOM.', 'warning');
@@ -1041,7 +1069,7 @@ export function createCadInteractions(deps = {}) {
     }
 
     const csv = buildBomCsv(rows);
-    const rawName = options.modelName || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
+    const rawName = options.modelName || store.get('modelName') || store.get('currentLoadedModelName') || deps.getModelName?.() || 'CAD_Model';
     const filename = sanitizeFilename(String(rawName).replace(/\.[^/.]+$/, ''), 'CAD_Model') + '_BOM.csv';
 
     const sent = postHost({
@@ -1082,7 +1110,7 @@ export function createCadInteractions(deps = {}) {
 
   /** @param {{ rows?: any[], bodies?: any[], unit?: string }} [options] */
   async function copyBomTable(options = {}) {
-    const rows = Array.isArray(options.rows) ? options.rows : buildBomRows(options);
+    const rows = Array.isArray(options.rows) ? options.rows : buildBomRows({ materialsEngine: deps.materialsEngine, ...options });
     const hasPartRows = rows.some((r) => r && !r.isTotal);
     if (!hasPartRows) {
       toast('No model bodies loaded to copy BOM.', 'warning');
@@ -1147,6 +1175,9 @@ export function createCadInteractions(deps = {}) {
       null;
 
     if (targetContainer) {
+      const leftDown = { active: false, x: 0, y: 0 };
+      let lastHoverRaycastTs = 0;
+
       addTrackedListener(targetContainer, 'pointerdown', (/** @type {PointerEvent} */ e) => {
         if (!e) return;
         if (e.button === 2) {
@@ -1162,6 +1193,11 @@ export function createCadInteractions(deps = {}) {
           }
         } else {
           isPointerDragging = true;
+          if (e.button === 0) {
+            leftDown.active = true;
+            leftDown.x = e.clientX;
+            leftDown.y = e.clientY;
+          }
           closeContextMenu();
           if (activeHoverGhostedBody) restoreHoverGhost();
         }
@@ -1175,7 +1211,9 @@ export function createCadInteractions(deps = {}) {
             closeContextMenu();
           }
         }
-        if (!isPointerDragging && !rightDown.active && !isMenuOpen && !store.get('isMeasureActive')) {
+        const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        if (!isPointerDragging && !rightDown.active && !isMenuOpen && !store.get('isMeasureActive') && (now - lastHoverRaycastTs >= 60)) {
+          lastHoverRaycastTs = now;
           const hoverHit = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
           if (hoverHit) {
             const faceData = extractHitFaceData(hoverHit);
@@ -1198,7 +1236,37 @@ export function createCadInteractions(deps = {}) {
           // Stop propagation so canvas deselection handlers don't clear selection before contextmenu opens
           e.stopPropagation?.();
         } else {
+          const wasShortLeft = e.button === 0 && leftDown.active && Math.hypot(e.clientX - leftDown.x, e.clientY - leftDown.y) < DRAG_THRESHOLD_PX;
+          leftDown.active = false;
           isPointerDragging = false;
+          if (wasShortLeft) {
+            const modalBlocked = Boolean(
+              deps.activeStateRegistry?.hasBlockingModalOpen?.() ||
+              (typeof document !== 'undefined' && (
+                document.getElementById('blueprint-preview-modal')?.classList?.contains('open') ||
+                document.getElementById('command-palette-modal')?.classList?.contains('open') ||
+                document.getElementById('shortcuts-overlay-modal')?.classList?.contains('open')
+              ))
+            );
+            const toolBusy = Boolean(
+              modalBlocked ||
+              store.get('isMeasureActive') ||
+              store.get('isSectionPickMode') ||
+              store.get('isDraftPickMode') ||
+              store.get('isDraggingSectionGizmo') ||
+              store.get('analysisMode')
+            );
+            if (!toolBusy) {
+              const hitResult = raycastVisibleBody(e.clientX, e.clientY, targetContainer);
+              if (hitResult && hitResult.body) {
+                const faceData = extractHitFaceData(hitResult);
+                if (faceData) lastHoveredFace = faceData;
+                deps.assemblyTree?.selectAndFocusBody?.(hitResult.body.id, { zoom: false });
+              } else {
+                deps.assemblyTree?.clearAllHighlights?.();
+              }
+            }
+          }
         }
       });
 
@@ -1279,7 +1347,12 @@ export function createCadInteractions(deps = {}) {
         ) {
           const cmdOpen = typeof document !== 'undefined' && document.getElementById('command-palette-modal')?.classList?.contains('open');
           const shortOpen = typeof document !== 'undefined' && document.getElementById('shortcuts-overlay-modal')?.classList?.contains('open');
-          if (!cmdOpen && !shortOpen) {
+          const bpOpen = typeof document !== 'undefined' && (
+            document.getElementById('blueprint-preview-modal')?.classList?.contains('open') ||
+            document.getElementById('blueprint-preview-modal')?.style?.display === 'flex'
+          );
+          const regBlocked = Boolean(deps.activeStateRegistry?.hasBlockingModalOpen?.());
+          if (!cmdOpen && !shortOpen && !bpOpen && !regBlocked) {
             if (invokeAlignNormalToFace(lastHoveredFace.worldNormal, lastHoveredFace.hitPoint)) {
               e.preventDefault?.();
               e.stopImmediatePropagation?.();
@@ -1391,7 +1464,7 @@ export function createCadInteractions(deps = {}) {
     restoreHoverGhost,
     raycastVisibleBody,
     computeBodyEnvelopeMm,
-    buildBomRows,
+    buildBomRows: (opts = {}) => buildBomRows({ materialsEngine: deps.materialsEngine, ...opts }),
     buildBomCsv,
     buildBomTsv,
     exportBomCsv,

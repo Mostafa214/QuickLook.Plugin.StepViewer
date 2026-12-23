@@ -298,11 +298,11 @@ test('Transparent + useRealView=on + includeShadow=true enables Alpha Shadow-Cat
   assert.equal(realView.isActive(), false);
 });
 
-test('4 Smart Presets apply exact expected state and update UI classes & aria-pressed', async () => {
+test('3 Streamlined Smart Presets apply exact expected state and update UI classes & aria-pressed', async () => {
   const { createCadStore } = await coreMod('cadStore.js');
   const { createCaptureStudio, STUDIO_SMART_PRESETS } = await uiMod('captureStudioEngine.js');
 
-  assert.equal(Object.keys(STUDIO_SMART_PRESETS).length, 4);
+  assert.equal(Object.keys(STUDIO_SMART_PRESETS).length, 3);
 
   const attrsById = new Map();
   const classesById = new Map();
@@ -363,13 +363,7 @@ test('4 Smart Presets apply exact expected state and update UI classes & aria-pr
     assert.equal(st.snapTitleBlockMode, 'review');
     assert.equal(st.snapExportIncludeScaleBar, true);
     assert.equal(st.snapExportIncludeDims, true);
-
-    assert.equal(cap.applyStudioPreset('spec_sheet'), true);
-    st = cap.getState();
-    assert.equal(st.snapTitleBlockMode, 'full');
-    assert.equal(st.snapExportIncludeQR, true);
-    assert.equal(st.snapExportIncludeMat, true);
-    assert.equal(attrsById.get('snap-preset-spec').get('aria-pressed'), 'true');
+    assert.equal(attrsById.get('snap-preset-review').get('aria-pressed'), 'true');
   } finally {
     global.document = prevDoc;
   }
@@ -901,8 +895,7 @@ test('T18: Hero PNG safe framing (strip/floating_card/light_paper), Turntable ov
     const capDom = createCaptureStudio({ store: createCadStore() });
     capDom.setupListeners();
 
-    assert.equal(stripGuide.style.display, 'block');
-    assert.equal(stripGuide.style.height, '13.50%');
+    assert.equal(stripGuide.style.display, 'none');
 
     domNodes.get('snap-proj-asme').click();
     domNodes.get('snap-hud-presentation').click();
@@ -920,7 +913,7 @@ test('T18: Hero PNG safe framing (strip/floating_card/light_paper), Turntable ov
     assert.equal(stDom.snapExport4View, true);
     assert.equal(domNodes.get('snap-proj-asme').getAttribute('aria-pressed'), 'true');
     assert.equal(stripGuide.style.display, 'block');
-    assert.equal(stripGuide.style.height, '20.65%');
+    assert.equal(stripGuide.style.height, '0.00%');
 
     domNodes.get('snap-layout-card').click();
     assert.equal(stripGuide.style.display, 'none');

@@ -423,7 +423,78 @@ function restoreCameraAndControls(camera, controls, snap) {
  * }} [deps]
  * @param {Record<string, any>} [options]
  */
+const MAX_IPC_ZIP_WARNING_BYTES = 56 * 1024 * 1024;
+
+/**
+ * Multi-angle client shot pack exporter.
+ *
+ * @param {{
+ *   store?: typeof cadStore,
+ *   getCamera?: () => any,
+ *   camera?: any,
+ *   getControls?: () => any,
+ *   controls?: any,
+ *   getModelGroup?: () => any,
+ *   modelGroup?: any,
+ *   getUpAxisController?: () => any,
+ *   upAxisController?: any,
+ *   getModelName?: () => string,
+ *   acquireSession?: (opts?: Record<string, any>) => any,
+ *   renderSingleCapture: (opts: Record<string, any>) => Promise<string>,
+ *   postHostMessage?: (payload: Record<string, any>) => (boolean | void),
+ *   showToast?: (msg: string, level?: string) => void,
+ *   requestRender?: (frames?: number) => void
+ * }} deps
+ * @param {{
+ *   views?: string[],
+ *   includeSpecSheet?: boolean,
+ *   includeFourView?: boolean,
+ *   imageFormat?: 'png'|'jpeg'|'jpg'|'webp'|string,
+ *   format?: 'png'|'jpeg'|'jpg'|'webp'|string,
+ *   width?: number,
+ *   height?: number,
+ *   margin?: number,
+ *   signal?: AbortSignal | null,
+ *   destination?: 'host'|'memory',
+ *   onProgress?: (percent: number, meta?: { viewKey: string, index: number, total: number }) => void,
+ *   fileName?: string,
+ *   modelName?: string,
+ *   partName?: string,
+ *   cadFormat?: string,
+ *   date?: string,
+ *   upAxis?: string,
+ *   projectionStandard?: 'iso'|'asme'|string,
+ *   layoutStyle?: string,
+ *   hudScale?: string,
+ *   sheetTheme?: string,
+ *   autoOverallDims?: boolean,
+ *   fourView?: boolean,
+ *   viewTitleBlockMode?: string,
+ *   unit?: string,
+ *   bbox?: { x: number, y: number, z: number } | null,
+ *   physicalProps?: any,
+ *   bodies?: any[],
+ *   materialName?: string,
+ *   densityGPerCm3?: number,
+ *   volumeMm3?: number,
+ *   massGrams?: number,
+ *   notes?: string
+ * }} [options]
+ */
 export async function exportClientShotPack(deps = /** @type {any} */ ({}), options = {}) {
+  const signal = options.signal || null;
+  if (signal && signal.aborted) {
+    return {
+      cancelled: true,
+      saved: false,
+      dispatchedVia: 'cancelled',
+      fileName: '',
+      zipBytes: new Uint8Array(0),
+      dataUrl: '',
+      entries: []
+    };
+  }
+
   const store = deps.store || cadStore;
   const camera = deps.getCamera?.() || deps.camera || store.get('camera') || null;
   const controls = deps.getControls?.() || deps.controls || store.get('controls') || null;
@@ -461,7 +532,10 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
   const autoOverallDims = options.autoOverallDims !== undefined ? Boolean(options.autoOverallDims) : undefined;
 
   const rawFormat = String(options.imageFormat || options.format || 'png').toLowerCase();
-  const ext = rawFormat === 'jpeg' || rawFormat === 'jpg' ? 'jpg' : (rawFormat === 'webp' ? 'webp' : 'png');
+  const normalizedFormat = rawFormat === 'jpeg' || rawFormat === 'jpg'
+    ? 'jpeg'
+    : (rawFormat === 'webp' ? 'webp' : 'png');
+  const ext = normalizedFormat === 'jpeg' ? 'jpg' : normalizedFormat;
 
   const margin = THREE.MathUtils.clamp(
     typeof options.margin === 'number' && Number.isFinite(options.margin) ? options.margin : 0.15,
@@ -485,8 +559,18 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
 
   const snap = snapshotCameraAndControls(camera, controls);
   const camAny = /** @type {any} */ (camera);
+  /** @type {any} */
+  let sharedSession = null;
 
   try {
+    if (typeof deps.acquireSession === 'function') {
+      sharedSession = deps.acquireSession({
+        ...options,
+        format: normalizedFormat,
+        destination: 'memory'
+      });
+    }
+
     if (controls && 'autoRotate' in controls) {
       controls.autoRotate = false;
     }
@@ -546,11 +630,24 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
     const totalViews = viewList.length;
 
     for (let i = 0; i < totalViews; i++) {
+      if (signal && signal.aborted) {
+        return {
+          cancelled: true,
+          saved: false,
+          dispatchedVia: 'cancelled',
+          fileName: '',
+          zipBytes: new Uint8Array(0),
+          dataUrl: '',
+          entries: []
+        };
+      }
+
       const viewKey = viewList[i];
       const isFourViewKey = viewKey === '4view' || viewKey === 'four_view';
       const isSpecOrFourView = viewKey === 'spec_sheet' || isFourViewKey;
       const dirKey = isSpecOrFourView ? 'iso' : viewKey;
-      const rawDir = (dirKey === 'right' && projectionStandard === 'iso')
+      const isIsoLeftView = dirKey === 'right' && projectionStandard === 'iso';
+      const rawDir = isIsoLeftView
         ? (views.left || (views.right ? views.right.clone().negate() : new THREE.Vector3(-1, 0, 0)))
         : (views[dirKey] || views.iso || new THREE.Vector3(1, 0.85, 1));
       const dir = rawDir.clone().normalize();
@@ -576,14 +673,15 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
         : (options.fourView !== undefined ? Boolean(options.fourView) : false);
       const captureOpts = /** @type {Record<string, any>} */ ({
         ...options,
-        format: ext,
+        format: normalizedFormat,
         destination: 'memory',
         viewKey,
         titleBlockMode: isSpecOrFourView ? 'full' : (options.viewTitleBlockMode || 'none'),
         projectionStandard,
         fourView: useFourView,
         camera,
-        controls
+        controls,
+        sharedSession
       });
       if (layoutStyle !== undefined) captureOpts.layoutStyle = layoutStyle;
       if (hudScale !== undefined) captureOpts.hudScale = hudScale;
@@ -595,11 +693,24 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
       }
 
       const dataUrl = await deps.renderSingleCapture(captureOpts);
+      if (signal && signal.aborted) {
+        return {
+          cancelled: true,
+          saved: false,
+          dispatchedVia: 'cancelled',
+          fileName: '',
+          zipBytes: new Uint8Array(0),
+          dataUrl: '',
+          entries: []
+        };
+      }
       if (typeof dataUrl !== 'string' || !dataUrl) {
         throw new Error(`renderSingleCapture returned empty result for view "${viewKey}"`);
       }
 
-      const entryBase = SHOT_PACK_VIEW_FILENAMES[viewKey] || sanitizeFilename(viewKey, `view_${i + 1}`);
+      const entryBase = isIsoLeftView
+        ? SHOT_PACK_VIEW_FILENAMES.left
+        : (SHOT_PACK_VIEW_FILENAMES[viewKey] || sanitizeFilename(viewKey, `view_${i + 1}`));
       const entryName = `${entryBase}.${ext}`;
       files[entryName] = dataUrlToUint8Array(dataUrl);
 
@@ -639,7 +750,10 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
     });
     files['README_Specs.txt'] = strToU8(readmeText);
 
-    const zipBytes = zipSync(files, { level: 0 });
+    const zipBytes = zipSync(files, { level: 6 });
+    if (zipBytes.length > MAX_IPC_ZIP_WARNING_BYTES) {
+      deps.showToast?.('Shot pack exceeds 56 MB IPC headroom; consider JPEG/WebP or lower scale.', 'warning');
+    }
     const outFileName = (typeof options.fileName === 'string' && options.fileName.toLowerCase().endsWith('.zip'))
       ? sanitizeFilename(options.fileName, `${baseName}_ClientPack_${dateStr}.zip`)
       : `${baseName}_ClientPack_${dateStr}.zip`;
@@ -675,6 +789,7 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
     }
 
     return {
+      cancelled: false,
       saved,
       dispatchedVia,
       fileName: outFileName,
@@ -683,6 +798,9 @@ export async function exportClientShotPack(deps = /** @type {any} */ ({}), optio
       entries: Object.keys(files)
     };
   } finally {
+    if (sharedSession && typeof sharedSession.restore === 'function') {
+      sharedSession.restore();
+    }
     restoreCameraAndControls(camera, controls, snap);
     deps.requestRender?.(2);
   }

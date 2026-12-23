@@ -74,6 +74,20 @@ const WINANSI_CP1252_EXTRA = Object.freeze({
  * @property {number} y2
  * @property {number} w
  * @property {string} [color]
+ * @property {boolean} [arrowStart]
+ * @property {boolean} [arrowEnd]
+ */
+
+/**
+ * @typedef {Object} BlueprintArrowItem
+ * @property {number} x1
+ * @property {number} y1
+ * @property {number} x2
+ * @property {number} y2
+ * @property {number} x3
+ * @property {number} y3
+ * @property {string} [color]
+ * @property {string} [layer]
  */
 
 /**
@@ -108,6 +122,7 @@ const WINANSI_CP1252_EXTRA = Object.freeze({
  * @property {string} [stroke]
  * @property {number} [strokeWidth]
  * @property {string} layer
+ * @property {boolean} [isDimMask]
  */
 
 /**
@@ -135,6 +150,7 @@ const WINANSI_CP1252_EXTRA = Object.freeze({
  * @property {BlueprintLineSegment[]} [hidden]
  * @property {BlueprintLineSegment[]} [centerline]
  * @property {BlueprintLineSegment[]} [dimensions]
+ * @property {BlueprintArrowItem[]} [arrows]
  * @property {BlueprintCircle[]} [circles]
  * @property {BlueprintTextItem[]} [texts]
  * @property {BlueprintRectItem[]} [rects]
@@ -149,6 +165,8 @@ const WINANSI_CP1252_EXTRA = Object.freeze({
  * @property {string} [scaleStr]
  * @property {number} [scaleRatio]
  * @property {'first'|'third'|string} [projection]
+ * @property {string} [unit]
+ * @property {{ id?: string, factor?: number, label?: string, decimals?: number }} [unitMeta]
  * @property {BlueprintLayersIR} layers
  */
 
@@ -552,13 +570,30 @@ export function buildVectorPdfBytes(doc, options = {}) {
 
   streamOps.push('1 J 1 j');
 
-  // 3. Rectangles
+  // 3. Base rectangles (border, titleblock, view frames). Dimension mask rects
+  // are deferred until after dimension lines so strokes never slice through text.
   const rects = Array.isArray(layers.rects) ? layers.rects : [];
-  if (rects.length > 0) {
+  /** @type {BlueprintRectItem[]} */
+  const baseRects = [];
+  /** @type {BlueprintRectItem[]} */
+  const dimMaskRects = [];
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    if (!r || !(r.w > 0 && r.h > 0)) continue;
+    const layerKey = String(r.layer || '').toLowerCase();
+    if (r.isDimMask === true || layerKey === 'dimensions' || layerKey === 'dimension') {
+      dimMaskRects.push(r);
+    } else {
+      baseRects.push(r);
+    }
+  }
+
+  /** @param {BlueprintRectItem[]} list */
+  const emitRects = (list) => {
+    if (list.length === 0) return;
     setDash('[] 0 d');
-    for (let i = 0; i < rects.length; i++) {
-      const r = rects[i];
-      if (!r || !(r.w > 0 && r.h > 0)) continue;
+    for (let i = 0; i < list.length; i++) {
+      const r = list[i];
       const fillRgb = r.fill ? parseCssColorToRgb(r.fill, '') : null;
       const strokeRgb = r.stroke ? parseCssColorToRgb(r.stroke, '') : null;
       if (!fillRgb && !strokeRgb) continue;
@@ -577,7 +612,36 @@ export function buildVectorPdfBytes(doc, options = {}) {
       const op = fillRgb && strokeRgb ? 'B' : (fillRgb ? 'f' : 'S');
       streamOps.push(`${fmtPdfNum(rx)} ${fmtPdfNum(ry)} ${fmtPdfNum(rw)} ${fmtPdfNum(rh)} re ${op}`);
     }
-  }
+  };
+
+  emitRects(baseRects);
+
+  /**
+   * Emit a filled triangular arrowhead anchored at tip (tipX, tipY) pointing along (dirX, dirY).
+   * @param {number} tipX
+   * @param {number} tipY
+   * @param {number} dirX
+   * @param {number} dirY
+   * @param {number} lengthPx
+   * @param {number} halfWidthPx
+   * @param {[number, number, number]} rgb
+   */
+  const emitVectorArrowhead = (tipX, tipY, dirX, dirY, lengthPx, halfWidthPx, rgb) => {
+    const len = Math.hypot(dirX, dirY);
+    if (!(len > 1e-6)) return;
+    const ux = dirX / len;
+    const uy = dirY / len;
+    const bx = tipX - ux * lengthPx;
+    const by = tipY - uy * lengthPx;
+    const nx = -uy * halfWidthPx;
+    const ny = ux * halfWidthPx;
+    setFillRgb(rgb);
+    streamOps.push(
+      `${fmtPdfNum(pdfX(tipX))} ${fmtPdfNum(pdfY(tipY))} m ` +
+      `${fmtPdfNum(pdfX(bx + nx))} ${fmtPdfNum(pdfY(by + ny))} l ` +
+      `${fmtPdfNum(pdfX(bx - nx))} ${fmtPdfNum(pdfY(by - ny))} l f`
+    );
+  };
 
   // 4. Line layers in canonical CAD stack order
   /** @type {Array<{ key: 'border'|'centerline'|'hidden'|'visible'|'dimensions', dash: string }>} */
@@ -588,6 +652,9 @@ export function buildVectorPdfBytes(doc, options = {}) {
     { key: 'visible', dash: '[] 0 d' },
     { key: 'dimensions', dash: '[] 0 d' }
   ];
+
+  /** @type {Array<{ x1: number, y1: number, x2: number, y2: number, arrowStart?: boolean, arrowEnd?: boolean, rgb: [number, number, number], arrowLen: number, arrowHalfW: number }>} */
+  const segArrows = [];
 
   for (let l = 0; l < lineLayerOrder.length; l++) {
     const { key, dash } = lineLayerOrder[l];
@@ -603,13 +670,58 @@ export function buildVectorPdfBytes(doc, options = {}) {
       const rgb = parseCssColorToRgb(seg.color || defaultColor, defaultColor);
       if (!rgb) continue;
 
+      const lineW = Number(seg.w) > 0 ? Number(seg.w) : 1;
       setStrokeRgb(rgb);
-      setLineWidthPt((Number(seg.w) > 0 ? Number(seg.w) : 1) * scalePt);
+      setLineWidthPt(lineW * scalePt);
       streamOps.push(
         `${fmtPdfNum(pdfX(seg.x1))} ${fmtPdfNum(pdfY(seg.y1))} m ${fmtPdfNum(pdfX(seg.x2))} ${fmtPdfNum(pdfY(seg.y2))} l S`
       );
+      if (key === 'dimensions' && (seg.arrowStart || seg.arrowEnd)) {
+        const segLen = Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1);
+        const arrowLen = Math.max(4, Math.min(7.5, segLen * 0.25));
+        const arrowHalfW = arrowLen * 0.34;
+        segArrows.push({
+          x1: seg.x1, y1: seg.y1, x2: seg.x2, y2: seg.y2,
+          arrowStart: Boolean(seg.arrowStart), arrowEnd: Boolean(seg.arrowEnd),
+          rgb, arrowLen, arrowHalfW
+        });
+      }
     }
   }
+
+  // 4b. Filled vector arrowheads on dimension and leader lines
+  const explicitArrows = Array.isArray(layers.arrows) ? layers.arrows : [];
+  if (explicitArrows.length > 0 || segArrows.length > 0) {
+    setDash('[] 0 d');
+    for (let i = 0; i < explicitArrows.length; i++) {
+      const ar = explicitArrows[i];
+      if (!ar) continue;
+      const defaultColor = resolveLayerDefaultColor(ar.layer || 'dimensions', theme);
+      const rgb = parseCssColorToRgb(ar.color || defaultColor, defaultColor);
+      if (!rgb) continue;
+      setFillRgb(rgb);
+      streamOps.push(
+        `${fmtPdfNum(pdfX(ar.x1))} ${fmtPdfNum(pdfY(ar.y1))} m ` +
+        `${fmtPdfNum(pdfX(ar.x2))} ${fmtPdfNum(pdfY(ar.y2))} l ` +
+        `${fmtPdfNum(pdfX(ar.x3))} ${fmtPdfNum(pdfY(ar.y3))} l f`
+      );
+    }
+    for (let i = 0; i < segArrows.length; i++) {
+      const sa = segArrows[i];
+      const dx = sa.x2 - sa.x1;
+      const dy = sa.y2 - sa.y1;
+      if (sa.arrowStart) {
+        emitVectorArrowhead(sa.x1, sa.y1, -dx, -dy, sa.arrowLen, sa.arrowHalfW, sa.rgb);
+      }
+      if (sa.arrowEnd) {
+        emitVectorArrowhead(sa.x2, sa.y2, dx, dy, sa.arrowLen, sa.arrowHalfW, sa.rgb);
+      }
+    }
+  }
+
+  // 4c. Dimension background mask boxes drawn strictly after dimension lines
+  // and before text so lines never strike through dimension numbers.
+  emitRects(dimMaskRects);
 
   // 5. Circles (4-segment cubic Bezier approximation)
   const circles = Array.isArray(layers.circles) ? layers.circles : [];

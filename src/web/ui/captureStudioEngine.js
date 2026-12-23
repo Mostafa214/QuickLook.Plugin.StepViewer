@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { cadStore, convertFromMm, getUnitMeta } from '../core/cadStore.js';
 import { sanitizeFilename } from '../core/sanitize.js';
+import { createBrandingStore } from '../core/brandingStore.js';
 import {
   SHEET_LAYOUT_STYLES,
   HUD_SCALE_TIERS,
@@ -79,13 +80,14 @@ export const STUDIO_SMART_PRESETS = Object.freeze({
   client_studio: Object.freeze({
     id: 'client_studio',
     buttonId: 'snap-preset-studio',
-    label: 'Client Studio',
+    label: 'Studio',
     snapExportMode: 'realview',
     snapTitleBlockMode: 'none',
     snapUseRealView: 'on',
     snapExportScale: 2,
     snapExportFormat: 'png',
-    snapExport4View: false
+    snapExport4View: false,
+    snapSheetTheme: 'match'
   }),
   cutout_png: Object.freeze({
     id: 'cutout_png',
@@ -97,7 +99,8 @@ export const STUDIO_SMART_PRESETS = Object.freeze({
     snapExportIncludeShadow: true,
     snapExportScale: 2,
     snapExportFormat: 'png',
-    snapExport4View: false
+    snapExport4View: false,
+    snapSheetTheme: 'match'
   }),
   review_shot: Object.freeze({
     id: 'review_shot',
@@ -109,18 +112,8 @@ export const STUDIO_SMART_PRESETS = Object.freeze({
     snapExportIncludeScaleBar: true,
     snapExportIncludeDims: true,
     snapExportScale: 2,
-    snapExport4View: false
-  }),
-  spec_sheet: Object.freeze({
-    id: 'spec_sheet',
-    buttonId: 'snap-preset-spec',
-    label: 'Spec Sheet',
-    snapExportMode: 'dark',
-    snapTitleBlockMode: 'full',
-    snapExportIncludeQR: true,
-    snapExportIncludeMat: true,
-    snapExportIncludeScaleBar: true,
-    snapExportScale: 2
+    snapExport4View: false,
+    snapSheetTheme: 'match'
   })
 });
 
@@ -338,6 +331,13 @@ export function extractSwMetadataSeeds(swMeta) {
  */
 export function createCaptureStudio(deps = {}) {
   const store = deps.store || cadStore;
+  const brandingStore = deps.brandingStore || createBrandingStore({ store });
+  const initialBrand = brandingStore.get();
+  const formatRevDefault = (/** @type {any} */ r) => {
+    const s = String(r ?? '').trim();
+    if (!s || s === 'A') return 'REV A';
+    return s;
+  };
 
   let isSnapshotActive = false;
   let snapExportMode = 'realview';
@@ -345,7 +345,7 @@ export function createCaptureStudio(deps = {}) {
   let snapUseRealView = 'auto';
   let snapRealViewPreset = 'match';
   let snapExportScale = 2;
-  let snapTitleBlockMode = 'full';
+  let snapTitleBlockMode = 'none';
   let snapAspectRatio = 'free';
   let snapExportFormat = 'png';
   let snapExportIncludeQR = false;
@@ -356,11 +356,11 @@ export function createCaptureStudio(deps = {}) {
   let snapExport4View = false;
   let snapShowThirds = false;
   let snapReviewCalloutText = '';
-  let snapQrNoteText = '';
-  let snapCompanyName = '';
-  let snapEngineerName = '';
-  let snapRevision = 'REV A';
-  let snapCompanyLogoDataUrl = '';
+  let snapQrNoteText = initialBrand.qrNote || initialBrand.notes || '';
+  let snapCompanyName = initialBrand.company || '';
+  let snapEngineerName = initialBrand.engineer || '';
+  let snapRevision = formatRevDefault(initialBrand.revision);
+  let snapCompanyLogoDataUrl = initialBrand.logoDataUrl || '';
   /** @type {any} */
   let snapLogoImageObj = null;
   let snapWatermarkEnabled = false;
@@ -368,7 +368,7 @@ export function createCaptureStudio(deps = {}) {
   let snapTurntableDurationSec = 6;
   let snapTurntableExplode = false;
   let snapShotPackIncludeSpec = true;
-  let snapProjectionStandard = 'iso';
+  let snapProjectionStandard = initialBrand.projectionStandard === 'asme' ? 'asme' : 'iso';
   let snapSheetLayoutStyle = 'architectural_strip';
   let snapHudScale = 'standard';
   let snapSheetTheme = 'match';
@@ -379,6 +379,12 @@ export function createCaptureStudio(deps = {}) {
   let lastPreviewMetaText = '';
   let listenersBound = false;
   let storeUnsubModelLoaded = /** @type {(() => void) | null} */ (null);
+  let brandingUnsub = /** @type {(() => void) | null} */ (null);
+  /** @type {AbortController | null} */
+  let activeShotPackAbort = null;
+  let shotPackRunning = false;
+  /** @type {(() => void) | null} */
+  let resizeCleanupFn = null;
 
   /** @param {string} msg @param {string} [level] */
   function toast(msg, level) {
@@ -958,6 +964,38 @@ export function createCaptureStudio(deps = {}) {
     const prevSecPrimaryHelperVisible = secPrimaryHelper ? secPrimaryHelper.visible : false;
     const prevSecSecondaryHelperVisible = secSecondaryHelper ? secSecondaryHelper.visible : false;
 
+    // Hide every viewport helper descendant tagged with userData.isViewportHelper === true
+    /** @type {Array<{ obj: any, visible: boolean }>} */
+    const hiddenViewportHelpers = [];
+    if (typeof sceneObj.traverse === 'function') {
+      sceneObj.traverse((/** @type {any} */ node) => {
+        if (node && node.userData && node.userData.isViewportHelper === true) {
+          hiddenViewportHelpers.push({ obj: node, visible: Boolean(node.visible) });
+          node.visible = false;
+        }
+      });
+    } else if (Array.isArray(sceneObj.children)) {
+      const walk = (/** @type {any} */ node) => {
+        if (!node) return;
+        if (node.userData && node.userData.isViewportHelper === true) {
+          hiddenViewportHelpers.push({ obj: node, visible: Boolean(node.visible) });
+          node.visible = false;
+        }
+        if (Array.isArray(node.children)) {
+          for (let i = 0; i < node.children.length; i++) walk(node.children[i]);
+        }
+      };
+      walk(sceneObj);
+    }
+
+    const secStencilObj = opts.sectionStencilGroup !== undefined
+      ? opts.sectionStencilGroup
+      : (secHelpers.stencilGroup || store.get('sectionStencilGroup') || null);
+    const prevSecStencilVisible = secStencilObj ? secStencilObj.visible : false;
+    if (secStencilObj && secStencilObj.userData?.isGizmo) {
+      secStencilObj.visible = false;
+    }
+
     const prevRvActive = realViewObj && typeof realViewObj.isActive === 'function' ? Boolean(realViewObj.isActive()) : false;
     const prevRvScene = realViewObj && typeof realViewObj.getActiveScene === 'function' ? realViewObj.getActiveScene() : null;
     const prevAlphaCatcher =
@@ -1031,6 +1069,15 @@ export function createCaptureStudio(deps = {}) {
       resolvedRvPresetId = chosenRvPreset;
     }
 
+    const materialPipelineObj = opts.materialPipeline !== undefined ? opts.materialPipeline : deps.materialPipeline || null;
+    /** @type {(() => void) | null} */
+    let restoreMaterialOverride = null;
+    if (effectiveUseRealView && materialPipelineObj && typeof materialPipelineObj.resolveCaptureOverride === 'function') {
+      restoreMaterialOverride = materialPipelineObj.resolveCaptureOverride({
+        forceRealView: useRvSetting === 'on'
+      });
+    }
+
     const activeRvFloors = realViewObj?.getFloorObjects?.() || {};
     const rvFloorDisc = opts.realViewFloorDisc !== undefined ? opts.realViewFloorDisc : activeRvFloors.realViewFloorDisc || null;
     const rvReflector = opts.realViewReflector !== undefined ? opts.realViewReflector : activeRvFloors.realViewReflector || null;
@@ -1063,7 +1110,8 @@ export function createCaptureStudio(deps = {}) {
       }
     }
 
-    // 5. Configure WebGL scene background & clear color (respecting light_paper white sheet override)
+    // 5. Configure WebGL scene background & clear color
+    // `light_paper` only applies when explicitly requested by a sheet export option.
     const requestedSheetTheme = String(opts.sheetTheme || snapSheetTheme || 'match').toLowerCase();
     if (requestedSheetTheme === 'light_paper' && effectiveBackdrop !== 'transparent' && effectiveBackdrop !== 'blueprint') {
       sceneObj.background = new THREE.Color(0xffffff);
@@ -1128,6 +1176,14 @@ export function createCaptureStudio(deps = {}) {
     );
 
     function restore() {
+      if (typeof restoreMaterialOverride === 'function') {
+        try {
+          restoreMaterialOverride();
+        } catch (_) {
+          // Ignore material override restore errors during capture teardown
+        }
+        restoreMaterialOverride = null;
+      }
       if (mutatedReflector && prevReflectorRes && typeof mutatedReflector.setResolution === 'function') {
         mutatedReflector.setResolution(prevReflectorRes.width, prevReflectorRes.height);
       }
@@ -1156,6 +1212,10 @@ export function createCaptureStudio(deps = {}) {
       if (secGizmoObj) secGizmoObj.visible = prevSecGizmoVisible;
       if (secPrimaryHelper) secPrimaryHelper.visible = prevSecPrimaryHelperVisible;
       if (secSecondaryHelper) secSecondaryHelper.visible = prevSecSecondaryHelperVisible;
+      if (secStencilObj && secStencilObj.userData?.isGizmo) secStencilObj.visible = prevSecStencilVisible;
+      for (let i = 0; i < hiddenViewportHelpers.length; i++) {
+        hiddenViewportHelpers[i].obj.visible = hiddenViewportHelpers[i].visible;
+      }
       if (measureGrpObj) measureGrpObj.visible = prevMeasureVisible;
       if (shadowMeshObj && shadowMatObj) {
         shadowMeshObj.visible = prevShadowVisible;
@@ -1262,10 +1322,11 @@ export function createCaptureStudio(deps = {}) {
     if (destination === 'clipboard' && copyLabel) copyLabel.textContent = 'Rendering...';
 
     let session = null;
+    const ownsSession = !opts.sharedSession;
     let dataUrl = '';
 
     try {
-      session = acquireStudioCaptureSession(Object.assign({}, opts, { destination, sheetTheme: effectiveSheetTheme }));
+      session = opts.sharedSession || acquireStudioCaptureSession(Object.assign({}, opts, { destination, sheetTheme: effectiveSheetTheme }));
       const { targetW, targetH } = computeTargetDimensions(session.origW, session.origH, exportScale, exportAspect);
 
       const layout = computeSheetLayoutSpec(targetW, targetH, {
@@ -1505,8 +1566,8 @@ export function createCaptureStudio(deps = {}) {
       toast(`Capture export failed: ${err && err.message ? err.message : err}`, 'error');
       throw err;
     } finally {
-      if (session) session.restore();
-      if (copyLabel && copyLabel.textContent === 'Rendering...') {
+      if (ownsSession && session) session.restore();
+      if (destination === 'clipboard' && copyLabel && copyLabel.textContent === 'Rendering...') {
         copyLabel.textContent = origCopyText;
       }
     }
@@ -1516,6 +1577,8 @@ export function createCaptureStudio(deps = {}) {
     try {
       return await executeEngineeringExport('clipboard', '', {
         titleBlockMode: 'none',
+        sheetTheme: 'match',
+        mode: snapExportMode === 'transparent' ? 'transparent' : 'realview',
         scale: 2,
         fourView: false
       });
@@ -1528,8 +1591,9 @@ export function createCaptureStudio(deps = {}) {
   }
 
   /**
-   * Apply one of the 4 one-click Smart Studio Presets and refresh UI.
-   * @param {'client_studio'|'cutout_png'|'review_shot'|'spec_sheet'|string} presetId
+   * Apply one of the 3 streamlined single-shot Studio presets and refresh UI.
+   * Never sets sticky `light_paper` overrides.
+   * @param {'client_studio'|'cutout_png'|'review_shot'|string} presetId
    */
   function applyStudioPreset(presetId) {
     const key = String(presetId || '').trim().toLowerCase();
@@ -1538,21 +1602,11 @@ export function createCaptureStudio(deps = {}) {
 
     activePresetId = preset.id;
     if (preset.snapExportMode !== undefined) {
-      // Spec Sheet adapts cleanly to active Studio Light theme instead of jarring dark backdrop
-      const activeTheme = String(store.get('theme') || 'dark').toLowerCase();
-      if (preset.id === 'spec_sheet' && activeTheme === 'light') {
-        snapExportMode = 'white';
-        snapSheetTheme = 'light_paper';
-        saveLocal('stepviewer_snap_sheet_theme', snapSheetTheme);
-      } else {
-        snapExportMode = preset.snapExportMode;
-        if (preset.id === 'spec_sheet') {
-          snapSheetTheme = 'match';
-          saveLocal('stepviewer_snap_sheet_theme', snapSheetTheme);
-        }
-      }
+      snapExportMode = preset.snapExportMode;
       saveLocal('stepviewer_snap_mode', snapExportMode);
     }
+    snapSheetTheme = 'match';
+    saveLocal('stepviewer_snap_sheet_theme', snapSheetTheme);
     if (preset.snapTitleBlockMode !== undefined) {
       snapTitleBlockMode = preset.snapTitleBlockMode;
       saveLocal('stepviewer_snap_tb', snapTitleBlockMode);
@@ -1677,31 +1731,18 @@ export function createCaptureStudio(deps = {}) {
 
     syncLogoImageCache(finalDataUrl);
     saveLocal('stepviewer_snap_logo', finalDataUrl);
+    brandingStore.set({ logoDataUrl: finalDataUrl });
     updateSnapshotUIFromState();
-    toast('Company logo loaded for ISO 7200 Spec Sheet');
+    toast('Company logo loaded for ISO 7200 title blocks');
     return true;
   }
 
   function clearBrandingLogo() {
     syncLogoImageCache('');
     saveLocal('stepviewer_snap_logo', '');
+    brandingStore.clearLogo();
     updateSnapshotUIFromState();
   }
-
-  const turntableRecorder = createTurntableRecorder({
-    store,
-    getScene: () => deps.getScene?.() || store.get('scene'),
-    getCamera: () => deps.getCamera?.() || store.get('camera'),
-    getRenderer: () => deps.getRenderer?.() || store.get('renderer'),
-    getControls: () => deps.getControls?.() || store.get('controls'),
-    getUpAxisController: () => deps.upAxisController || store.get('upAxisController'),
-    getExplodedView: () => deps.explodedView || store.get('explodedView'),
-    getBodies: () => deps.getBodies?.() || store.get('modelBodies') || [],
-    getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
-    postHostMessage: (msg) => postHost(msg),
-    requestRender: (n) => deps.requestRender?.(n),
-    showToast: toast
-  });
 
   /** @param {Record<string, any>} [options] */
   async function startTurntableRecording(options = {}) {
@@ -1879,8 +1920,12 @@ export function createCaptureStudio(deps = {}) {
       activeTurntableCtrl.cancel();
       return true;
     }
-    if (turntableRecorder.isRecording()) {
-      turntableRecorder.cancel();
+    return false;
+  }
+
+  function cancelClientShotPack() {
+    if (activeShotPackAbort) {
+      activeShotPackAbort.abort();
       return true;
     }
     return false;
@@ -1888,10 +1933,19 @@ export function createCaptureStudio(deps = {}) {
 
   /** @param {Record<string, any>} [options] */
   async function runClientShotPack(options = {}) {
+    if (shotPackRunning) return { cancelled: false, saved: false, dispatchedVia: 'busy', fileName: '', zipBytes: new Uint8Array(0), dataUrl: '', entries: [] };
     const includeSpecSheet =
       options.includeSpecSheet !== undefined ? Boolean(options.includeSpecSheet) : Boolean(snapShotPackIncludeSpec);
     const statusEl = typeof document !== 'undefined' ? document.getElementById('snap-shotpack-status') : null;
+    const btnStart = typeof document !== 'undefined' ? /** @type {HTMLButtonElement | null} */ (document.getElementById('snap-btn-shotpack')) : null;
+    const btnCancel = typeof document !== 'undefined' ? document.getElementById('snap-btn-shotpack-cancel') : null;
     if (statusEl) statusEl.textContent = 'Capturing angles...';
+    if (btnStart) btnStart.disabled = true;
+    if (btnCancel) btnCancel.style.display = 'inline-flex';
+
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeShotPackAbort = abortCtrl;
+    shotPackRunning = true;
 
     try {
       const result = await exportClientShotPack(
@@ -1902,6 +1956,7 @@ export function createCaptureStudio(deps = {}) {
           getModelGroup: () => deps.getModelGroup?.() || store.get('modelGroup'),
           getUpAxisController: () => deps.upAxisController || store.get('upAxisController'),
           getModelName: () => deps.getModelName?.() || store.get('currentLoadedModelName') || 'CAD_Model',
+          acquireSession: (sOpts) => acquireStudioCaptureSession(Object.assign({}, sOpts, { destination: 'memory' })),
           postHostMessage: (msg) => postHost(msg),
           requestRender: (n) => deps.requestRender?.(n),
           showToast: toast,
@@ -1909,9 +1964,10 @@ export function createCaptureStudio(deps = {}) {
         },
         Object.assign({}, options, {
           includeSpecSheet,
+          signal: options.signal || (abortCtrl ? abortCtrl.signal : null),
           scale: options.scale || snapExportScale,
           mode: options.mode || snapExportMode,
-          format: options.format || (snapExportFormat === 'webp' ? 'webp' : 'png'),
+          format: options.format || snapExportFormat || 'png',
           projectionStandard: options.projectionStandard || snapProjectionStandard,
           layoutStyle: options.layoutStyle || snapSheetLayoutStyle,
           hudScale: options.hudScale || snapHudScale,
@@ -1924,11 +1980,18 @@ export function createCaptureStudio(deps = {}) {
           }
         })
       );
-      if (statusEl) statusEl.textContent = `Ready (${result.entries.length} files)`;
+      if (statusEl) {
+        statusEl.textContent = result.cancelled ? 'Cancelled' : `Ready (${result.entries.length} files)`;
+      }
       return result;
     } catch (err) {
       if (statusEl) statusEl.textContent = 'Export failed';
       throw err;
+    } finally {
+      shotPackRunning = false;
+      activeShotPackAbort = null;
+      if (btnStart) btnStart.disabled = false;
+      if (btnCancel) btnCancel.style.display = 'none';
     }
   }
 
@@ -2018,14 +2081,28 @@ export function createCaptureStudio(deps = {}) {
       }
     }
 
+    const overlay = document.getElementById('capture-viewfinder-overlay');
+    const cleanHudActive = Boolean(document.body?.classList?.contains?.('clean-hud'));
+    if (overlay) {
+      const visible = isSnapshotActive && !cleanHudActive;
+      overlay.style.display = visible ? 'flex' : 'none';
+      overlay.setAttribute('aria-hidden', visible ? 'false' : 'true');
+    }
+
     const ratio = (/** @type {Record<string, number | null>} */ (ASPECT_RATIOS))[snapAspectRatio];
     if (!ratio) {
       safeFrame.style.width = '100%';
       safeFrame.style.height = '100%';
     } else {
+      let drawerWidthPx = 360;
+      if (typeof getComputedStyle === 'function' && document.documentElement) {
+        const raw = getComputedStyle(document.documentElement).getPropertyValue('--token-drawer-width').trim();
+        const parsed = parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed > 0) drawerWidthPx = parsed;
+      }
       const availW = Math.max(
         200,
-        ((typeof window !== 'undefined' && window.innerWidth) || 1024) - (isSnapshotActive ? 410 : 48)
+        ((typeof window !== 'undefined' && window.innerWidth) || 1024) - (isSnapshotActive ? drawerWidthPx + 24 : 48)
       );
       const availH = Math.max(200, ((typeof window !== 'undefined' && window.innerHeight) || 768) - 120);
       let boxW = availW;
@@ -2181,6 +2258,7 @@ export function createCaptureStudio(deps = {}) {
   }
 
   function init() {
+    const loadedFromLocal = { co: false, eng: false, rev: false, logo: false, note: false, proj: false };
     try {
       if (typeof localStorage !== 'undefined' && localStorage) {
         const sMode = localStorage.getItem('stepviewer_snap_mode');
@@ -2202,21 +2280,21 @@ export function createCaptureStudio(deps = {}) {
         const sThirds = localStorage.getItem('stepviewer_snap_thirds');
         if (sThirds === 'true' || sThirds === 'false') snapShowThirds = sThirds === 'true';
         const sCo = localStorage.getItem('stepviewer_snap_company');
-        if (sCo !== null) snapCompanyName = sCo;
+        if (sCo !== null) { snapCompanyName = sCo; loadedFromLocal.co = true; }
         const sEng = localStorage.getItem('stepviewer_snap_engineer');
-        if (sEng !== null) snapEngineerName = sEng;
+        if (sEng !== null) { snapEngineerName = sEng; loadedFromLocal.eng = true; }
         const sRev = localStorage.getItem('stepviewer_snap_revision');
-        if (sRev) snapRevision = sRev;
+        if (sRev) { snapRevision = sRev; loadedFromLocal.rev = true; }
         const sLogo = localStorage.getItem('stepviewer_snap_logo');
-        if (sLogo) syncLogoImageCache(sLogo);
+        if (sLogo) { syncLogoImageCache(sLogo); loadedFromLocal.logo = true; }
         const sWmOn = localStorage.getItem('stepviewer_snap_wm_on');
         if (sWmOn === 'true' || sWmOn === 'false') snapWatermarkEnabled = sWmOn === 'true';
         const sWmTxt = localStorage.getItem('stepviewer_snap_wm_text');
         if (sWmTxt !== null) snapWatermarkText = sWmTxt;
         const sNote = localStorage.getItem('stepviewer_snap_note');
-        if (sNote !== null) snapQrNoteText = sNote;
+        if (sNote !== null) { snapQrNoteText = sNote; loadedFromLocal.note = true; }
         const sProj = localStorage.getItem('stepviewer_snap_proj_std');
-        if (sProj && VALID_PROJECTION_STANDARDS.has(sProj)) snapProjectionStandard = sProj;
+        if (sProj && VALID_PROJECTION_STANDARDS.has(sProj)) { snapProjectionStandard = sProj; loadedFromLocal.proj = true; }
         const sLayout = localStorage.getItem('stepviewer_snap_layout_style');
         if (sLayout && VALID_SHEET_LAYOUTS.has(sLayout)) snapSheetLayoutStyle = sLayout;
         const sHud = localStorage.getItem('stepviewer_snap_hud_scale');
@@ -2225,6 +2303,22 @@ export function createCaptureStudio(deps = {}) {
         if (sTheme && VALID_SHEET_THEMES.has(sTheme)) snapSheetTheme = sTheme;
         const sOverallDims = localStorage.getItem('stepviewer_snap_auto_overall_dims');
         if (sOverallDims === 'true' || sOverallDims === 'false') snapAutoOverallDims = sOverallDims === 'true';
+        const sQr = localStorage.getItem('stepviewer_snap_qr');
+        if (sQr === 'true' || sQr === 'false') snapExportIncludeQR = sQr === 'true';
+        const sMat = localStorage.getItem('stepviewer_snap_mat');
+        if (sMat === 'true' || sMat === 'false') snapExportIncludeMat = sMat === 'true';
+        const sShadow = localStorage.getItem('stepviewer_snap_shadow');
+        if (sShadow === 'true' || sShadow === 'false') snapExportIncludeShadow = sShadow === 'true';
+        const sDims = localStorage.getItem('stepviewer_snap_dims');
+        if (sDims === 'true' || sDims === 'false') snapExportIncludeDims = sDims === 'true';
+        const sScaleBar = localStorage.getItem('stepviewer_snap_scalebar');
+        if (sScaleBar === 'true' || sScaleBar === 'false') snapExportIncludeScaleBar = sScaleBar === 'true';
+        const s4View = localStorage.getItem('stepviewer_snap_4view');
+        if (s4View === 'true' || s4View === 'false') snapExport4View = s4View === 'true';
+        const sTtExplode = localStorage.getItem('stepviewer_snap_turntable_explode');
+        if (sTtExplode === 'true' || sTtExplode === 'false') snapTurntableExplode = sTtExplode === 'true';
+        const sPackSpec = localStorage.getItem('stepviewer_snap_shotpack_spec');
+        if (sPackSpec === 'true' || sPackSpec === 'false') snapShotPackIncludeSpec = sPackSpec === 'true';
         const sVidOverlay = localStorage.getItem('stepviewer_snap_video_overlay');
         if (sVidOverlay && VALID_VIDEO_OVERLAYS.has(sVidOverlay)) snapVideoOverlayMode = sVidOverlay;
       }
@@ -2232,11 +2326,38 @@ export function createCaptureStudio(deps = {}) {
       // Ignore storage access failures in sandboxed contexts
     }
 
+    // Re-sync branding fields from unified brandingStore without clobbering freshly loaded localStorage values
+    const b = brandingStore.get();
+    if (!loadedFromLocal.co && b.company) snapCompanyName = b.company;
+    if (!loadedFromLocal.eng && b.engineer) snapEngineerName = b.engineer;
+    if (!loadedFromLocal.rev && b.revision) snapRevision = formatRevDefault(b.revision);
+    if (!loadedFromLocal.logo && b.logoDataUrl) syncLogoImageCache(b.logoDataUrl);
+    if (!loadedFromLocal.note && (b.qrNote || b.notes)) snapQrNoteText = b.qrNote || b.notes;
+    if (!loadedFromLocal.proj) snapProjectionStandard = b.projectionStandard === 'asme' ? 'asme' : 'iso';
+
     seedFromSwMetadata();
     if (!storeUnsubModelLoaded && typeof store?.on === 'function') {
       storeUnsubModelLoaded = store.on('modelLoaded', (payload) => {
         seedFromSwMetadata(payload?.swMetadata || store.get('swMetadata'));
         updateSnapshotUIFromState();
+      });
+    }
+    if (!brandingUnsub && typeof brandingStore.subscribe === 'function') {
+      brandingUnsub = brandingStore.subscribe((snap, changedKeys) => {
+        let dirty = false;
+        if (changedKeys.includes('company') && snapCompanyName !== snap.company) { snapCompanyName = snap.company; dirty = true; }
+        if (changedKeys.includes('engineer') && snapEngineerName !== snap.engineer) { snapEngineerName = snap.engineer; dirty = true; }
+        if (changedKeys.includes('revision') && snapRevision !== snap.revision) { snapRevision = formatRevDefault(snap.revision); dirty = true; }
+        if (changedKeys.includes('logoDataUrl') && snapCompanyLogoDataUrl !== snap.logoDataUrl) { syncLogoImageCache(snap.logoDataUrl); dirty = true; }
+        if ((changedKeys.includes('qrNote') || changedKeys.includes('notes')) && snapQrNoteText !== (snap.qrNote || snap.notes)) {
+          snapQrNoteText = snap.qrNote || snap.notes;
+          dirty = true;
+        }
+        if (changedKeys.includes('projectionStandard')) {
+          const np = snap.projectionStandard === 'asme' ? 'asme' : 'iso';
+          if (snapProjectionStandard !== np) { snapProjectionStandard = np; dirty = true; }
+        }
+        if (dirty) updateSnapshotUIFromState();
       });
     }
 
@@ -2329,7 +2450,14 @@ export function createCaptureStudio(deps = {}) {
     document.querySelectorAll?.('.snap-angle-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const angle = btn.getAttribute('data-angle');
-        if (angle) document.getElementById('btn-view-' + angle)?.click();
+        if (angle) {
+          const cf = deps.cameraFraming || store.get('cameraFraming');
+          if (cf && typeof cf.setStandardView === 'function') {
+            cf.setStandardView(angle, { allowFlip: false });
+          } else {
+            document.getElementById('btn-view-' + angle)?.click();
+          }
+        }
         document.querySelectorAll('.snap-angle-btn').forEach((b) => b.classList.toggle('active', b === btn));
       });
     });
@@ -2347,7 +2475,6 @@ export function createCaptureStudio(deps = {}) {
     });
 
     document.getElementById('snap-btn-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
-    document.getElementById('btn-snap-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
 
     document.getElementById('snap-opt-thirds')?.addEventListener('change', (e) => {
       snapShowThirds = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
@@ -2449,19 +2576,23 @@ export function createCaptureStudio(deps = {}) {
     document.getElementById('snap-qr-note')?.addEventListener('input', (e) => {
       snapQrNoteText = /** @type {HTMLInputElement} */ (e.target).value;
       saveLocal('stepviewer_snap_note', snapQrNoteText);
+      brandingStore.set({ qrNote: snapQrNoteText, notes: snapQrNoteText });
     });
 
     document.getElementById('snap-brand-company')?.addEventListener('input', (e) => {
       snapCompanyName = /** @type {HTMLInputElement} */ (e.target).value;
       saveLocal('stepviewer_snap_company', snapCompanyName);
+      brandingStore.set({ company: snapCompanyName });
     });
     document.getElementById('snap-brand-engineer')?.addEventListener('input', (e) => {
       snapEngineerName = /** @type {HTMLInputElement} */ (e.target).value;
       saveLocal('stepviewer_snap_engineer', snapEngineerName);
+      brandingStore.set({ engineer: snapEngineerName });
     });
     document.getElementById('snap-brand-revision')?.addEventListener('input', (e) => {
       snapRevision = /** @type {HTMLInputElement} */ (e.target).value || 'REV A';
       saveLocal('stepviewer_snap_revision', snapRevision);
+      brandingStore.set({ revision: snapRevision });
     });
     document.getElementById('snap-btn-logo-upload')?.addEventListener('click', () => {
       document.getElementById('snap-brand-logo-input')?.click();
@@ -2495,6 +2626,7 @@ export function createCaptureStudio(deps = {}) {
     });
     document.getElementById('snap-opt-turntable-explode')?.addEventListener('change', (e) => {
       snapTurntableExplode = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+      saveLocal('stepviewer_snap_turntable_explode', snapTurntableExplode);
     });
     document.getElementById('snap-btn-turntable')?.addEventListener('click', () => {
       startTurntableRecording().catch((err) => toast(`Turntable export failed: ${err?.message || err}`, 'error'));
@@ -2502,10 +2634,12 @@ export function createCaptureStudio(deps = {}) {
     document.getElementById('snap-btn-turntable-cancel')?.addEventListener('click', () => cancelTurntableRecording());
     document.getElementById('snap-opt-shotpack-spec')?.addEventListener('change', (e) => {
       snapShotPackIncludeSpec = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
+      saveLocal('stepviewer_snap_shotpack_spec', snapShotPackIncludeSpec);
     });
     document.getElementById('snap-btn-shotpack')?.addEventListener('click', () => {
       runClientShotPack().catch((err) => toast(`Shot pack export failed: ${err?.message || err}`, 'error'));
     });
+    document.getElementById('snap-btn-shotpack-cancel')?.addEventListener('click', () => cancelClientShotPack());
 
     document.getElementById('snap-btn-preview')?.addEventListener('click', () => {
       generateLivePreview().catch((err) => toast(`Preview failed: ${err?.message || err}`, 'error'));
@@ -2531,12 +2665,14 @@ export function createCaptureStudio(deps = {}) {
     document.getElementById('btn-snap-copy')?.addEventListener('click', () => runSafeExport('clipboard'));
     document.getElementById('snap-btn-save')?.addEventListener('click', () => runSafeExport('file'));
     document.getElementById('btn-snap-save')?.addEventListener('click', () => runSafeExport('file'));
-    document.getElementById('btn-snap-contact-sheet')?.addEventListener('click', () =>
-      runSafeExport('file', '', { titleBlockMode: 'full', fourView: true })
-    );
-    document.getElementById('btn-snap-svg')?.addEventListener('click', () => {
-      document.getElementById('btn-blueprint-svg')?.click();
-    });
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !resizeCleanupFn) {
+      const onResize = () => {
+        if (isSnapshotActive) updateViewfinderOverlay();
+      };
+      window.addEventListener('resize', onResize);
+      resizeCleanupFn = () => window.removeEventListener('resize', onResize);
+    }
 
     init();
   }
@@ -2551,9 +2687,10 @@ export function createCaptureStudio(deps = {}) {
     startTurntableRecording,
     cancelTurntableRecording,
     runClientShotPack,
+    cancelClientShotPack,
     handleLogoFileChange,
     clearBrandingLogo,
-    getTurntableRecorder: () => activeTurntableCtrl || turntableRecorder,
+    getTurntableRecorder: () => activeTurntableCtrl,
     drawEngineeringTitleBlock,
     drawDynamicScaleBar,
     drawReviewCalloutBanner,

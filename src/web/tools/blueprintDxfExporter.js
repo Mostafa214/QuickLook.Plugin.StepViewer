@@ -21,9 +21,30 @@ const DXF_LAYERS = new Set([
   'TITLEBLOCK'
 ]);
 
+/** @type {Readonly<Record<string, { insunits: number, measurement: number, factorFromMm: number }>>} */
+const DXF_UNIT_SPECS = Object.freeze({
+  mm: { insunits: 4, measurement: 1, factorFromMm: 1 },
+  cm: { insunits: 5, measurement: 1, factorFromMm: 0.1 },
+  m: { insunits: 6, measurement: 1, factorFromMm: 0.001 },
+  in: { insunits: 1, measurement: 0, factorFromMm: 1 / 25.4 },
+  ft: { insunits: 2, measurement: 0, factorFromMm: 1 / 304.8 }
+});
+
+/**
+ * Resolve DXF unit header codes and mm conversion factor.
+ * @param {import('./blueprintPdfVector.js').BlueprintDocIR} doc
+ * @param {DxfExportOptions} [options]
+ */
+function resolveDxfUnitSpec(doc, options = {}) {
+  const raw = String(options?.unit || doc?.unit || doc?.unitMeta?.id || 'mm').trim().toLowerCase();
+  return DXF_UNIT_SPECS[raw] || DXF_UNIT_SPECS.mm;
+}
+
 /**
  * @typedef {Object} DxfExportOptions
  * @property {number} [decimals] Number of decimal places for coordinates (default 4)
+ * @property {string} [unit] Active CAD display unit (mm, cm, m, in, ft)
+ * @property {boolean} [modelSpace] Export 1:1 true model-space units (default true)
  */
 
 /**
@@ -118,7 +139,40 @@ function pushDxfLine(out, layer, x1, y1, x2, y2, decimals) {
 }
 
 /**
- * Convert a BlueprintDocIR into a CRLF ASCII AutoCAD R12 (`AC1009`) `.DXF` string.
+ * Push a filled DXF SOLID triangle entity (arrowhead) on the given layer.
+ * @param {string[]} out
+ * @param {string} layer
+ * @param {number} x1
+ * @param {number} y1
+ * @param {number} x2
+ * @param {number} y2
+ * @param {number} x3
+ * @param {number} y3
+ * @param {number} decimals
+ */
+function pushDxfArrowSolid(out, layer, x1, y1, x2, y2, x3, y3, decimals) {
+  if (![x1, y1, x2, y2, x3, y3].every(Number.isFinite)) return;
+  out.push(
+    '0', 'SOLID',
+    '8', layer,
+    '10', fmtDxfNum(x1, decimals),
+    '20', fmtDxfNum(y1, decimals),
+    '30', '0',
+    '11', fmtDxfNum(x2, decimals),
+    '21', fmtDxfNum(y2, decimals),
+    '31', '0',
+    '12', fmtDxfNum(x3, decimals),
+    '22', fmtDxfNum(y3, decimals),
+    '32', '0',
+    '13', fmtDxfNum(x3, decimals),
+    '23', fmtDxfNum(y3, decimals),
+    '33', '0'
+  );
+}
+
+/**
+ * Convert a BlueprintDocIR into a CRLF ASCII AutoCAD R12 (`AC1009`) `.DXF` string
+ * in 1:1 true model-space units matching the active CAD unit.
  * @param {import('./blueprintPdfVector.js').BlueprintDocIR} doc
  * @param {DxfExportOptions} [options]
  * @returns {string}
@@ -133,8 +187,16 @@ export function buildBlueprintDxf(doc, options = {}) {
     : 4;
 
   const { widthMm, heightMm, svgHeight, pxPerMm } = resolvePaperMetrics(doc.paper);
-  const toXMm = (/** @type {number} */ x) => x / pxPerMm;
-  const toYMm = (/** @type {number} */ y) => (svgHeight - y) / pxPerMm;
+  const unitSpec = resolveDxfUnitSpec(doc, options);
+  const scaleRatio = (options?.modelSpace !== false && Number(doc.scaleRatio) > 0)
+    ? Number(doc.scaleRatio)
+    : 1;
+  const pxToUnit = unitSpec.factorFromMm / (pxPerMm * scaleRatio);
+  const extMaxX = (widthMm * unitSpec.factorFromMm) / scaleRatio;
+  const extMaxY = (heightMm * unitSpec.factorFromMm) / scaleRatio;
+
+  const toX = (/** @type {number} */ x) => x * pxToUnit;
+  const toY = (/** @type {number} */ y) => (svgHeight - y) * pxToUnit;
 
   const layers = doc.layers;
   /** @type {string[]} */
@@ -147,16 +209,16 @@ export function buildBlueprintDxf(doc, options = {}) {
     '9', '$ACADVER',
     '1', 'AC1009',
     '9', '$INSUNITS',
-    '70', '4',
+    '70', String(unitSpec.insunits),
     '9', '$MEASUREMENT',
-    '70', '1',
+    '70', String(unitSpec.measurement),
     '9', '$EXTMIN',
     '10', '0',
     '20', '0',
     '30', '0',
     '9', '$EXTMAX',
-    '10', fmtDxfNum(widthMm, decimals),
-    '20', fmtDxfNum(heightMm, decimals),
+    '10', fmtDxfNum(extMaxX, decimals),
+    '20', fmtDxfNum(extMaxY, decimals),
     '30', '0',
     '0', 'ENDSEC'
   );
@@ -246,20 +308,84 @@ export function buildBlueprintDxf(doc, options = {}) {
     for (let i = 0; i < segs.length; i++) {
       const s = segs[i];
       if (!s) continue;
-      pushDxfLine(out, dxfLayer, toXMm(s.x1), toYMm(s.y1), toXMm(s.x2), toYMm(s.y2), decimals);
+      const sx1 = toX(s.x1);
+      const sy1 = toY(s.y1);
+      const sx2 = toX(s.x2);
+      const sy2 = toY(s.y2);
+      pushDxfLine(out, dxfLayer, sx1, sy1, sx2, sy2, decimals);
+
+      if (key === 'dimensions' && (s.arrowStart || s.arrowEnd)) {
+        const dx = sx2 - sx1;
+        const dy = sy2 - sy1;
+        const len = Math.hypot(dx, dy);
+        if (len > 1e-6) {
+          const ux = dx / len;
+          const uy = dy / len;
+          const arrowLen = Math.min(len * 0.25, 7 * pxToUnit);
+          const arrowHalfW = arrowLen * 0.34;
+          const nx = -uy * arrowHalfW;
+          const ny = ux * arrowHalfW;
+          if (s.arrowStart) {
+            pushDxfArrowSolid(
+              out,
+              dxfLayer,
+              sx1,
+              sy1,
+              sx1 + ux * arrowLen + nx,
+              sy1 + uy * arrowLen + ny,
+              sx1 + ux * arrowLen - nx,
+              sy1 + uy * arrowLen - ny,
+              decimals
+            );
+          }
+          if (s.arrowEnd) {
+            pushDxfArrowSolid(
+              out,
+              dxfLayer,
+              sx2,
+              sy2,
+              sx2 - ux * arrowLen + nx,
+              sy2 - uy * arrowLen + ny,
+              sx2 - ux * arrowLen - nx,
+              sy2 - uy * arrowLen - ny,
+              decimals
+            );
+          }
+        }
+      }
     }
   }
 
-  // Rectangles decomposed into 4 edge LINE entities
+  // Explicit vector arrowheads
+  const arrows = Array.isArray(layers.arrows) ? layers.arrows : [];
+  for (let i = 0; i < arrows.length; i++) {
+    const ar = arrows[i];
+    if (!ar) continue;
+    pushDxfArrowSolid(
+      out,
+      resolveDxfLayer(ar.layer, 'DIMENSIONS'),
+      toX(ar.x1), toY(ar.y1),
+      toX(ar.x2), toY(ar.y2),
+      toX(ar.x3), toY(ar.y3),
+      decimals
+    );
+  }
+
+  // Structural rectangles decomposed into 4 edge LINE entities.
+  // Skip dimension text background mask boxes (dimBoxBg) so CAD text has no literal box around it.
   const rects = Array.isArray(layers.rects) ? layers.rects : [];
   for (let i = 0; i < rects.length; i++) {
     const r = rects[i];
     if (!r || !(r.w > 0 && r.h > 0)) continue;
+    const layerLower = String(r.layer || '').toLowerCase();
+    if (r.isDimMask === true || layerLower === 'dimensions' || layerLower === 'dimension') {
+      continue;
+    }
     const dxfLayer = r.layer === 'titleblock' ? 'TITLEBLOCK' : resolveDxfLayer(r.layer, 'BORDER');
-    const xLeft = toXMm(r.x);
-    const xRight = toXMm(r.x + r.w);
-    const yTop = toYMm(r.y);
-    const yBottom = toYMm(r.y + r.h);
+    const xLeft = toX(r.x);
+    const xRight = toX(r.x + r.w);
+    const yTop = toY(r.y);
+    const yBottom = toY(r.y + r.h);
     pushDxfLine(out, dxfLayer, xLeft, yTop, xRight, yTop, decimals);
     pushDxfLine(out, dxfLayer, xRight, yTop, xRight, yBottom, decimals);
     pushDxfLine(out, dxfLayer, xRight, yBottom, xLeft, yBottom, decimals);
@@ -275,10 +401,10 @@ export function buildBlueprintDxf(doc, options = {}) {
     out.push(
       '0', 'CIRCLE',
       '8', dxfLayer,
-      '10', fmtDxfNum(toXMm(c.cx), decimals),
-      '20', fmtDxfNum(toYMm(c.cy), decimals),
+      '10', fmtDxfNum(toX(c.cx), decimals),
+      '20', fmtDxfNum(toY(c.cy), decimals),
       '30', '0',
-      '40', fmtDxfNum(c.r / pxPerMm, decimals)
+      '40', fmtDxfNum(c.r * pxToUnit, decimals)
     );
   }
 
@@ -292,9 +418,9 @@ export function buildBlueprintDxf(doc, options = {}) {
     if (!Number.isFinite(t.x) || !Number.isFinite(t.y)) continue;
 
     const dxfLayer = resolveDxfLayer(t.layer, 'TITLEBLOCK');
-    const tx = fmtDxfNum(toXMm(t.x), decimals);
-    const ty = fmtDxfNum(toYMm(t.y), decimals);
-    const heightMmVal = Math.max(0.5, (Number(t.size) > 0 ? Number(t.size) : 10) / pxPerMm);
+    const tx = fmtDxfNum(toX(t.x), decimals);
+    const ty = fmtDxfNum(toY(t.y), decimals);
+    const heightVal = Math.max(0.5 * unitSpec.factorFromMm, (Number(t.size) > 0 ? Number(t.size) : 10) * pxToUnit);
 
     out.push(
       '0', 'TEXT',
@@ -302,7 +428,7 @@ export function buildBlueprintDxf(doc, options = {}) {
       '10', tx,
       '20', ty,
       '30', '0',
-      '40', fmtDxfNum(heightMmVal, decimals),
+      '40', fmtDxfNum(heightVal, decimals),
       '1', safeText
     );
 

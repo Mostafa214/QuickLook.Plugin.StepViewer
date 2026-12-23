@@ -1198,6 +1198,73 @@ export function drawOverallViewDimensions(ctx, cellRect, projBounds, dimsSpec, t
 }
 
 /**
+ * Compute visible-only bounding envelope and triangle count for overlay title blocks.
+ * Falls back to `physProps` only when no per-body mesh/geometry data is available.
+ * @param {any[]} bodies
+ * @param {any} physProps
+ * @param {Record<string, any>} [opts]
+ */
+function resolveVisibleEnvelopeAndTriangles(bodies, physProps, opts) {
+  const visibleBodies = Array.isArray(bodies)
+    ? bodies.filter((b) => b && !b.isHidden && (!b.mesh || b.mesh.visible !== false))
+    : [];
+
+  let visibleTriangles = 0;
+  let countedTriBodies = 0;
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  let hasBbox = false;
+
+  const matEng = opts && opts.materialsEngine;
+  const massSummary = (matEng && typeof matEng.computeAssemblyMassSummary === 'function')
+    ? matEng.computeAssemblyMassSummary({ visibleOnly: true })
+    : null;
+
+  for (let i = 0; i < visibleBodies.length; i++) {
+    const b = visibleBodies[i];
+    if (typeof b.triangles === 'number' && Number.isFinite(b.triangles) && b.triangles >= 0) {
+      visibleTriangles += b.triangles;
+      countedTriBodies++;
+    } else if (typeof b.triangleCount === 'number' && Number.isFinite(b.triangleCount) && b.triangleCount >= 0) {
+      visibleTriangles += b.triangleCount;
+      countedTriBodies++;
+    } else if (b.mesh && b.mesh.geometry && b.mesh.geometry.attributes && b.mesh.geometry.attributes.position) {
+      const geom = b.mesh.geometry;
+      const cnt = geom.index ? geom.index.count : geom.attributes.position.count;
+      visibleTriangles += Math.floor(cnt / 3);
+      countedTriBodies++;
+    }
+
+    const bb = b.bbox || (b.mesh && b.mesh.userData && b.mesh.userData.bbox);
+    if (bb && typeof bb.minX === 'number' && typeof bb.maxX === 'number') {
+      minX = Math.min(minX, bb.minX); minY = Math.min(minY, bb.minY); minZ = Math.min(minZ, bb.minZ);
+      maxX = Math.max(maxX, bb.maxX); maxY = Math.max(maxY, bb.maxY); maxZ = Math.max(maxZ, bb.maxZ);
+      hasBbox = true;
+    } else if (bb && typeof bb.x === 'number' && typeof bb.y === 'number' && typeof bb.z === 'number' && visibleBodies.length === 1) {
+      minX = 0; minY = 0; minZ = 0;
+      maxX = bb.x; maxY = bb.y; maxZ = bb.z;
+      hasBbox = true;
+    }
+  }
+
+  const bbox = hasBbox
+    ? { x: Math.max(0, maxX - minX), y: Math.max(0, maxY - minY), z: Math.max(0, maxZ - minZ) }
+    : (massSummary && massSummary.bbox ? massSummary.bbox : (physProps && physProps.bbox ? physProps.bbox : null));
+
+  const triangles = countedTriBodies > 0
+    ? visibleTriangles
+    : (massSummary && typeof massSummary.triangles === 'number'
+      ? massSummary.triangles
+      : (physProps && physProps.triangles ? physProps.triangles : 0));
+
+  return {
+    visibleBodyCount: visibleBodies.length,
+    bbox,
+    triangles
+  };
+}
+
+/**
  * Draw the dedicated 5-column ISO 7200 Architectural Footer Bar strictly inside `footerRect`.
  * Zero overlap with the 3D viewport, full untruncated mass/envelope/material, prominent logo,
  * and vector projection symbol (`ISO-E` or `ASME-A`).
@@ -1224,16 +1291,17 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
     opts.partName || opts.fileName || cadStore.get('currentLoadedModelName') || 'CAD_Model'
   ).trim();
   const dateStr = String(opts.date || new Date().toISOString().slice(0, 10)).trim();
-  const revisionStr = String(opts.revision || 'REV 4.5').trim();
+  const revisionStr = String(opts.revision || 'REV A').trim();
   const companyName = String(opts.companyName || '').trim();
   const drawnBy = String(opts.drawnBy || opts.engineer || '').trim();
   const customNote = String(opts.note !== undefined ? opts.note : opts.calloutText || '').trim();
   const scaleLabel = String(opts.scaleLabel || 'NTS').trim();
 
   const physProps = opts.physicalProps || cadStore.get('modelPhysicalProps') || null;
-  const dimStr =
-    opts.dimStr || (physProps && physProps.bbox ? formatBoundingEnvelope(physProps.bbox, unitId) : 'Bounding: -');
   const bodies = opts.bodies || cadStore.get('modelBodies') || [];
+  const visMetrics = resolveVisibleEnvelopeAndTriangles(bodies, physProps, opts);
+  const dimStr =
+    opts.dimStr || (visMetrics.bbox ? formatBoundingEnvelope(visMetrics.bbox, unitId) : 'Bounding: -');
   const massInfo =
     opts.massInfo ||
     computeAssemblyMassAndMaterial(bodies, physProps, Object.assign({}, opts, { unit: unitId }));
@@ -1242,8 +1310,8 @@ export function drawArchitecturalFooterBar(ctx, footerRect, themeOrMode, options
       ? massInfo.massLabel
       : formatSmartMassDisplay(massInfo.totalMassGrams, massInfo.massLabel);
 
-  const visibleCount = massInfo.visibleBodyCount || (bodies.length > 0 ? bodies.length : 1);
-  const triNum = physProps && physProps.triangles ? Math.round(physProps.triangles).toLocaleString() : '0';
+  const visibleCount = visMetrics.visibleBodyCount || massInfo.visibleBodyCount || (bodies.length > 0 ? bodies.length : 1);
+  const triNum = Math.round(visMetrics.triangles || 0).toLocaleString();
   const topologyStr = `${visibleCount} Solid${visibleCount > 1 ? 's' : ''} | ${triNum} Tri`;
   const formatStandard = resolveCadFormatStandard(opts.format);
   const includeMat = opts.includeMat !== undefined ? Boolean(opts.includeMat) : true;
@@ -1976,23 +2044,24 @@ function drawFloatingSpecCard(ctx, cardRect, theme, opts) {
     opts.partName || opts.fileName || cadStore.get('currentLoadedModelName') || 'CAD_Model'
   ).trim();
   const dateStr = String(opts.date || new Date().toISOString().slice(0, 10)).trim();
-  const revisionStr = String(opts.revision || 'REV 4.5').trim();
+  const revisionStr = String(opts.revision || 'REV A').trim();
   const companyName = String(opts.companyName || '').trim();
   const drawnBy = String(opts.drawnBy || opts.engineer || '').trim();
   const customNote = String(opts.note !== undefined ? opts.note : opts.calloutText || '').trim();
   const scaleLabel = String(opts.scaleLabel || 'NTS').trim();
 
   const physProps = opts.physicalProps || cadStore.get('modelPhysicalProps') || null;
-  const dimStr =
-    opts.dimStr || (physProps && physProps.bbox ? formatBoundingEnvelope(physProps.bbox, unitId) : 'Bounding: -');
   const bodies = opts.bodies || cadStore.get('modelBodies') || [];
+  const visMetrics = resolveVisibleEnvelopeAndTriangles(bodies, physProps, opts);
+  const dimStr =
+    opts.dimStr || (visMetrics.bbox ? formatBoundingEnvelope(visMetrics.bbox, unitId) : 'Bounding: -');
   const massInfo = computeAssemblyMassAndMaterial(bodies, physProps, Object.assign({}, opts, { unit: unitId }));
   const smartMass =
     unitMeta.system === 'imperial'
       ? massInfo.massLabel
       : formatSmartMassDisplay(massInfo.totalMassGrams, massInfo.massLabel);
-  const visibleCount = massInfo.visibleBodyCount || (bodies.length > 0 ? bodies.length : 1);
-  const triNum = physProps && physProps.triangles ? Math.round(physProps.triangles).toLocaleString() : '0';
+  const visibleCount = visMetrics.visibleBodyCount || massInfo.visibleBodyCount || (bodies.length > 0 ? bodies.length : 1);
+  const triNum = Math.round(visMetrics.triangles || 0).toLocaleString();
   const topologyStr = `${visibleCount} Solid${visibleCount > 1 ? 's' : ''} | ${triNum} Tri`;
   const formatStandard = resolveCadFormatStandard(opts.format);
   const includeMat = opts.includeMat !== undefined ? Boolean(opts.includeMat) : true;

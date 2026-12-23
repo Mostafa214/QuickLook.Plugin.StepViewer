@@ -161,7 +161,7 @@ test('tools barrel & helpers: dataUrlToUint8Array, uint8ArrayToBase64, buildShot
     turnMod.selectSupportedWebmMimeType({ isTypeSupported: (m) => m === 'video/webm;codecs=vp8' }),
     'video/webm;codecs=vp8'
   );
-  assert.equal(turnMod.selectSupportedWebmMimeType({ isTypeSupported: () => false }), 'video/webm');
+  assert.equal(turnMod.selectSupportedWebmMimeType({ isTypeSupported: () => false }), '');
   assert.equal(turnMod.selectSupportedWebmMimeType(null), 'video/webm');
 });
 
@@ -262,15 +262,16 @@ test('shotPackExporter: valid ZIP archive (PK\\x03\\x04), 5 angles + spec_sheet,
     assert.equal(res5.zipBytes[2], 0x03);
     assert.equal(res5.zipBytes[3], 0x04);
 
-    // Verify unzipSync contents
+    // Verify unzipSync contents (default projectionStandard='iso' names left-side view 04_Left_ISO_E.png)
     const unzipped5 = unzipSync(res5.zipBytes);
     assert.deepEqual(
       Object.keys(unzipped5).sort(),
-      ['01_Isometric.png', '02_Front.png', '03_Top.png', '04_Right.png', '05_Back.png', 'README_Specs.txt']
+      ['01_Isometric.png', '02_Front.png', '03_Top.png', '04_Left_ISO_E.png', '05_Back.png', 'README_Specs.txt']
     );
 
     for (const viewKey of CLIENT_SHOT_PACK_VIEWS) {
-      const fname = `${SHOT_PACK_VIEW_FILENAMES[viewKey]}.png`;
+      const baseName = viewKey === 'right' ? SHOT_PACK_VIEW_FILENAMES.left : SHOT_PACK_VIEW_FILENAMES[viewKey];
+      const fname = `${baseName}.png`;
       assert.deepEqual(Array.from(unzipped5[fname]), Array.from(pngByView[viewKey]), `PNG bytes match for ${fname}`);
     }
 
@@ -1048,7 +1049,7 @@ test('T17 shotPackExporter: forwards projectionStandard (iso default vs asme), f
   });
 
   const isoZip = unzipSync(resIso.zipBytes);
-  assert.ok(isoZip['04_Right.png']);
+  assert.ok(isoZip['04_Left_ISO_E.png']);
   assert.ok(isoZip['06_ISO_SpecSheet.png']);
   const isoSpecs = strFromU8(isoZip['README_Specs.txt']);
   assert.ok(isoSpecs.includes('Projection Standard: ISO 128-30 First-Angle (E)'));

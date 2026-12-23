@@ -226,19 +226,72 @@ export function normalizeSectionPlane(spec) {
 }
 
 /**
- * Clip segment to the kept half-space of plane. Returns null if fully removed.
- * @param {THREE.Vector3} a @param {THREE.Vector3} b @param {THREE.Plane|null} plane
+ * Clip segment to the kept half-spaces of one or more planes. Returns null if fully removed.
+ * @param {THREE.Vector3} a
+ * @param {THREE.Vector3} b
+ * @param {THREE.Plane | THREE.Plane[] | null | undefined} clip
  * @returns {THREE.Vector3[]|null}
  */
-export function clipSegmentToPlane(a, b, plane) {
-  if (!plane) return [a, b];
-  const da = plane.distanceToPoint(a);
-  const db = plane.distanceToPoint(b);
+export function clipSegmentToPlane(a, b, clip) {
+  if (!clip) return [a, b];
+  if (Array.isArray(clip)) {
+    let curA = a;
+    let curB = b;
+    for (let i = 0; i < clip.length; i++) {
+      const p = clip[i];
+      if (!p) continue;
+      const next = clipSegmentToPlane(curA, curB, p);
+      if (!next) return null;
+      curA = next[0];
+      curB = next[1];
+    }
+    return [curA, curB];
+  }
+  const da = clip.distanceToPoint(a);
+  const db = clip.distanceToPoint(b);
   if (da >= 0 && db >= 0) return [a, b];
   if (da < 0 && db < 0) return null;
   const t = da / (da - db);
   const p = a.clone().lerp(b, t);
   return da >= 0 ? [a, p] : [p, b];
+}
+
+/**
+ * Normalize an optional list of section plane specs (primary + secondary dual plane).
+ * @param {Record<string, any>} meta
+ * @returns {THREE.Plane[]}
+ */
+function normalizeSectionPlanesFromMeta(meta) {
+  /** @type {THREE.Plane[]} */
+  const out = [];
+  if (Array.isArray(meta?.sectionPlanes)) {
+    for (let i = 0; i < meta.sectionPlanes.length; i++) {
+      const pl = normalizeSectionPlane(meta.sectionPlanes[i]);
+      if (pl) out.push(pl);
+    }
+  }
+  if (out.length === 0 && meta?.sectionPlane) {
+    const single = normalizeSectionPlane(meta.sectionPlane);
+    if (single) out.push(single);
+  }
+  return out;
+}
+
+/**
+ * @param {THREE.Vector3} pt
+ * @param {THREE.Plane | THREE.Plane[] | null | undefined} clip
+ * @param {number} [tol]
+ */
+function isPointClippedOut(pt, clip, tol = -1e-6) {
+  if (!clip) return false;
+  if (Array.isArray(clip)) {
+    for (let i = 0; i < clip.length; i++) {
+      const p = clip[i];
+      if (p && p.distanceToPoint(pt) < tol) return true;
+    }
+    return false;
+  }
+  return clip.distanceToPoint(pt) < tol;
 }
 
 /**
@@ -343,7 +396,7 @@ function bodyOccludes(ctx, worldOrigin, viewDir, eps, maxDist, scratch, clip) {
       scratch.worldNormal.copy(hit.face.normal).transformDirection(ctx.mesh.matrixWorld);
       if (Math.abs(scratch.worldNormal.dot(viewDir)) < 0.02) skip = true;
     }
-    if (!skip && clip && clip.distanceToPoint(scratch.hitWorld) < -1e-6) skip = true;
+    if (!skip && isPointClippedOut(scratch.hitWorld, clip, -1e-6)) skip = true;
     if (!skip) return true;
     const adv = Math.max(dist, 0) + eps;
     o.addScaledVector(viewDir, adv);
@@ -654,21 +707,34 @@ export function buildProjectionSymbolSvg(third, tx = 330, ty = 8, theme = SHEET_
 
 /**
  * Extract deduplicated face-on circular holes for an orthographic view.
+ * Strictly requires `f.isHole === true` and rejects partial arcs (`isFullCircle === false` or `isClosed === false`).
+ * When `bodyContexts` are supplied and `excludeOccluded` is true, back-face blind holes occluded by solid
+ * geometry are omitted so Clean HLR views do not emit phantom hole callouts.
  * @param {any[]} edgeFeatures
  * @param {any} view
  * @param {number} viewScale
- * @param {THREE.Plane|null} clip
+ * @param {THREE.Plane | THREE.Plane[] | null} clip
+ * @param {{ bodyContexts?: BodyContext[], eps?: number, maxDist?: number, scratch?: any, excludeOccluded?: boolean }} [hlrOpts]
  */
-function extractViewHoles(edgeFeatures, view, viewScale, clip) {
+export function extractViewHoles(edgeFeatures, view, viewScale, clip, hlrOpts = undefined) {
   if (!Array.isArray(edgeFeatures) || edgeFeatures.length === 0 || !view.isOrtho) return [];
   /** @type {Array<{ cx: number, cy: number, rPx: number, diameter: number }>} */
   const raw = [];
   const tmpPt = new THREE.Vector3();
   const tmpN = new THREE.Vector3();
+  const bodyContexts = hlrOpts?.bodyContexts;
+  const excludeOccluded = Boolean(hlrOpts?.excludeOccluded && Array.isArray(bodyContexts) && bodyContexts.length > 0);
+  const eps = hlrOpts?.eps ?? 1e-2;
+  const maxDist = hlrOpts?.maxDist ?? 1e4;
+  const scratch = hlrOpts?.scratch || {
+    worldOrigin: new THREE.Vector3(), curOrigin: new THREE.Vector3(), hitWorld: new THREE.Vector3(), tmp: new THREE.Vector3(),
+    localRay: new THREE.Ray(), localDir: new THREE.Vector3(), worldNormal: new THREE.Vector3(), samplePt: new THREE.Vector3()
+  };
 
   for (let i = 0; i < edgeFeatures.length; i++) {
     const f = edgeFeatures[i];
-    if (!f || f.type !== 'circle' || f.isHole === false) continue;
+    if (!f || f.type !== 'circle') continue;
+    if (f.isHole !== true || f.isClosed === false || f.isFullCircle === false) continue;
     const diameter = Number(f.diameter) > 0 ? Number(f.diameter) : (Number(f.radius) > 0 ? Number(f.radius) * 2 : 0);
     if (!(diameter > 0.05) || !Array.isArray(f.center) || f.center.length < 3 || !Array.isArray(f.normal) || f.normal.length < 3) {
       continue;
@@ -681,7 +747,12 @@ function extractViewHoles(edgeFeatures, view, viewScale, clip) {
 
     tmpPt.set(Number(f.center[0]) || 0, Number(f.center[1]) || 0, Number(f.center[2]) || 0);
     if (!Number.isFinite(tmpPt.x) || !Number.isFinite(tmpPt.y) || !Number.isFinite(tmpPt.z)) continue;
-    if (clip && clip.distanceToPoint(tmpPt) < -1e-3) continue;
+    if (isPointClippedOut(tmpPt, clip, -1e-3)) continue;
+
+    // In Clean HLR mode (no hidden lines), drop blind holes whose center is occluded by solid geometry.
+    if (excludeOccluded && isPointHidden(tmpPt, view.viewDir, bodyContexts, eps, maxDist, scratch, clip)) {
+      continue;
+    }
 
     const p2 = view.proj(tmpPt);
     const cx = view.cx + p2.x * viewScale;
@@ -702,6 +773,29 @@ function extractViewHoles(edgeFeatures, view, viewScale, clip) {
     }
   }
   return raw;
+}
+
+/**
+ * Returns true if a projected 2D edge segment is a chord belonging to an emitted hole circle rim.
+ * Used to avoid emitting duplicate polygonal LINE edges alongside a clean CIRCLE entity.
+ * @param {number} x1
+ * @param {number} y1
+ * @param {number} x2
+ * @param {number} y2
+ * @param {Array<{ cx: number, cy: number, rPx: number }>} holes
+ */
+function isEdgeOnHoleCircle(x1, y1, x2, y2, holes) {
+  if (!holes || holes.length === 0) return false;
+  const segLen = Math.hypot(x2 - x1, y2 - y1);
+  for (let i = 0; i < holes.length; i++) {
+    const h = holes[i];
+    if (segLen > h.rPx * 1.15) continue;
+    const tol = Math.max(1.2, h.rPx * 0.08);
+    const d1 = Math.abs(Math.hypot(x1 - h.cx, y1 - h.cy) - h.rPx);
+    const d2 = Math.abs(Math.hypot(x2 - h.cx, y2 - h.cy) - h.rPx);
+    if (d1 <= tol && d2 <= tol) return true;
+  }
+  return false;
 }
 
 const HOLE_CALLOUT_SECTOR_ANGLES_DEG = [-135, -45, 135, 45, -155, -25];
@@ -910,7 +1004,8 @@ export function assembleBlueprintDocument(bodyContexts, meta = {}) {
   const showHoleCallouts = meta.showHoleCallouts !== false;
   const includeQR = meta.includeQR === true;
   const unitMeta = meta.unitMeta || { id: 'mm', label: 'mm', fullName: 'MILLIMETERS', factor: 1, decimals: 2 };
-  const clip = normalizeSectionPlane(meta.sectionPlane);
+  const clipPlanes = normalizeSectionPlanesFromMeta(meta);
+  const clip = clipPlanes.length > 0 ? clipPlanes : null;
 
   const paperSpec = resolvePaperSpec(meta.paperSize, meta.orientation);
   const theme = resolveSheetTheme(meta.sheetTheme);
@@ -959,10 +1054,10 @@ export function assembleBlueprintDocument(bodyContexts, meta = {}) {
    *   visible: Array<{ x1: number, y1: number, x2: number, y2: number, w: number, color?: string }>,
    *   hidden: Array<{ x1: number, y1: number, x2: number, y2: number, w: number, color?: string }>,
    *   centerline: Array<{ x1: number, y1: number, x2: number, y2: number, w: number, color?: string }>,
-   *   dimensions: Array<{ x1: number, y1: number, x2: number, y2: number, w: number, color?: string }>,
+   *   dimensions: Array<{ x1: number, y1: number, x2: number, y2: number, w: number, color?: string, arrowStart?: boolean, arrowEnd?: boolean }>,
    *   circles: Array<{ cx: number, cy: number, r: number, w?: number, layer: string, color?: string }>,
    *   texts: Array<{ x: number, y: number, text: string, size: number, bold?: boolean, align?: 'start'|'middle'|'end', color?: string, layer: string }>,
-   *   rects: Array<{ x: number, y: number, w: number, h: number, fill?: string, stroke?: string, strokeWidth?: number, layer: string }>,
+   *   rects: Array<{ x: number, y: number, w: number, h: number, fill?: string, stroke?: string, strokeWidth?: number, layer: string, isDimMask?: boolean }>,
    *   qrRects: Array<{ x: number, y: number, w: number, h: number }>,
    *   images: Array<{ x: number, y: number, w: number, h: number, dataUrl: string, role: 'iso_realview' | 'logo' }>
    * }} */
@@ -1080,6 +1175,14 @@ export function assembleBlueprintDocument(bodyContexts, meta = {}) {
 
     let minPx = Infinity, maxPx = -Infinity, minPy = Infinity, maxPy = -Infinity;
     const visibleParts = [], hiddenParts = [];
+    // Resolve clean face-on circular holes before emitting line edges so polygonal rim chords are deduplicated.
+    const viewHoles = extractViewHoles(meta.edgeFeatures, v, viewScale, clip, {
+      bodyContexts,
+      eps: hlrEps,
+      maxDist: hlrMaxDist,
+      scratch,
+      excludeOccluded: !showHidden
+    });
     /** @type {THREE.Vector3[][]} */
     const viewEdges = [];
     for (const c of bodyContexts) {
@@ -1096,6 +1199,7 @@ export function assembleBlueprintDocument(bodyContexts, meta = {}) {
       minPy = Math.min(minPy, y1, y2); maxPy = Math.max(maxPy, y1, y2);
       const len2D = Math.hypot(x2 - x1, y2 - y1);
       if (len2D < 0.05) continue;
+      if (viewHoles.length > 0 && isEdgeOnHoleCircle(x1, y1, x2, y2, viewHoles)) continue;
       const split = splitEdgeByVisibility(edge[0], edge[1], len2D, v.viewDir, bodyContexts, hlrEps, hlrMaxDist, scratch, clip);
       const dx = x2 - x1, dy = y2 - y1;
       for (const [tA, tB] of split.visible) {
@@ -1150,7 +1254,6 @@ ${visibleParts.join('')}    </g>
 `);
 
     // Circular hole centermarks (+) and deduplicated Ø callouts
-    const viewHoles = extractViewHoles(meta.edgeFeatures, v, viewScale, clip);
     if (viewHoles.length > 0) {
       const centermarkParts = [];
       for (const h of viewHoles) {
@@ -1182,7 +1285,7 @@ ${centermarkParts.join('')}    </g>
             const textAnchor = c.dirSign > 0 ? 'start' : 'end';
             const textX = c.shoulderX + c.dirSign * 3;
             const textY = c.elbowY + 3;
-            layers.dimensions.push({ x1: c.startX, y1: c.startY, x2: c.elbowX, y2: c.elbowY, w: lw.dimension, color: theme.accent });
+            layers.dimensions.push({ x1: c.startX, y1: c.startY, x2: c.elbowX, y2: c.elbowY, w: lw.dimension, color: theme.accent, arrowStart: true });
             layers.dimensions.push({ x1: c.elbowX, y1: c.elbowY, x2: c.shoulderX, y2: c.elbowY, w: lw.dimension, color: theme.accent });
             layers.texts.push({ x: textX, y: textY, text: c.label, size: 9.5, bold: true, align: textAnchor, color: theme.fg, layer: 'dimensions' });
             calloutSvg.push(`      <line x1="${c.startX.toFixed(1)}" y1="${c.startY.toFixed(1)}" x2="${c.elbowX.toFixed(1)}" y2="${c.elbowY.toFixed(1)}" stroke="${theme.accent}" stroke-width="${lw.dimension}" marker-start="url(#arrow-start)"/>
@@ -1201,17 +1304,25 @@ ${calloutSvg.join('')}    </g>
       const dimX = Math.min(maxPx + 24, v.cx + Math.round(v.w / 2) - 20);
       const mX = (minPx + maxPx) / 2, mY = (minPy + maxPy) / 2;
 
+      // When section clipping is active, report the clipped silhouette dimensions instead of the unclipped bounding box.
+      const effectiveDimXLabel = (clip && viewScale > 0)
+        ? `${(((maxPx - minPx) / viewScale) * unitMeta.factor).toFixed(unitMeta.decimals)} ${unitMeta.label}`
+        : v.dimXLabel;
+      const effectiveDimYLabel = (clip && viewScale > 0)
+        ? `${(((maxPy - minPy) / viewScale) * unitMeta.factor).toFixed(unitMeta.decimals)} ${unitMeta.label}`
+        : v.dimYLabel;
+
       layers.dimensions.push({ x1: minPx, y1: maxPy + 3, x2: minPx, y2: dimY + 6, w: 0.7, color: theme.muted });
       layers.dimensions.push({ x1: maxPx, y1: maxPy + 3, x2: maxPx, y2: dimY + 6, w: 0.7, color: theme.muted });
-      layers.dimensions.push({ x1: minPx, y1: dimY, x2: maxPx, y2: dimY, w: lw.dimension, color: theme.fg });
-      layers.rects.push({ x: mX - 32, y: dimY - 8, w: 64, h: 15, fill: theme.dimBoxBg, stroke: theme.dimBoxStroke, strokeWidth: 0.6, layer: 'dimensions' });
-      layers.texts.push({ x: mX, y: dimY + 3.5, text: v.dimXLabel, size: 10, bold: true, align: 'middle', color: theme.fg, layer: 'dimensions' });
+      layers.dimensions.push({ x1: minPx, y1: dimY, x2: maxPx, y2: dimY, w: lw.dimension, color: theme.fg, arrowStart: true, arrowEnd: true });
+      layers.rects.push({ x: mX - 32, y: dimY - 8, w: 64, h: 15, fill: theme.dimBoxBg, stroke: theme.dimBoxStroke, strokeWidth: 0.6, layer: 'dimensions', isDimMask: true });
+      layers.texts.push({ x: mX, y: dimY + 3.5, text: effectiveDimXLabel, size: 10, bold: true, align: 'middle', color: theme.fg, layer: 'dimensions' });
 
       layers.dimensions.push({ x1: maxPx + 3, y1: minPy, x2: dimX + 6, y2: minPy, w: 0.7, color: theme.muted });
       layers.dimensions.push({ x1: maxPx + 3, y1: maxPy, x2: dimX + 6, y2: maxPy, w: 0.7, color: theme.muted });
-      layers.dimensions.push({ x1: dimX, y1: minPy, x2: dimX, y2: maxPy, w: lw.dimension, color: theme.fg });
-      layers.rects.push({ x: dimX - 32, y: mY - 8, w: 64, h: 15, fill: theme.dimBoxBg, stroke: theme.dimBoxStroke, strokeWidth: 0.6, layer: 'dimensions' });
-      layers.texts.push({ x: dimX, y: mY + 3.5, text: v.dimYLabel, size: 10, bold: true, align: 'middle', color: theme.fg, layer: 'dimensions' });
+      layers.dimensions.push({ x1: dimX, y1: minPy, x2: dimX, y2: maxPy, w: lw.dimension, color: theme.fg, arrowStart: true, arrowEnd: true });
+      layers.rects.push({ x: dimX - 32, y: mY - 8, w: 64, h: 15, fill: theme.dimBoxBg, stroke: theme.dimBoxStroke, strokeWidth: 0.6, layer: 'dimensions', isDimMask: true });
+      layers.texts.push({ x: dimX, y: mY + 3.5, text: effectiveDimYLabel, size: 10, bold: true, align: 'middle', color: theme.fg, layer: 'dimensions' });
 
       svg.push(`    <g class="dim-callout" stroke="${theme.fg}" stroke-width="${lw.dimension}">
       <line x1="${minPx.toFixed(1)}" y1="${(maxPy + 3).toFixed(1)}" x2="${minPx.toFixed(1)}" y2="${(dimY + 6).toFixed(1)}" stroke="${theme.muted}" stroke-width="0.7"/>
@@ -1219,14 +1330,14 @@ ${calloutSvg.join('')}    </g>
       <line x1="${minPx.toFixed(1)}" y1="${dimY.toFixed(1)}" x2="${maxPx.toFixed(1)}" y2="${dimY.toFixed(1)}" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
     </g>
     <rect x="${(mX - 32).toFixed(1)}" y="${(dimY - 8).toFixed(1)}" width="64" height="15" fill="${theme.dimBoxBg}" stroke="${theme.dimBoxStroke}" stroke-width="0.6" rx="2"/>
-    <text x="${mX.toFixed(1)}" y="${(dimY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="${theme.fg}" text-anchor="middle">${escapeXml(v.dimXLabel)}</text>
+    <text x="${mX.toFixed(1)}" y="${(dimY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="${theme.fg}" text-anchor="middle">${escapeXml(effectiveDimXLabel)}</text>
     <g class="dim-callout" stroke="${theme.fg}" stroke-width="${lw.dimension}">
       <line x1="${(maxPx + 3).toFixed(1)}" y1="${minPy.toFixed(1)}" x2="${(dimX + 6).toFixed(1)}" y2="${minPy.toFixed(1)}" stroke="${theme.muted}" stroke-width="0.7"/>
       <line x1="${(maxPx + 3).toFixed(1)}" y1="${maxPy.toFixed(1)}" x2="${(dimX + 6).toFixed(1)}" y2="${maxPy.toFixed(1)}" stroke="${theme.muted}" stroke-width="0.7"/>
       <line x1="${dimX.toFixed(1)}" y1="${minPy.toFixed(1)}" x2="${dimX.toFixed(1)}" y2="${maxPy.toFixed(1)}" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
     </g>
     <rect x="${(dimX - 32).toFixed(1)}" y="${(mY - 8).toFixed(1)}" width="64" height="15" fill="${theme.dimBoxBg}" stroke="${theme.dimBoxStroke}" stroke-width="0.6" rx="2"/>
-    <text x="${dimX.toFixed(1)}" y="${(mY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="${theme.fg}" text-anchor="middle">${escapeXml(v.dimYLabel)}</text>
+    <text x="${dimX.toFixed(1)}" y="${(mY + 3.5).toFixed(1)}" font-size="10" font-weight="700" fill="${theme.fg}" text-anchor="middle">${escapeXml(effectiveDimYLabel)}</text>
 `);
     }
     svg.push('  </g>\n');
@@ -1502,6 +1613,13 @@ ${calloutSvg.join('')}    </g>
       scaleStr,
       scaleRatio: scaleInfo.val,
       projection,
+      unit: unitMeta.id,
+      unitMeta: {
+        id: unitMeta.id,
+        label: unitMeta.label,
+        factor: unitMeta.factor,
+        decimals: unitMeta.decimals
+      },
       layers
     }
   };

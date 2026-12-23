@@ -660,6 +660,7 @@ test('T13-2: SW Features, Holes & Faces (Ø grouping + focus), Properties & Mark
     showToast: () => {}
   });
 
+  store.set('activeCadFormat', 'SLDPRT');
   tree.buildModelTree(bodies, null, { swMetadata, featureTree: swMetadata.featureTree });
   tree.bindBatchButtons();
 
@@ -681,8 +682,9 @@ test('T13-2: SW Features, Holes & Faces (Ø grouping + focus), Properties & Mark
   // Focusing a hole adds temporary ring + axis highlight in scene & moves camera target
   const okFocus = tree.focusHoleFeature(d8Group.items[0].id);
   assert.equal(okFocus, true);
-  const highlightObj = scene.children.find((c) => c.name === 'hole_feature_highlight');
-  assert.ok(highlightObj, 'Hole focus must mount 3D ring + axis highlight into scene');
+  const highlightObj = scene.children.find((c) => c.name === 'hole_feature_highlight')
+    || bodies.flatMap((b) => b.mesh?.children || []).find((c) => c.name === 'hole_feature_highlight');
+  assert.ok(highlightObj, 'Hole focus must mount 3D ring + axis highlight (parented to body mesh or scene)');
 
   // Properties tab & Markdown export
   const propsHtml = dom.byId.get('tree-props-content').innerHTML;

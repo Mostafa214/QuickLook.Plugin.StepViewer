@@ -34,6 +34,7 @@ export function createExplodedView(ctx = {}) {
   const store = ctx.store || cadStore;
   const requestRender = ctx.requestRender || (() => {});
   const trailsGroup = ctx.getTrailsGroup ? ctx.getTrailsGroup() : new THREE.Group();
+  trailsGroup.userData = { ...(trailsGroup.userData || {}), isViewportHelper: true };
 
   /** @type {ExplodeMode} */
   let currentMode = 'radial';
@@ -139,6 +140,7 @@ export function createExplodedView(ctx = {}) {
    * Initialize explosion vectors, capturing each body's actual initial mesh.position as homePosition!
    */
   function initExplodeVectors() {
+    stopPlayLoop(false);
     if (animId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animId);
       animId = null;
@@ -163,13 +165,31 @@ export function createExplodedView(ctx = {}) {
     for (let idx = 0; idx < bodies.length; idx++) {
       const b = bodies[idx];
       if (!b || !b.mesh) continue;
+      const isInst = Boolean(b.mesh.isInstancedMesh && typeof b.instanceId === 'number' && typeof b.mesh.getMatrixAt === 'function');
+      if (isInst) {
+        if (!b.homeInstanceMatrix) {
+          const im = new THREE.Matrix4();
+          b.mesh.getMatrixAt(b.instanceId, im);
+          b.homeInstanceMatrix = im.clone();
+        } else if (typeof b.mesh.setMatrixAt === 'function') {
+          b.mesh.setMatrixAt(b.instanceId, b.homeInstanceMatrix);
+          if (b.mesh.instanceMatrix) b.mesh.instanceMatrix.needsUpdate = true;
+        }
+      }
       if (!b.homePosition) {
         b.homePosition = b.mesh.position.clone();
-      } else {
+      } else if (!isInst) {
         b.mesh.position.copy(b.homePosition);
       }
       b.mesh.updateMatrixWorld(true);
-      const bBox = new THREE.Box3().setFromObject(b.mesh);
+      let bBox;
+      if (isInst && b.mesh.geometry) {
+        if (!b.mesh.geometry.boundingBox) b.mesh.geometry.computeBoundingBox?.();
+        const wm = new THREE.Matrix4().copy(b.mesh.matrixWorld).multiply(b.homeInstanceMatrix);
+        bBox = b.mesh.geometry.boundingBox ? b.mesh.geometry.boundingBox.clone().applyMatrix4(wm) : new THREE.Box3();
+      } else {
+        bBox = new THREE.Box3().setFromObject(b.mesh);
+      }
       if (bBox.isEmpty()) continue;
       asmBox.union(bBox);
 
@@ -456,6 +476,7 @@ export function createExplodedView(ctx = {}) {
       ]);
       lineGeom.setAttribute('position', new THREE.BufferAttribute(coords, 3));
       const line = new THREE.Line(lineGeom, trailMat);
+      line.userData = { ...(line.userData || {}), isViewportHelper: true };
       line.computeLineDistances();
       line.visible = false;
       trailsGroup.add(line);
@@ -513,9 +534,9 @@ export function createExplodedView(ctx = {}) {
    * Apply explosion progress [0..100], preserving each body's homePosition and never
    * dropping below the floor along the active Up-Axis.
    * @param {number} percent
-   * @param {boolean} [adaptCamera=true]
+   * @param {boolean} [adaptCamera=false]
    */
-  function applyExplodeProgress(percent, adaptCamera = true) {
+  function applyExplodeProgress(percent, adaptCamera = false) {
     if (!isInitialized) initExplodeVectors();
     currentPercent = Math.max(0, Math.min(100, Number(percent) || 0));
     const factor = currentPercent / 100.0;
@@ -525,22 +546,49 @@ export function createExplodedView(ctx = {}) {
     for (const b of bodies) {
       if (!b || !b.mesh) continue;
       const home = b.homePosition || new THREE.Vector3(0, 0, 0);
-      if (!b.explodeOffset || b.id === anchorBodyId) {
-        b.mesh.position.copy(home);
-        b.mesh.updateMatrixWorld(true);
-        continue;
-      }
+      const isInst = Boolean(
+        b.mesh.isInstancedMesh &&
+        typeof b.instanceId === 'number' &&
+        b.homeInstanceMatrix &&
+        typeof b.mesh.setMatrixAt === 'function'
+      );
 
-      // Offset strictly relative to body's actual homePosition, never dropping below floorMinUp
-      b.mesh.position.copy(home).addScaledVector(b.explodeOffset, factor);
-      if (typeof b.homeMinUp === 'number') {
-        const deltaUp = b.mesh.position.clone().sub(home).dot(activeUpVec);
-        const curMinUp = b.homeMinUp + deltaUp;
-        if (curMinUp < floorMinUp) {
-          b.mesh.position.addScaledVector(activeUpVec, floorMinUp - curMinUp);
+      let actualDelta = new THREE.Vector3(0, 0, 0);
+
+      if (!b.explodeOffset || b.id === anchorBodyId) {
+        if (isInst) {
+          b.mesh.setMatrixAt(b.instanceId, b.homeInstanceMatrix);
+          if (b.mesh.instanceMatrix) b.mesh.instanceMatrix.needsUpdate = true;
+        } else {
+          b.mesh.position.copy(home);
         }
+        b.mesh.updateMatrixWorld(true);
+      } else {
+        actualDelta.copy(b.explodeOffset).multiplyScalar(factor);
+        if (typeof b.homeMinUp === 'number') {
+          const deltaUp = actualDelta.dot(activeUpVec);
+          const curMinUp = b.homeMinUp + deltaUp;
+          if (curMinUp < floorMinUp) {
+            actualDelta.addScaledVector(activeUpVec, floorMinUp - curMinUp);
+          }
+        }
+        if (isInst) {
+          const nextMat = b.homeInstanceMatrix.clone();
+          const worldToLocalDelta = actualDelta.clone();
+          if (b.mesh.matrixWorld) {
+            const invRot = new THREE.Matrix4().extractRotation(b.mesh.matrixWorld).invert();
+            worldToLocalDelta.applyMatrix4(invRot);
+          }
+          nextMat.elements[12] += worldToLocalDelta.x;
+          nextMat.elements[13] += worldToLocalDelta.y;
+          nextMat.elements[14] += worldToLocalDelta.z;
+          b.mesh.setMatrixAt(b.instanceId, nextMat);
+          if (b.mesh.instanceMatrix) b.mesh.instanceMatrix.needsUpdate = true;
+        } else {
+          b.mesh.position.copy(home).add(actualDelta);
+        }
+        b.mesh.updateMatrixWorld(true);
       }
-      b.mesh.updateMatrixWorld(true);
 
       if (b.trailLine) {
         if (currentPercent > 3 && isTrailsActive && !b.isHidden && (isolatedBodyId === null || isolatedBodyId === undefined || isolatedBodyId === b.id)) {
@@ -549,9 +597,9 @@ export function createExplodedView(ctx = {}) {
           positions[0] = b.homeCenter.x;
           positions[1] = b.homeCenter.y;
           positions[2] = b.homeCenter.z;
-          positions[3] = b.homeCenter.x + b.explodeOffset.x * factor;
-          positions[4] = b.homeCenter.y + b.explodeOffset.y * factor;
-          positions[5] = b.homeCenter.z + b.explodeOffset.z * factor;
+          positions[3] = b.homeCenter.x + actualDelta.x;
+          positions[4] = b.homeCenter.y + actualDelta.y;
+          positions[5] = b.homeCenter.z + actualDelta.z;
           b.trailLine.geometry.attributes.position.needsUpdate = true;
           b.trailLine.computeLineDistances();
         } else {
@@ -562,7 +610,6 @@ export function createExplodedView(ctx = {}) {
 
     trailsGroup.visible = currentPercent > 3 && isTrailsActive;
 
-    // Clean camera centering on interpolated assembly center (NO legacy camRight offset fighting setViewOffset!)
     const camera = ctx.getCamera ? ctx.getCamera() : null;
     const controls = ctx.getControls ? ctx.getControls() : null;
     if (adaptCamera && frameState && camera && controls) {
@@ -576,9 +623,18 @@ export function createExplodedView(ctx = {}) {
         camera.position.copy(controls.target).addScaledVector(viewDir, curDist);
       }
       if (/** @type {any} */ (camera).isOrthographicCamera) {
-        const clipDist = Math.max(curDist * 10, 50000, Math.abs(camera.far || 50000));
-        camera.near = -clipDist;
-        camera.far = clipDist;
+        const orthoCam = /** @type {THREE.OrthographicCamera} */ (camera);
+        const clipDist = Math.max(curDist * 10, 50000, Math.abs(orthoCam.far || 50000));
+        orthoCam.near = -clipDist;
+        orthoCam.far = clipDist;
+        const distRatio = frameState.baseCamDist > 1e-6 ? (frameState.baseCamDist / Math.max(curDist, 1e-6)) : 1;
+        const baseZoom = (typeof orthoCam.userData?.baseExplodeZoom === 'number' && orthoCam.userData.baseExplodeZoom > 0)
+          ? orthoCam.userData.baseExplodeZoom
+          : (orthoCam.zoom || 1);
+        if (!orthoCam.userData) orthoCam.userData = {};
+        if (factor === 0) orthoCam.userData.baseExplodeZoom = orthoCam.zoom || 1;
+        else if (!orthoCam.userData.baseExplodeZoom) orthoCam.userData.baseExplodeZoom = baseZoom;
+        orthoCam.zoom = Math.max(0.05, Math.min(100, baseZoom * distRatio));
       } else {
         camera.near = curDist / 100;
         camera.far = curDist * 100;
@@ -603,12 +659,20 @@ export function createExplodedView(ctx = {}) {
 
   /**
    * Manually set explode progress [0..100] (stops active continuous playback).
+   * Manual slider drags default to adaptCamera=false so user zoom/pan is preserved.
    * @param {number} percent
-   * @param {boolean} [adaptCamera=true]
+   * @param {boolean} [adaptCamera=false]
    */
-  function setExplodeProgress(percent, adaptCamera = true) {
+  function setExplodeProgress(percent, adaptCamera = false) {
     if (isPlayLoopActive) stopPlayLoop(false);
     return applyExplodeProgress(percent, adaptCamera);
+  }
+
+  /**
+   * Reset manual explode anchor back to automatic grounded floor anchor.
+   */
+  function resetAnchorBody() {
+    return setAnchorBody(null);
   }
 
   /**
@@ -686,8 +750,9 @@ export function createExplodedView(ctx = {}) {
    * Smoothly animate explode progress to targetPercent.
    * @param {number} targetPercent
    * @param {number} [duration=600]
+   * @param {boolean} [adaptCamera=true]
    */
-  function animateExplodeTo(targetPercent, duration = 600) {
+  function animateExplodeTo(targetPercent, duration = 600, adaptCamera = true) {
     if (isPlayLoopActive) stopPlayLoop(false);
     if (animId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(animId);
@@ -697,7 +762,7 @@ export function createExplodedView(ctx = {}) {
     const target = Math.max(0, Math.min(100, targetPercent));
     const delta = target - start;
     if (Math.abs(delta) < 0.5 || duration <= 0 || typeof requestAnimationFrame !== 'function') {
-      applyExplodeProgress(target);
+      applyExplodeProgress(target, adaptCamera);
       return;
     }
 
@@ -707,11 +772,11 @@ export function createExplodedView(ctx = {}) {
       const ease = progress < 0.5
         ? 4 * progress * progress * progress
         : 1 - Math.pow(-2 * progress + 2, 3) / 2;
-      applyExplodeProgress(start + delta * ease);
+      applyExplodeProgress(start + delta * ease, adaptCamera);
       if (progress < 1.0) {
         animId = requestAnimationFrame(step);
       } else {
-        applyExplodeProgress(target);
+        applyExplodeProgress(target, adaptCamera);
         animId = null;
       }
     }
@@ -757,9 +822,14 @@ export function createExplodedView(ctx = {}) {
     } else {
       currentPercent = 0;
     }
+    manualAnchorBodyId = null;
+    anchorBodyId = null;
+    store.set('explodeAnchorBodyId', null, { silent: true });
     clearTrails();
     isInitialized = false;
     frameState = null;
+    const cam = ctx.getCamera ? ctx.getCamera() : null;
+    if (cam && cam.userData) delete cam.userData.baseExplodeZoom;
   }
 
   const unsubUpAxis = typeof store.on === 'function'
@@ -775,9 +845,22 @@ export function createExplodedView(ctx = {}) {
       })
     : null;
 
+  const unsubModelCleared = typeof store.on === 'function'
+    ? store.on('modelCleared', () => resetExplodedView())
+    : null;
+  const unsubModelLoaded = typeof store.on === 'function'
+    ? store.on('modelLoaded', () => {
+        manualAnchorBodyId = null;
+        anchorBodyId = null;
+        store.set('explodeAnchorBodyId', null, { silent: true });
+      })
+    : null;
+
   function dispose() {
     resetExplodedView();
     if (unsubUpAxis) unsubUpAxis();
+    if (unsubModelCleared) unsubModelCleared();
+    if (unsubModelLoaded) unsubModelLoaded();
   }
 
   return {
@@ -788,7 +871,10 @@ export function createExplodedView(ctx = {}) {
     setExplodeProgress,
     getExplodePercent: () => currentPercent,
     setAnchorBody,
+    setExplodeAnchor: setAnchorBody,
+    resetAnchorBody,
     getAnchorBodyId: () => anchorBodyId,
+    getManualAnchorBodyId: () => manualAnchorBodyId,
     togglePlayExplode,
     isPlaying: () => isPlayLoopActive,
     setTrailsActive: (active) => {

@@ -228,12 +228,12 @@ test('W1-2: extractSwMetadataSeeds reads SolidWorks Array customProperties & Spe
   const cap = createCaptureStudio({ store });
   assert.equal(cap.getState().snapRevision, 'REV A');
 
-  cap.applyStudioPreset('spec_sheet');
-  assert.equal(cap.getState().snapExportMode, 'white', 'Spec Sheet should switch to white paper in Light theme');
+  cap.applyStudioPreset('client_studio');
+  assert.equal(cap.getState().snapSheetTheme, 'match', 'Client Studio must never force sticky light_paper theme');
 
   store.set('theme', 'dark');
-  cap.applyStudioPreset('spec_sheet');
-  assert.equal(cap.getState().snapExportMode, 'dark', 'Spec Sheet should use dark studio in Dark theme');
+  cap.applyStudioPreset('client_studio');
+  assert.equal(cap.getState().snapSheetTheme, 'match', 'Client Studio must keep match sheet theme in Dark theme');
 });
 
 // 3. Assembly Tree: Coaxial STL Mesh Hole Deduplication + Negative-Zero Cleanup + Cylinder Sleeve Highlight
@@ -285,8 +285,9 @@ test('W1-3: assemblyTree merges coaxial mesh circles into 1 hole with depth & no
     assert.ok(!renderedText.includes('-0.0'), 'Negative zero (-0.0) must be normalized to 0.0');
 
     tree.focusHoleFeature(groups[0].items[0]);
-    const hlGroup = scene.children.find((c) => c.name === 'hole_feature_highlight');
-    assert.ok(hlGroup, 'focusHoleFeature must add hole_feature_highlight group');
+    const hlGroup = scene.children.find((c) => c.name === 'hole_feature_highlight')
+      || bodies[0].mesh.children.find((c) => c.name === 'hole_feature_highlight');
+    assert.ok(hlGroup, 'focusHoleFeature must add hole_feature_highlight group (parented to body mesh or scene)');
     assert.ok(hlGroup.children.some((c) => c.isMesh), 'Hole highlight must include translucent cylinder sleeve mesh');
   } finally {
     dom.restore();

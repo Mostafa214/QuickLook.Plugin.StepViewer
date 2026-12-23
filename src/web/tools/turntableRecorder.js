@@ -37,9 +37,16 @@ export function selectSupportedWebmMimeType(recorderCtor) {
         // Ignore unsupported codec query exceptions
       }
     }
+    return '';
   }
   return 'video/webm';
 }
+
+/** @type {Readonly<Record<string, { width: number, height: number }>>} */
+export const TURNTABLE_RESOLUTIONS = Object.freeze({
+  '720p': { width: 1280, height: 720 },
+  '1080p': { width: 1920, height: 1080 }
+});
 
 /**
  * Encode raw bytes to base64 safely in both Node.js and browser environments.
@@ -180,6 +187,9 @@ function stopStreamTracks(streamObj) {
  *   MediaRecorder?: any,
  *   requestAnimationFrame?: (cb: FrameRequestCallback) => any,
  *   cancelAnimationFrame?: (handle: any) => void,
+ *   now?: () => number,
+ *   setTimeout?: (cb: () => void, ms: number) => any,
+ *   clearTimeout?: (id: any) => void,
  *   getScene?: () => any,
  *   scene?: any,
  *   getCamera?: () => any,
@@ -222,13 +232,18 @@ export function createTurntableRecorder(deps = {}) {
   const caf = typeof deps.cancelAnimationFrame === 'function'
     ? deps.cancelAnimationFrame
     : (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : null);
+  const nowFn = typeof deps.now === 'function'
+    ? deps.now
+    : () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+  const setTimeoutFn = typeof deps.setTimeout === 'function' ? deps.setTimeout : setTimeout;
+  const clearTimeoutFn = typeof deps.clearTimeout === 'function' ? deps.clearTimeout : clearTimeout;
 
   function clearPendingFrameWait() {
     if (scheduledFrameHandle) {
       if (scheduledFrameHandle.type === 'raf' && caf) {
         try { caf(scheduledFrameHandle.id); } catch (_) {}
       } else if (scheduledFrameHandle.type === 'timeout') {
-        clearTimeout(scheduledFrameHandle.id);
+        clearTimeoutFn(scheduledFrameHandle.id);
       }
       scheduledFrameHandle = null;
     }
@@ -239,8 +254,13 @@ export function createTurntableRecorder(deps = {}) {
     }
   }
 
-  /** @returns {Promise<void>} */
-  function waitNextFrame() {
+  /**
+   * Wait until the deterministic wall-clock deadline (`targetTimeMs`) is reached,
+   * pacing frame emission independently of monitor refresh rate.
+   * @param {number} targetTimeMs
+   * @returns {Promise<void>}
+   */
+  function waitUntilFrameTime(targetTimeMs) {
     if (cancelled) return Promise.resolve();
     return new Promise((resolve) => {
       let settled = false;
@@ -252,11 +272,27 @@ export function createTurntableRecorder(deps = {}) {
         resolve();
       };
       pendingFrameResolve = done;
-      if (raf) {
+
+      const remainingMs = targetTimeMs - nowFn();
+      if (remainingMs > 1) {
+        const id = setTimeoutFn(() => {
+          if (cancelled || settled) {
+            done();
+            return;
+          }
+          if (raf) {
+            const rafId = raf(() => done());
+            scheduledFrameHandle = { type: 'raf', id: rafId };
+          } else {
+            done();
+          }
+        }, Math.ceil(remainingMs));
+        scheduledFrameHandle = { type: 'timeout', id };
+      } else if (raf) {
         const id = raf(() => done());
         scheduledFrameHandle = { type: 'raf', id };
       } else {
-        const id = setTimeout(() => done(), 0);
+        const id = setTimeoutFn(() => done(), 0);
         scheduledFrameHandle = { type: 'timeout', id };
       }
     });
@@ -283,6 +319,7 @@ export function createTurntableRecorder(deps = {}) {
    * @param {{
    *   durationSec?: number,
    *   fps?: number,
+   *   resolution?: '720p'|'1080p'|string,
    *   width?: number,
    *   height?: number,
    *   includeExplode?: boolean,
@@ -329,12 +366,13 @@ export function createTurntableRecorder(deps = {}) {
     const fps = (typeof options.fps === 'number' && Number.isFinite(options.fps) && options.fps > 0)
       ? Math.max(1, Math.round(options.fps))
       : 30;
+    const resPreset = options.resolution ? TURNTABLE_RESOLUTIONS[String(options.resolution).toLowerCase()] : null;
     const width = (typeof options.width === 'number' && Number.isFinite(options.width) && options.width > 0)
       ? Math.round(options.width)
-      : 1280;
+      : (resPreset ? resPreset.width : 1280);
     const height = (typeof options.height === 'number' && Number.isFinite(options.height) && options.height > 0)
       ? Math.round(options.height)
-      : 720;
+      : (resPreset ? resPreset.height : 720);
     const includeExplode = Boolean(options.includeExplode);
     const easeExplode = options.easeExplode !== false;
     const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
@@ -392,6 +430,9 @@ export function createTurntableRecorder(deps = {}) {
       : height;
 
     const mimeType = selectSupportedWebmMimeType(RecorderCtor);
+    if (!mimeType) {
+      throw new Error('No supported WebM video codec found for MediaRecorder in this environment');
+    }
 
     // Save complete prior state BEFORE any mutation
     const camAny = /** @type {any} */ (camera);
@@ -557,10 +598,14 @@ export function createTurntableRecorder(deps = {}) {
         }
       }
 
+      const frameIntervalMs = 1000 / fps;
+      let nextFrameTime = nowFn();
+
       onProgress?.(0);
 
       for (let i = 0; i < totalFrames; i++) {
         if (cancelled) break;
+        nextFrameTime += frameIntervalMs;
 
         const t = totalFrames <= 1 ? 1 : i / (totalFrames - 1);
         const angle = t * Math.PI * 2;
@@ -603,12 +648,9 @@ export function createTurntableRecorder(deps = {}) {
         }
 
         if (usedCompositeCanvas && compCtx) {
-          if (overlay?.backdropColor) {
-            compCtx.fillStyle = overlay.backdropColor;
-            compCtx.fillRect?.(0, 0, width, height);
-          } else {
-            compCtx.clearRect?.(0, 0, width, height);
-          }
+          // Enforce an opaque backdrop for WebM so transparent pixels never encode as black artifacts
+          compCtx.fillStyle = overlay?.backdropColor || '#0b1019';
+          compCtx.fillRect?.(0, 0, width, height);
           const source3d = baseCaptureCanvas || renderer?.domElement || null;
           if (source3d && typeof compCtx.drawImage === 'function') {
             compCtx.drawImage(source3d, 0, 0, renderW, renderH);
@@ -641,7 +683,7 @@ export function createTurntableRecorder(deps = {}) {
 
         if (cancelled) break;
         if (i < totalFrames - 1) {
-          await waitNextFrame();
+          await waitUntilFrameTime(nextFrameTime);
         }
         if (cancelled) break;
       }
