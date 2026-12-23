@@ -959,8 +959,7 @@ await runTest('v4 DOM Audit: every interactive HTML element in Assets/viewer.htm
   const allSrc = walkJs(path.join(ROOT, 'src/web')).join('\n');
 
   // Allowed hidden/stub Capture buttons or class-delegated controls
-  // Pending T28 removal from Assets/viewer.html: btn-tree-resetiso, snap-preset-spec
-  const EXCLUDED_IDS = new Set(['snap-tb-badge', 'btn-tree-resetiso', 'snap-preset-spec']);
+  const EXCLUDED_IDS = new Set(['snap-tb-badge']);
   // On isolated UI-only branch before render worker lands bindDomAndGizmo/initMassPanel,
   // allow render-owned section/mass DOM IDs only if those render initializers are not yet present.
   const sectionSrc = fs.readFileSync(path.join(ROOT, 'src/web/render/sectionEngine.js'), 'utf8');

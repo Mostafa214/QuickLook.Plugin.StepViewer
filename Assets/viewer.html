@@ -100,6 +100,33 @@
           <span class="legend-zone-dot dot-undercut"></span>
           <span class="legend-zone-text">&lt; 0° Undercut</span>
         </div>
+        <div class="legend-zone-item zone-flat" title="Flat Face Normal to Pull Direction">
+          <span class="legend-zone-dot dot-flat"></span>
+          <span class="legend-zone-text">Flat / Parting</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Overhang Printability Legend Overlay -->
+    <div id="overhang-legend" class="draft-angle-legend overhang-legend" style="display: none;" aria-hidden="true" role="region" aria-label="Overhang Angle Legend">
+      <div class="legend-header">
+        <div class="legend-title-row">
+          <svg class="legend-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M12 3v12"/><polyline points="7 10 12 15 17 10"/><line x1="4" y1="20" x2="20" y2="20"/>
+          </svg>
+          <span class="legend-title">Overhang</span>
+        </div>
+        <span id="overhang-legend-badge" class="legend-threshold-badge">45°</span>
+      </div>
+      <div class="legend-zones">
+        <div class="legend-zone-item zone-undercut">
+          <span class="legend-zone-dot dot-undercut"></span>
+          <span class="legend-zone-text">Needs Support</span>
+        </div>
+        <div class="legend-zone-item zone-safe">
+          <span class="legend-zone-dot dot-safe"></span>
+          <span class="legend-zone-text">Self-Supporting</span>
+        </div>
       </div>
     </div>
 
@@ -127,6 +154,10 @@
         <div class="legend-zone-item zone-safe" title="Safe wall thickness at or above target">
           <span class="legend-zone-dot dot-wt-safe"></span>
           <span class="legend-zone-text" id="wt-legend-safe-label">&gt;= 3.0 mm (Safe)</span>
+        </div>
+        <div class="legend-zone-item zone-unbounded" title="Open or unbounded thickness ray">
+          <span class="legend-zone-dot dot-wt-unbounded"></span>
+          <span class="legend-zone-text">Unbounded / Open</span>
         </div>
       </div>
     </div>
@@ -200,7 +231,7 @@
     </div>
     <div id="badge-sw-desc" class="badge-sw-desc selectable-text" style="display: none;"></div>
     <div class="badge-meta-row" id="badge-meta-row">
-      <div class="badge-dim selectable-text" id="badge-dim" style="display: none;">
+      <div class="badge-dim selectable-text" id="badge-dim" role="button" tabindex="0" title="Click to copy overall dimensions" style="display: none;">
         <span id="dim-text" class="selectable-text"></span>
       </div>
       <div class="hud-divider" id="badge-meta-divider"></div>
@@ -440,11 +471,11 @@
         <input type="checkbox" id="chk-ssao-toggle" checked />
         <span>GTAO (Ambient Occlusion)</span>
       </label>
-      <button type="button" id="btn-ssao-toggle" class="btn-xs active" aria-pressed="true" title="Toggle GTAO Ambient Occlusion">ON</button>
+      <span id="realview-ssao-hint" class="realview-ssao-hint">Auto-disabled &gt;150K tris</span>
     </div>
   </div>
 
-  <!-- Top-Right HUD Controls Cluster (Command Palette, BBox, View, Units, Theme, Cache) -->
+  <!-- Top-Right HUD Controls Cluster (5 Streamlined Controls) -->
   <div id="hud-top-right" class="hud-controls-cluster" role="toolbar" aria-label="HUD Overlays">
     <button class="btn hud-btn" id="btn-cmd-palette" title="Command Palette &amp; Display Modes [Ctrl+K]">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -452,14 +483,6 @@
         <line x1="12" y1="19" x2="20" y2="19"/>
       </svg>
       <span>Cmd</span>
-    </button>
-    <button class="btn hud-btn" id="btn-bbox-hud" title="Toggle Aerospace Bounding Box &amp; Dimensions [B]">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5">
-        <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
-        <path d="m3.3 7 8.7 5 8.7-5"/>
-        <path d="M12 22V12"/>
-      </svg>
-      <span>Box</span>
     </button>
     <div class="view-menu-wrap" id="view-menu-wrap">
       <button type="button" class="btn hud-btn" id="btn-view-menu" title="View, Scene &amp; Display Controls [V]" aria-haspopup="true" aria-expanded="false" aria-controls="view-controls-popover">
@@ -469,110 +492,6 @@
         </svg>
         <span>View</span>
       </button>
-      <div id="view-controls-popover" class="view-controls-popover" role="region" aria-label="View &amp; Display Settings" aria-hidden="true">
-        <div class="view-pop-header">
-          <span class="view-pop-title">VIEW &amp; SCENE</span>
-          <button type="button" id="btn-clean-hud" class="btn-xs view-clean-btn" title="Hide HUD Chrome [H]">Clean HUD [H]</button>
-        </div>
-
-        <div class="view-pop-section">
-          <div class="view-pop-section-label">SCENE OVERLAYS</div>
-          <div class="view-toggles-grid">
-            <label class="view-chk-item" for="chk-view-grid" title="Toggle Floor Grid [G]">
-              <input type="checkbox" id="chk-view-grid" checked />
-              <span>Floor Grid</span>
-              <kbd>G</kbd>
-            </label>
-            <label class="view-chk-item" for="chk-view-shadow" title="Toggle Ground Contact Shadow">
-              <input type="checkbox" id="chk-view-shadow" checked />
-              <span>Shadow</span>
-            </label>
-            <label class="view-chk-item" for="chk-view-origin" title="Toggle Origin Axes (0,0,0)">
-              <input type="checkbox" id="chk-view-origin" />
-              <span>Origin Axes</span>
-            </label>
-            <label class="view-chk-item" for="chk-view-bbox" title="Toggle 3D Bounding Box [B]">
-              <input type="checkbox" id="chk-view-bbox" />
-              <span>Bounding Box</span>
-              <kbd>B</kbd>
-            </label>
-            <label class="view-chk-item" for="chk-view-cube" title="Show or hide 3D ViewCube">
-              <input type="checkbox" id="chk-view-cube" checked />
-              <span>ViewCube</span>
-            </label>
-            <label class="view-chk-item" for="chk-view-triad" title="Show or hide Axis Triad">
-              <input type="checkbox" id="chk-view-triad" checked />
-              <span>Axis Triad</span>
-            </label>
-          </div>
-        </div>
-
-        <div class="view-pop-section">
-          <div class="view-pop-row-header">
-            <span class="view-pop-section-label">ORBIT MODE</span>
-          </div>
-          <div class="view-seg-group" role="group" aria-label="Orbit Mode">
-            <button type="button" id="btn-orbit-free" class="view-seg-btn active" data-orbit-mode="free" aria-pressed="true">Free CAD</button>
-            <button type="button" id="btn-orbit-turntable" class="view-seg-btn" data-orbit-mode="turntable" aria-pressed="false">Turntable</button>
-          </div>
-
-          <div class="view-pop-row-header">
-            <span class="view-pop-section-label">UP-AXIS</span>
-          </div>
-          <div class="view-seg-group view-seg-upaxis" role="group" aria-label="Up-Axis Orientation">
-            <button type="button" id="btn-up-axis-auto" class="view-seg-btn active" data-up-axis="auto" aria-pressed="true">Auto</button>
-            <button type="button" id="btn-up-axis-y" class="view-seg-btn" data-up-axis="Y" aria-pressed="false">Y</button>
-            <button type="button" id="btn-up-axis-z" class="view-seg-btn" data-up-axis="Z" aria-pressed="false">Z</button>
-            <button type="button" id="btn-up-axis-x" class="view-seg-btn" data-up-axis="X" aria-pressed="false">X</button>
-            <button type="button" id="btn-up-axis-flip" class="view-seg-btn" aria-pressed="false" title="Invert Up-Axis">Flip</button>
-          </div>
-
-          <div class="view-pop-row-header">
-            <span class="view-pop-section-label">EDGE STYLE</span>
-          </div>
-          <div class="view-seg-group view-seg-edges" role="group" aria-label="Edge Contrast Style">
-            <button type="button" id="btn-edge-style-auto" class="view-seg-btn active" data-edge-style="auto" aria-pressed="true">Auto</button>
-            <button type="button" id="btn-edge-style-dark" class="view-seg-btn" data-edge-style="dark" aria-pressed="false">Dark</button>
-            <button type="button" id="btn-edge-style-light" class="view-seg-btn" data-edge-style="light" aria-pressed="false">Light</button>
-            <button type="button" id="btn-edge-style-subtle" class="view-seg-btn" data-edge-style="subtle" aria-pressed="false">Subtle</button>
-          </div>
-        </div>
-
-        <div class="view-pop-section">
-          <div class="view-pop-section-label">DISPLAY MODE</div>
-          <div class="view-dm-grid" role="group" aria-label="Display Modes">
-            <button type="button" id="btn-dm-shaded-edges" class="view-dm-btn active" data-display-mode="shaded_edges" aria-pressed="true">Shaded + Edges</button>
-            <button type="button" id="btn-dm-shaded" class="view-dm-btn" data-display-mode="shaded" aria-pressed="false">Shaded</button>
-            <button type="button" id="btn-dm-wireframe" class="view-dm-btn" data-display-mode="wireframe" aria-pressed="false">Wireframe</button>
-            <button type="button" id="btn-dm-hlr" class="view-dm-btn" data-display-mode="hlr" aria-pressed="false">HLR</button>
-            <button type="button" id="btn-dm-matcap" class="view-dm-btn" data-display-mode="matcap" aria-pressed="false">Matcap</button>
-            <button type="button" id="btn-dm-zebra" class="view-dm-btn" data-display-mode="zebra" aria-pressed="false">Zebra</button>
-            <button type="button" id="btn-dm-xray-all" class="view-dm-btn view-dm-wide" data-display-mode="xray_all" aria-pressed="false">X-Ray All</button>
-          </div>
-
-          <div id="view-matcap-row" class="view-subopts-row" style="display: none;">
-            <span class="view-subopts-label">Matcap</span>
-            <div class="view-chip-group" role="group" aria-label="Matcap Material Preset">
-              <button type="button" id="btn-matcap-clay" class="view-chip-btn active" data-matcap-preset="industrial_clay" aria-pressed="true">Clay</button>
-              <button type="button" id="btn-matcap-wax" class="view-chip-btn" data-matcap-preset="red_wax" aria-pressed="false">Red Wax</button>
-              <button type="button" id="btn-matcap-chrome" class="view-chip-btn" data-matcap-preset="chrome_inspect" aria-pressed="false">Chrome</button>
-              <button type="button" id="btn-matcap-ceramic" class="view-chip-btn" data-matcap-preset="studio_ceramic" aria-pressed="false">Ceramic</button>
-            </div>
-          </div>
-
-          <div id="view-zebra-row" class="view-subopts-row" style="display: none;">
-            <div class="view-zebra-controls">
-              <label class="view-subopts-label" for="zebra-freq-slider">Freq</label>
-              <input type="range" id="zebra-freq-slider" class="rv-slider" min="6" max="48" step="2" value="22" />
-              <span id="zebra-freq-val" class="rv-slider-val">22</span>
-              <div class="view-zebra-dir-group" role="group" aria-label="Zebra Stripe Direction">
-                <button type="button" id="btn-zebra-horiz" class="view-chip-btn active" data-zebra-dir="horizontal" aria-pressed="true">H</button>
-                <button type="button" id="btn-zebra-vert" class="view-chip-btn" data-zebra-dir="vertical" aria-pressed="false">V</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
     </div>
     <div class="unit-selector-wrap" id="unit-selector-wrap">
       <button class="btn hud-btn" id="btn-units" title="Select Display Units (mm / cm / m / in / ft) [U]" aria-haspopup="true" aria-expanded="false" aria-controls="unit-menu-popover">
@@ -581,39 +500,6 @@
           <polyline points="3 4.5 6 7.5 9 4.5"/>
         </svg>
       </button>
-      <div id="unit-menu-popover" class="unit-menu-popover" role="menu" aria-label="Display Units" aria-hidden="true">
-        <div class="unit-menu-section">
-          <div class="unit-menu-section-label">METRIC</div>
-          <button type="button" class="unit-menu-item active" data-unit="mm" role="menuitemradio" aria-checked="true">
-            <span class="unit-menu-code">mm</span>
-            <span class="unit-menu-name">Millimetre</span>
-            <span class="unit-menu-check" aria-hidden="true">✓</span>
-          </button>
-          <button type="button" class="unit-menu-item" data-unit="cm" role="menuitemradio" aria-checked="false">
-            <span class="unit-menu-code">cm</span>
-            <span class="unit-menu-name">Centimetre</span>
-            <span class="unit-menu-check" aria-hidden="true">✓</span>
-          </button>
-          <button type="button" class="unit-menu-item" data-unit="m" role="menuitemradio" aria-checked="false">
-            <span class="unit-menu-code">m</span>
-            <span class="unit-menu-name">Metre</span>
-            <span class="unit-menu-check" aria-hidden="true">✓</span>
-          </button>
-        </div>
-        <div class="unit-menu-section">
-          <div class="unit-menu-section-label">IMPERIAL</div>
-          <button type="button" class="unit-menu-item" data-unit="in" role="menuitemradio" aria-checked="false">
-            <span class="unit-menu-code">in</span>
-            <span class="unit-menu-name">Inch</span>
-            <span class="unit-menu-check" aria-hidden="true">✓</span>
-          </button>
-          <button type="button" class="unit-menu-item" data-unit="ft" role="menuitemradio" aria-checked="false">
-            <span class="unit-menu-code">ft</span>
-            <span class="unit-menu-name">Foot</span>
-            <span class="unit-menu-check" aria-hidden="true">✓</span>
-          </button>
-        </div>
-      </div>
     </div>
     <button class="btn hud-btn" id="btn-theme-switch" title="Toggle Theme (Industrial Dark / Studio Light)">
       <svg id="theme-icon-sun" class="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -624,13 +510,159 @@
       </svg>
       <span id="theme-btn-label">Theme</span>
     </button>
-    <button class="btn hud-btn" id="btn-clearcache" title="Clear All Cached Models">
-      <svg viewBox="0 0 24 24" id="clearcache-icon" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="3 6 5 6 21 6"/>
-        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+    <button type="button" class="btn hud-btn" id="btn-clean-hud" title="Hide HUD Chrome [H]">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/>
+        <line x1="1" y1="1" x2="23" y2="23"/>
       </svg>
-      <span id="clearcache-text">Cache</span>
+      <span>Clean</span>
     </button>
+  </div>
+
+  <!-- Portal Popover: View & Scene Controls (direct child of body, z-index above drawer) -->
+  <div id="view-controls-popover" class="view-controls-popover" role="region" aria-label="View &amp; Display Settings" aria-hidden="true">
+    <div class="view-pop-header">
+      <span class="view-pop-title">VIEW &amp; SCENE</span>
+    </div>
+
+    <div class="view-pop-section">
+      <div class="view-pop-section-label">SCENE OVERLAYS</div>
+      <div class="view-toggles-grid">
+        <label class="view-chk-item" for="chk-view-grid" title="Toggle Floor Grid [G]">
+          <input type="checkbox" id="chk-view-grid" checked />
+          <span>Floor Grid</span>
+          <kbd>G</kbd>
+        </label>
+        <label class="view-chk-item" for="chk-view-shadow" title="Toggle Ground Contact Shadow">
+          <input type="checkbox" id="chk-view-shadow" checked />
+          <span>Shadow</span>
+        </label>
+        <label class="view-chk-item" for="chk-view-origin" title="Toggle Origin Axes (0,0,0)">
+          <input type="checkbox" id="chk-view-origin" />
+          <span>Origin Axes</span>
+        </label>
+        <label class="view-chk-item" for="chk-view-bbox" title="Toggle 3D Bounding Box [B]">
+          <input type="checkbox" id="chk-view-bbox" />
+          <span>Bounding Box</span>
+          <kbd>B</kbd>
+        </label>
+        <label class="view-chk-item" for="chk-view-cube" title="Show or hide 3D ViewCube">
+          <input type="checkbox" id="chk-view-cube" checked />
+          <span>ViewCube</span>
+        </label>
+        <label class="view-chk-item" for="chk-view-triad" title="Show or hide Axis Triad">
+          <input type="checkbox" id="chk-view-triad" checked />
+          <span>Axis Triad</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="view-pop-section">
+      <div class="view-pop-row-header">
+        <span class="view-pop-section-label">ORBIT MODE</span>
+      </div>
+      <div class="view-seg-group" role="group" aria-label="Orbit Mode">
+        <button type="button" id="btn-orbit-free" class="view-seg-btn active" data-orbit-mode="free" aria-pressed="true">Free CAD</button>
+        <button type="button" id="btn-orbit-turntable" class="view-seg-btn" data-orbit-mode="turntable" aria-pressed="false">Turntable</button>
+      </div>
+
+      <div class="view-pop-row-header">
+        <span class="view-pop-section-label">UP-AXIS</span>
+      </div>
+      <div class="view-seg-group view-seg-upaxis" role="group" aria-label="Up-Axis Orientation">
+        <button type="button" id="btn-up-axis-auto" class="view-seg-btn active" data-up-axis="auto" aria-pressed="true">Auto</button>
+        <button type="button" id="btn-up-axis-y" class="view-seg-btn" data-up-axis="Y" aria-pressed="false">Y</button>
+        <button type="button" id="btn-up-axis-z" class="view-seg-btn" data-up-axis="Z" aria-pressed="false">Z</button>
+        <button type="button" id="btn-up-axis-x" class="view-seg-btn" data-up-axis="X" aria-pressed="false">X</button>
+        <button type="button" id="btn-up-axis-flip" class="view-seg-btn" aria-pressed="false" title="Invert Up-Axis">Flip</button>
+      </div>
+
+      <div class="view-pop-row-header">
+        <span class="view-pop-section-label">EDGE STYLE</span>
+      </div>
+      <div class="view-seg-group view-seg-edges" role="group" aria-label="Edge Contrast Style">
+        <button type="button" id="btn-edge-style-auto" class="view-seg-btn active" data-edge-style="auto" aria-pressed="true">Auto</button>
+        <button type="button" id="btn-edge-style-dark" class="view-seg-btn" data-edge-style="dark" aria-pressed="false">Dark</button>
+        <button type="button" id="btn-edge-style-light" class="view-seg-btn" data-edge-style="light" aria-pressed="false">Light</button>
+        <button type="button" id="btn-edge-style-subtle" class="view-seg-btn" data-edge-style="subtle" aria-pressed="false">Subtle</button>
+      </div>
+    </div>
+
+    <div class="view-pop-section">
+      <div class="view-pop-section-label">DISPLAY MODE</div>
+      <div class="view-dm-grid" role="group" aria-label="Display Modes">
+        <button type="button" id="btn-dm-shaded-edges" class="view-dm-btn active" data-display-mode="shaded_edges" aria-pressed="true">Shaded + Edges</button>
+        <button type="button" id="btn-dm-shaded" class="view-dm-btn" data-display-mode="shaded" aria-pressed="false">Shaded</button>
+        <button type="button" id="btn-dm-wireframe" class="view-dm-btn" data-display-mode="wireframe" aria-pressed="false">Wireframe</button>
+        <button type="button" id="btn-dm-hlr" class="view-dm-btn" data-display-mode="hlr" aria-pressed="false">HLR</button>
+        <button type="button" id="btn-dm-matcap" class="view-dm-btn" data-display-mode="matcap" aria-pressed="false">Matcap</button>
+        <button type="button" id="btn-dm-zebra" class="view-dm-btn" data-display-mode="zebra" aria-pressed="false">Zebra</button>
+        <button type="button" id="btn-dm-xray-all" class="view-dm-btn view-dm-wide" data-display-mode="xray_all" aria-pressed="false">X-Ray All</button>
+      </div>
+
+      <div id="view-matcap-row" class="view-subopts-row" style="display: none;">
+        <span class="view-subopts-label">Matcap</span>
+        <div class="view-chip-group" role="group" aria-label="Matcap Material Preset">
+          <button type="button" id="btn-matcap-clay" class="view-chip-btn active" data-matcap-preset="industrial_clay" aria-pressed="true">Clay</button>
+          <button type="button" id="btn-matcap-wax" class="view-chip-btn" data-matcap-preset="red_wax" aria-pressed="false">Red Wax</button>
+          <button type="button" id="btn-matcap-chrome" class="view-chip-btn" data-matcap-preset="chrome_inspect" aria-pressed="false">Chrome</button>
+          <button type="button" id="btn-matcap-ceramic" class="view-chip-btn" data-matcap-preset="studio_ceramic" aria-pressed="false">Ceramic</button>
+        </div>
+      </div>
+
+      <div id="view-zebra-row" class="view-subopts-row" style="display: none;">
+        <div class="view-zebra-controls">
+          <label class="view-subopts-label" for="zebra-freq-slider">Freq</label>
+          <input type="range" id="zebra-freq-slider" class="rv-slider" min="6" max="48" step="2" value="22" />
+          <span id="zebra-freq-val" class="rv-slider-val">22</span>
+          <div class="view-zebra-dir-group" role="group" aria-label="Zebra Stripe Direction">
+            <button type="button" id="btn-zebra-horiz" class="view-chip-btn active" data-zebra-dir="horizontal" aria-pressed="true">H</button>
+            <button type="button" id="btn-zebra-vert" class="view-chip-btn" data-zebra-dir="vertical" aria-pressed="false">V</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="view-pop-section view-pop-footer">
+      <button type="button" class="btn-xs" id="btn-clearcache" title="Clear All Cached Models">
+        <span id="clearcache-text">Clear Model Cache</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Portal Popover: Display Units (direct child of body, z-index above drawer) -->
+  <div id="unit-menu-popover" class="unit-menu-popover" role="menu" aria-label="Display Units" aria-hidden="true">
+    <div class="unit-menu-section">
+      <div class="unit-menu-section-label">METRIC</div>
+      <button type="button" class="unit-menu-item active" data-unit="mm" role="menuitemradio" aria-checked="true">
+        <span class="unit-menu-code">mm</span>
+        <span class="unit-menu-name">Millimetre</span>
+        <span class="unit-menu-check" aria-hidden="true">✓</span>
+      </button>
+      <button type="button" class="unit-menu-item" data-unit="cm" role="menuitemradio" aria-checked="false">
+        <span class="unit-menu-code">cm</span>
+        <span class="unit-menu-name">Centimetre</span>
+        <span class="unit-menu-check" aria-hidden="true">✓</span>
+      </button>
+      <button type="button" class="unit-menu-item" data-unit="m" role="menuitemradio" aria-checked="false">
+        <span class="unit-menu-code">m</span>
+        <span class="unit-menu-name">Metre</span>
+        <span class="unit-menu-check" aria-hidden="true">✓</span>
+      </button>
+    </div>
+    <div class="unit-menu-section">
+      <div class="unit-menu-section-label">IMPERIAL</div>
+      <button type="button" class="unit-menu-item" data-unit="in" role="menuitemradio" aria-checked="false">
+        <span class="unit-menu-code">in</span>
+        <span class="unit-menu-name">Inch</span>
+        <span class="unit-menu-check" aria-hidden="true">✓</span>
+      </button>
+      <button type="button" class="unit-menu-item" data-unit="ft" role="menuitemradio" aria-checked="false">
+        <span class="unit-menu-code">ft</span>
+        <span class="unit-menu-name">Foot</span>
+        <span class="unit-menu-check" aria-hidden="true">✓</span>
+      </button>
+    </div>
   </div>
 
   <!-- 3D Interactive ViewCube & NavCube Engine (Top Right) -->
@@ -717,21 +749,17 @@
             <span id="tree-visible-counter" class="tree-visible-counter selectable-text">0 / 0 Visible</span>
           </div>
 
-          <!-- 4-Sub-Tab Segmented Navigation -->
+          <!-- 3-Sub-Tab Segmented Navigation (SW Features embedded in Info) -->
           <div id="tree-subtab-bar" class="tree-subtab-bar" role="tablist" aria-label="Model Tree Sub-Tabs">
             <button type="button" id="btn-tree-tab-bodies" class="tree-subtab-btn active" role="tab" aria-selected="true" data-tree-tab="bodies" title="Model Bodies &amp; Assemblies">
               <span class="tree-subtab-label">Bodies</span>
-            </button>
-            <button type="button" id="btn-tree-tab-sw" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="sw" title="SolidWorks FeatureManager Tree">
-              <span class="tree-subtab-label">Features</span>
-              <span id="tree-sw-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
             <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes" title="Holes &amp; Cylindrical Faces">
               <span class="tree-subtab-label">Holes</span>
               <span id="tree-holes-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
-            <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props" title="CAD Document &amp; SolidWorks Properties">
-              <span class="tree-subtab-label">Props</span>
+            <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props" title="CAD Info, Metadata &amp; SolidWorks Properties">
+              <span class="tree-subtab-label">Info</span>
             </button>
           </div>
 
@@ -767,9 +795,9 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6z"/></svg>
                 <span>Colors</span>
               </button>
-              <button type="button" id="btn-tree-resetiso" class="tree-batch-btn" title="Reset isolation">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
-                <span>All</span>
+              <button type="button" id="btn-tree-resetcolors" class="tree-batch-btn" title="Restore native CAD body colors">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/></svg>
+                <span>Reset Colors</span>
               </button>
             </div>
 
@@ -824,6 +852,7 @@
                     <span>Trails</span>
                   </label>
                   <button type="button" id="btn-explode-reset" class="btn-explode-action" title="Reset assembly to 0%">Reset</button>
+                  <button type="button" id="btn-explode-reset-anchor" class="btn-explode-action" title="Reset anchor to automatic floor part">Auto Anchor</button>
                 </div>
                 <div class="explode-mode-group" role="group" aria-label="Explode Trajectory Axis">
                   <button type="button" class="btn-xs explode-mode-btn active" id="btn-explode-radial" data-explode-mode="radial" title="Radial 3D Explosion">Radial</button>
@@ -1067,49 +1096,95 @@
             <div id="mass-breakdown-list" class="mass-breakdown-list selectable-text"></div>
           </details>
 
-          <div id="section-infill" class="infill-section-card">
-            <div class="infill-header">
-              <span class="infill-title">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12l2 6H4l2-6z"/><path d="M10 9v6l2 3 2-3V9"/><line x1="4" y1="21" x2="20" y2="21"/></svg>
-                <span>3D Print &amp; Infill Estimator</span>
-              </span>
-              <span id="infill-val" class="infill-val-badge">20%</span>
-            </div>
-
-            <div class="infill-slider-wrap">
-              <input type="range" id="infill-slider" class="infill-slider" min="5" max="100" value="20" step="1" title="Adjust Infill Density (5% to 100%)" aria-label="Infill percentage" />
-            </div>
-
-            <div class="infill-presets-row">
-              <button type="button" class="btn-preset-infill btn-copy" data-infill="15">15%</button>
-              <button type="button" class="btn-preset-infill btn-copy active" data-infill="20">20%</button>
-              <button type="button" class="btn-preset-infill btn-copy" data-infill="50">50%</button>
-              <button type="button" class="btn-preset-infill btn-copy" data-infill="100">100%</button>
-            </div>
-
-            <div class="infill-price-row">
-              <label for="print-price-per-kg" class="infill-metric-label">Price / kg ($)</label>
-              <input type="number" id="print-price-per-kg" class="sec-offset-input print-price-input" min="0" step="0.5" value="25.00" aria-label="Material Price per kg" />
-            </div>
-
-            <div class="infill-metrics-grid selectable-text">
-              <div>
-                <span class="infill-metric-label">Part Mass</span>
-                <strong id="print-est-mass" class="infill-metric-val selectable-text">-</strong>
+          <details id="details-3d-printing" class="infill-details">
+            <summary class="infill-details-summary">3D Printing Estimator (FDM / SLA)</summary>
+            <div id="section-infill" class="infill-section-card">
+              <div class="infill-header">
+                <div class="print-process-switch" role="group" aria-label="3D Printing Process">
+                  <button type="button" id="btn-print-fdm" class="btn-xs active" aria-pressed="true">FDM Filament</button>
+                  <button type="button" id="btn-print-sla" class="btn-xs" aria-pressed="false">SLA Resin</button>
+                </div>
+                <span id="infill-val" class="infill-val-badge">20%</span>
               </div>
-              <div>
-                <span class="infill-metric-label">1.75mm Filament</span>
-                <strong id="print-est-length" class="infill-metric-val selectable-text">-</strong>
+
+              <div id="fdm-controls-wrap">
+                <div class="infill-slider-wrap">
+                  <input type="range" id="infill-slider" class="infill-slider" min="5" max="100" value="20" step="1" title="Adjust Infill Density (5% to 100%)" aria-label="Infill percentage" />
+                </div>
+                <div class="infill-presets-row">
+                  <button type="button" class="btn-preset-infill btn-copy" data-infill="15">15%</button>
+                  <button type="button" class="btn-preset-infill btn-copy active" data-infill="20">20%</button>
+                  <button type="button" class="btn-preset-infill btn-copy" data-infill="50">50%</button>
+                  <button type="button" class="btn-preset-infill btn-copy" data-infill="100">100%</button>
+                </div>
+                <div class="infill-price-row">
+                  <label for="fdm-wall-input" class="infill-metric-label">Wall (mm)</label>
+                  <input type="number" id="fdm-wall-input" class="sec-offset-input print-price-input" min="0.4" max="10" step="0.2" value="1.2" aria-label="FDM Wall Thickness mm" />
+                </div>
+                <div class="infill-price-row">
+                  <label for="fdm-diam-select" class="infill-metric-label">Filament</label>
+                  <select id="fdm-diam-select" class="analysis-select" aria-label="Filament Diameter">
+                    <option value="1.75" selected>1.75 mm</option>
+                    <option value="2.85">2.85 mm</option>
+                  </select>
+                </div>
+                <div class="infill-price-row">
+                  <label for="print-price-per-kg" class="infill-metric-label">Price / kg ($)</label>
+                  <input type="number" id="print-price-per-kg" class="sec-offset-input print-price-input" min="0" step="0.5" value="25.00" aria-label="Material Price per kg" />
+                </div>
               </div>
-              <div>
-                <span class="infill-metric-label">1kg Spool Usage</span>
-                <strong id="print-est-spool" class="infill-metric-val selectable-text">-</strong>
+
+              <div id="sla-controls-wrap" style="display: none;">
+                <div class="infill-presets-row">
+                  <button type="button" id="btn-sla-solid" class="btn-xs active" aria-pressed="true">Solid 100%</button>
+                  <button type="button" id="btn-sla-hollow" class="btn-xs" aria-pressed="false">Hollowed</button>
+                </div>
+                <div class="infill-price-row">
+                  <label for="sla-wall-input" class="infill-metric-label">Shell Wall (mm)</label>
+                  <input type="number" id="sla-wall-input" class="sec-offset-input print-price-input" min="0.8" max="10" step="0.2" value="2.0" aria-label="SLA Shell Wall Thickness mm" />
+                </div>
+                <div class="infill-price-row">
+                  <label for="print-price-per-liter" class="infill-metric-label">Price / L ($)</label>
+                  <input type="number" id="print-price-per-liter" class="sec-offset-input print-price-input" min="0" step="1" value="45.00" aria-label="Resin Price per Liter" />
+                </div>
               </div>
-              <div>
-                <span class="infill-metric-label">Est. Cost</span>
-                <strong id="print-est-cost" class="infill-metric-val selectable-text">$0.00</strong>
+
+              <div class="infill-metrics-grid selectable-text">
+                <div>
+                  <span class="infill-metric-label">Part Mass</span>
+                  <strong id="print-est-mass" class="infill-metric-val selectable-text">-</strong>
+                </div>
+                <div>
+                  <span class="infill-metric-label" id="print-est-length-label">1.75mm Filament</span>
+                  <strong id="print-est-length" class="infill-metric-val selectable-text">-</strong>
+                </div>
+                <div>
+                  <span class="infill-metric-label" id="print-est-spool-label">1kg Spool Usage</span>
+                  <strong id="print-est-spool" class="infill-metric-val selectable-text">-</strong>
+                </div>
+                <div>
+                  <span class="infill-metric-label">Est. Cost</span>
+                  <strong id="print-est-cost" class="infill-metric-val selectable-text">$0.00</strong>
+                </div>
               </div>
             </div>
+          </details>
+
+          <div class="mat-color-safety-row">
+            <label class="snap-checkbox-row" for="chk-apply-mat-color">
+              <input type="checkbox" id="chk-apply-mat-color" />
+              <span>Apply Material Color to 3D</span>
+            </label>
+            <button type="button" id="btn-reset-native-colors" class="btn-xs" title="Reset 3D meshes to CAD native colors">Reset Native Colors</button>
+          </div>
+
+          <div id="mat-category-bar" class="mat-category-bar" role="group" aria-label="Material Categories">
+            <button type="button" class="btn-xs active" data-mat-cat="all">All</button>
+            <button type="button" class="btn-xs" data-mat-cat="3D Printing">3D Print</button>
+            <button type="button" class="btn-xs" data-mat-cat="Steel">Steel</button>
+            <button type="button" class="btn-xs" data-mat-cat="Aluminum">Aluminum</button>
+            <button type="button" class="btn-xs" data-mat-cat="Copper">Copper</button>
+            <button type="button" class="btn-xs" data-mat-cat="Plastic">Plastic</button>
           </div>
 
           <div class="mat-search-row">
@@ -1140,7 +1215,10 @@
           <div class="analysis-card">
             <div class="analysis-row">
               <span class="analysis-label">Interference Check</span>
-              <button id="btn-run-collision" class="btn-xs">Check Collisions</button>
+              <div class="analysis-row-actions">
+                <button id="btn-run-collision" class="btn-xs">Check Collisions</button>
+                <button type="button" id="btn-clear-collision" class="btn-xs" style="display: none;">Clear</button>
+              </div>
             </div>
             <div id="collision-results" class="analysis-readout-muted selectable-text">No active collision check.</div>
           </div>
@@ -1259,12 +1337,7 @@
               <span class="analysis-label">2D Engineering Drawing</span>
               <button type="button" id="btn-preview-blueprint" class="btn-xs active bp-studio-launch-btn" title="Open Dedicated 2D Drafting &amp; Blueprint Studio [D]">Open 2D Drawing Studio [D]</button>
             </div>
-            <div class="bp-quick-export-strip">
-              <button type="button" id="btn-generate-blueprint" class="btn-xs" title="Quick Save as High-Resolution 300 DPI PNG Image">PNG</button>
-              <button type="button" id="btn-blueprint-pdf" class="btn-xs" title="Quick Save as True Vector PDF">Vector PDF</button>
-              <button type="button" id="btn-blueprint-svg" class="btn-xs" title="Quick Export as Scalable Vector Graphics (SVG)">SVG</button>
-            </div>
-            <div class="analysis-subtext">Multi-sheet drafting studio (A4/A3/A2, RealView Iso, DXF, Vector PDF)</div>
+            <div class="analysis-subtext">Multi-sheet drafting studio (A4/A3/A2, RealView 4-View Sheet, DXF, Vector PDF)</div>
           </div>
         </div>
       </div>
@@ -1286,7 +1359,7 @@
           <!-- 1. One-Click Smart Presets -->
           <div class="snap-section">
             <label class="snap-label">SMART STUDIO PRESETS</label>
-            <div class="snap-preset-grid">
+            <div class="snap-preset-grid snap-preset-grid-3">
               <button type="button" id="snap-preset-studio" class="snap-preset-btn" data-preset="client_studio" title="RealView Studio render at 2x HD with zero overlays">
                 <span>Client Studio</span>
               </button>
@@ -1295,9 +1368,6 @@
               </button>
               <button type="button" id="snap-preset-review" class="snap-preset-btn" data-preset="review_shot" title="RealView engineering review shot with scale bar and active 3D dimensions">
                 <span>Review Shot</span>
-              </button>
-              <button type="button" id="snap-preset-spec" class="snap-preset-btn" data-preset="spec_sheet" title="ISO 7200 technical specification sheet with mass summary and QR passport">
-                <span>Spec Sheet</span>
               </button>
             </div>
           </div>
@@ -1668,6 +1738,7 @@
                 <button type="button" id="snap-btn-shotpack" class="snap-secondary-btn snap-full-btn" title="Export 5 calibrated standard angle renders plus README_Specs.txt (.zip)">
                   <span>Export 5-Angle Shot Pack (.zip)</span>
                 </button>
+                <button type="button" id="snap-btn-shotpack-cancel" class="btn-xs snap-cancel-btn" style="display: none;" title="Cancel Shot Pack export">Cancel</button>
                 <span id="snap-shotpack-status" class="snap-brand-logo-status"></span>
               </div>
             </div>
@@ -1863,18 +1934,8 @@
     </div>
   </div>
 
-  <!-- Isolate Banner (Zero Emoji, Crisp Technical Alert SVG) -->
-  <div id="isolate-banner" class="isolate-banner" style="display: none;">
-    <span class="isolate-banner-label">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
-        <line x1="12" y1="9" x2="12" y2="13"/>
-        <line x1="12" y1="17" x2="12.01" y2="17"/>
-      </svg>
-      <span>Isolated: <strong id="isolate-body-name">Body 1</strong></span>
-    </span>
-    <button id="btn-exit-isolate">Show All [Exit]</button>
-  </div>
+  <!-- Contextual Status / Pick-Mode Pill (hidden when idle) -->
+  <div id="contextual-status-pill" class="contextual-status-pill" role="status" aria-live="polite" style="display: none;"></div>
 
   <!-- Toast Notification -->
   <div id="toast-notify" class="toast-notification" role="status" aria-live="polite"></div>
@@ -1979,6 +2040,14 @@
         </div>
 
         <div class="bp-modal-controls">
+          <div class="bp-control-group" role="group" aria-label="Sheet Style">
+            <span class="bp-control-label">SHEET STYLE</span>
+            <div class="bp-seg-group">
+              <button type="button" id="btn-bp-style-vector" class="bp-seg-btn active" data-sheet-style="vector_hlr" aria-pressed="true" title="Orthographic Vector Drawing (HLR)">Vector (HLR)</button>
+              <button type="button" id="btn-bp-style-shaded" class="bp-seg-btn" data-sheet-style="shaded_4view" aria-pressed="false" title="4-View RealView 3D Shaded Sheet">3D Shaded 4-View</button>
+            </div>
+          </div>
+
           <div class="bp-control-group" role="group" aria-label="Projection Standard">
             <span class="bp-control-label">PROJECTION</span>
             <div class="bp-seg-group">
@@ -2015,6 +2084,11 @@
         <aside id="bp-studio-sidebar" class="bp-studio-sidebar" aria-label="Drafting Sheet Controls">
           <section class="bp-side-section">
             <h3 class="bp-side-heading">Sheet Setup</h3>
+            <div class="bp-side-row bp-logo-row">
+              <input type="file" id="bp-brand-logo-input" accept="image/png,image/jpeg,image/webp" style="display: none;" />
+              <button type="button" id="btn-bp-logo-upload" class="btn-xs" title="Upload Company Logo">Upload Logo</button>
+              <button type="button" id="btn-bp-logo-clear" class="btn-xs" style="display: none;" title="Clear Logo">Clear</button>
+            </div>
             <div class="bp-side-row">
               <span class="bp-side-label">Paper</span>
               <div class="bp-seg-group" role="group" aria-label="Paper Size">

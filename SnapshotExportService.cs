@@ -37,6 +37,13 @@ namespace QuickLook.Plugin.StepViewer
         public const long MaxTextFilePayloadBytes = 16L * 1024 * 1024;
 
         /// <summary>
+        /// Maximum DXF payload accepted by SAVE_FILE (64 MB). Higher than generic text exports
+        /// because 2D engineering blueprint sheets with dense splines or hatches can exceed 16 MB.
+        /// Matches existing Wave45HostUpgradesTests size-cap contract.
+        /// </summary>
+        public const long MaxDxfPayloadBytes = 64L * 1024 * 1024;
+
+        /// <summary>
         /// Maximum plain-text clipboard payload accepted by COPY_TEXT (4 MB).
         /// </summary>
         public const int MaxClipboardTextChars = 4 * 1024 * 1024;
@@ -359,6 +366,8 @@ namespace QuickLook.Plugin.StepViewer
             string ext = (extension ?? string.Empty).Trim().ToLowerInvariant();
             if (ext == ".webm")
                 return MaxWebmPayloadBytes;
+            if (ext == ".dxf")
+                return MaxDxfPayloadBytes;
             if (ext == ".csv" || ext == ".tsv" || ext == ".txt" || ext == ".svg")
                 return MaxTextFilePayloadBytes;
             return MaxBase64PayloadBytes;

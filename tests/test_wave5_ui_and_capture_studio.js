@@ -802,7 +802,7 @@ async function run() {
     assert.ok(viewerHtml.includes('id="realview-studio-popover"') && viewerHtml.includes('data-realview-scene="sw_studio_light"') &&
       viewerHtml.includes('data-realview-scene="industrial_dark"') && viewerHtml.includes('data-realview-scene="showroom"'),
       'viewer.html must include RealView v2 Studio Scene selector');
-    assert.ok(viewerHtml.includes('id="btn-ssao-toggle"'), 'viewer.html must include SSAO toggle');
+    assert.ok(viewerHtml.includes('id="chk-ssao-toggle"'), 'viewer.html must include single SSAO toggle #chk-ssao-toggle');
   });
 
   await test('v3.1 Layout & Styling Audit: viewer.css protects #info-badge, anchors Capture Viewfinder pill top-left & styles #cad-context-menu + #sec-drag-hud-pill', () => {
@@ -981,7 +981,8 @@ async function run() {
     assert.strictEqual(rvSceneCalls.length, 1);
     assert.strictEqual(rvSceneCalls[0].id, 'showroom');
 
-    btnSsao.click();
+    chkSsao.checked = false;
+    chkSsao.dispatch('change');
     assert.strictEqual(ssaoCalls.length, 1);
     assert.strictEqual(ssaoCalls[0], false);
 

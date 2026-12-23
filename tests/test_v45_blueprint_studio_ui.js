@@ -139,7 +139,7 @@ test('T10-1: viewer.html includes all Blueprint Studio controls with zero emojis
   assert.ok(!/[\u{1F300}-\u{1FAFF}]/u.test(bpModalSection), 'Blueprint Studio UI must contain zero emojis');
 
   const requiredIds = [
-    'btn-blueprint-dock', 'btn-preview-blueprint', 'btn-generate-blueprint', 'btn-blueprint-pdf', 'btn-blueprint-svg',
+    'btn-blueprint-dock', 'btn-preview-blueprint', 'btn-bp-style-vector', 'btn-bp-style-shaded',
     'btn-bp-paper-a4', 'btn-bp-paper-a3', 'btn-bp-paper-a2',
     'btn-bp-orient-landscape', 'btn-bp-orient-portrait',
     'bp-scale-select', 'bp-up-axis-select', 'bp-front-dir-select',

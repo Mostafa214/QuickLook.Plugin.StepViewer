@@ -81,12 +81,19 @@ namespace QuickLook.Plugin.StepViewer
 
     /// <summary>
     /// Sent by JS when keyboard focus enters or leaves an editable input/textarea/select control
-    /// so the host knows whether to forward QuickLook navigation accelerator keys.
+    /// or an interactive widget/modal capturing Space or Arrow keys locally, so the host knows
+    /// whether to forward QuickLook navigation accelerator keys.
     /// </summary>
     public sealed class InputFocusStateMessage : InboundMessageBase
     {
         [JsonPropertyName("isFocused")]
         public bool IsFocused { get; set; }
+
+        [JsonPropertyName("captureSpace")]
+        public bool CaptureSpace { get; set; }
+
+        [JsonPropertyName("captureArrows")]
+        public bool CaptureArrows { get; set; }
     }
 
     /// <summary>
@@ -261,6 +268,76 @@ namespace QuickLook.Plugin.StepViewer
         public string RequestId { get; set; }
     }
 
+    /// <summary>
+    /// Sanitized STEP / IGES header metadata forwarded to the JS Info tab over LOAD_URL.
+    /// Empty or whitespace fields are normalized to null and omitted by JsonIgnoreCondition.WhenWritingNull.
+    /// </summary>
+    public sealed class StepHeaderMetadataDto
+    {
+        [JsonPropertyName("author")]
+        public string Author { get; set; }
+
+        [JsonPropertyName("organization")]
+        public string Organization { get; set; }
+
+        [JsonPropertyName("cadSystem")]
+        public string CadSystem { get; set; }
+
+        [JsonPropertyName("schema")]
+        public string Schema { get; set; }
+
+        [JsonPropertyName("timestamp")]
+        public string Timestamp { get; set; }
+
+        [JsonPropertyName("description")]
+        public string Description { get; set; }
+
+        [JsonPropertyName("sourceUnit")]
+        public string SourceUnit { get; set; }
+
+        private static string NormalizeOrNull(string value)
+        {
+            string sanitized = StepMetadataParser.SanitizeHeaderValue(value);
+            return string.IsNullOrEmpty(sanitized) ? null : sanitized;
+        }
+
+        public static StepHeaderMetadataDto FromStepMetadata(StepMetadata metadata)
+        {
+            if (metadata == null)
+                return null;
+
+            string author = NormalizeOrNull(metadata.Author);
+            string organization = NormalizeOrNull(metadata.Organization);
+            string cadSystem = NormalizeOrNull(metadata.OriginatingSystem);
+            string schema = NormalizeOrNull(metadata.Schema);
+            string timestamp = NormalizeOrNull(metadata.Timestamp);
+            string description = NormalizeOrNull(metadata.Description);
+            string sourceUnit = NormalizeOrNull(metadata.SourceUnit);
+
+            if (author == null &&
+                organization == null &&
+                cadSystem == null &&
+                schema == null &&
+                timestamp == null &&
+                description == null &&
+                sourceUnit == null)
+            {
+                return null;
+            }
+
+            return new StepHeaderMetadataDto
+            {
+                Author = author,
+                Organization = organization,
+                CadSystem = cadSystem,
+                Schema = schema,
+                Timestamp = timestamp,
+                Description = description,
+                SourceUnit = sourceUnit
+            };
+        }
+    }
+
     public sealed class LoadModelPayload
     {
         [JsonPropertyName("url")]
@@ -286,6 +363,9 @@ namespace QuickLook.Plugin.StepViewer
 
         [JsonPropertyName("fileSizeBytes")]
         public long FileSizeBytes { get; set; }
+
+        [JsonPropertyName("stepMetadata")]
+        public StepHeaderMetadataDto StepMetadata { get; set; }
     }
 
     /// <summary>
@@ -318,7 +398,8 @@ namespace QuickLook.Plugin.StepViewer
                 Schema = metadata?.Schema,
                 OriginatingSystem = metadata?.OriginatingSystem,
                 LengthUnit = metadata?.LengthUnit,
-                FileSizeBytes = metadata?.FileSizeBytes ?? 0
+                FileSizeBytes = metadata?.FileSizeBytes ?? 0,
+                StepMetadata = StepHeaderMetadataDto.FromStepMetadata(metadata)
             };
 
             return new LoadModelCommand
@@ -754,6 +835,14 @@ namespace QuickLook.Plugin.StepViewer
                                         TryGetBool(payload, "focused", out focused))
                                     {
                                         msg.IsFocused = focused;
+                                    }
+                                    if (TryGetBool(payload, "captureSpace", out bool captureSpace))
+                                    {
+                                        msg.CaptureSpace = captureSpace;
+                                    }
+                                    if (TryGetBool(payload, "captureArrows", out bool captureArrows))
+                                    {
+                                        msg.CaptureArrows = captureArrows;
                                     }
                                 }
                             }

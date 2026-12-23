@@ -426,13 +426,17 @@ const ROOT = path.resolve(__dirname, '..');
       ui.init();
 
       ui.openDrawer('section');
+      assert.equal(store.get('isSectionActive'), false, 'Manual activation: browsing Section tab does not auto-enable');
+      dom.byId.get('btn-section-active-toggle').click();
       assert.equal(store.get('isSectionActive'), true);
       assert.equal(dom.byId.get('btn-section-active-toggle').textContent, 'Section: ON');
       assert.equal(dom.tabDots.get('section').classList.contains('tool-active'), true);
 
-      // Switch to Measure -> Section MUST remain active!
+      // Switch to Measure -> Section MUST remain active! Measure requires explicit toggle ON
       ui.switchDrawerTab('measure');
       assert.equal(store.get('isSectionActive'), true, 'Section must stay ON when switching to Measure');
+      assert.equal(store.get('isMeasureActive'), false, 'Manual activation: browsing Measure tab does not auto-enable');
+      dom.byId.get('btn-measure-active-toggle').click();
       assert.equal(store.get('isMeasureActive'), true, 'Measure must turn ON cleanly');
       assert.equal(dom.tabDots.get('section').classList.contains('tool-active'), true);
       assert.equal(dom.tabDots.get('measure').classList.contains('tool-active'), true);
@@ -726,8 +730,7 @@ const ROOT = path.resolve(__dirname, '..');
     };
     walk(path.join(ROOT, 'src', 'web'));
     const allSrc = srcCorpus.join('\n');
-    // Pending T28 removal from Assets/viewer.html: btn-tree-resetiso, snap-preset-spec
-    const EXCLUDED_IDS = new Set(['snap-tb-badge', 'btn-tree-resetiso', 'snap-preset-spec']);
+    const EXCLUDED_IDS = new Set(['snap-tb-badge']);
     const CLASS_DELEGATED_SELECTORS = [
       'snap-tb-btn', 'snap-mode-btn', 'snap-res-btn', 'snap-aspect-btn',
       'snap-format-btn', 'snap-angle-btn', 'sec-dual-axis-btn',

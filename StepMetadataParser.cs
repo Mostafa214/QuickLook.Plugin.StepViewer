@@ -15,9 +15,15 @@ namespace QuickLook.Plugin.StepViewer
         public string Author { get; set; } = string.Empty;
         public string Organization { get; set; } = string.Empty;
         public string OriginatingSystem { get; set; } = string.Empty;
+        public string Description { get; set; } = string.Empty;
         public string Schema { get; set; } = "STEP CAD";
         public string RawSchema { get; set; } = string.Empty;
         public string LengthUnit { get; set; } = "MILLIMETRE";
+        public string SourceUnit
+        {
+            get => LengthUnit;
+            set => LengthUnit = value ?? string.Empty;
+        }
         public long FileSizeBytes { get; set; } = 0;
 
         public string GetFormattedTitle(string fallbackFileName)
@@ -41,6 +47,7 @@ namespace QuickLook.Plugin.StepViewer
         private const int StepTailScanSize = 1024 * 1024;
         private const int Ole2ScanRegionSize = 4 * 1024 * 1024;
         internal const int MaxSolidWorksPreviewPngBytes = 4 * 1024 * 1024;
+        internal const int MaxHeaderFieldLength = 256;
         private const int SolidWorksPreviewScanWindowBytes = 4 * 1024 * 1024;
         private const int SolidWorksBlockHeaderSize = 26;
 
@@ -1444,6 +1451,7 @@ namespace QuickLook.Plugin.StepViewer
 
                 if (!string.IsNullOrEmpty(preambleText))
                 {
+                    ParseStepDescription(preambleText, metadata);
                     ParseStepFileName(preambleText, metadata);
                     ParseStepSchema(preambleText, metadata);
                     bool foundUnit = TryParseStepUnits(preambleText, metadata);
@@ -1583,26 +1591,26 @@ namespace QuickLook.Plugin.StepViewer
 
             List<string> parameters = ParseIgesGlobalParameters(gText);
             if (parameters.Count >= 3 && !string.IsNullOrWhiteSpace(parameters[2]))
-                metadata.FileName = parameters[2].Trim();
+                metadata.FileName = SanitizeHeaderValue(parameters[2]);
             if (parameters.Count >= 4 && !string.IsNullOrWhiteSpace(parameters[3]))
             {
                 if (string.IsNullOrEmpty(metadata.FileName))
-                    metadata.FileName = parameters[3].Trim();
+                    metadata.FileName = SanitizeHeaderValue(parameters[3]);
             }
             if (parameters.Count >= 5 && !string.IsNullOrWhiteSpace(parameters[4]))
-                metadata.OriginatingSystem = parameters[4].Trim();
+                metadata.OriginatingSystem = SanitizeHeaderValue(parameters[4]);
 
             string unitFlag = parameters.Count > IgesUnitFlagIndex ? parameters[IgesUnitFlagIndex].Trim() : string.Empty;
             string unitName = parameters.Count > IgesUnitNameIndex ? parameters[IgesUnitNameIndex].Trim() : string.Empty;
             if (TryResolveIgesUnit(unitFlag, unitName, out string resolvedUnit))
-                metadata.LengthUnit = resolvedUnit;
+                metadata.LengthUnit = SanitizeHeaderValue(resolvedUnit);
 
             if (parameters.Count >= 18 && !string.IsNullOrWhiteSpace(parameters[17]))
-                metadata.Timestamp = parameters[17].Trim();
+                metadata.Timestamp = SanitizeHeaderValue(parameters[17]);
             if (parameters.Count >= 21 && !string.IsNullOrWhiteSpace(parameters[20]))
-                metadata.Author = parameters[20].Trim();
+                metadata.Author = SanitizeHeaderValue(parameters[20]);
             if (parameters.Count >= 22 && !string.IsNullOrWhiteSpace(parameters[21]))
-                metadata.Organization = parameters[21].Trim();
+                metadata.Organization = SanitizeHeaderValue(parameters[21]);
         }
 
         /// <summary>
@@ -1846,6 +1854,87 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
+        /// <summary>
+        /// Strips ASCII/Unicode control characters and clamps a CAD header string to a safe length.
+        /// </summary>
+        internal static string SanitizeHeaderValue(string value, int maxLength = MaxHeaderFieldLength)
+        {
+            if (string.IsNullOrEmpty(value) || maxLength <= 0)
+                return string.Empty;
+
+            var sb = new StringBuilder(Math.Min(value.Length, maxLength));
+            bool lastWasSpace = false;
+
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                if (c == '\r' || c == '\n' || c == '\t')
+                {
+                    if (sb.Length > 0 && !lastWasSpace)
+                    {
+                        sb.Append(' ');
+                        lastWasSpace = true;
+                    }
+                    continue;
+                }
+
+                if (char.IsControl(c))
+                    continue;
+
+                sb.Append(c);
+                lastWasSpace = c == ' ';
+
+                if (sb.Length >= maxLength)
+                    break;
+            }
+
+            string result = sb.ToString().Trim();
+            if (result.Length > maxLength)
+            {
+                int len = maxLength;
+                if (char.IsHighSurrogate(result[len - 1]))
+                    len--;
+                result = result.Substring(0, Math.Max(0, len)).TrimEnd();
+            }
+            else if (result.Length > 0 && char.IsHighSurrogate(result[result.Length - 1]))
+            {
+                result = result.Substring(0, result.Length - 1).TrimEnd();
+            }
+
+            return result;
+        }
+
+        private static readonly Regex StepQuotedItemRegex = new Regex(
+            @"'(?<item>(?:[^']|'')*)'",
+            RegexOptions.CultureInvariant);
+
+        private static void ParseStepDescription(string text, StepMetadata metadata)
+        {
+            var match = Regex.Match(
+                text,
+                @"FILE_DESCRIPTION\s*\(\s*\((?<items>(?:[^')]|'(?:[^']|'')*')*)\)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (!match.Success)
+                return;
+
+            string rawItems = match.Groups["items"].Value;
+            if (string.IsNullOrWhiteSpace(rawItems))
+                return;
+
+            var parts = new List<string>();
+            foreach (Match itemMatch in StepQuotedItemRegex.Matches(rawItems))
+            {
+                string decoded = SanitizeHeaderValue(DecodeStepString(itemMatch.Groups["item"].Value));
+                if (!string.IsNullOrEmpty(decoded))
+                    parts.Add(decoded);
+            }
+
+            if (parts.Count > 0)
+            {
+                metadata.Description = SanitizeHeaderValue(string.Join(", ", parts));
+            }
+        }
+
         private static void ParseStepFileName(string text, StepMetadata metadata)
         {
             var match = Regex.Match(
@@ -1854,14 +1943,14 @@ namespace QuickLook.Plugin.StepViewer
                 RegexOptions.IgnoreCase);
             if (match.Success)
             {
-                string originalName = DecodeStepString(match.Groups[1].Value).Trim();
+                string originalName = SanitizeHeaderValue(DecodeStepString(match.Groups[1].Value));
                 if (!string.IsNullOrEmpty(originalName))
                     metadata.FileName = originalName;
 
-                metadata.Timestamp = DecodeStepString(match.Groups[2].Value).Trim();
-                metadata.Author = DecodeStepString(CleanStepList(match.Groups[3].Value));
-                metadata.Organization = DecodeStepString(CleanStepList(match.Groups[4].Value));
-                metadata.OriginatingSystem = DecodeStepString(match.Groups[6].Value).Trim();
+                metadata.Timestamp = SanitizeHeaderValue(DecodeStepString(match.Groups[2].Value));
+                metadata.Author = SanitizeHeaderValue(DecodeStepString(CleanStepList(match.Groups[3].Value)));
+                metadata.Organization = SanitizeHeaderValue(DecodeStepString(CleanStepList(match.Groups[4].Value)));
+                metadata.OriginatingSystem = SanitizeHeaderValue(DecodeStepString(match.Groups[6].Value));
             }
         }
 
@@ -1932,7 +2021,7 @@ namespace QuickLook.Plugin.StepViewer
             var match = Regex.Match(text, @"FILE_SCHEMA\s*\(\s*\(\s*'([^']*)'", RegexOptions.IgnoreCase);
             if (match.Success)
             {
-                string raw = match.Groups[1].Value.Trim();
+                string raw = SanitizeHeaderValue(match.Groups[1].Value);
                 metadata.RawSchema = raw;
 
                 if (raw.IndexOf("CONFIG_CONTROL_DESIGN", StringComparison.OrdinalIgnoreCase) >= 0)

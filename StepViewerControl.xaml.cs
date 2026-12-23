@@ -58,6 +58,8 @@ namespace QuickLook.Plugin.StepViewer
         private volatile bool _isDisposed;
         private bool _isInitializing;
         private volatile bool _isInputFocused;
+        private volatile bool _captureSpace;
+        private volatile bool _captureArrows;
         private string _assetsDir;
         private CoreWebView2 _attachedCoreWebView2;
         private CoreWebView2Controller _attachedController;
@@ -108,6 +110,8 @@ namespace QuickLook.Plugin.StepViewer
         public bool IsDisposed => _isDisposed;
         public bool HasProcessFailed => _hasProcessFailed;
         internal bool IsInputFocused => _isInputFocused;
+        internal bool CaptureSpace => _captureSpace;
+        internal bool CaptureArrows => _captureArrows;
         internal string ActiveStreamTokenId => _activeStreamTokenId;
         internal ConcurrentDictionary<string, string> StreamTokens => _streamTokens;
         public Microsoft.Web.WebView2.Wpf.WebView2 WebView => WebViewControl;
@@ -196,13 +200,42 @@ namespace QuickLook.Plugin.StepViewer
             bool alreadyHandled,
             out Key wpfKey)
         {
-            return ShouldForwardAcceleratorKey(virtualKey, keyEventKind, isInputFocused, alreadyHandled, ModifierKeys.None, out wpfKey);
+            return ShouldForwardAcceleratorKey(
+                virtualKey,
+                keyEventKind,
+                isInputFocused,
+                captureSpace: false,
+                captureArrows: false,
+                alreadyHandled,
+                ModifierKeys.None,
+                out wpfKey);
         }
 
         internal static bool ShouldForwardAcceleratorKey(
             uint virtualKey,
             CoreWebView2KeyEventKind keyEventKind,
             bool isInputFocused,
+            bool alreadyHandled,
+            ModifierKeys modifiers,
+            out Key wpfKey)
+        {
+            return ShouldForwardAcceleratorKey(
+                virtualKey,
+                keyEventKind,
+                isInputFocused,
+                captureSpace: false,
+                captureArrows: false,
+                alreadyHandled,
+                modifiers,
+                out wpfKey);
+        }
+
+        internal static bool ShouldForwardAcceleratorKey(
+            uint virtualKey,
+            CoreWebView2KeyEventKind keyEventKind,
+            bool isInputFocused,
+            bool captureSpace,
+            bool captureArrows,
             bool alreadyHandled,
             ModifierKeys modifiers,
             out Key wpfKey)
@@ -221,18 +254,28 @@ namespace QuickLook.Plugin.StepViewer
             switch (virtualKey)
             {
                 case VkSpace:
+                    if (captureSpace)
+                        return false;
                     wpfKey = Key.Space;
                     return true;
                 case VkUp:
+                    if (captureArrows)
+                        return false;
                     wpfKey = Key.Up;
                     return true;
                 case VkDown:
+                    if (captureArrows)
+                        return false;
                     wpfKey = Key.Down;
                     return true;
                 case VkLeft:
+                    if (captureArrows)
+                        return false;
                     wpfKey = Key.Left;
                     return true;
                 case VkRight:
+                    if (captureArrows)
+                        return false;
                     wpfKey = Key.Right;
                     return true;
                 // VkEscape is deliberately handled in JS first (Hierarchical Esc -> REQUEST_CLOSE_PREVIEW)
@@ -450,8 +493,18 @@ namespace QuickLook.Plugin.StepViewer
             if (_isDisposed || e == null)
                 return;
 
-            if (!ShouldForwardAcceleratorKey(e.VirtualKey, e.KeyEventKind, _isInputFocused, e.Handled, Keyboard.Modifiers, out Key wpfKey))
+            if (!ShouldForwardAcceleratorKey(
+                e.VirtualKey,
+                e.KeyEventKind,
+                _isInputFocused,
+                _captureSpace,
+                _captureArrows,
+                e.Handled,
+                Keyboard.Modifiers,
+                out Key wpfKey))
+            {
                 return;
+            }
 
             e.Handled = true;
             _ = Dispatcher.BeginInvoke(new Action(() => ForwardKeyToParentQuickLookWindow(wpfKey)));
@@ -580,6 +633,8 @@ namespace QuickLook.Plugin.StepViewer
 
                     case InputFocusStateMessage focusMsg:
                         _isInputFocused = focusMsg.IsFocused;
+                        _captureSpace = focusMsg.CaptureSpace;
+                        _captureArrows = focusMsg.CaptureArrows;
                         break;
 
                     case RequestClosePreviewMessage _:
@@ -753,7 +808,7 @@ namespace QuickLook.Plugin.StepViewer
                 InitializeWebViewAsync();
             }
 
-            _isInputFocused = false;
+            ResetInputFocusState();
             ErrorOverlay.Visibility = Visibility.Collapsed;
             _currentFilePath = filePath;
             _guardrailFilePath = filePath;
@@ -794,7 +849,7 @@ namespace QuickLook.Plugin.StepViewer
             _currentFilePath = null;
             _guardrailFilePath = null;
             _guardrailMetadata = null;
-            _isInputFocused = false;
+            ResetInputFocusState();
             _activeStreamTokenId = null;
             _streamTokens.Clear();
             while (_streamTokenOrder.TryDequeue(out _))
@@ -919,6 +974,26 @@ namespace QuickLook.Plugin.StepViewer
             }
         }
 
+        private void ResetInputFocusState()
+        {
+            _isInputFocused = false;
+            _captureSpace = false;
+            _captureArrows = false;
+        }
+
+        private static bool IsStepOrIgesExtension(string filePath)
+        {
+            string ext = Path.GetExtension(filePath);
+            if (string.IsNullOrEmpty(ext))
+                return false;
+
+            return string.Equals(ext, ".step", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".stp", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".p21", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".iges", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(ext, ".igs", StringComparison.OrdinalIgnoreCase);
+        }
+
         private void StartLoading(string filePath, StepMetadata metadata, bool sendResetFirst)
         {
             if (_isDisposed)
@@ -931,6 +1006,8 @@ namespace QuickLook.Plugin.StepViewer
                 return;
             }
 
+            ResetInputFocusState();
+
             string tokenId = RegisterStreamToken(filePath);
             string streamUrl = $"{WebViewEnvironmentManager.StreamOrigin}/cad-file?id={tokenId}";
 
@@ -939,7 +1016,13 @@ namespace QuickLook.Plugin.StepViewer
                 IpcMessenger.TryPost(WebViewControl.CoreWebView2, ResetSceneCommand.Create("file_switch", tokenId));
             }
 
-            var cmd = LoadModelCommand.Create(streamUrl, Path.GetFileName(filePath), tokenId, metadata, tokenId);
+            StepMetadata resolvedMetadata = metadata;
+            if (resolvedMetadata == null && IsStepOrIgesExtension(filePath))
+            {
+                resolvedMetadata = StepMetadataParser.ExtractMetadata(filePath);
+            }
+
+            var cmd = LoadModelCommand.Create(streamUrl, Path.GetFileName(filePath), tokenId, resolvedMetadata, tokenId);
             IpcMessenger.TryPost(WebViewControl.CoreWebView2, cmd);
         }
 

@@ -92,6 +92,7 @@ function inferCadFormatLabel(fileName) {
  */
 export function createWorkbenchUI(deps = {}) {
   const store = deps.store || cadStore;
+  const activeStateRegistry = deps.activeStateRegistry || null;
 
   /** @type {'dark'|'light'} */
   let activeTheme = 'dark';
@@ -121,6 +122,8 @@ export function createWorkbenchUI(deps = {}) {
   let userPausedMeasure = false;
   let userPausedSection = false;
   let _isInputFocused = false;
+  let _captureSpace = false;
+  let _captureArrows = false;
   let cadStoreSubscriptionsBound = false;
   let hostListenersBound = false;
   /** @type {Array<() => void>} */
@@ -500,6 +503,26 @@ export function createWorkbenchUI(deps = {}) {
     return next;
   }
 
+  function positionUnitPopover() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const popover = document.getElementById('unit-menu-popover');
+    const btn = document.getElementById('btn-units');
+    if (!popover || !popover.classList?.contains('open') || !btn || typeof btn.getBoundingClientRect !== 'function') return;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const btnRect = btn.getBoundingClientRect();
+    if (!btnRect || btnRect.width <= 0) return;
+    const popW = popover.offsetWidth || 180;
+    const rightBound = (isDrawerOpen ? vw - getDrawerWidthPx() : vw) - 12;
+    const left = Math.max(12, Math.min(btnRect.right - popW, rightBound - popW));
+    const top = Math.round(btnRect.bottom + 6);
+    popover.style.position = 'fixed';
+    popover.style.left = `${Math.round(left)}px`;
+    popover.style.right = 'auto';
+    popover.style.top = `${Math.round(top)}px`;
+    popover.style.maxHeight = `${Math.max(160, vh - top - 16)}px`;
+  }
+
   /** @param {boolean} isOpen */
   function setUnitPopoverOpen(isOpen) {
     if (typeof document === 'undefined') return false;
@@ -515,6 +538,7 @@ export function createWorkbenchUI(deps = {}) {
     popover.classList?.toggle('open', open);
     popover.setAttribute?.('aria-hidden', open ? 'false' : 'true');
     btn?.setAttribute?.('aria-expanded', open ? 'true' : 'false');
+    if (open) positionUnitPopover();
     return open;
   }
 
@@ -1844,15 +1868,55 @@ export function createWorkbenchUI(deps = {}) {
   // =========================================================================
   // 7. Q3 Hierarchical Esc, Space Close & Input Focus State Reporting
   // =========================================================================
-  /** @param {boolean} isFocused */
-  function reportInputFocus(isFocused) {
+  function hasAnyBlockingModalOpen() {
+    if (activeStateRegistry?.hasBlockingModalOpen?.()) return true;
+    if (isCmdPaletteOpen || isShortcutsModalOpen) return true;
+    if (typeof document === 'undefined') return false;
+    const bpModal = document.getElementById('blueprint-preview-modal');
+    if (bpModal && (bpModal.classList?.contains('open') || (bpModal.style?.display && bpModal.style.display !== 'none'))) return true;
+    const scModal = document.getElementById('shortcuts-overlay-modal');
+    if (scModal && (scModal.classList?.contains('open') || (scModal.style?.display && scModal.style.display !== 'none'))) return true;
+    const cpModal = document.getElementById('command-palette-modal');
+    if (cpModal && (cpModal.classList?.contains('open') || (cpModal.style?.display && cpModal.style.display !== 'none'))) return true;
+    return false;
+  }
+
+  /** @param {any} el */
+  function computeFocusCaptureFlags(el) {
+    const editable = isEditableElement(el);
+    const modalOpen = hasAnyBlockingModalOpen();
+    const tag = el?.tagName ? String(el.tagName).toUpperCase() : '';
+    const inputType = tag === 'INPUT' ? String(el.type || el.getAttribute?.('type') || '').toLowerCase() : '';
+    const role = typeof el?.getAttribute === 'function' ? String(el.getAttribute('role') || '').toLowerCase() : '';
+    const isSpaceControl = tag === 'BUTTON' || tag === 'A' || inputType === 'checkbox' || inputType === 'radio' || role === 'tab' || role === 'button';
+    const isArrowControl = inputType === 'range';
+    return {
+      isFocused: editable,
+      captureSpace: editable || modalOpen || isSpaceControl,
+      captureArrows: editable || modalOpen || isArrowControl
+    };
+  }
+
+  /**
+   * @param {boolean} isFocused
+   * @param {{ captureSpace?: boolean, captureArrows?: boolean }} [opts]
+   */
+  function reportInputFocus(isFocused, opts = undefined) {
     const next = Boolean(isFocused);
-    if (_isInputFocused === next) return;
+    const modalOpen = hasAnyBlockingModalOpen();
+    const nextCapSpace = opts && typeof opts.captureSpace === 'boolean' ? opts.captureSpace : (next || modalOpen);
+    const nextCapArrows = opts && typeof opts.captureArrows === 'boolean' ? opts.captureArrows : (next || modalOpen);
+    if (_isInputFocused === next && _captureSpace === nextCapSpace && _captureArrows === nextCapArrows) return;
     _isInputFocused = next;
+    _captureSpace = nextCapSpace;
+    _captureArrows = nextCapArrows;
+    store.set('isInputFocused', next, { silent: true });
     postHost({
       type: 'INPUT_FOCUS_STATE',
       action: 'INPUT_FOCUS_STATE',
-      isFocused: next
+      isFocused: next,
+      captureSpace: nextCapSpace,
+      captureArrows: nextCapArrows
     });
   }
 
@@ -1971,6 +2035,19 @@ export function createWorkbenchUI(deps = {}) {
     if (isCleanHudMode) {
       toggleCleanHudMode(false, { silent: true });
       return 'clean-hud';
+    }
+
+    // 4c. Active Hole / Face / Body highlight
+    const tree = getAssemblyTree();
+    if (store.get('activeHoleId')) {
+      tree?.clearHoleHighlight?.();
+      syncToolActiveStateUi();
+      return 'hole-highlight';
+    }
+    if (store.get('selectedFaceInfo') || store.get('selectedFaceGroup')) {
+      tree?.deselectFace?.();
+      syncToolActiveStateUi();
+      return 'face-selection';
     }
 
     // 5. Right Inspector Drawer
@@ -2133,10 +2210,15 @@ export function createWorkbenchUI(deps = {}) {
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('focusin', (e) => {
-        if (isEditableElement(e?.target)) reportInputFocus(true);
+        const flags = computeFocusCaptureFlags(e?.target);
+        reportInputFocus(flags.isFocused, {
+          captureSpace: flags.captureSpace,
+          captureArrows: flags.captureArrows
+        });
       });
-      document.addEventListener('focusout', (e) => {
-        if (isEditableElement(e?.target)) reportInputFocus(false);
+      document.addEventListener('focusout', () => {
+        const modalOpen = hasAnyBlockingModalOpen();
+        reportInputFocus(false, { captureSpace: modalOpen, captureArrows: modalOpen });
       });
     }
   }
@@ -2299,7 +2381,7 @@ export function createWorkbenchUI(deps = {}) {
     const strip = document.getElementById('active-tools-strip');
     if (!strip || typeof document.createElement !== 'function') return;
 
-    /** @type {Array<{ id: string, label: string, onDismiss: () => void }>} */
+    /** @type {Array<{ id: string, label: string, tab?: string, subtab?: string, onDismiss: () => void }>} */
     const chips = [];
 
     if (store.get('isSectionActive')) {
@@ -2310,6 +2392,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'section',
         label: axisLbl,
+        tab: 'section',
         onDismiss: () => {
           userPausedSection = true;
           getSectionEngine()?.toggleSectionView?.(false);
@@ -2326,6 +2409,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'measure',
         label: pinCount > 0 ? `Measure (${pinCount} pin${pinCount > 1 ? 's' : ''})` : 'Measure',
+        tab: 'measure',
         onDismiss: () => {
           userPausedMeasure = true;
           getMeasureEngine()?.clearAllPins?.();
@@ -2342,6 +2426,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'explode',
         label: `Explode ${explodePct}%`,
+        tab: 'tree',
         onDismiss: () => {
           getExplodedView()?.animateExplodeTo?.(0);
           syncToolActiveStateUi();
@@ -2354,6 +2439,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'wall',
         label: 'Wall DFM',
+        tab: 'analysis',
         onDismiss: () => {
           analysis.toggleWallThicknessHeatmap?.(false);
           syncToolActiveStateUi();
@@ -2364,6 +2450,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'draft',
         label: 'Draft Angle',
+        tab: 'analysis',
         onDismiss: () => {
           analysis.toggleDraftAngle?.(false);
           syncToolActiveStateUi();
@@ -2374,6 +2461,7 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'overhang',
         label: 'Overhangs',
+        tab: 'analysis',
         onDismiss: () => {
           analysis.toggleOverhangHeatmap?.(false);
           syncToolActiveStateUi();
@@ -2384,8 +2472,20 @@ export function createWorkbenchUI(deps = {}) {
       chips.push({
         id: 'com',
         label: 'CoM Gizmo',
+        tab: 'analysis',
         onDismiss: () => {
           analysis.toggleCenterOfMass?.(false);
+          syncToolActiveStateUi();
+        }
+      });
+    }
+
+    if (isBoundingBoxActive) {
+      chips.push({
+        id: 'bbox',
+        label: '3D BBox',
+        onDismiss: () => {
+          toggleBoundingBox(false);
           syncToolActiveStateUi();
         }
       });
@@ -2395,15 +2495,44 @@ export function createWorkbenchUI(deps = {}) {
     const hiddenCount = bodies.filter((b) => b && (b.isHidden === true || b.mesh?.visible === false)).length;
     const isolatedId = store.get('isolatedBodyId');
     const isIsolated = isolatedId !== null && isolatedId !== undefined && isolatedId !== -1;
-    if (hiddenCount > 0 && !isIsolated) {
+    if (isIsolated) {
+      const isoBody = bodies.find((b) => b && b.id === isolatedId);
+      chips.push({
+        id: 'isolated',
+        label: `Isolated: ${isoBody?.name || 'Body'}`,
+        tab: 'tree',
+        onDismiss: () => {
+          getAssemblyTree()?.resetBodyIsolation?.();
+          syncToolActiveStateUi();
+        }
+      });
+    } else if (hiddenCount > 0) {
       chips.push({
         id: 'hidden',
         label: `Hidden: ${hiddenCount}`,
+        tab: 'tree',
         onDismiss: () => {
           getAssemblyTree()?.showAllBodies?.();
           syncToolActiveStateUi();
         }
       });
+    }
+
+    if (activeStateRegistry && typeof activeStateRegistry.getActiveChips === 'function') {
+      const existingIds = new Set(chips.map((c) => c.id));
+      for (const rc of activeStateRegistry.getActiveChips()) {
+        if (!rc || existingIds.has(rc.id)) continue;
+        chips.push({
+          id: rc.id,
+          label: rc.label,
+          tab: rc.tab || undefined,
+          subtab: rc.subtab || undefined,
+          onDismiss: () => {
+            rc.onDismiss?.();
+            syncToolActiveStateUi();
+          }
+        });
+      }
     }
 
     strip.textContent = '';
@@ -2421,8 +2550,20 @@ export function createWorkbenchUI(deps = {}) {
       dot.className = 'active-tool-chip-dot';
       dot.setAttribute('aria-hidden', 'true');
 
-      const lbl = document.createElement('span');
+      const lbl = document.createElement('button');
+      lbl.type = 'button';
+      lbl.className = 'active-tool-chip-label';
       lbl.textContent = c.label;
+      if (c.tab) {
+        lbl.title = `Open ${c.tab} tab`;
+        lbl.addEventListener('click', (ev) => {
+          ev?.stopPropagation?.();
+          openDrawer(c.tab);
+          if (c.subtab && c.tab === 'tree') {
+            getAssemblyTree()?.setActiveTreeSubTab?.(c.subtab);
+          }
+        });
+      }
 
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -2710,16 +2851,10 @@ export function createWorkbenchUI(deps = {}) {
       }
     }
 
+    // Manual tool activation: browsing Measure or Section tabs NEVER auto-activates them.
     if (tabName === 'measure') {
-      if (!store.get('isMeasureActive') && !userPausedMeasure) {
-        getMeasureEngine()?.toggleMeasureMode?.(true);
-      }
       const mc = document.getElementById('measure-card');
       if (mc) mc.style.display = 'flex';
-    } else if (tabName === 'section') {
-      if (!store.get('isSectionActive') && !userPausedSection) {
-        getSectionEngine()?.toggleSectionView?.(true);
-      }
     } else if (tabName === 'mass') {
       getMaterialsEngine()?.updatePhysicalPropertiesCard?.();
     } else if (tabName === 'export') {
@@ -2760,11 +2895,9 @@ export function createWorkbenchUI(deps = {}) {
     const isOn = Boolean(enabled);
     const chk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-ssao-toggle'));
     if (chk) chk.checked = isOn;
-    const btn = document.getElementById('btn-ssao-toggle');
-    if (btn) {
-      btn.classList?.toggle('active', isOn);
-      btn.setAttribute?.('aria-pressed', isOn ? 'true' : 'false');
-      btn.textContent = isOn ? 'ON' : 'OFF';
+    const hint = document.getElementById('realview-ssao-hint');
+    if (hint) {
+      hint.textContent = isOn ? 'Auto-disabled >150K tris' : 'Disabled';
     }
   }
 
@@ -2911,7 +3044,6 @@ export function createWorkbenchUI(deps = {}) {
       btnClearMeasure.addEventListener('click', () => {
         const me = getMeasureEngine();
         me?.clearActiveMeasurement?.(true);
-        me?.clearPinnedMeasurements?.();
       });
     }
 
@@ -3147,14 +3279,6 @@ export function createWorkbenchUI(deps = {}) {
       chkSsao._v4Bound = true;
       chkSsao.addEventListener('change', () => toggleSsaoControl(Boolean(chkSsao.checked)));
     }
-    const btnSsao = /** @type {any} */ (document.getElementById('btn-ssao-toggle'));
-    if (btnSsao && !btnSsao._v4Bound) {
-      btnSsao._v4Bound = true;
-      btnSsao.addEventListener('click', (/** @type {any} */ e) => {
-        e?.stopPropagation?.();
-        toggleSsaoControl();
-      });
-    }
 
     // Unit selector popover
     const btnUnits = /** @type {any} */ (document.getElementById('btn-units'));
@@ -3321,29 +3445,81 @@ export function createWorkbenchUI(deps = {}) {
     };
 
     bind('btn-run-collision', () => getCadAnalysis()?.checkCollisions?.());
+    bind('btn-clear-collision', () => getCadAnalysis()?.clearCollisionHighlights?.());
     bind('btn-toggle-com', () => getCadAnalysis()?.toggleCenterOfMass?.());
     bind('btn-toggle-draft', () => getCadAnalysis()?.toggleDraftAngle?.());
     bind('btn-preview-blueprint', () => getBlueprintEngine()?.openBlueprintPreview?.());
-    bind('btn-generate-blueprint', () => getBlueprintEngine()?.downloadPng?.());
-    bind('btn-blueprint-pdf', () => getBlueprintEngine()?.downloadPdf?.());
-    bind('btn-blueprint-svg', () => getBlueprintEngine()?.downloadSvg?.());
     bind('btn-close-blueprint-modal', () => {
       getBlueprintEngine()?.closeBlueprintPreview?.();
       reportInputFocus(false);
     });
-    bind('blueprint-preview-modal', (e) => {
-      if (e?.target?.id === 'blueprint-preview-modal') {
-        getBlueprintEngine()?.closeBlueprintPreview?.();
-        reportInputFocus(false);
-      }
+    bind('btn-explode-reset-anchor', () => {
+      getExplodedView()?.resetAnchorBody?.();
+      toast('Reset explode anchor to automatic floor part');
     });
-    bind('btn-bp-proj-first', () => getBlueprintEngine()?.refreshBlueprintPreview?.({ projection: 'first' }));
-    bind('btn-bp-proj-third', () => getBlueprintEngine()?.refreshBlueprintPreview?.({ projection: 'third' }));
-    bind('btn-bp-hlr-dashed', () => getBlueprintEngine()?.refreshBlueprintPreview?.({ showHiddenLines: true }));
-    bind('btn-bp-hlr-clean', () => getBlueprintEngine()?.refreshBlueprintPreview?.({ showHiddenLines: false }));
-    bind('btn-bp-export-png', () => getBlueprintEngine()?.downloadPng?.());
-    bind('btn-bp-export-pdf', () => getBlueprintEngine()?.downloadPdf?.());
-    bind('btn-bp-export-svg', () => getBlueprintEngine()?.downloadSvg?.());
+    bind('btn-reset-native-colors', () => {
+      if (typeof getMaterialsEngine()?.resetToCadNativeColors === 'function') {
+        getMaterialsEngine().resetToCadNativeColors();
+      } else {
+        getAppearancePopover()?.resetAllColors?.();
+      }
+      toast('Restored native CAD colors');
+    });
+    bind('chk-apply-mat-color', (e) => {
+      getMaterialsEngine()?.setApplyMaterialColorTo3D?.(Boolean(e?.target?.checked));
+    }, 'change');
+    bind('btn-print-fdm', () => {
+      getMaterialsEngine()?.setPrintProcessMode?.('fdm');
+      const fdmWrap = document.getElementById('fdm-controls-wrap');
+      const slaWrap = document.getElementById('sla-controls-wrap');
+      if (fdmWrap) fdmWrap.style.display = '';
+      if (slaWrap) slaWrap.style.display = 'none';
+      document.getElementById('btn-print-fdm')?.classList?.add('active');
+      document.getElementById('btn-print-fdm')?.setAttribute?.('aria-pressed', 'true');
+      document.getElementById('btn-print-sla')?.classList?.remove('active');
+      document.getElementById('btn-print-sla')?.setAttribute?.('aria-pressed', 'false');
+    });
+    bind('btn-print-sla', () => {
+      getMaterialsEngine()?.setPrintProcessMode?.('sla');
+      const fdmWrap = document.getElementById('fdm-controls-wrap');
+      const slaWrap = document.getElementById('sla-controls-wrap');
+      if (fdmWrap) fdmWrap.style.display = 'none';
+      if (slaWrap) slaWrap.style.display = '';
+      document.getElementById('btn-print-sla')?.classList?.add('active');
+      document.getElementById('btn-print-sla')?.setAttribute?.('aria-pressed', 'true');
+      document.getElementById('btn-print-fdm')?.classList?.remove('active');
+      document.getElementById('btn-print-fdm')?.setAttribute?.('aria-pressed', 'false');
+    });
+    bind('fdm-wall-input', (e) => {
+      const v = parseFloat(e?.target?.value);
+      if (Number.isFinite(v)) getMaterialsEngine()?.setFdmWallMm?.(v);
+    }, 'input');
+    bind('fdm-diam-select', (e) => {
+      const v = parseFloat(e?.target?.value);
+      if (Number.isFinite(v)) getMaterialsEngine()?.setFilamentDiameterMm?.(v);
+    }, 'change');
+    bind('btn-sla-solid', () => {
+      getMaterialsEngine()?.setResinMode?.('solid');
+      document.getElementById('btn-sla-solid')?.classList?.add('active');
+      document.getElementById('btn-sla-solid')?.setAttribute?.('aria-pressed', 'true');
+      document.getElementById('btn-sla-hollow')?.classList?.remove('active');
+      document.getElementById('btn-sla-hollow')?.setAttribute?.('aria-pressed', 'false');
+    });
+    bind('btn-sla-hollow', () => {
+      getMaterialsEngine()?.setResinMode?.('hollowed');
+      document.getElementById('btn-sla-hollow')?.classList?.add('active');
+      document.getElementById('btn-sla-hollow')?.setAttribute?.('aria-pressed', 'true');
+      document.getElementById('btn-sla-solid')?.classList?.remove('active');
+      document.getElementById('btn-sla-solid')?.setAttribute?.('aria-pressed', 'false');
+    });
+    bind('sla-wall-input', (e) => {
+      const v = parseFloat(e?.target?.value);
+      if (Number.isFinite(v)) getMaterialsEngine()?.setResinWallMm?.(v);
+    }, 'input');
+    bind('print-price-per-liter', (e) => {
+      const v = parseFloat(e?.target?.value);
+      if (Number.isFinite(v)) getMaterialsEngine()?.setResinPricePerLiter?.(v);
+    }, 'input');
 
     bind('btn-draft-plane-xy', () => getCadAnalysis()?.setPullPlane?.('XY'));
     bind('btn-draft-plane-yz', () => getCadAnalysis()?.setPullPlane?.('YZ'));
@@ -3511,6 +3687,7 @@ export function createWorkbenchUI(deps = {}) {
     if (!bboxHelperGroup && scene) {
       bboxHelperGroup = new THREE.Group();
       bboxHelperGroup.name = 'bboxCalloutGroup';
+      bboxHelperGroup.userData = { ...(bboxHelperGroup.userData || {}), isViewportHelper: true };
       scene.add(bboxHelperGroup);
     }
     if (!bboxHelperGroup) return isBoundingBoxActive;
@@ -3518,12 +3695,22 @@ export function createWorkbenchUI(deps = {}) {
     disposeBboxGroupChildren();
 
     const modelGroup = getModelGroup();
-    if (!isBoundingBoxActive || !modelGroup) {
+    const visibleBodies = getModelBodies().filter((b) => b && b.mesh && b.mesh.visible !== false && !b.isHidden);
+    if (!isBoundingBoxActive || (!modelGroup && visibleBodies.length === 0)) {
+      syncActiveToolsStrip();
       reqRender(2);
       return isBoundingBoxActive;
     }
 
-    const box = new THREE.Box3().setFromObject(modelGroup);
+    const box = new THREE.Box3();
+    if (visibleBodies.length > 0) {
+      for (const b of visibleBodies) {
+        const bb = new THREE.Box3().setFromObject(b.mesh);
+        if (!bb.isEmpty()) box.union(bb);
+      }
+    } else if (modelGroup) {
+      box.setFromObject(modelGroup);
+    }
     if (box.isEmpty()) return isBoundingBoxActive;
 
     const bboxColorHex = activeTheme === 'light' ? 0xea580c : 0xf97316;
@@ -3561,6 +3748,7 @@ export function createWorkbenchUI(deps = {}) {
       bboxHelperGroup.add(sZ);
     }
 
+    syncActiveToolsStrip();
     reqRender(2);
     return isBoundingBoxActive;
   }
@@ -3655,8 +3843,17 @@ export function createWorkbenchUI(deps = {}) {
         return;
       }
 
-      // Skip single-key shortcuts when typing in editable text inputs
-      if (isEditableElement(e.target)) return;
+      // '?' / Persian '؟' / Shift+Slash: Shortcuts modal (allowed even while shortcuts modal itself is open)
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && (rawKey === '?' || rawKey === '؟' || (e.shiftKey && code === 'Slash'))) {
+        if (!isEditableElement(e.target) && (!hasAnyBlockingModalOpen() || isShortcutsModalOpen)) {
+          e.preventDefault?.();
+          toggleShortcutsModal();
+          return;
+        }
+      }
+
+      // Skip single-key shortcuts when typing in editable text inputs or a blocking modal is open
+      if (isEditableElement(e.target) || hasAnyBlockingModalOpen()) return;
 
       // Alt+1..5: Recall Camera Bookmark
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
@@ -3671,12 +3868,7 @@ export function createWorkbenchUI(deps = {}) {
 
       if (e.ctrlKey || e.altKey || e.metaKey) return;
 
-      // '?' / Persian '؟' / Shift+Slash: Shortcuts modal
-      if (rawKey === '?' || rawKey === '؟' || (e.shiftKey && code === 'Slash')) {
-        e.preventDefault?.();
-        toggleShortcutsModal();
-        return;
-      }
+      // '?' / Persian '؟' / Shift+Slash already handled above before modal lock
 
       // Shift+1..5: Save Camera Bookmark | Shift+Arrows: Step Orbit 15 deg
       if (e.shiftKey) {

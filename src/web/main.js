@@ -7,6 +7,9 @@
 import * as THREE from 'three';
 import { cadStore, APP_CURRENT_VERSION, formatLength, formatMass } from './core/cadStore.js';
 import { createUndoManager } from './core/undoManager.js';
+import { createBrandingStore } from './core/brandingStore.js';
+import { createActiveStateRegistry } from './core/activeStateRegistry.js';
+import { buildFormatProfile } from './core/formatProfile.js';
 import {
   ModelCache,
   computeCacheKey,
@@ -282,6 +285,14 @@ export function bootstrapCadStudio() {
   const rendererCore = createRendererCore({
     store: cadStore,
     onLoadUrl: ({ url, fileName, requestId, raw }) => {
+      const rawStep = raw?.stepMetadata || raw?.payload?.stepMetadata || null;
+      if (rawStep && typeof rawStep === 'object') {
+        cadStore.set('stepHeaderMetadata', {
+          ...rawStep,
+          date: rawStep.date || rawStep.timestamp || '',
+          sourceUnits: rawStep.sourceUnits || rawStep.sourceUnit || ''
+        }, { silent: true });
+      }
       loadModelFromUrl(url, fileName, requestId, raw);
     },
     onMultiBodyDrawerOpen: (meshCount) => {
@@ -406,14 +417,22 @@ export function bootstrapCadStudio() {
     }
   }
 
+  const brandingStore = createBrandingStore({ store: cadStore });
+  const activeStateRegistry = createActiveStateRegistry();
+  const materialPipeline = (/** @type {any} */ (rendererCore)).materialPipeline || null;
+  cadStore.set('materialPipeline', materialPipeline, { silent: true });
+  cadStore.set('materialsEngine', rendererCore.materialsEngine, { silent: true });
+
   const blueprintSvgEngine = createBlueprintSvgEngine({
     store: cadStore,
+    brandingStore,
     workerUrl: WORKER_PATHS.blueprint,
     getLoadedFileName: () => activeFileName || 'model',
     getModelBodies: () => rendererCore.getModelBodies(),
     getModelEdgeFeatures: () => (/** @type {any} */ (rendererCore)).getModelEdgeFeatures?.() || cadStore.get('modelEdgeFeatures') || [],
     getActiveSectionPlanes: () => rendererCore.sectionEngine.getActiveSectionPlanes(),
     getUpAxis: () => rendererCore.upAxisController?.getEffectiveAxisId?.() || cadStore.get('effectiveUpAxis') || 'Y',
+    upAxisController: rendererCore.upAxisController,
     materialsEngine: rendererCore.materialsEngine,
     sectionEngine: rendererCore.sectionEngine,
     getCaptureStudio: () => captureStudio,
@@ -429,6 +448,9 @@ export function bootstrapCadStudio() {
       lazyExportEngine = mod.createModelExportEngine({
         workerUrl: WORKER_PATHS.export,
         getModelGroup: () => rendererCore.getModelGroup(),
+        getModelBodies: () => rendererCore.getModelBodies(),
+        getExplodePercent: () => Number(cadStore.get('currentExplodePercent')) || 0,
+        materialPipeline,
         postHostMessage: (msg) => rendererCore.notifyHost(msg),
         showToast
       });
@@ -440,6 +462,8 @@ export function bootstrapCadStudio() {
   // UI engines
   appearancePopover = createAppearancePopover({
     store: cadStore,
+    materialPipeline,
+    rendererCore,
     getModelBodies: () => rendererCore.getModelBodies(),
     getAssemblyTree: () => assemblyTree,
     materialsEngine: rendererCore.materialsEngine,
@@ -451,10 +475,15 @@ export function bootstrapCadStudio() {
 
   assemblyTree = createAssemblyTree({
     store: cadStore,
+    materialPipeline,
+    activeStateRegistry,
+    rendererCore,
     getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
     getControls: () => rendererCore.getControls(),
     getModelBodies: () => rendererCore.getModelBodies(),
+    materialsEngine: rendererCore.materialsEngine,
+    sectionEngine: rendererCore.sectionEngine,
     cameraFraming: rendererCore.cameraFraming,
     explodedView: rendererCore.explodedView,
     appearancePopover,
@@ -466,6 +495,11 @@ export function bootstrapCadStudio() {
 
   captureStudio = createCaptureStudio({
     store: cadStore,
+    brandingStore,
+    materialPipeline,
+    activeStateRegistry,
+    cameraFraming: rendererCore.cameraFraming,
+    materialsEngine: rendererCore.materialsEngine,
     getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
     getControls: () => rendererCore.getControls(),
@@ -489,6 +523,9 @@ export function bootstrapCadStudio() {
 
   cadInteractions = createCadInteractions({
     store: cadStore,
+    materialPipeline,
+    activeStateRegistry,
+    materialsEngine: rendererCore.materialsEngine,
     getCamera: () => rendererCore.getCamera(),
     getRenderer: () => rendererCore.getRenderer(),
     getModelBodies: () => rendererCore.getModelBodies(),
@@ -541,6 +578,10 @@ export function bootstrapCadStudio() {
   workbenchUi = createWorkbenchUI({
     store: cadStore,
     undoManager,
+    activeStateRegistry,
+    brandingStore,
+    materialPipeline,
+    createTextSprite: measureEngine.createTextSprite,
     rendererCore,
     getRendererCore: () => rendererCore,
     getScene: () => rendererCore.getScene(),
@@ -645,10 +686,37 @@ export function bootstrapCadStudio() {
         rendererCore.cameraFraming.autoFitCamera();
       }
     }
+    const hasBrepFaces = bodies.some((b) => Array.isArray(b?.data?.brepFaces) && b.data.brepFaces.length > 0);
+    const stepHeaderMeta = data?.stepMetadata || cadStore.get('stepHeaderMetadata') || null;
+    const formatProfile = buildFormatProfile({
+      format: activeFormat,
+      bodyCount: bodies.length,
+      hasBrepFaces,
+      analyticFaceCount: hasBrepFaces ? 1 : 0,
+      hasSwFeatures: Boolean(featureTree && Array.isArray(featureTree.nodes) && featureTree.nodes.length > 0),
+      hasSwMetadata: Boolean(swMetadata),
+      hasSwSavedMass: Boolean(swMetadata?.savedMassProperties),
+      hasSwConfigs: Array.isArray(swMetadata?.configurations) && swMetadata.configurations.length > 0,
+      missingSwPartsCount: Array.isArray(swMetadata?.missingParts) ? swMetadata.missingParts.length : 0,
+      isWatertight: typeof data?.isWatertight === 'boolean' ? data.isWatertight : undefined,
+      openEdgeCount: Number(data?.openEdgeCount || data?.meshHealth?.openEdges || 0),
+      invertedNormalEdges: Number(data?.invertedNormalEdges || data?.meshHealth?.invertedEdges || 0),
+      hasStepHeaderMeta: Boolean(stepHeaderMeta)
+    });
+    if (typeof document !== 'undefined' && document.body?.classList) {
+      document.body.classList.remove('format-family-solidworks', 'format-family-brep', 'format-family-mesh_print', 'format-family-pbr_web', 'format-single-body');
+      document.body.classList.add(`format-family-${formatProfile.family}`);
+      if (!formatProfile.isAssembly) document.body.classList.add('format-single-body');
+    }
+    if (typeof brandingStore.seedFromModelMetadata === 'function') {
+      brandingStore.seedFromModelMetadata({ fileName: activeFileName, swMetadata, stepMetadata: stepHeaderMeta });
+    }
     cadStore.patch(
       {
         modelName: activeFileName,
         activeCadFormat: activeFormat,
+        formatProfile,
+        stepHeaderMetadata: stepHeaderMeta,
         modelDescription: metaDesc,
         swMetadata,
         featureTree
@@ -905,8 +973,18 @@ export function bootstrapCadStudio() {
     if (meshes.length === 0) return null;
     const hits = hoverRaycaster.intersectObjects(meshes, false);
     if (!hits || hits.length === 0) return null;
-    const hit = hits[0];
-    if (!hit.face) return null;
+    const activePlanes = rendererCore.sectionEngine?.getActiveSectionPlanes?.() || [];
+    const hit = hits.find((h) => {
+      if (!h || !h.face) return false;
+      for (let p = 0; p < activePlanes.length; p++) {
+        const pl = activePlanes[p];
+        if (pl && typeof pl.distanceToPoint === 'function' && pl.distanceToPoint(h.point) < -1e-4) {
+          return false;
+        }
+      }
+      return true;
+    }) || null;
+    if (!hit || !hit.face) return null;
     hoverNormalMatrix.getNormalMatrix(hit.object.matrixWorld);
     hoverWorldNormal.copy(hit.face.normal).applyMatrix3(hoverNormalMatrix).normalize();
     return {
@@ -1367,6 +1445,9 @@ export function bootstrapCadStudio() {
     win.QuickLookCadStudio = {
       version: APP_CURRENT_VERSION,
       store: cadStore,
+      brandingStore,
+      activeStateRegistry,
+      materialPipeline,
       undoManager,
       cache: ModelCache,
       rendererCore,
