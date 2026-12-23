@@ -220,9 +220,10 @@ console.log('\n=== Wave 1 Track A: Mass Panel Infill Presets Test Suite ===\n');
       assert.equal(dom.infillVal.textContent, '50%');
       assert.equal(dom.presetBtns[2].classList.contains('active'), true);
       assert.equal(dom.presetBtns[1].classList.contains('active'), false);
-      assert.equal(dom.byId.get('print-est-mass').textContent, '6.20 g');
+      // Shell-aware FDM: shell = min(10000, 2400*1.2) = 2880 mm^3, core = 7120 mm^3 -> 50% infill = 6440 mm^3 -> 7.99 g
+      assert.equal(dom.byId.get('print-est-mass').textContent, '7.99 g');
       assert.ok(dom.byId.get('print-est-length').textContent.endsWith(' m'), 'PLA must display filament meters');
-      assert.equal(dom.byId.get('print-est-spool').textContent, '0.6% of 1kg spool');
+      assert.equal(dom.byId.get('print-est-spool').textContent, '0.8% of 1kg spool');
 
       // Click 100% preset
       dom.presetBtns[3].click();
@@ -314,9 +315,9 @@ console.log('\n=== Wave 1 Track A: Mass Panel Infill Presets Test Suite ===\n');
       store.set('currentUnit', 'mm');
       dom.bodySelect.value = '0';
       dom.bodySelect.dispatchEvent({ type: 'change', target: dom.bodySelect });
-      // Body 1 is 10,000 mm^3 * 50% = 5 cm^3 * 1.15 g/cm^3 (Resin) = 5.75 g
-      assert.equal(dom.byId.get('print-est-mass').textContent, '5.75 g');
-      assert.equal(dom.byId.get('print-est-length').textContent, '5.00 mL');
+      // SLA Resin solid mode: Body 1 is 10,000 mm^3 = 10.00 mL * 1.15 g/cm^3 = 11.50 g
+      assert.equal(dom.byId.get('print-est-mass').textContent, '11.50 g');
+      assert.equal(dom.byId.get('print-est-length').textContent, '10.00 mL');
       assert.equal(dom.presetBtns[2].classList.contains('active'), true);
 
       cleanup();

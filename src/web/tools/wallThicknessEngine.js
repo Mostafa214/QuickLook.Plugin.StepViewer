@@ -1,15 +1,17 @@
 /**
- * QuickLook CAD Studio v4.5 - Wall Thickness DFM Heatmap Engine (Three.js 0.187.0 ESM)
+ * QuickLook CAD Studio v4.6.5 - Wall Thickness DFM Heatmap Engine (Three.js 0.187.0 ESM)
  *
  * Uses cached `three-mesh-bvh` MeshBVH + 1 primary + 4 narrow-cone (12 deg) inward rays
  * with opposing-normal filtering to eliminate grazing-edge spikes.
- * Caches per-geometry thickness arrays in a WeakMap<BufferGeometry, Float32Array> for
- * 60 FPS threshold slider updates and lossless original-material restoration.
+ * Uses separate `aValid` vertex attribute + safe thickness sentinel to prevent false-positive
+ * red interpolation bands next to unbounded vertices.
+ * Supports non-blocking requestAnimationFrame chunking (<= 12ms per slice) with abort tokens
+ * and a synchronous path for headless Node tests or cached geometries.
  */
 
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
-import { cadStore } from '../core/cadStore.js';
+import { cadStore, formatLength } from '../core/cadStore.js';
 
 export const WALL_THICKNESS_COLORS = Object.freeze({
   thinHex: 0xef4444,
@@ -21,12 +23,15 @@ export const WALL_THICKNESS_COLORS = Object.freeze({
 const CONE_ANGLE_RAD = (12 * Math.PI) / 180;
 const CONE_COS = Math.cos(CONE_ANGLE_RAD);
 const CONE_SIN = Math.sin(CONE_ANGLE_RAD);
-const MAX_UNIQUE_SAMPLE_RAYS = 8000;
+const CREASE_COS_THRESHOLD = Math.cos((35 * Math.PI) / 180);
+const ASYNC_SLICE_BUDGET_MS = 12;
 
 export const WALL_THICKNESS_VERTEX_SHADER = /* glsl */ `
   #include <clipping_planes_pars_vertex>
   attribute float aThickness;
+  attribute float aValid;
   varying float vThickness;
+  varying float vValid;
   varying vec3 vNormalWorld;
 
   mat3 wtComputeCofactor3(mat3 m) {
@@ -39,6 +44,7 @@ export const WALL_THICKNESS_VERTEX_SHADER = /* glsl */ `
 
   void main() {
     vThickness = aThickness;
+    vValid = aValid;
     mat4 worldMat = modelMatrix;
     #ifdef USE_INSTANCING
       worldMat = modelMatrix * instanceMatrix;
@@ -64,6 +70,7 @@ export const WALL_THICKNESS_FRAGMENT_SHADER = /* glsl */ `
   uniform vec3 uSafeColor;
   uniform vec3 uUnboundedColor;
   varying float vThickness;
+  varying float vValid;
   varying vec3 vNormalWorld;
 
   void main() {
@@ -71,19 +78,20 @@ export const WALL_THICKNESS_FRAGMENT_SHADER = /* glsl */ `
     vec3 N = normalize(vNormalWorld);
     if (!gl_FrontFacing) N = -N;
 
-    vec3 color = uUnboundedColor;
-    if (vThickness >= 0.0) {
+    if (vValid < 0.5) {
+      gl_FragColor = vec4(uUnboundedColor, 1.0);
+    } else {
+      vec3 color = uSafeColor;
       if (vThickness < uMinMm) {
         color = uThinColor;
       } else if (vThickness < uTargetMm) {
         color = uWarnColor;
-      } else {
-        color = uSafeColor;
       }
+      float diffuse = max(dot(N, normalize(vec3(0.45, 0.8, 0.55))), 0.24) * 0.55 + 0.45;
+      gl_FragColor = vec4(color * diffuse, 1.0);
     }
-
-    float diffuse = max(dot(N, normalize(vec3(0.45, 0.8, 0.55))), 0.24) * 0.55 + 0.45;
-    gl_FragColor = vec4(color * diffuse, 1.0);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -163,9 +171,118 @@ function ensureGeometryBVH(geom) {
 }
 
 /**
+ * High-precision reusable 5-ray opposing-normal cone thickness probe in world mm.
+ * Shared with measureEngine.js for Point Thickness measurements.
+ * @param {THREE.Vector3 | { x: number, y: number, z: number }} point
+ * @param {THREE.Vector3 | { x: number, y: number, z: number }} worldNormal
+ * @param {THREE.Mesh | null | undefined} mesh
+ * @returns {number | null}
+ */
+export function probeWallThicknessRay(point, worldNormal, mesh) {
+  if (!point || !worldNormal || !mesh || !mesh.geometry || !mesh.geometry.attributes?.position) {
+    return null;
+  }
+  const worldOrigin = new THREE.Vector3(point.x, point.y, point.z);
+  const worldN = new THREE.Vector3(worldNormal.x, worldNormal.y, worldNormal.z);
+  if (worldN.lengthSq() < 1e-12) return null;
+  worldN.normalize();
+
+  mesh.updateMatrixWorld(true);
+  const bvh = ensureGeometryBVH(mesh.geometry);
+  if (!bvh) return null;
+
+  if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+  const diag = mesh.geometry.boundingBox
+    ? mesh.geometry.boundingBox.min.distanceTo(mesh.geometry.boundingBox.max)
+    : 10;
+  const rayEps = Math.min(0.02, Math.max(diag * 1e-4, 1e-3));
+
+  const invMat = new THREE.Matrix4().copy(mesh.matrixWorld).invert();
+  const localOrigin = worldOrigin.clone().applyMatrix4(invMat);
+  const normalMat = new THREE.Matrix3().getNormalMatrix(invMat);
+  const entryN = worldN.clone().applyMatrix3(normalMat).normalize();
+  if (entryN.lengthSq() < 1e-12) return null;
+
+  const inward = entryN.clone().negate().normalize();
+  const tanU = new THREE.Vector3();
+  const tanV = new THREE.Vector3();
+  buildOrthonormalBasis(inward, tanU, tanV);
+  const rayOrigin = localOrigin.clone().addScaledVector(inward, rayEps);
+
+  const posAttr = mesh.geometry.attributes.position;
+  const idxAttr = mesh.geometry.index;
+  const ray = new THREE.Ray();
+  const coneDir = new THREE.Vector3();
+  const triN = new THREE.Vector3();
+  const v0 = new THREE.Vector3();
+  const v1 = new THREE.Vector3();
+  const v2 = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const worldHit = new THREE.Vector3();
+
+  let localStrict = Infinity;
+  let localLoose = Infinity;
+
+  for (let k = 0; k < 5; k++) {
+    if (k === 0) {
+      coneDir.copy(inward);
+    } else {
+      const sU = k === 1 ? 1 : (k === 2 ? -1 : 0);
+      const sV = k === 3 ? 1 : (k === 4 ? -1 : 0);
+      coneDir
+        .copy(inward)
+        .multiplyScalar(CONE_COS)
+        .addScaledVector(tanU, sU * CONE_SIN)
+        .addScaledVector(tanV, sV * CONE_SIN)
+        .normalize();
+    }
+
+    ray.set(rayOrigin, coneDir);
+    const hit = bvh.raycastFirst(ray, THREE.DoubleSide);
+    if (!hit || hit.distance <= rayEps) continue;
+
+    if (typeof hit.faceIndex === 'number' && hit.faceIndex >= 0) {
+      getTriangleNormal(posAttr, idxAttr, hit.faceIndex, triN, v0, v1, v2, e1, e2);
+    } else if (hit.face && hit.face.normal) {
+      triN.copy(hit.face.normal).normalize();
+    } else {
+      triN.copy(inward);
+    }
+
+    worldHit.copy(hit.point).applyMatrix4(mesh.matrixWorld);
+    const worldDist = worldOrigin.distanceTo(worldHit);
+    const projFactor = k === 0 ? 1.0 : Math.max(0.5, coneDir.dot(inward));
+    const tMm = worldDist * projFactor;
+    const oppDot = triN.dot(entryN);
+
+    if (oppDot < -0.35) {
+      if (tMm < localStrict) localStrict = tMm;
+    } else if (oppDot < -0.05 && worldDist > rayEps * 4) {
+      if (tMm < localLoose) localLoose = tMm;
+    }
+  }
+
+  const resolved = Number.isFinite(localStrict) ? localStrict : localLoose;
+  return Number.isFinite(resolved) ? resolved : null;
+}
+
+/**
+ * Current monotonic timestamp in milliseconds.
+ * @returns {number}
+ */
+function nowMs() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+/**
  * Create the Wall Thickness DFM Heatmap engine.
  * @param {{
  *   store?: typeof cadStore,
+ *   materialPipeline?: any,
  *   getModelGroup?: () => (THREE.Object3D | null),
  *   getModelBodies?: () => any[],
  *   getActiveSectionPlanes?: () => THREE.Plane[],
@@ -173,7 +290,9 @@ function ensureGeometryBVH(geom) {
  *   pushMaterialOverride?: (mode: string, target: any, mat: THREE.Material) => boolean,
  *   popMaterialOverride?: (mode: string, target?: any) => void,
  *   requestRender?: (frames?: number) => void,
- *   showToast?: (msg: string) => void
+ *   showToast?: (msg: string) => void,
+ *   onStateChange?: (active: boolean, stats: any) => void,
+ *   suppressStoreEmit?: boolean
  * }} [deps]
  */
 export function createWallThicknessEngine(deps = {}) {
@@ -195,6 +314,12 @@ export function createWallThicknessEngine(deps = {}) {
   let explicitGroupRef = null;
   /** @type {number | null} */
   let lastProbeThicknessMm = null;
+  let pipelineBound = false;
+  let abortToken = 0;
+  /** @type {number | null} */
+  let pendingRafId = null;
+  let isScanning = false;
+  let scanProgress = 1;
 
   let stats = {
     minMm: 0,
@@ -205,6 +330,9 @@ export function createWallThicknessEngine(deps = {}) {
     minThresholdMm: minMm,
     targetThresholdMm: targetMm
   };
+
+  /** @type {Array<() => void>} */
+  const unsubscribers = [];
 
   // Scratch vectors reused across raycasts to keep GC flat
   const _v0 = new THREE.Vector3();
@@ -222,9 +350,10 @@ export function createWallThicknessEngine(deps = {}) {
   const _coneDir = new THREE.Vector3();
   const _rayOrigin = new THREE.Vector3();
   const _ray = new THREE.Ray();
-  const _invMat = new THREE.Matrix4();
-  const _normalMat = new THREE.Matrix3();
-  const _worldHit = new THREE.Vector3();
+
+  function _getUnit() {
+    return store.get('currentUnit') || 'mm';
+  }
 
   function _requestRender() {
     store.emit('renderRequested');
@@ -233,6 +362,24 @@ export function createWallThicknessEngine(deps = {}) {
 
   function _showToast(msg) {
     if (typeof deps.showToast === 'function') deps.showToast(msg);
+  }
+
+  function _notifyState(active, nextStats) {
+    if (typeof deps.onStateChange === 'function') {
+      deps.onStateChange(active, nextStats);
+    }
+    if (!deps.suppressStoreEmit) {
+      store.emit('analysisModeChanged', { mode: 'wall_thickness', active, stats: nextStats });
+    }
+  }
+
+  function _cancelPendingScan() {
+    abortToken++;
+    if (pendingRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingRafId);
+    }
+    pendingRafId = null;
+    isScanning = false;
   }
 
   /** @returns {THREE.Plane[]} */
@@ -338,7 +485,6 @@ export function createWallThicknessEngine(deps = {}) {
       }
 
       const oppDot = _triN.dot(entryNormal);
-      // Project angled cone hits onto inward normal so cone angle never inflates thickness
       const projFactor = k === 0 ? 1.0 : Math.max(0.5, _coneDir.dot(_inward));
       const thickness = totalDist * projFactor;
 
@@ -355,8 +501,171 @@ export function createWallThicknessEngine(deps = {}) {
   }
 
   /**
-   * Compute or retrieve cached per-vertex local wall thickness array (in geometry units).
-   * Nudges corner vertices slightly toward incident triangle centroids to prevent edge-grazing misses.
+   * Prepare crease-group-safe per-vertex raycast jobs for a geometry.
+   * Incident face normals are averaged ONLY within smooth crease groups (<= 35 deg),
+   * preventing 45 deg diagonal false-thin rays on 90 deg indexed sharp corners.
+   * @param {THREE.BufferGeometry} geom
+   */
+  function _prepareGeometryJob(geom) {
+    const posAttr = geom.attributes.position;
+    const count = posAttr.count;
+    const out = new Float32Array(count);
+    out.fill(-1);
+
+    const bvh = ensureGeometryBVH(geom);
+    if (!bvh || count < 3) {
+      geometryThicknessCache.set(geom, out);
+      return null;
+    }
+
+    if (!geom.boundingBox) geom.computeBoundingBox();
+    const diag = geom.boundingBox ? geom.boundingBox.min.distanceTo(geom.boundingBox.max) : 10;
+    const rayEps = Math.min(0.02, Math.max(diag * 1e-4, 1e-3));
+
+    const idxAttr = geom.index;
+    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(count / 3);
+
+    /**
+     * Smooth crease groups per vertex: each group accumulates face normal sum,
+     * count, and one interior-nudged sample point inside that smooth region.
+     * @type {Array<Array<{ nx: number, ny: number, nz: number, ax: number, ay: number, az: number, px: number, py: number, pz: number, count: number }> | null>}
+     */
+    const vertGroups = new Array(count).fill(null);
+
+    for (let t = 0; t < triCount; t++) {
+      const base = t * 3;
+      const i0 = idxAttr ? idxAttr.getX(base) : base;
+      const i1 = idxAttr ? idxAttr.getX(base + 1) : base + 1;
+      const i2 = idxAttr ? idxAttr.getX(base + 2) : base + 2;
+
+      _v0.fromBufferAttribute(posAttr, i0);
+      _v1.fromBufferAttribute(posAttr, i1);
+      _v2.fromBufferAttribute(posAttr, i2);
+      _e1.subVectors(_v1, _v0);
+      _e2.subVectors(_v2, _v0);
+      _triN.crossVectors(_e1, _e2);
+      const nLen = _triN.length();
+      if (nLen <= 1e-12) continue;
+      const fnx = _triN.x / nLen;
+      const fny = _triN.y / nLen;
+      const fnz = _triN.z / nLen;
+
+      _centroid.copy(_v0).add(_v1).add(_v2).multiplyScalar(1 / 3);
+
+      const slots = [i0, i1, i2];
+      const verts = [_v0, _v1, _v2];
+      for (let s = 0; s < 3; s++) {
+        const vi = slots[s];
+        const p = verts[s];
+        let groups = vertGroups[vi];
+        if (!groups) {
+          groups = [];
+          vertGroups[vi] = groups;
+        }
+        /** @type {{ nx: number, ny: number, nz: number, ax: number, ay: number, az: number, px: number, py: number, pz: number, count: number } | null} */
+        let matched = null;
+        for (let g = 0; g < groups.length; g++) {
+          const grp = groups[g];
+          const dot = grp.nx * fnx + grp.ny * fny + grp.nz * fnz;
+          if (dot >= CREASE_COS_THRESHOLD) {
+            matched = grp;
+            break;
+          }
+        }
+        if (matched) {
+          matched.ax += fnx;
+          matched.ay += fny;
+          matched.az += fnz;
+          matched.count++;
+          const gLen = Math.hypot(matched.ax, matched.ay, matched.az);
+          if (gLen > 1e-10) {
+            matched.nx = matched.ax / gLen;
+            matched.ny = matched.ay / gLen;
+            matched.nz = matched.az / gLen;
+          }
+        } else {
+          const toCenter = _e1.subVectors(_centroid, p);
+          const distToC = toCenter.length();
+          const inset = distToC > 1e-6 ? Math.min(0.05, distToC * 0.02) / distToC : 0;
+          groups.push({
+            nx: fnx, ny: fny, nz: fnz,
+            ax: fnx, ay: fny, az: fnz,
+            px: p.x + toCenter.x * inset,
+            py: p.y + toCenter.y * inset,
+            pz: p.z + toCenter.z * inset,
+            count: 1
+          });
+        }
+      }
+    }
+
+    // Deduplicate identical (samplePos, creaseNormal) rays while preserving exact spatial mapping
+    /** @type {Map<string, { px: number, py: number, pz: number, nx: number, ny: number, nz: number, verts: number[] }>} */
+    const bucketMap = new Map();
+    const invQuant = 1000;
+
+    for (let v = 0; v < count; v++) {
+      const groups = vertGroups[v];
+      if (!groups || groups.length === 0) continue;
+      for (let g = 0; g < groups.length; g++) {
+        const grp = groups[g];
+        const key =
+          `${Math.round(grp.px * invQuant)}_${Math.round(grp.py * invQuant)}_${Math.round(grp.pz * invQuant)}|` +
+          `${Math.round(grp.nx * 100)}_${Math.round(grp.ny * 100)}_${Math.round(grp.nz * 100)}`;
+        let entry = bucketMap.get(key);
+        if (!entry) {
+          entry = {
+            px: grp.px, py: grp.py, pz: grp.pz,
+            nx: grp.nx, ny: grp.ny, nz: grp.nz,
+            verts: []
+          };
+          bucketMap.set(key, entry);
+        }
+        entry.verts.push(v);
+      }
+    }
+
+    const tasks = Array.from(bucketMap.values());
+    return {
+      geom,
+      bvh,
+      posAttr,
+      idxAttr,
+      rayEps,
+      out,
+      tasks,
+      cursor: 0
+    };
+  }
+
+  /**
+   * Process one prepared raycast task and merge its minimum valid thickness onto its vertices.
+   * @param {NonNullable<ReturnType<typeof _prepareGeometryJob>>} job
+   * @param {number} taskIdx
+   */
+  function _executeJobTask(job, taskIdx) {
+    const task = job.tasks[taskIdx];
+    _samplePt.set(task.px, task.py, task.pz);
+    _entryN.set(task.nx, task.ny, task.nz);
+    const nLen = _entryN.lengthSq();
+    if (nLen < 1e-10) return;
+    _entryN.normalize();
+
+    const t = castConeThicknessRayLocal(job.bvh, job.posAttr, job.idxAttr, _samplePt, _entryN, job.rayEps);
+    if (t < 0 || !Number.isFinite(t)) return;
+
+    const verts = task.verts;
+    for (let j = 0; j < verts.length; j++) {
+      const vi = verts[j];
+      const prev = job.out[vi];
+      if (prev < 0 || t < prev) {
+        job.out[vi] = t;
+      }
+    }
+  }
+
+  /**
+   * Compute or retrieve cached per-vertex local wall thickness array synchronously.
    * @param {THREE.BufferGeometry} geom
    * @returns {Float32Array}
    */
@@ -368,112 +677,16 @@ export function createWallThicknessEngine(deps = {}) {
       return cached;
     }
 
-    const out = new Float32Array(count);
-    out.fill(-1);
-
-    const bvh = ensureGeometryBVH(geom);
-    if (!bvh || count < 3) {
-      geometryThicknessCache.set(geom, out);
-      return out;
+    const job = _prepareGeometryJob(geom);
+    if (!job) {
+      return geometryThicknessCache.get(geom) || new Float32Array(count).fill(-1);
     }
 
-    if (!geom.boundingBox) geom.computeBoundingBox();
-    const diag = geom.boundingBox ? geom.boundingBox.min.distanceTo(geom.boundingBox.max) : 10;
-    const rayEps = Math.min(0.02, Math.max(diag * 1e-4, 1e-3));
-
-    if (!geom.attributes.normal) {
-      geom.computeVertexNormals();
+    for (let k = 0; k < job.tasks.length; k++) {
+      _executeJobTask(job, k);
     }
-    const normAttr = geom.attributes.normal;
-    const idxAttr = geom.index;
-    const triCount = idxAttr ? Math.floor(idxAttr.count / 3) : Math.floor(count / 3);
-
-    // Build one interior-nudged sample coordinate + normal per vertex slot
-    const sampleCoords = new Float32Array(count * 3);
-    const sampleSeen = new Uint8Array(count);
-
-    for (let t = 0; t < triCount; t++) {
-      const base = t * 3;
-      const i0 = idxAttr ? idxAttr.getX(base) : base;
-      const i1 = idxAttr ? idxAttr.getX(base + 1) : base + 1;
-      const i2 = idxAttr ? idxAttr.getX(base + 2) : base + 2;
-
-      _v0.fromBufferAttribute(posAttr, i0);
-      _v1.fromBufferAttribute(posAttr, i1);
-      _v2.fromBufferAttribute(posAttr, i2);
-      _centroid.copy(_v0).add(_v1).add(_v2).multiplyScalar(1 / 3);
-
-      const slots = [i0, i1, i2];
-      const verts = [_v0, _v1, _v2];
-      for (let s = 0; s < 3; s++) {
-        const vi = slots[s];
-        if (sampleSeen[vi]) continue;
-        sampleSeen[vi] = 1;
-        const p = verts[s];
-        const toCenter = _e1.subVectors(_centroid, p);
-        const distToC = toCenter.length();
-        const inset = distToC > 1e-6 ? Math.min(0.05, distToC * 0.02) / distToC : 0;
-        sampleCoords[vi * 3] = p.x + toCenter.x * inset;
-        sampleCoords[vi * 3 + 1] = p.y + toCenter.y * inset;
-        sampleCoords[vi * 3 + 2] = p.z + toCenter.z * inset;
-      }
-    }
-
-    // Weld identical (pos, normal) pairs and stride-cap huge meshes for fast UI feedback
-    /** @type {Map<string, number[]>} */
-    const bucketToVerts = new Map();
-    const invQuant = 1000;
-    for (let v = 0; v < count; v++) {
-      const px = sampleSeen[v] ? sampleCoords[v * 3] : posAttr.getX(v);
-      const py = sampleSeen[v] ? sampleCoords[v * 3 + 1] : posAttr.getY(v);
-      const pz = sampleSeen[v] ? sampleCoords[v * 3 + 2] : posAttr.getZ(v);
-      const nx = normAttr ? normAttr.getX(v) : 0;
-      const ny = normAttr ? normAttr.getY(v) : 1;
-      const nz = normAttr ? normAttr.getZ(v) : 0;
-      const key =
-        `${Math.round(px * invQuant)}_${Math.round(py * invQuant)}_${Math.round(pz * invQuant)}|` +
-        `${Math.round(nx * 100)}_${Math.round(ny * 100)}_${Math.round(nz * 100)}`;
-      let list = bucketToVerts.get(key);
-      if (!list) {
-        list = [];
-        bucketToVerts.set(key, list);
-      }
-      list.push(v);
-    }
-
-    const keys = Array.from(bucketToVerts.keys());
-    const stride = keys.length > MAX_UNIQUE_SAMPLE_RAYS ? Math.ceil(keys.length / MAX_UNIQUE_SAMPLE_RAYS) : 1;
-
-    for (let k = 0; k < keys.length; k += stride) {
-      const vertList = /** @type {number[]} */ (bucketToVerts.get(keys[k]));
-      const rep = vertList[0];
-      _samplePt.set(
-        sampleSeen[rep] ? sampleCoords[rep * 3] : posAttr.getX(rep),
-        sampleSeen[rep] ? sampleCoords[rep * 3 + 1] : posAttr.getY(rep),
-        sampleSeen[rep] ? sampleCoords[rep * 3 + 2] : posAttr.getZ(rep)
-      );
-      _entryN.set(
-        normAttr ? normAttr.getX(rep) : 0,
-        normAttr ? normAttr.getY(rep) : 1,
-        normAttr ? normAttr.getZ(rep) : 0
-      );
-      if (_entryN.lengthSq() < 1e-10) continue;
-      _entryN.normalize();
-
-      const t = castConeThicknessRayLocal(bvh, posAttr, idxAttr, _samplePt, _entryN, rayEps);
-      for (let j = 0; j < vertList.length; j++) {
-        out[vertList[j]] = t;
-      }
-      if (stride > 1) {
-        for (let s = 1; s < stride && k + s < keys.length; s++) {
-          const nearList = /** @type {number[]} */ (bucketToVerts.get(keys[k + s]));
-          for (let j = 0; j < nearList.length; j++) out[nearList[j]] = t;
-        }
-      }
-    }
-
-    geometryThicknessCache.set(geom, out);
-    return out;
+    geometryThicknessCache.set(geom, job.out);
+    return job.out;
   }
 
   /**
@@ -500,6 +713,78 @@ export function createWallThicknessEngine(deps = {}) {
   }
 
   /**
+   * Upload GPU attributes `aThickness` (safe sentinel >= targetMm * 2.0 for unbounded)
+   * and `aValid` (1.0 valid hit, 0.0 unbounded) onto a mesh geometry.
+   * @param {THREE.Mesh} mesh
+   * @param {Float32Array | null} tMap
+   */
+  function _uploadThicknessAttributes(mesh, tMap) {
+    const geom = mesh.geometry;
+    const count = geom.attributes.position.count;
+    const safeSentinel = Math.max(targetMm * 2.0, minMm * 4.0, 1.0);
+
+    let thickAttr = /** @type {THREE.BufferAttribute | undefined} */ (geom.attributes.aThickness);
+    let validAttr = /** @type {THREE.BufferAttribute | undefined} */ (geom.attributes.aValid);
+
+    if (!thickAttr || thickAttr.count !== count) {
+      thickAttr = new THREE.BufferAttribute(new Float32Array(count), 1);
+      geom.setAttribute('aThickness', thickAttr);
+    }
+    if (!validAttr || validAttr.count !== count) {
+      validAttr = new THREE.BufferAttribute(new Float32Array(count), 1);
+      geom.setAttribute('aValid', validAttr);
+    }
+
+    const tArr = /** @type {Float32Array} */ (thickAttr.array);
+    const vArr = /** @type {Float32Array} */ (validAttr.array);
+
+    if (!tMap || tMap.length !== count) {
+      tArr.fill(safeSentinel);
+      vArr.fill(0.0);
+    } else {
+      for (let i = 0; i < count; i++) {
+        const val = tMap[i];
+        if (val >= 0 && Number.isFinite(val)) {
+          tArr[i] = val;
+          vArr[i] = 1.0;
+        } else {
+          tArr[i] = safeSentinel;
+          vArr[i] = 0.0;
+        }
+      }
+    }
+
+    thickAttr.needsUpdate = true;
+    validAttr.needsUpdate = true;
+    attachedThicknessGeometries.add(geom);
+  }
+
+  /**
+   * Update safe sentinel value on invalid vertices when thresholds change.
+   * @param {THREE.Mesh[]} meshes
+   */
+  function _refreshInvalidSentinels(meshes) {
+    const safeSentinel = Math.max(targetMm * 2.0, minMm * 4.0, 1.0);
+    for (let m = 0; m < meshes.length; m++) {
+      const geom = meshes[m]?.geometry;
+      if (!geom) continue;
+      const thickAttr = /** @type {THREE.BufferAttribute | undefined} */ (geom.attributes.aThickness);
+      const validAttr = /** @type {THREE.BufferAttribute | undefined} */ (geom.attributes.aValid);
+      if (!thickAttr || !validAttr) continue;
+      const tArr = /** @type {Float32Array} */ (thickAttr.array);
+      const vArr = /** @type {Float32Array} */ (validAttr.array);
+      let dirty = false;
+      for (let i = 0; i < vArr.length; i++) {
+        if (vArr[i] < 0.5 && tArr[i] !== safeSentinel) {
+          tArr[i] = safeSentinel;
+          dirty = true;
+        }
+      }
+      if (dirty) thickAttr.needsUpdate = true;
+    }
+  }
+
+  /**
    * Probe exact local wall thickness at a world-space surface hit point & normal.
    * @param {THREE.Vector3 | { x: number, y: number, z: number }} hitPoint
    * @param {THREE.Vector3 | { x: number, y: number, z: number }} hitNormal
@@ -511,82 +796,11 @@ export function createWallThicknessEngine(deps = {}) {
     const meshes = targetMesh ? [targetMesh] : _collectMeshes(explicitGroupRef);
     if (meshes.length === 0) return null;
 
-    const worldOrigin = new THREE.Vector3(hitPoint.x, hitPoint.y, hitPoint.z);
-    const worldN = new THREE.Vector3(hitNormal.x, hitNormal.y, hitNormal.z);
-    if (worldN.lengthSq() < 1e-12) return null;
-    worldN.normalize();
-
     let bestThickness = Infinity;
-
     for (let m = 0; m < meshes.length; m++) {
-      const mesh = meshes[m];
-      if (!mesh || !mesh.geometry || !mesh.geometry.attributes || !mesh.geometry.attributes.position) continue;
-      mesh.updateMatrixWorld(true);
-      const bvh = ensureGeometryBVH(mesh.geometry);
-      if (!bvh) continue;
-
-      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
-      const diag = mesh.geometry.boundingBox
-        ? mesh.geometry.boundingBox.min.distanceTo(mesh.geometry.boundingBox.max)
-        : 10;
-      const rayEps = Math.min(0.02, Math.max(diag * 1e-4, 1e-3));
-
-      _invMat.copy(mesh.matrixWorld).invert();
-      _samplePt.copy(worldOrigin).applyMatrix4(_invMat);
-      _normalMat.getNormalMatrix(_invMat);
-      _entryN.copy(worldN).applyMatrix3(_normalMat).normalize();
-
-      const posAttr = mesh.geometry.attributes.position;
-      const idxAttr = mesh.geometry.index;
-
-      _inward.copy(_entryN).negate().normalize();
-      buildOrthonormalBasis(_inward, _tanU, _tanV);
-      _rayOrigin.copy(_samplePt).addScaledVector(_inward, rayEps);
-
-      let localStrict = Infinity;
-      let localLoose = Infinity;
-
-      for (let k = 0; k < 5; k++) {
-        if (k === 0) {
-          _coneDir.copy(_inward);
-        } else {
-          const sU = k === 1 ? 1 : (k === 2 ? -1 : 0);
-          const sV = k === 3 ? 1 : (k === 4 ? -1 : 0);
-          _coneDir
-            .copy(_inward)
-            .multiplyScalar(CONE_COS)
-            .addScaledVector(_tanU, sU * CONE_SIN)
-            .addScaledVector(_tanV, sV * CONE_SIN)
-            .normalize();
-        }
-        _ray.set(_rayOrigin, _coneDir);
-        const hit = bvh.raycastFirst(_ray, THREE.DoubleSide);
-        if (!hit || hit.distance <= rayEps) continue;
-
-        if (typeof hit.faceIndex === 'number' && hit.faceIndex >= 0) {
-          getTriangleNormal(posAttr, idxAttr, hit.faceIndex, _triN, _v0, _v1, _v2, _e1, _e2);
-        } else if (hit.face && hit.face.normal) {
-          _triN.copy(hit.face.normal).normalize();
-        } else {
-          _triN.copy(_inward);
-        }
-
-        _worldHit.copy(hit.point).applyMatrix4(mesh.matrixWorld);
-        const worldDist = worldOrigin.distanceTo(_worldHit);
-        const projFactor = k === 0 ? 1.0 : Math.max(0.5, _coneDir.dot(_inward));
-        const tMm = worldDist * projFactor;
-        const oppDot = _triN.dot(_entryN);
-
-        if (oppDot < -0.35) {
-          if (tMm < localStrict) localStrict = tMm;
-        } else if (oppDot < -0.05 && worldDist > rayEps * 4) {
-          if (tMm < localLoose) localLoose = tMm;
-        }
-      }
-
-      const resolved = Number.isFinite(localStrict) ? localStrict : localLoose;
-      if (Number.isFinite(resolved) && resolved < bestThickness) {
-        bestThickness = resolved;
+      const tMm = probeWallThicknessRay(hitPoint, hitNormal, meshes[m]);
+      if (tMm !== null && Number.isFinite(tMm) && tMm < bestThickness) {
+        bestThickness = tMm;
       }
     }
 
@@ -679,20 +893,24 @@ export function createWallThicknessEngine(deps = {}) {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
     const probeEl = document.getElementById('wall-thickness-probe-readout');
     if (probeEl) {
+      const unit = _getUnit();
       probeEl.textContent = (typeof valMm === 'number' && Number.isFinite(valMm))
-        ? `Hover Thickness: ${valMm.toFixed(2)} mm`
+        ? `Hover Thickness: ${formatLength(valMm, unit)}`
         : 'Hover Thickness: -';
     }
   }
 
   function updateStatsDom() {
     if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const unit = _getUnit();
     const statsEl = document.getElementById('wall-thickness-stats');
     if (statsEl) {
       if (!isActive) {
         statsEl.textContent = 'Off';
+      } else if (isScanning) {
+        statsEl.textContent = `Scanning... ${Math.round(scanProgress * 100)}%`;
       } else {
-        statsEl.textContent = `Min: ${stats.minMm.toFixed(2)} mm | Avg: ${stats.avgMm.toFixed(2)} mm | Thin: ${stats.thinAreaPercent.toFixed(1)}%`;
+        statsEl.textContent = `Min: ${formatLength(stats.minMm, unit)} | Avg: ${formatLength(stats.avgMm, unit)} | Thin: ${stats.thinAreaPercent.toFixed(1)}%`;
       }
     }
     const legendEl = document.getElementById('wall-thickness-legend');
@@ -701,13 +919,13 @@ export function createWallThicknessEngine(deps = {}) {
       const thinLbl = document.getElementById('wt-legend-thin-label');
       const warnLbl = document.getElementById('wt-legend-warn-label');
       const safeLbl = document.getElementById('wt-legend-safe-label');
-      if (thinLbl) thinLbl.textContent = `< ${minMm.toFixed(1)} mm (Thin)`;
-      if (warnLbl) warnLbl.textContent = `${minMm.toFixed(1)}-${targetMm.toFixed(1)} mm (Warn)`;
-      if (safeLbl) safeLbl.textContent = `>= ${targetMm.toFixed(1)} mm (Safe)`;
+      if (thinLbl) thinLbl.textContent = `< ${formatLength(minMm, unit)} (Thin)`;
+      if (warnLbl) warnLbl.textContent = `${formatLength(minMm, unit)}-${formatLength(targetMm, unit)} (Warn)`;
+      if (safeLbl) safeLbl.textContent = `>= ${formatLength(targetMm, unit)} (Safe)`;
     }
   }
 
-  function _applyMaterialOverrides(meshes) {
+  function _ensureActiveMaterial() {
     const activePlanes = _getActiveSectionPlanes();
     if (!activeMaterial) {
       activeMaterial = new THREE.ShaderMaterial({
@@ -732,26 +950,37 @@ export function createWallThicknessEngine(deps = {}) {
       activeMaterial.clippingPlanes = activePlanes;
       activeMaterial.uniformsNeedUpdate = true;
     }
+    return activeMaterial;
+  }
 
+  function _bindMaterialOverrides(meshes) {
+    const mat = _ensureActiveMaterial();
+    if (deps.materialPipeline && typeof deps.materialPipeline.setAnalysisProvider === 'function') {
+      pipelineBound = true;
+      deps.materialPipeline.setAnalysisProvider('wall_thickness', () => mat);
+      return;
+    }
     for (let i = 0; i < meshes.length; i++) {
       const mesh = meshes[i];
-      const tMap = computeBodyThicknessMap(mesh);
-      mesh.geometry.setAttribute('aThickness', new THREE.BufferAttribute(tMap, 1));
-      attachedThicknessGeometries.add(mesh.geometry);
-
       if (typeof deps.pushMaterialOverride === 'function') {
-        deps.pushMaterialOverride('wallThickness', mesh, activeMaterial);
+        deps.pushMaterialOverride('wallThickness', mesh, mat);
       } else {
         if (!localSavedMaterials.has(mesh)) {
           localSavedMaterials.set(mesh, mesh.material);
         }
-        mesh.material = activeMaterial;
+        mesh.material = mat;
       }
     }
   }
 
-  function _restoreAllMaterials() {
-    if (typeof deps.popMaterialOverride === 'function') {
+  /** @param {{ skipPipelineClear?: boolean }} [opts] */
+  function _restoreAllMaterials(opts = {}) {
+    if (pipelineBound && deps.materialPipeline && typeof deps.materialPipeline.setAnalysisProvider === 'function') {
+      pipelineBound = false;
+      if (!opts.skipPipelineClear) {
+        deps.materialPipeline.setAnalysisProvider(null);
+      }
+    } else if (typeof deps.popMaterialOverride === 'function') {
       deps.popMaterialOverride('wallThickness');
     } else {
       localSavedMaterials.forEach((origMat, mesh) => {
@@ -761,8 +990,9 @@ export function createWallThicknessEngine(deps = {}) {
     }
 
     attachedThicknessGeometries.forEach((geom) => {
-      if (geom && typeof geom.deleteAttribute === 'function' && geom.attributes && geom.attributes.aThickness) {
-        geom.deleteAttribute('aThickness');
+      if (geom && typeof geom.deleteAttribute === 'function' && geom.attributes) {
+        if (geom.attributes.aThickness) geom.deleteAttribute('aThickness');
+        if (geom.attributes.aValid) geom.deleteAttribute('aValid');
       }
     });
     attachedThicknessGeometries.clear();
@@ -774,11 +1004,69 @@ export function createWallThicknessEngine(deps = {}) {
   }
 
   /**
+   * Schedule non-blocking chunked BVH raycasting across animation frames (<= 12ms per slice).
+   * @param {THREE.Mesh[]} meshes
+   * @param {Array<NonNullable<ReturnType<typeof _prepareGeometryJob>>>} jobs
+   * @param {number} totalTasks
+   * @param {number} token
+   */
+  function _runChunkedJobs(meshes, jobs, totalTasks, token) {
+    let jobIdx = 0;
+    let doneTasks = 0;
+
+    const step = () => {
+      if (token !== abortToken || !isActive) return;
+      const start = nowMs();
+
+      while (jobIdx < jobs.length) {
+        const job = jobs[jobIdx];
+        while (job.cursor < job.tasks.length) {
+          _executeJobTask(job, job.cursor++);
+          doneTasks++;
+          if ((doneTasks & 15) === 0 && (nowMs() - start) >= ASYNC_SLICE_BUDGET_MS) {
+            scanProgress = totalTasks > 0 ? doneTasks / totalTasks : 1;
+            updateStatsDom();
+            pendingRafId = requestAnimationFrame(step);
+            return;
+          }
+        }
+        geometryThicknessCache.set(job.geom, job.out);
+        for (let m = 0; m < meshes.length; m++) {
+          if (meshes[m].geometry === job.geom) {
+            const scale = getUniformScale(meshes[m].matrixWorld);
+            if (Math.abs(scale - 1) <= 1e-4) {
+              _uploadThicknessAttributes(meshes[m], job.out);
+            } else {
+              const scaled = new Float32Array(job.out.length);
+              for (let i = 0; i < job.out.length; i++) {
+                scaled[i] = job.out[i] >= 0 ? job.out[i] * scale : -1;
+              }
+              _uploadThicknessAttributes(meshes[m], scaled);
+            }
+          }
+        }
+        jobIdx++;
+      }
+
+      if (token !== abortToken || !isActive) return;
+      pendingRafId = null;
+      isScanning = false;
+      scanProgress = 1;
+      const nextStats = computeStats(meshes);
+      _notifyState(true, nextStats);
+      _requestRender();
+    };
+
+    pendingRafId = requestAnimationFrame(step);
+  }
+
+  /**
    * Enable or disable the Wall Thickness DFM Heatmap.
    * @param {boolean} [enable]
-   * @param {{ minMm?: number, targetMm?: number, group?: THREE.Object3D | null }} [options]
+   * @param {{ minMm?: number, targetMm?: number, group?: THREE.Object3D | null, sync?: boolean, skipPipelineClear?: boolean }} [options]
    */
   function toggleWallThicknessHeatmap(enable, options = {}) {
+    _cancelPendingScan();
     isActive = enable !== undefined ? Boolean(enable) : !isActive;
 
     if (options && typeof options.minMm === 'number' && Number.isFinite(options.minMm)) {
@@ -789,9 +1077,10 @@ export function createWallThicknessEngine(deps = {}) {
     }
 
     if (!isActive) {
-      _restoreAllMaterials();
+      _restoreAllMaterials({ skipPipelineClear: Boolean(options && options.skipPipelineClear) });
       explicitGroupRef = null;
       lastProbeThicknessMm = null;
+      scanProgress = 1;
       stats = {
         minMm: 0,
         maxMm: 0,
@@ -803,19 +1092,88 @@ export function createWallThicknessEngine(deps = {}) {
       };
       updateProbeDom(null);
       updateStatsDom();
-      store.emit('analysisModeChanged', { mode: 'wallThickness', active: false });
+      _notifyState(false, Object.assign({}, stats));
       _requestRender();
       return Object.assign({}, stats);
     }
 
     explicitGroupRef = (options && options.group) || explicitGroupRef || null;
     const meshes = _collectMeshes(explicitGroupRef);
-    _applyMaterialOverrides(meshes);
-    const nextStats = computeStats(meshes);
-    store.emit('analysisModeChanged', { mode: 'wallThickness', active: true, stats: nextStats });
+    const useSync = Boolean(options && options.sync) || typeof requestAnimationFrame !== 'function';
+
+    if (useSync) {
+      isScanning = false;
+      scanProgress = 1;
+      for (let i = 0; i < meshes.length; i++) {
+        const tMap = computeBodyThicknessMap(meshes[i]);
+        _uploadThicknessAttributes(meshes[i], tMap);
+      }
+      _bindMaterialOverrides(meshes);
+      const nextStats = computeStats(meshes);
+      _notifyState(true, nextStats);
+      _requestRender();
+      const unit = _getUnit();
+      _showToast(`Wall Thickness Heatmap Active (< ${formatLength(minMm, unit)} thin, >= ${formatLength(targetMm, unit)} safe)`);
+      return nextStats;
+    }
+
+    // Collect uncached unique geometries for chunked non-blocking BVH raycasting
+    /** @type {Set<THREE.BufferGeometry>} */
+    const queuedGeoms = new Set();
+    /** @type {Array<NonNullable<ReturnType<typeof _prepareGeometryJob>>>} */
+    const jobs = [];
+    let totalTasks = 0;
+
+    for (let i = 0; i < meshes.length; i++) {
+      const mesh = meshes[i];
+      mesh.updateMatrixWorld(true);
+      const geom = mesh.geometry;
+      const cached = geometryThicknessCache.get(geom);
+      if (cached && cached.length === geom.attributes.position.count) {
+        const scale = getUniformScale(mesh.matrixWorld);
+        if (Math.abs(scale - 1) <= 1e-4) {
+          _uploadThicknessAttributes(mesh, cached);
+        } else {
+          const scaled = new Float32Array(cached.length);
+          for (let j = 0; j < cached.length; j++) scaled[j] = cached[j] >= 0 ? cached[j] * scale : -1;
+          _uploadThicknessAttributes(mesh, scaled);
+        }
+      } else {
+        // Initialize safe unbounded attributes immediately so the shader never reads undefined memory
+        _uploadThicknessAttributes(mesh, null);
+        if (!queuedGeoms.has(geom)) {
+          queuedGeoms.add(geom);
+          const job = _prepareGeometryJob(geom);
+          if (job && job.tasks.length > 0) {
+            jobs.push(job);
+            totalTasks += job.tasks.length;
+          }
+        }
+      }
+    }
+
+    _bindMaterialOverrides(meshes);
+    const unit = _getUnit();
+
+    if (jobs.length === 0) {
+      isScanning = false;
+      scanProgress = 1;
+      const nextStats = computeStats(meshes);
+      _notifyState(true, nextStats);
+      _requestRender();
+      _showToast(`Wall Thickness Heatmap Active (< ${formatLength(minMm, unit)} thin, >= ${formatLength(targetMm, unit)} safe)`);
+      return nextStats;
+    }
+
+    isScanning = true;
+    scanProgress = 0;
+    const token = abortToken;
+    updateStatsDom();
+    _notifyState(true, Object.assign({}, stats));
     _requestRender();
-    _showToast(`Wall Thickness Heatmap Active (< ${minMm.toFixed(1)} mm thin, >= ${targetMm.toFixed(1)} mm safe)`);
-    return nextStats;
+    _showToast(`Wall Thickness scan running (< ${formatLength(minMm, unit)} thin, >= ${formatLength(targetMm, unit)} safe)`);
+    _runChunkedJobs(meshes, jobs, totalTasks, token);
+    return Object.assign({}, stats);
   }
 
   /**
@@ -845,10 +1203,18 @@ export function createWallThicknessEngine(deps = {}) {
 
     if (isActive) {
       const meshes = _collectMeshes(explicitGroupRef);
-      const nextStats = computeStats(meshes);
-      store.emit('analysisModeChanged', { mode: 'wallThickness', active: true, stats: nextStats });
+      _refreshInvalidSentinels(meshes);
+      if (!isScanning) {
+        const nextStats = computeStats(meshes);
+        _notifyState(true, nextStats);
+        _requestRender();
+        return nextStats;
+      }
+      stats.minThresholdMm = minMm;
+      stats.targetThresholdMm = targetMm;
+      updateStatsDom();
       _requestRender();
-      return nextStats;
+      return Object.assign({}, stats);
     }
 
     stats.minThresholdMm = minMm;
@@ -864,13 +1230,46 @@ export function createWallThicknessEngine(deps = {}) {
     _requestRender();
   }
 
+  function reapplyOverrides() {
+    if (!isActive || !activeMaterial) return;
+    const meshes = _collectMeshes(explicitGroupRef);
+    if (deps.materialPipeline && typeof deps.materialPipeline.setAnalysisProvider === 'function') {
+      deps.materialPipeline.resolveAll();
+    } else {
+      _bindMaterialOverrides(meshes);
+    }
+    _requestRender();
+  }
+
   function dispose() {
+    _cancelPendingScan();
     if (isActive) {
       toggleWallThicknessHeatmap(false);
     } else {
       _restoreAllMaterials();
     }
+    while (unsubscribers.length > 0) {
+      const fn = unsubscribers.pop();
+      if (fn) fn();
+    }
   }
+
+  unsubscribers.push(store.on('unitChanged', () => {
+    updateStatsDom();
+    updateProbeDom(lastProbeThicknessMm);
+  }));
+  unsubscribers.push(store.on('modelCleared', () => {
+    _cancelPendingScan();
+    if (isActive) {
+      toggleWallThicknessHeatmap(false);
+    }
+  }));
+  unsubscribers.push(store.on('modelLoaded', () => {
+    _cancelPendingScan();
+    if (isActive) {
+      toggleWallThicknessHeatmap(false);
+    }
+  }));
 
   return {
     WALL_THICKNESS_COLORS,
@@ -878,10 +1277,13 @@ export function createWallThicknessEngine(deps = {}) {
     toggleWallThicknessHeatmap,
     setThresholds,
     probeThicknessAtPointer,
+    probeWallThicknessRay,
     syncClippingPlanes,
+    reapplyOverrides,
     getStats: () => Object.assign({}, stats),
     getThresholds: () => ({ minMm, targetMm }),
     isActive: () => isActive,
+    isScanning: () => isScanning,
     getActiveMaterial: () => activeMaterial,
     getLastProbeThicknessMm: () => lastProbeThicknessMm,
     dispose

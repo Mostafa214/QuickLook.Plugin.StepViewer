@@ -39,6 +39,7 @@ import {
  * @property {boolean} transparent
  * @property {string | null} [microSurface]
  * @property {boolean} [isCustom]
+ * @property {boolean} [isResin]
  */
 
 /** @type {MaterialDef[]} */
@@ -47,8 +48,11 @@ export const STANDARD_MATERIALS = [
   { id: 'pla', name: 'PLA (Polylactic Acid)', aliases: ['PLA'], std: 'Polylactic Acid (3D Printing Plastic / FDM)', density: 1.24, category: '3D Printing', color: '#38bdf8', metalness: 0.04, roughness: 0.42, clearcoat: 0.15, clearcoatRoughness: 0.35, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
   { id: 'petg', name: 'PETG Copolyester', aliases: ['PETG'], std: 'PETG Glycol Copolyester (3D Printing / FDM)', density: 1.27, category: '3D Printing', color: '#0ea5e9', metalness: 0.05, roughness: 0.26, clearcoat: 0.40, clearcoatRoughness: 0.18, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
   { id: 'abs', name: 'ABS Polymer', aliases: ['ABS'], std: 'Acrylonitrile Butadiene Styrene (3D Printing / ISO 2580)', density: 1.04, category: '3D Printing', color: '#f97316', metalness: 0.03, roughness: 0.48, clearcoat: 0.08, clearcoatRoughness: 0.45, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
+  { id: 'asa', name: 'ASA Weatherproof', aliases: ['ASA'], std: 'Acrylonitrile Styrene Acrylate (3D Printing / FDM)', density: 1.07, category: '3D Printing', color: '#fb923c', metalness: 0.03, roughness: 0.44, clearcoat: 0.10, clearcoatRoughness: 0.40, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
+  { id: 'nylon_pa12', name: 'Nylon PA12 (SLS / FDM)', aliases: ['PA12', 'Nylon PA12'], std: 'Polyamide 12 (3D Printing / SLS & FDM)', density: 1.15, category: '3D Printing', color: '#cbd5e1', metalness: 0.02, roughness: 0.56, clearcoat: 0.04, clearcoatRoughness: 0.55, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
   { id: 'tpu', name: 'TPU 95A Flexible', aliases: ['TPU'], std: 'Thermoplastic Polyurethane (3D Printing / Shore 95A)', density: 1.21, category: '3D Printing', color: '#a855f7', metalness: 0.02, roughness: 0.65, clearcoat: 0.05, clearcoatRoughness: 0.60, opacity: 1.0, transparent: false, microSurface: 'matte_polymer' },
-  { id: 'resin', name: 'Photopolymer Resin', aliases: ['UV Resin', 'SLA Resin'], std: 'Standard Photopolymer Resin (SLA / DLP / MSLA)', density: 1.15, category: '3D Printing', color: '#10b981', metalness: 0.04, roughness: 0.16, clearcoat: 0.70, clearcoatRoughness: 0.10, opacity: 0.86, transparent: true, microSurface: null },
+  { id: 'uv_resin_sla', name: 'UV Resin (SLA)', aliases: ['UV Resin', 'SLA Resin'], std: 'UV Photopolymer Resin (SLA / DLP / MSLA)', density: 1.12, category: '3D Printing', color: '#2dd4bf', metalness: 0.04, roughness: 0.14, clearcoat: 0.72, clearcoatRoughness: 0.10, opacity: 0.88, transparent: true, microSurface: null, isResin: true },
+  { id: 'resin', name: 'Photopolymer Resin', aliases: ['Standard Resin'], std: 'Standard Photopolymer Resin (SLA / DLP / MSLA)', density: 1.15, category: '3D Printing', color: '#10b981', metalness: 0.04, roughness: 0.16, clearcoat: 0.70, clearcoatRoughness: 0.10, opacity: 0.86, transparent: true, microSurface: null, isResin: true },
 
   // Steels & Ferrous Metals
   { id: 'steel_1018', name: 'Carbon Steel 1018', aliases: ['Machined Steel', 'Steel'], std: 'AISI 1018 / ASTM A108', density: 7.85, category: 'Steel', color: '#94a3b8', metalness: 0.86, roughness: 0.24, clearcoat: 0.10, clearcoatRoughness: 0.22, opacity: 1.0, transparent: false, microSurface: 'brushed_metal' },
@@ -640,14 +644,120 @@ function savePersistedInfill(pct) {
 }
 
 /**
+ * Shell-aware 3D Printing estimator supporting both FDM Filament and SLA/DLP Resin.
+ * @param {{
+ *   volMm3: number,
+ *   areaMm2?: number,
+ *   densityGcm3?: number,
+ *   processMode?: 'fdm' | 'sla',
+ *   fdmWallMm?: number,
+ *   infillPercent?: number,
+ *   filamentDiameterMm?: number,
+ *   resinMode?: 'solid' | 'hollowed',
+ *   resinWallMm?: number,
+ *   pricePerKg?: number,
+ *   pricePerLiter?: number
+ * }} params
+ */
+export function compute3DPrintEstimate(params) {
+  const volMm3 = Math.max(0, Number.isFinite(Number(params.volMm3)) ? Number(params.volMm3) : 0);
+  const areaMm2 = Math.max(0, Number.isFinite(Number(params.areaMm2)) ? Number(params.areaMm2) : 0);
+  const densityGcm3 = Math.max(0, Number.isFinite(Number(params.densityGcm3)) ? Number(params.densityGcm3) : 1.24);
+  const processMode = params.processMode === 'sla' ? 'sla' : 'fdm';
+  const infillPercent = params.infillPercent !== undefined ? clampInfill(params.infillPercent) : 20;
+
+  if (processMode === 'sla') {
+    const resinMode = params.resinMode === 'hollowed' ? 'hollowed' : 'solid';
+    const rawWall = Number(params.resinWallMm);
+    const resinWallMm = Number.isFinite(rawWall) ? Math.max(0.8, Math.min(8.0, rawWall)) : 2.0;
+    const effectiveVolMm3 = resinMode === 'hollowed'
+      ? (areaMm2 > 0 ? Math.min(volMm3, areaMm2 * resinWallMm) : volMm3 * 0.5)
+      : volMm3;
+    const resinMl = effectiveVolMm3 / 1000.0;
+    const massGrams = resinMl * densityGcm3;
+    const bottlePercent = (resinMl / 1000.0) * 100.0;
+    const pricePerLiter = Number.isFinite(Number(params.pricePerLiter)) && Number(params.pricePerLiter) >= 0
+      ? Number(params.pricePerLiter)
+      : 45.0;
+    const costUsd = (resinMl / 1000.0) * pricePerLiter;
+    return {
+      processMode: /** @type {'sla'} */ ('sla'),
+      resinMode,
+      resinWallMm,
+      shellVolMm3: effectiveVolMm3,
+      coreVolMm3: 0,
+      effectiveVolMm3,
+      effectiveVolCm3: resinMl,
+      resinMl,
+      filamentMeters: 0,
+      massGrams,
+      massKg: massGrams / 1000.0,
+      spoolPercent: bottlePercent,
+      bottlePercent,
+      costUsd,
+      pricePerLiter
+    };
+  }
+
+  const rawFdmWall = Number(params.fdmWallMm);
+  const wallMm = Number.isFinite(rawFdmWall) ? Math.max(0.4, Math.min(6.0, rawFdmWall)) : 1.2;
+  const shellVolMm3 = areaMm2 > 0 ? Math.min(volMm3, areaMm2 * wallMm) : volMm3 * 0.35;
+  const coreVolMm3 = Math.max(0, volMm3 - shellVolMm3);
+  const effectiveVolMm3 = shellVolMm3 + coreVolMm3 * (infillPercent / 100.0);
+  const effectiveVolCm3 = effectiveVolMm3 / 1000.0;
+  const massGrams = effectiveVolCm3 * densityGcm3;
+  const diamMm = Number(params.filamentDiameterMm) === 2.85 ? 2.85 : 1.75;
+  const filamentAreaMm2 = Math.PI * Math.pow(diamMm / 2.0, 2);
+  const filamentMeters = effectiveVolMm3 > 0 ? effectiveVolMm3 / (filamentAreaMm2 * 1000.0) : 0;
+  const spoolPercent = (massGrams / 1000.0) * 100.0;
+  const pricePerKg = Number.isFinite(Number(params.pricePerKg)) && Number(params.pricePerKg) >= 0
+    ? Number(params.pricePerKg)
+    : 25.0;
+  const costUsd = (massGrams / 1000.0) * pricePerKg;
+
+  return {
+    processMode: /** @type {'fdm'} */ ('fdm'),
+    wallMm,
+    infillPercent,
+    filamentDiameterMm: diamMm,
+    shellVolMm3,
+    coreVolMm3,
+    effectiveVolMm3,
+    effectiveVolCm3,
+    resinMl: 0,
+    filamentMeters,
+    massGrams,
+    massKg: massGrams / 1000.0,
+    spoolPercent,
+    bottlePercent: 0,
+    costUsd,
+    pricePerKg
+  };
+}
+
+/**
  * Create a stateful Materials Engine instance bound to cadStore.
- * @param {{ store?: typeof cadStore, requestRender?: (frames?: number) => void }} [deps]
+ * @param {{ store?: typeof cadStore, materialPipeline?: any, requestRender?: (frames?: number) => void }} [deps]
  */
 export function createMaterialsEngine(deps = {}) {
   const store = deps.store || cadStore;
+  const materialPipeline = deps.materialPipeline || null;
   const requestRender = deps.requestRender || (() => {});
 
   let selectedMaterialId = 'al_6061';
+  let applyMaterialColorTo3D = false;
+  let activeCategory = 'All';
+  /** @type {'fdm' | 'sla'} */
+  let printProcessMode = 'fdm';
+  let fdmWallMm = 1.2;
+  let filamentDiameterMm = 1.75;
+  /** @type {'solid' | 'hollowed'} */
+  let resinMode = 'solid';
+  let resinWallMm = 2.0;
+  let resinPricePerLiter = 45.0;
+  /** @type {MaterialDef | null} */
+  let matchedSwMaterial = null;
+
   /** @type {MaterialDef[]} */
   let customMaterials = loadPersistedCustomMaterials();
   let currentInfillPercent = loadPersistedInfill(20);
@@ -673,27 +783,172 @@ export function createMaterialsEngine(deps = {}) {
     ) || null;
   }
 
+  /**
+   * Fuzzy-match SolidWorks / CAD metadata material strings (e.g. "AISI 304", "6061 Alloy", "PA12").
+   * @param {string} rawName
+   * @returns {MaterialDef | null}
+   */
+  function matchMaterialFromMetadata(rawName) {
+    if (typeof rawName !== 'string' || !rawName.trim()) return null;
+    const exact = findMaterial(rawName);
+    if (exact) return exact;
+    const q = rawName.trim().toLowerCase();
+    const tokens = [
+      { re: /\b316\s*l?\b/, id: 'ss_316' },
+      { re: /\b304\b/, id: 'ss_304' },
+      { re: /\b1018\b/, id: 'steel_1018' },
+      { re: /\b4140\b/, id: 'steel_4140' },
+      { re: /\ba36\b/, id: 'steel_a36' },
+      { re: /\bd2\b/, id: 'tool_d2' },
+      { re: /\b7075\b/, id: 'al_7075' },
+      { re: /\b6061\b/, id: 'al_6061' },
+      { re: /\b5052\b/, id: 'al_5052' },
+      { re: /\b2024\b/, id: 'al_2024' },
+      { re: /\ba380\b/, id: 'al_cast_a380' },
+      { re: /ti-?6al-?4v|titanium/, id: 'ti_gr5' },
+      { re: /\bc360\b|brass/, id: 'brass_c360' },
+      { re: /bronze/, id: 'bronze_c510' },
+      { re: /copper/, id: 'cu_c11000' },
+      { re: /\bpa\s*12\b/, id: 'nylon_pa12' },
+      { re: /\bpa\s*6\b|nylon/, id: 'nylon_pa6' },
+      { re: /delrin|acetal|\bpom\b/, id: 'pom_delrin' },
+      { re: /polycarbonate|lexan/, id: 'pc_lexan' },
+      { re: /peek/, id: 'peek' },
+      { re: /ptfe|teflon/, id: 'ptfe_teflon' },
+      { re: /acrylic|pmma/, id: 'pmma_acrylic' },
+      { re: /carbon\s*fiber|cfrp/, id: 'cfrp' },
+      { re: /resin|sla/, id: 'uv_resin_sla' },
+      { re: /\bpetg\b/, id: 'petg' },
+      { re: /\basa\b/, id: 'asa' },
+      { re: /\babs\b/, id: 'abs' },
+      { re: /\btpu\b/, id: 'tpu' },
+      { re: /\bpla\b/, id: 'pla' },
+      { re: /stainless/, id: 'ss_304' },
+      { re: /cast\s*iron/, id: 'cast_iron_gray' },
+      { re: /steel/, id: 'steel_1018' },
+      { re: /aluminu?m/, id: 'al_6061' }
+    ];
+    for (const rule of tokens) {
+      if (rule.re.test(q)) {
+        const hit = findMaterial(rule.id);
+        if (hit) return hit;
+      }
+    }
+    return getAllMaterials().find((m) =>
+      q.includes(m.name.toLowerCase()) ||
+      m.name.toLowerCase().includes(q) ||
+      (m.std && m.std.toLowerCase().includes(q))
+    ) || null;
+  }
+
   function getSelectedMaterial() {
     return findMaterial(selectedMaterialId) || STANDARD_MATERIALS[0];
   }
 
-  /** @param {string} id @param {number} [modelRadius] */
-  function selectMaterial(id, modelRadius) {
+  /**
+   * Canonical density lookup (g/cm^3) for a body, shared across Mass, CoM, and Tree.
+   * @param {any} body
+   * @returns {number}
+   */
+  function getBodyDensity(body) {
+    if (body && typeof body.materialDensity === 'number' && Number.isFinite(body.materialDensity) && body.materialDensity > 0) {
+      return body.materialDensity;
+    }
+    if (body) {
+      const matLookup = body.materialId
+        ? findMaterial(body.materialId)
+        : (body.materialPreset ? findMaterial(body.materialPreset) : null);
+      if (matLookup && matLookup.density > 0) return matLookup.density;
+    }
+    const activeMat = getSelectedMaterial();
+    return activeMat && activeMat.density > 0 ? activeMat.density : 2.70;
+  }
+
+  /** @param {boolean} enabled */
+  function setApplyMaterialColorTo3D(enabled) {
+    applyMaterialColorTo3D = Boolean(enabled);
+    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      const chk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-apply-mat-color'));
+      if (chk) chk.checked = applyMaterialColorTo3D;
+    }
+    return applyMaterialColorTo3D;
+  }
+
+  function getApplyMaterialColorTo3D() {
+    return applyMaterialColorTo3D;
+  }
+
+  function resetToCadNativeColors() {
+    const bodies = store.get('modelBodies') || [];
+    if (materialPipeline && typeof materialPipeline.resetAllAppearanceOverrides === 'function') {
+      materialPipeline.resetAllAppearanceOverrides();
+    }
+    for (const b of bodies) {
+      if (!b) continue;
+      b.customColor = null;
+      if (b.mesh && b.mesh.userData) b.mesh.userData.hasCustomMaterial = false;
+    }
+    store.emit('materialsChanged', { resetNativeColors: true });
+    if (typeof panelOpts.showToast === 'function') {
+      panelOpts.showToast('Restored native CAD colors', 'info');
+    }
+    requestRender(3);
+  }
+
+  /**
+   * Select a material for density/mass calculations.
+   * Visual 3D color/PBR override is applied ONLY when `options.applyColor ?? applyMaterialColorTo3D` is true.
+   * @param {string} id
+   * @param {number | { applyColor?: boolean, modelRadius?: number }} [optionsOrRadius]
+   */
+  function selectMaterial(id, optionsOrRadius) {
     const matched = findMaterial(id);
     if (!matched) return null;
+    const isOptsObj = optionsOrRadius && typeof optionsOrRadius === 'object';
+    const modelRadius = isOptsObj ? optionsOrRadius.modelRadius : (typeof optionsOrRadius === 'number' ? optionsOrRadius : undefined);
+    const shouldApplyColor = isOptsObj && optionsOrRadius.applyColor !== undefined
+      ? Boolean(optionsOrRadius.applyColor)
+      : applyMaterialColorTo3D;
+
     selectedMaterialId = matched.id;
     const bodies = store.get('modelBodies') || [];
     const targetIdx = store.get('selectedBodyForProps');
-    if (typeof targetIdx === 'number' && targetIdx >= 0) {
+    const isSingleTarget = typeof targetIdx === 'number' && targetIdx >= 0;
+
+    if (isSingleTarget) {
       const target = bodies.find((b) => b && b.id === targetIdx);
-      if (target) applyMaterialVisualsToBody(target, matched, modelRadius);
+      if (target) {
+        target.materialId = matched.id;
+        target.materialPreset = matched.name;
+        target.materialDensity = matched.density;
+        if (shouldApplyColor) {
+          applyMaterialVisualsToBody(target, matched, modelRadius);
+        }
+      }
     } else {
       store.set('activeMaterialDensity', matched.density, { silent: true });
       store.set('activeMaterialName', matched.name, { silent: true });
       for (const b of bodies) {
-        applyMaterialVisualsToBody(b, matched, modelRadius);
+        if (!b) continue;
+        b.materialId = matched.id;
+        b.materialPreset = matched.name;
+        b.materialDensity = matched.density;
+        if (shouldApplyColor) {
+          applyMaterialVisualsToBody(b, matched, modelRadius);
+        }
       }
     }
+
+    if (matched.isResin) {
+      printProcessMode = 'sla';
+    }
+
+    store.emit('materialsChanged', {
+      materialId: matched.id,
+      density: matched.density,
+      name: matched.name,
+      appliedColor: shouldApplyColor
+    });
     requestRender(3);
     if (isMassPanelInitialized) {
       updatePhysicalPropertiesCard();
@@ -702,36 +957,50 @@ export function createMaterialsEngine(deps = {}) {
   }
 
   /**
-   * Apply PBR + triplanar micro-surface visuals to a body.
+   * Apply PBR + triplanar micro-surface visuals to a body (routed through MaterialPipeline when available).
    * @param {any} body
    * @param {string | MaterialDef} [matDef]
    * @param {number} [modelRadius]
    */
   function applyMaterialVisualsToBody(body, matDef, modelRadius) {
     const matInfo = typeof matDef === 'string' ? findMaterial(matDef) : (matDef || getSelectedMaterial());
-    if (!matInfo || !body || !body.mesh || !body.mesh.material) return false;
+    if (!matInfo || !body || !body.mesh) return false;
 
-    const mats = Array.isArray(body.mesh.material) ? body.mesh.material : [body.mesh.material];
-    for (const m of mats) {
-      if (!m) continue;
-      m.vertexColors = false;
-      if (matInfo.color && m.color && typeof m.color.set === 'function') {
-        m.color.set(matInfo.color);
+    if (materialPipeline && typeof materialPipeline.setAppearanceOverride === 'function') {
+      materialPipeline.setAppearanceOverride(body.id !== undefined ? body.id : body, {
+        colorHex: matInfo.color,
+        metalness: matInfo.metalness,
+        roughness: matInfo.roughness,
+        opacity: matInfo.opacity,
+        clearcoat: matInfo.clearcoat,
+        clearcoatRoughness: matInfo.clearcoatRoughness,
+        presetName: matInfo.name,
+        triplanarParams: matInfo.microSurface ? { surfaceType: matInfo.microSurface, modelRadius } : null
+      });
+    } else if (body.mesh.material) {
+      const mats = Array.isArray(body.mesh.material) ? body.mesh.material : [body.mesh.material];
+      for (const m of mats) {
+        if (!m || m.isShaderMaterial) continue;
+        m.vertexColors = false;
+        if (matInfo.color && m.color && typeof m.color.set === 'function') {
+          m.color.set(matInfo.color);
+        }
+        if (typeof matInfo.metalness === 'number') m.metalness = matInfo.metalness;
+        if (typeof matInfo.roughness === 'number') m.roughness = matInfo.roughness;
+        if (typeof matInfo.clearcoat === 'number') m.clearcoat = matInfo.clearcoat;
+        if (typeof matInfo.clearcoatRoughness === 'number') m.clearcoatRoughness = matInfo.clearcoatRoughness;
+        if (typeof matInfo.opacity === 'number') {
+          m.opacity = matInfo.opacity;
+          m.transparent = Boolean(matInfo.transparent || matInfo.opacity < 0.999);
+          m.depthWrite = m.opacity > 0.85;
+        }
+        attachTriplanarMicroSurface(m, matInfo.microSurface || null, { modelRadius });
+        m.needsUpdate = true;
       }
-      if (typeof matInfo.metalness === 'number') m.metalness = matInfo.metalness;
-      if (typeof matInfo.roughness === 'number') m.roughness = matInfo.roughness;
-      if (typeof matInfo.clearcoat === 'number') m.clearcoat = matInfo.clearcoat;
-      if (typeof matInfo.clearcoatRoughness === 'number') m.clearcoatRoughness = matInfo.clearcoatRoughness;
-      if (typeof matInfo.opacity === 'number') {
-        m.opacity = matInfo.opacity;
-        m.transparent = Boolean(matInfo.transparent || matInfo.opacity < 0.999);
-        m.depthWrite = m.opacity > 0.85;
-      }
-      attachTriplanarMicroSurface(m, matInfo.microSurface || null, { modelRadius });
-      m.needsUpdate = true;
     }
 
     if (body.mesh.userData) body.mesh.userData.hasCustomMaterial = true;
+    body.materialId = matInfo.id;
     body.materialPreset = matInfo.name;
     body.materialDensity = matInfo.density;
     body.customColor = matInfo.color;
@@ -744,12 +1013,15 @@ export function createMaterialsEngine(deps = {}) {
     const trimmed = String(name || '').trim();
     const dens = Number(densityGPerCm3);
     if (!trimmed || !Number.isFinite(dens) || dens <= 0) return null;
+    const dup = getAllMaterials().some((m) => m.name.toLowerCase() === trimmed.toLowerCase());
+    if (dup) return null;
 
     /** @type {MaterialDef} */
     const newMat = {
-      id: 'custom_' + Date.now(),
+      id: 'custom_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
       name: trimmed,
       std: 'Custom User Defined',
+      category: 'Custom',
       density: dens,
       isCustom: true,
       color: '#94a3b8',
@@ -769,9 +1041,14 @@ export function createMaterialsEngine(deps = {}) {
 
   /** @param {string} id */
   function deleteCustomMaterial(id) {
+    const before = customMaterials.length;
     customMaterials = customMaterials.filter((m) => m.id !== id);
     if (selectedMaterialId === id) selectedMaterialId = 'al_6061';
     savePersistedCustomMaterials(customMaterials);
+    if (isMassPanelInitialized) {
+      updatePhysicalPropertiesCard();
+    }
+    return customMaterials.length < before;
   }
 
   function syncInfillDomControls() {
@@ -893,7 +1170,185 @@ export function createMaterialsEngine(deps = {}) {
   }
 
   /**
-   * Render searchable material list into #mat-list with density and estimated mass.
+   * Canonical Assembly Mass Summary (Single Source of Truth for Mass Banner, Breakdown, CoM, BOM, Capture & Blueprint).
+   * @param {{ bodies?: any[], visibleOnly?: boolean, includeInfill?: boolean, selectedBodyId?: any }} [opts]
+   */
+  function computeAssemblyMassSummary(opts = {}) {
+    const rawBodies = Array.isArray(opts.bodies) ? opts.bodies : (store.get('modelBodies') || []);
+    const visibleOnly = opts.visibleOnly !== undefined ? Boolean(opts.visibleOnly) : true;
+    const activeMat = getSelectedMaterial();
+    const fallbackProps = store.get('modelPhysicalProps');
+    const selectedId = opts.selectedBodyId !== undefined ? opts.selectedBodyId : store.get('selectedBodyForProps');
+    const hasSingleTarget = typeof selectedId === 'number' ? selectedId >= 0 : (selectedId !== null && selectedId !== undefined && selectedId !== -1 && selectedId !== '-1');
+
+    /** @type {Array<{ id: any, bodyId: any, name: string, visible: boolean, isWatertight: boolean, volumeMm3: number, areaMm2: number, densityGcm3: number, density: number, materialName: string, massGrams: number, percentOfTotal: number }>} */
+    const bodyRows = [];
+    /** @type {Set<string>} */
+    const distinctMats = new Set();
+    let totalVolumeMm3 = 0;
+    let totalAreaMm2 = 0;
+    let totalMassGrams = 0;
+    let countedBodies = 0;
+    let openShellBodyCount = 0;
+
+    if (Array.isArray(rawBodies) && rawBodies.length > 0) {
+      for (let i = 0; i < rawBodies.length; i++) {
+        const b = rawBodies[i];
+        if (!b) continue;
+        const bodyId = b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : i);
+        if (hasSingleTarget && bodyId !== selectedId) continue;
+
+        const visible = b.visible !== undefined ? Boolean(b.visible) : (b.mesh ? Boolean(b.mesh.visible) : true);
+        const isWatertight = !(b.data?.isWatertight === false || b.isWatertight === false);
+        const name = String(b.name || b.mesh?.name || `Body ${i + 1}`);
+
+        const matLookup = b.materialId
+          ? findMaterial(b.materialId)
+          : (b.materialPreset ? findMaterial(b.materialPreset) : null);
+        const densityGcm3 = getBodyDensity(b);
+        const materialName = String(
+          b.materialPreset ||
+          (matLookup ? matLookup.name : (activeMat ? activeMat.name : 'Aluminum 6061-T6'))
+        );
+
+        let rawArea = typeof b.data?.areaMm2 === 'number'
+          ? b.data.areaMm2
+          : (typeof b.areaMm2 === 'number'
+            ? b.areaMm2
+            : (typeof b.mesh?.userData?.areaMm2 === 'number' ? b.mesh.userData.areaMm2 : 0));
+        let areaMm2 = Math.max(0, Number.isFinite(Number(rawArea)) ? Number(rawArea) : 0);
+        if (areaMm2 === 0 && rawBodies.length === 1 && fallbackProps && typeof fallbackProps.areaMm2 === 'number') {
+          areaMm2 = Math.max(0, Number(fallbackProps.areaMm2) || 0);
+        }
+
+        let rawVol = typeof b.data?.volumeMm3 === 'number'
+          ? b.data.volumeMm3
+          : (typeof b.volumeMm3 === 'number'
+            ? b.volumeMm3
+            : (typeof b.mesh?.userData?.volumeMm3 === 'number' ? b.mesh.userData.volumeMm3 : 0));
+        let volumeMm3 = Math.abs(Number.isFinite(Number(rawVol)) ? Number(rawVol) : 0);
+        if (volumeMm3 === 0 && isWatertight && rawBodies.length === 1 && fallbackProps && typeof fallbackProps.volumeMm3 === 'number') {
+          volumeMm3 = Math.abs(Number(fallbackProps.volumeMm3) || 0);
+        }
+
+        const includeInTotals = (!visibleOnly || visible);
+        const effVolMm3 = isWatertight ? volumeMm3 : 0;
+        const massGrams = includeInTotals ? ((effVolMm3 / 1000.0) * densityGcm3) : 0;
+
+        if (includeInTotals) {
+          countedBodies++;
+          totalAreaMm2 += areaMm2;
+          if (!isWatertight) {
+            openShellBodyCount++;
+          } else {
+            totalVolumeMm3 += effVolMm3;
+            totalMassGrams += massGrams;
+          }
+          distinctMats.add(materialName);
+        }
+
+        bodyRows.push({
+          id: bodyId,
+          bodyId,
+          name,
+          visible,
+          isWatertight,
+          volumeMm3: effVolMm3,
+          areaMm2,
+          densityGcm3,
+          density: densityGcm3,
+          materialName,
+          massGrams,
+          percentOfTotal: 0
+        });
+      }
+    } else if (fallbackProps) {
+      totalVolumeMm3 = Math.abs(Number(fallbackProps.volumeMm3) || 0);
+      totalAreaMm2 = Math.max(0, Number(fallbackProps.areaMm2) || 0);
+      totalMassGrams = (totalVolumeMm3 / 1000.0) * (activeMat ? activeMat.density : 2.70);
+    }
+
+    for (const r of bodyRows) {
+      r.percentOfTotal = (totalMassGrams > 0 && r.massGrams > 0) ? (r.massGrams / totalMassGrams) * 100.0 : 0;
+    }
+
+    bodyRows.sort((a, b) => {
+      if (a.visible !== b.visible) return a.visible ? -1 : 1;
+      if (b.massGrams !== a.massGrams) return b.massGrams - a.massGrams;
+      return String(a.name).localeCompare(String(b.name));
+    });
+
+    const isOpenShell = countedBodies > 0 && openShellBodyCount === countedBodies;
+    let effectiveVolumeMm3 = totalVolumeMm3;
+    if (opts.includeInfill && !isOpenShell) {
+      const est = compute3DPrintEstimate({
+        volMm3: totalVolumeMm3,
+        areaMm2: totalAreaMm2,
+        densityGcm3: activeMat ? activeMat.density : 1.24,
+        processMode: printProcessMode,
+        fdmWallMm,
+        infillPercent: currentInfillPercent,
+        filamentDiameterMm,
+        resinMode,
+        resinWallMm,
+        pricePerKg: filamentPricePerKg,
+        pricePerLiter: resinPricePerLiter
+      });
+      effectiveVolumeMm3 = est.effectiveVolMm3;
+    }
+
+    const singleBodyMat = hasSingleTarget && bodyRows.length === 1
+      ? (findMaterial(bodyRows[0].materialName) || {
+        id: selectedMaterialId,
+        name: bodyRows[0].materialName,
+        density: bodyRows[0].densityGcm3,
+        category: activeMat.category || 'Other',
+        color: activeMat.color,
+        isResin: Boolean(activeMat.isResin)
+      })
+      : activeMat;
+
+    return {
+      totalVolumeMm3: isOpenShell ? 0 : totalVolumeMm3,
+      totalAreaMm2,
+      totalMassGrams: isOpenShell ? 0 : totalMassGrams,
+      effectiveVolumeMm3: isOpenShell ? 0 : effectiveVolumeMm3,
+      isOpenShell,
+      openShellBodyCount,
+      activeMaterial: {
+        id: singleBodyMat.id,
+        name: singleBodyMat.name,
+        density: singleBodyMat.density,
+        category: singleBodyMat.category || 'Other',
+        color: singleBodyMat.color,
+        isResin: Boolean(singleBodyMat.isResin)
+      },
+      isMixedMaterials: distinctMats.size > 1,
+      bodies: bodyRows
+    };
+  }
+
+  /**
+   * Backwards-compatible category matcher for Mass tab pills.
+   * @param {MaterialDef} mat
+   * @param {string} category
+   */
+  function matchesCategory(mat, category) {
+    if (!category || category === 'All') return true;
+    const c = String(mat.category || '').toLowerCase();
+    if (category === '3D Print') return c.includes('3d print');
+    if (category === 'Steel') return c.includes('steel');
+    if (category === 'Aluminum') return c.includes('aluminum') || c.includes('light alloy');
+    if (category === 'Copper') return c.includes('copper') || c.includes('brass');
+    if (category === 'Plastic') return c.includes('plastic');
+    if (category === 'Other') {
+      return !c.includes('3d print') && !c.includes('steel') && !c.includes('aluminum') && !c.includes('light alloy') && !c.includes('copper') && !c.includes('brass') && !c.includes('plastic');
+    }
+    return true;
+  }
+
+  /**
+   * Render searchable & categorized material list into #mat-list with keyboard-accessible buttons and delete controls.
    * @param {number} [volCm3]
    */
   function renderMaterialsUI(volCm3) {
@@ -908,10 +1363,11 @@ export function createMaterialsEngine(deps = {}) {
 
     const effectiveVolCm3 = typeof volCm3 === 'number' && Number.isFinite(volCm3)
       ? Math.max(0, volCm3)
-      : (resolveTargetPhysicalInputs().volMm3 / 1000.0);
+      : (computeAssemblyMassSummary({ visibleOnly: true }).totalVolumeMm3 / 1000.0);
 
     const unit = store.get('currentUnit') || 'mm';
     const filtered = getAllMaterials().filter((m) => {
+      if (!matchesCategory(m, activeCategory)) return false;
       if (!query) return true;
       if (m.name.toLowerCase().includes(query)) return true;
       if (m.id.toLowerCase().includes(query)) return true;
@@ -922,8 +1378,20 @@ export function createMaterialsEngine(deps = {}) {
     });
 
     listEl.innerHTML = '';
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'mat-empty-state';
+      empty.textContent = query ? `No materials matching "${query}"` : 'No materials in this category';
+      listEl.appendChild(empty);
+      return [];
+    }
+
     for (const mat of filtered) {
-      const item = document.createElement('div');
+      const row = document.createElement('div');
+      row.className = mat.id === selectedMaterialId ? 'mat-item-row active' : 'mat-item-row';
+
+      const item = document.createElement('button');
+      item.type = 'button';
       item.className = mat.id === selectedMaterialId ? 'mat-item active' : 'mat-item';
       if (item.dataset) item.dataset.matId = mat.id;
 
@@ -932,9 +1400,15 @@ export function createMaterialsEngine(deps = {}) {
       const title = document.createElement('div');
       title.className = 'mat-item-name';
       title.textContent = mat.name;
+      if (mat.isCustom) {
+        const badge = document.createElement('span');
+        badge.className = 'mat-tag-custom';
+        badge.textContent = 'Custom';
+        title.appendChild(badge);
+      }
       const meta = document.createElement('div');
-      meta.className = 'mat-item-meta';
-      meta.textContent = `${formatDensityValue(mat.density, unit)}${mat.std ? ` • ${mat.std}` : ''}`;
+      meta.className = 'mat-item-std';
+      meta.textContent = `${formatDensityValue(mat.density, unit)}${mat.std ? ` | ${mat.std}` : ''}`;
       left.appendChild(title);
       left.appendChild(meta);
 
@@ -955,20 +1429,46 @@ export function createMaterialsEngine(deps = {}) {
         });
       }
 
-      listEl.appendChild(item);
+      row.appendChild(item);
+
+      if (mat.isCustom) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-mat-del';
+        delBtn.textContent = '×';
+        if (typeof delBtn.setAttribute === 'function') {
+          delBtn.setAttribute('aria-label', `Delete custom material ${mat.name}`);
+          delBtn.setAttribute('title', 'Delete custom material');
+        }
+        if (typeof delBtn.addEventListener === 'function') {
+          delBtn.addEventListener('click', (/** @type {any} */ e) => {
+            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+            deleteCustomMaterial(mat.id);
+          });
+        }
+        row.appendChild(delBtn);
+      }
+
+      listEl.appendChild(row);
     }
 
     return filtered;
   }
 
   /**
-   * Populate physical properties & mass DOM card using canonical cadStore units.
+   * Populate physical properties & mass DOM card using canonical computeAssemblyMassSummary.
    */
   function updatePhysicalPropertiesCard() {
-    const { volMm3, areaMm2, bboxMm } = resolveTargetPhysicalInputs();
-    const activeMat = getSelectedMaterial();
+    const { bboxMm } = resolveTargetPhysicalInputs();
+    const summary = computeAssemblyMassSummary({ visibleOnly: true });
+    const activeMat = summary.activeMaterial;
     const density = activeMat ? activeMat.density : 2.70;
     const unit = store.get('currentUnit') || 'mm';
+    const unitMeta = getUnitMeta(unit);
+    const isImperial = unitMeta.system === 'imperial';
+
+    const volMm3 = summary.totalVolumeMm3;
+    const areaMm2 = summary.totalAreaMm2;
 
     const metrics = computePhysicalProperties({
       volumeMm3: volMm3,
@@ -978,14 +1478,40 @@ export function createMaterialsEngine(deps = {}) {
       infillPercent: 100,
       unit
     });
-    const printMetrics = computePhysicalProperties({
-      volumeMm3: volMm3,
+    metrics.massGrams = summary.totalMassGrams;
+    metrics.massKg = summary.totalMassGrams / 1000.0;
+    metrics.formatted.mass = formatMass(summary.totalMassGrams, unit);
+
+    const printEstimate = compute3DPrintEstimate({
+      volMm3,
       areaMm2,
-      bboxMm,
-      densityGPerCm3: density,
+      densityGcm3: density,
+      processMode: printProcessMode,
+      fdmWallMm,
       infillPercent: currentInfillPercent,
-      unit
+      filamentDiameterMm,
+      resinMode,
+      resinWallMm,
+      pricePerKg: filamentPricePerKg,
+      pricePerLiter: resinPricePerLiter
     });
+
+    const printMetrics = {
+      ...metrics,
+      effectiveVolMm3: printEstimate.effectiveVolMm3,
+      effectiveVolCm3: printEstimate.effectiveVolCm3,
+      massGrams: printEstimate.massGrams,
+      massKg: printEstimate.massKg,
+      filamentLengthMeters: printEstimate.filamentMeters,
+      spoolFractionPercent: printEstimate.processMode === 'sla' ? printEstimate.bottlePercent : printEstimate.spoolPercent,
+      resinMl: printEstimate.resinMl,
+      costUsd: printEstimate.costUsd,
+      processMode: printEstimate.processMode,
+      formatted: {
+        ...metrics.formatted,
+        mass: formatMass(printEstimate.massGrams, unit)
+      }
+    };
 
     if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const setText = (id, text) => {
@@ -993,30 +1519,40 @@ export function createMaterialsEngine(deps = {}) {
         if (el) el.textContent = text;
       };
 
-      setText('prop-volume', metrics.formatted.volume);
-      setText('prop-vol', metrics.formatted.volume);
+      const openShellMsg = 'Open Shell (Volume / Mass N/A)';
+      setText('prop-volume', summary.isOpenShell ? openShellMsg : metrics.formatted.volume);
+      setText('prop-vol', summary.isOpenShell ? openShellMsg : metrics.formatted.volume);
       setText('prop-area', metrics.formatted.area);
-      setText('prop-weight', metrics.formatted.mass);
-      setText('active-mat-weight', metrics.formatted.mass);
+      setText('prop-weight', summary.isOpenShell ? openShellMsg : metrics.formatted.mass);
+      setText('active-mat-weight', summary.isOpenShell ? openShellMsg : metrics.formatted.mass);
       setText('prop-dims', metrics.formatted.bbox);
       setText('prop-bbox', metrics.formatted.bbox);
-      setText('active-mat-name', activeMat ? activeMat.name : '');
-      setText('active-mat-density', metrics.formatted.density);
+      setText('active-mat-name', summary.isMixedMaterials ? 'Mixed Materials' : (activeMat ? activeMat.name : ''));
+      setText('active-mat-density', summary.isMixedMaterials ? 'Per-Body' : metrics.formatted.density);
       setText('infill-val', `${currentInfillPercent}%`);
-      const isResin = Boolean(activeMat && (activeMat.id === 'resin' || /resin/i.test(activeMat.name || '')));
+
       setText('print-est-mass', printMetrics.formatted.mass);
-      setText(
-        'print-est-length',
-        isResin ? `${printMetrics.effectiveVolCm3.toFixed(2)} mL` : `${printMetrics.filamentLengthMeters.toFixed(2)} m`
-      );
-      setText('print-est-spool', `${printMetrics.spoolFractionPercent.toFixed(1)}% of 1kg spool`);
-      setText('print-est-cost', `$${(printMetrics.massKg * filamentPricePerKg).toFixed(2)}`);
+      if (printEstimate.processMode === 'sla') {
+        setText('print-est-length-label', 'Liquid Resin');
+        setText('print-est-spool-label', '1L Bottle');
+        setText('print-est-length', `${printEstimate.resinMl.toFixed(2)} mL`);
+        setText('print-est-spool', `${printEstimate.bottlePercent.toFixed(1)}% of 1L bottle`);
+      } else {
+        setText('print-est-length-label', `${filamentDiameterMm.toFixed(2)}mm Filament`);
+        setText('print-est-spool-label', '1kg Spool');
+        const lenStr = isImperial
+          ? `${(printEstimate.filamentMeters * 3.28084).toFixed(2)} ft`
+          : `${printEstimate.filamentMeters.toFixed(2)} m`;
+        setText('print-est-length', lenStr);
+        setText('print-est-spool', `${printEstimate.spoolPercent.toFixed(1)}% of 1kg spool`);
+      }
+      setText('print-est-cost', `$${printEstimate.costUsd.toFixed(2)}`);
 
       syncInfillDomControls();
       renderMaterialsUI(volMm3 / 1000.0);
     }
 
-    return { metrics, printMetrics };
+    return { metrics, printMetrics, summary };
   }
 
   /**
@@ -1110,30 +1646,74 @@ export function createMaterialsEngine(deps = {}) {
         if (customForm && customForm.style) customForm.style.display = 'none';
       });
 
-      addListener(document.getElementById('btn-save-custom'), 'click', () => {
+      const applyColorChk = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-apply-mat-color'));
+      if (applyColorChk) {
+        applyColorChk.checked = applyMaterialColorTo3D;
+        addListener(applyColorChk, 'change', () => {
+          setApplyMaterialColorTo3D(applyColorChk.checked);
+        });
+      }
+
+      const resetColorBtn = document.getElementById('btn-reset-mat-color');
+      addListener(resetColorBtn, 'click', () => resetToCadNativeColors());
+
+      if (typeof document.querySelectorAll === 'function') {
+        const catBtns = Array.from(document.querySelectorAll('.mat-cat-pill[data-cat]'));
+        for (const cBtn of catBtns) {
+          addListener(cBtn, 'click', () => {
+            const cat = cBtn.getAttribute('data-cat') || 'All';
+            activeCategory = cat;
+            for (const other of catBtns) {
+              other.classList?.toggle('active', other === cBtn);
+            }
+            renderMaterialsUI();
+          });
+        }
+      }
+
+      const saveCustomHandler = () => {
         const nameVal = customName && typeof customName.value === 'string' ? customName.value.trim() : '';
         const densVal = customDensity ? Number(customDensity.value) : NaN;
         if (!nameVal || !Number.isFinite(densVal) || densVal <= 0) {
           if (typeof panelOpts.showToast === 'function') {
-            panelOpts.showToast('Enter a valid material name and positive density (g/cm³).', 'warning');
+            panelOpts.showToast('Enter a valid material name and positive density (g/cm3).', 'warning');
           }
           return;
         }
         const created = addCustomMaterial(nameVal, densVal);
-        if (created) {
-          selectMaterial(created.id);
-          if (customName) customName.value = '';
-          if (customDensity) customDensity.value = '';
-          if (customForm && customForm.style) customForm.style.display = 'none';
-          updatePhysicalPropertiesCard();
-          if (typeof panelOpts.onMaterialApplied === 'function') {
-            panelOpts.onMaterialApplied(created);
-          }
+        if (!created) {
           if (typeof panelOpts.showToast === 'function') {
-            panelOpts.showToast(`Saved custom material: ${created.name}`, 'success');
+            panelOpts.showToast(`Material "${nameVal}" already exists.`, 'warning');
           }
+          return;
         }
-      });
+        selectMaterial(created.id);
+        if (customName) customName.value = '';
+        if (customDensity) customDensity.value = '';
+        if (customForm && customForm.style) customForm.style.display = 'none';
+        updatePhysicalPropertiesCard();
+        if (typeof panelOpts.onMaterialApplied === 'function') {
+          panelOpts.onMaterialApplied(created);
+        }
+        if (typeof panelOpts.showToast === 'function') {
+          panelOpts.showToast(`Saved custom material: ${created.name}`, 'success');
+        }
+      };
+
+      addListener(document.getElementById('btn-save-custom'), 'click', saveCustomHandler);
+      if (customForm) {
+        addListener(customForm, 'keydown', (/** @type {any} */ e) => {
+          if (!e) return;
+          if (e.key === 'Enter') {
+            e.preventDefault?.();
+            saveCustomHandler();
+          } else if (e.key === 'Escape') {
+            e.preventDefault?.();
+            e.stopPropagation?.();
+            if (customForm.style) customForm.style.display = 'none';
+          }
+        });
+      }
 
       const bodySelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('props-body-select'));
       addListener(bodySelect, 'change', () => {
@@ -1144,8 +1724,36 @@ export function createMaterialsEngine(deps = {}) {
       });
     }
 
+    const onModelLoadedReset = () => {
+      store.set('selectedBodyForProps', -1, { silent: true });
+      matchedSwMaterial = null;
+      const swMeta = store.get('swMetadata');
+      const profile = store.get('formatProfile');
+      if (swMeta && typeof swMeta.material === 'string' && swMeta.material.trim()) {
+        const matched = matchMaterialFromMetadata(swMeta.material);
+        if (matched) {
+          matchedSwMaterial = matched;
+          selectedMaterialId = matched.id;
+          store.set('activeMaterialDensity', matched.density, { silent: true });
+          store.set('activeMaterialName', matched.name, { silent: true });
+          updatePhysicalPropertiesCard();
+          return;
+        }
+      }
+      if (profile && profile.family === 'mesh_print') {
+        selectedMaterialId = 'pla';
+        printProcessMode = 'fdm';
+      } else {
+        selectedMaterialId = 'al_6061';
+      }
+      const defMat = getSelectedMaterial();
+      store.set('activeMaterialDensity', defMat.density, { silent: true });
+      store.set('activeMaterialName', defMat.name, { silent: true });
+      updatePhysicalPropertiesCard();
+    };
+
     panelCleanups.push(store.on('unitChanged', () => updatePhysicalPropertiesCard()));
-    panelCleanups.push(store.on('modelLoaded', () => updatePhysicalPropertiesCard()));
+    panelCleanups.push(store.on('modelLoaded', onModelLoadedReset));
     panelCleanups.push(
       store.on('change', (/** @type {any} */ evt) => {
         if (evt && (evt.key === 'selectedBodyForProps' || evt.key === 'modelPhysicalProps' || evt.key === 'modelBodies')) {
@@ -1239,67 +1847,7 @@ export function createMaterialsEngine(deps = {}) {
     } else {
       rawBodies = store.get('modelBodies') || [];
     }
-
-    if (!Array.isArray(rawBodies) || rawBodies.length === 0) return [];
-
-    const activeMat = getSelectedMaterial();
-    const fallbackProps = store.get('modelPhysicalProps');
-    const rows = [];
-
-    for (let i = 0; i < rawBodies.length; i++) {
-      const b = rawBodies[i];
-      if (!b) continue;
-      const visible = b.visible !== undefined ? Boolean(b.visible) : (b.mesh ? Boolean(b.mesh.visible) : true);
-      if (visibleOnly && !visible) continue;
-
-      const bodyId = b.id !== undefined ? b.id : (b.bodyId !== undefined ? b.bodyId : i);
-      const name = String(b.name || b.mesh?.name || `Body ${i + 1}`);
-
-      const matLookup = b.materialId
-        ? findMaterial(b.materialId)
-        : (b.materialPreset ? findMaterial(b.materialPreset) : null);
-      const density = (typeof b.materialDensity === 'number' && Number.isFinite(b.materialDensity) && b.materialDensity > 0)
-        ? b.materialDensity
-        : (matLookup ? matLookup.density : (activeMat ? activeMat.density : 2.70));
-      const materialName = String(
-        b.materialPreset ||
-        (matLookup ? matLookup.name : (activeMat ? activeMat.name : 'Aluminum 6061-T6'))
-      );
-
-      let rawVol = typeof b.data?.volumeMm3 === 'number'
-        ? b.data.volumeMm3
-        : (typeof b.volumeMm3 === 'number'
-          ? b.volumeMm3
-          : (typeof b.mesh?.userData?.volumeMm3 === 'number' ? b.mesh.userData.volumeMm3 : 0));
-      let volumeMm3 = Math.abs(Number.isFinite(Number(rawVol)) ? Number(rawVol) : 0);
-      if (volumeMm3 === 0 && rawBodies.length === 1 && fallbackProps && typeof fallbackProps.volumeMm3 === 'number') {
-        volumeMm3 = Math.abs(Number(fallbackProps.volumeMm3) || 0);
-      }
-
-      const massGrams = (volumeMm3 / 1000.0) * density;
-      rows.push({
-        bodyId,
-        name,
-        materialName,
-        density,
-        volumeMm3,
-        massGrams,
-        percentOfTotal: 0,
-        visible
-      });
-    }
-
-    const totalMassGrams = rows.reduce((sum, r) => sum + r.massGrams, 0);
-    for (const r of rows) {
-      r.percentOfTotal = totalMassGrams > 0 ? (r.massGrams / totalMassGrams) * 100.0 : 0;
-    }
-
-    rows.sort((a, b) => {
-      if (b.massGrams !== a.massGrams) return b.massGrams - a.massGrams;
-      return String(a.name).localeCompare(String(b.name));
-    });
-
-    return rows;
+    return computeAssemblyMassSummary({ bodies: rawBodies, visibleOnly }).bodies;
   }
 
   return {
@@ -1307,16 +1855,31 @@ export function createMaterialsEngine(deps = {}) {
     TRIPLANAR_SURFACE_TYPES,
     getAllMaterials,
     findMaterial,
+    matchMaterialFromMetadata,
+    getMatchedSwMaterial: () => matchedSwMaterial,
     getSelectedMaterial,
+    getBodyDensity,
     selectMaterial,
+    setApplyMaterialColorTo3D,
+    getApplyMaterialColorTo3D,
+    resetToCadNativeColors,
     applyMaterialVisualsToBody,
     addCustomMaterial,
     deleteCustomMaterial,
     setInfill,
     getInfill: () => currentInfillPercent,
+    setPrintProcessMode: (/** @type {'fdm'|'sla'} */ mode) => { printProcessMode = mode === 'sla' ? 'sla' : 'fdm'; if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return printProcessMode; },
+    getPrintProcessMode: () => printProcessMode,
+    setFdmWallMm: (/** @type {number} */ v) => { const n = Number(v); if (Number.isFinite(n)) fdmWallMm = Math.max(0.4, Math.min(6.0, n)); if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return fdmWallMm; },
+    setFilamentDiameterMm: (/** @type {number} */ d) => { filamentDiameterMm = Number(d) === 2.85 ? 2.85 : 1.75; if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return filamentDiameterMm; },
+    setResinMode: (/** @type {'solid'|'hollowed'} */ m) => { resinMode = m === 'hollowed' ? 'hollowed' : 'solid'; if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return resinMode; },
+    setResinWallMm: (/** @type {number} */ w) => { const n = Number(w); if (Number.isFinite(n)) resinWallMm = Math.max(0.8, Math.min(8.0, n)); if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return resinWallMm; },
+    setResinPricePerLiter: (/** @type {number} */ p) => { const n = Number(p); if (Number.isFinite(n) && n >= 0) resinPricePerLiter = n; if (isMassPanelInitialized) updatePhysicalPropertiesCard(); return resinPricePerLiter; },
     setFilamentPricePerKg,
     getFilamentPricePerKg,
     getPrintMetrics,
+    compute3DPrintEstimate,
+    computeAssemblyMassSummary,
     getAssemblyMassBreakdown,
     updatePhysicalPropertiesCard,
     renderMaterialsUI,
