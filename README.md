@@ -1,9 +1,9 @@
-# QuickLook.Plugin.StepViewer (v4.6.6)
+# QuickLook.Plugin.StepViewer (v4.6.7)
 
 > **3D CAD, SolidWorks, and Mesh Inspection Workbench inside Windows Explorer.**  
 > Built for [QuickLook](https://github.com/QL-Win/QuickLook): select any supported CAD or mesh file (`.step`, `.stp`, `.p21`, `.iges`, `.igs`, `.brep`, `.sldprt`, `.sldasm`, `.stl`, `.3mf`, `.obj`, `.ply`, `.glb`, `.gltf`) and press **Spacebar** for instant local-first inspection.
 
-[![Version: 4.6.6](https://img.shields.io/badge/Version-4.6.6-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
+[![Version: 4.6.7](https://img.shields.io/badge/Version-4.6.7-EA580C.svg?style=flat-square&logo=github)](https://github.com/Mostafa214/QuickLook.Plugin.StepViewer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![QuickLook Plugin](https://img.shields.io/badge/QuickLook-Plugin-2ea44f?style=flat-square&logo=windows)](https://github.com/QL-Win/QuickLook)
 [![Formats: 11 Families (14 Extensions)](https://img.shields.io/badge/Formats-11%20Families%20(14%20Ext)-0EA5E9.svg?style=flat-square)](#supported-formats-11-families-14-extensions)

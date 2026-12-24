@@ -5514,11 +5514,20 @@ export function createMeasureEngine(deps = {}) {
     _clearActiveMeasurementInternal(showNotification, _getIsMeasureActive());
   }
 
+  /** @param {any} card */
+  function _isMeasureCardDocked(card) {
+    if (!card) return false;
+    if (typeof card.closest === 'function' && card.closest('.drawer-tab-pane, #inspector-drawer')) {
+      return true;
+    }
+    return false;
+  }
+
   function clearMeasurement(closeCard = true) {
     _clearActiveMeasurementInternal(false, !closeCard && _getIsMeasureActive());
     if (closeCard && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
       const card = document.getElementById('measure-card');
-      if (card) card.style.display = 'none';
+      if (card && !_isMeasureCardDocked(card)) card.style.display = 'none';
     }
   }
 
@@ -5582,7 +5591,22 @@ export function createMeasureEngine(deps = {}) {
     } else {
       _resetSubModes(null);
       if (btn) btn.classList.remove('active');
-      if (card) card.style.display = 'none';
+      if (card) {
+        if (!_isMeasureCardDocked(card)) {
+          card.style.display = 'none';
+        } else {
+          const titleEl = document.getElementById('measure-card-title');
+          const distEl = document.getElementById('measure-dist');
+          const deltasEl = document.getElementById('measure-deltas');
+          const extraEl = document.getElementById('measure-extra');
+          const angleEl = document.getElementById('measure-angle');
+          if (titleEl) titleEl.innerText = 'Smart Measure';
+          if (distEl) distEl.innerText = 'Select Point, Edge, or Hole';
+          if (deltasEl) deltasEl.innerText = 'Hover over corners, midpoints, edges, or holes';
+          if (extraEl) { extraEl.style.display = 'none'; extraEl.innerHTML = ''; }
+          if (angleEl) angleEl.style.display = 'none';
+        }
+      }
       if (tooltip && tooltip.style) tooltip.style.display = 'none';
       if (container && container.style) container.style.cursor = 'default';
       if (boundCanvasEl && boundCanvasEl.style) boundCanvasEl.style.cursor = '';

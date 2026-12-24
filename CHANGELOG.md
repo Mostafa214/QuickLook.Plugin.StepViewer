@@ -2,6 +2,21 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.6.7] - 2026-12-25
+
+### SolidWorks Coarse Slot/Arc Recovery, Assembly Feature Deduplication, Capture Safe Auto-Frame & Active-Chip UI Polish
+- **Coarse SolidWorks Slot, Hole & Arc Extraction (`meshFeatureDetector.js`, `arcFeatureFitter.js`, `solidworksLoader.js`, `modelCache.js`, `main.js`):**
+  - Reordered planar-first and curved smooth-patch segmentation ahead of crease loop/arc extraction, growing coarse curved CAD walls up to `42°` per facet (`5-7` facets per `180°` semicircle) and suppressing interior curved tessellation creases so curved rims emit clean Taubin `arc` features instead of shattered micro-lines with false midpoints.
+  - Added `FEATURE_SCHEMA_VERSION = 2` validation on `QuickLook_ModelCache_v8` so legacy cached models from pre-v4.6.6 versions automatically re-parse with modern analytic arcs and angular sweeps, and preserved planar `chamfer` metadata during `mergeAnalyticAndPaintedFaces()`.
+- **Assembly Feature Accuracy & Duplicate Elimination (`detectedFeaturesCatalog.js`, `assemblyTree.js`, `rendererCore.js`):**
+  - Enforced strict `isFullCircle` (`arcSpanDeg >= 300°`) filtering across both `detectedFeaturesCatalog.js` and `assemblyTree.js`, routing partial concave/convex fillets cleanly to `Fillets & Rounds` instead of false `Hole`/`Cylinder` rows.
+  - Fixed `bodyId` / `bodyIndex` ownership propagation on `modelEdgeFeatures` and added spatial 3D-coincident deduplication across overlapping assembly bodies (collapsing identical co-located holes/slots/fillets/chamfers/spheres while keeping stacked coaxial holes on separate plates distinct).
+- **Capture `Safe Auto-Frame` 1:1 Aspect Parity, CATIA Pan & Clean Tool Lifecycle (`captureStudioEngine.js`, `cadOrbitController.js`, `workbenchUiEngine.js`, `measureEngine.js`):**
+  - Fixed `autoFrameModel()` so live Orthographic and Perspective cameras strictly preserve the physical `<canvas>` aspect ratio while framing inside the unobstructed safe zone above the ISO 7200 footer (zero horizontal stretch or distortion).
+  - Added CATIA-style `Ctrl + Middle-Drag` pan gesture in `CadOrbitController` (plain `Middle-Drag` remains rotate; right-click remains idle).
+  - Reset transient inspection tools (`Measure`, `Section`, `Analysis`, `Explode`) cleanly on every new file load while keeping user preferences intact, and kept docked Inspector tab panels (`#measure-card`, `#section-panel`, `#analysis-panel`) mounted and visible when dismissing tools via `#active-tools-strip` chips, `Reset All`, `Esc`, or shortcuts.
+- **Verification:** `0` TypeScript errors (`tsc --noEmit`), `59/59` Node.js suites (incl. `test_v466_hotfix_regressions.js` and `test_version_sync.js`), `555/555` C# xUnit tests (`net48`), Release build (`0` warnings), and `4.75 MB` production `.qlplugin` + SHA-256 sidecar verified.
+
 ## [4.6.6] - 2026-12-24
 
 ### RealView v4 Optical Reflector, Two-Layer Touchpad, Unified RealView, SolidWorks Tree & Smart Measure v3

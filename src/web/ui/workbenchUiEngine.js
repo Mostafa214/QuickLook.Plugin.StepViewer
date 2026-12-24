@@ -2597,10 +2597,15 @@ export function createWorkbenchUI(deps = {}) {
     const isExplodeOn = Number(store.get('currentExplodePercent')) > 0;
     const isolatedId = store.get('isolatedBodyId');
     const isIsolated = isolatedId !== null && isolatedId !== undefined && isolatedId !== -1;
+    const analysis = /** @type {any} */ (getCadAnalysis());
     const isAnalysisOn = Boolean(
       store.get('analysisMode') ||
-      getCadAnalysis()?.isDraftActive?.() ||
-      getCadAnalysis()?.isComActive?.()
+      analysis?.isWallThicknessActive?.() ||
+      analysis?.isDraftActive?.() ||
+      analysis?.isOverhangActive?.() ||
+      analysis?.isManifoldActive?.() ||
+      analysis?.isComActive?.() ||
+      analysis?.hasCollisionHighlights?.()
     );
 
     const btnSecPill = document.getElementById('btn-section-active-toggle');
@@ -2647,6 +2652,25 @@ export function createWorkbenchUI(deps = {}) {
     });
     syncDockOverflowActiveHighlight();
     syncActiveToolsStrip();
+
+    // Keep the currently visible drawer tab's inner panel mounted even when its tool is turned OFF
+    // via an #active-tools-strip chip, Reset All, Esc, or shortcut key.
+    if (isDrawerOpen) {
+      /** @type {Record<string, string>} */
+      const activeInnerPanels = {
+        tree: 'tree-panel',
+        measure: 'measure-card',
+        section: 'section-panel',
+        mass: 'props-card',
+        analysis: 'analysis-panel',
+        export: 'snapshot-panel'
+      };
+      const innerId = activeInnerPanels[activeTab];
+      if (innerId) {
+        const innerEl = document.getElementById(innerId);
+        if (innerEl && innerEl.style) innerEl.style.display = 'flex';
+      }
+    }
   }
 
   function resetWorkspaceTools() {
@@ -2657,7 +2681,7 @@ export function createWorkbenchUI(deps = {}) {
     const meas = getMeasureEngine();
     if (meas) {
       meas.clearAllPins?.();
-      meas.clearActiveMeasurement?.(true);
+      meas.clearActiveMeasurement?.(false);
       if (store.get('isMeasureActive')) {
         meas.toggleMeasureMode?.(false);
         store.set('isMeasureActive', false);
@@ -2678,6 +2702,9 @@ export function createWorkbenchUI(deps = {}) {
     const tree = getAssemblyTree();
     tree?.showAllBodies?.();
     tree?.clearHoleHighlight?.();
+    tree?.clearFeatureHighlight?.();
+    getReferenceGeometryEngine()?.clearAll?.();
+    syncReferenceGeometryUi();
     if (isBoundingBoxActive) toggleBoundingBox(false);
     syncToolActiveStateUi();
     toast('Workspace reset: all active overlays cleared');
@@ -2720,7 +2747,7 @@ export function createWorkbenchUI(deps = {}) {
         onDismiss: () => {
           userPausedMeasure = true;
           getMeasureEngine()?.clearAllPins?.();
-          getMeasureEngine()?.clearActiveMeasurement?.(true);
+          getMeasureEngine()?.clearActiveMeasurement?.(false);
           getMeasureEngine()?.toggleMeasureMode?.(false);
           store.set('isMeasureActive', false);
           syncToolActiveStateUi();

@@ -217,6 +217,7 @@ function createMinimalMockIdb() {
   const { createCadStore } = await loadMod('src/web/core/cadStore.js');
   const { createWorkbenchUI } = await loadMod('src/web/ui/workbenchUiEngine.js');
   const { createAssemblyTree } = await loadMod('src/web/ui/assemblyTree.js');
+  const { createMeasureEngine } = await loadMod('src/web/tools/measureEngine.js');
   const { createCadOrbitController } = await loadMod('src/web/render/cadOrbitController.js');
 
   await test('1. Coarse 6-facet (30 deg) & 5-facet (36 deg) SolidWorks slotted plate detects slot cylinders, rim arcs & 1 unified slot', () => {
@@ -530,6 +531,175 @@ function createMinimalMockIdb() {
     assert.equal(groups.length, 1, 'Only true Ø5.50 mm hole group should exist (zero partial fillets / undefined-span cylinders)');
     assert.equal(groups[0].diameterMm, 5.5);
     assert.equal(groups[0].items.length, 2, 'Overlapping duplicate + bodyId globalEdges must collapse to 1 upper hole + 1 distinct stacked lower hole = 2');
+  });
+
+  await test('9. Dismissing Measure / Section / Analysis via #active-tools-strip X chip or Reset All keeps docked tab panels visible (never blank)', () => {
+    const byId = new Map();
+    class MockEl {
+      constructor(tag = 'div', id = '') {
+        this.tagName = String(tag).toUpperCase();
+        this.id = id;
+        this.className = '';
+        this.style = { display: '' };
+        this.dataset = {};
+        this.attributes = new Map();
+        this.children = [];
+        this.parentNode = null;
+        this.listeners = new Map();
+        this._textContent = '';
+        this.innerText = '';
+        this.innerHTML = '';
+        this.classList = {
+          _arr: () => String(this.className || '').split(/\s+/).filter(Boolean),
+          add: (...c) => { this.className = Array.from(new Set([...this.classList._arr(), ...c])).join(' '); },
+          remove: (...c) => { const s = new Set(c); this.className = this.classList._arr().filter((x) => !s.has(x)).join(' '); },
+          contains: (c) => this.classList._arr().includes(c),
+          toggle: (c, force) => {
+            const has = this.classList.contains(c);
+            const next = force === undefined ? !has : Boolean(force);
+            if (next && !has) this.classList.add(c);
+            if (!next && has) this.classList.remove(c);
+            return next;
+          }
+        };
+        if (id) byId.set(id, this);
+      }
+      get textContent() { return this._textContent; }
+      set textContent(v) { this._textContent = String(v ?? ''); if (this._textContent === '') this.children = []; }
+      appendChild(c) { c.parentNode = this; this.children.push(c); if (c.id) byId.set(c.id, c); return c; }
+      setAttribute(k, v) { this.attributes.set(k, String(v)); }
+      getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+      addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, []); this.listeners.get(t).push(fn); }
+      removeEventListener() {}
+      dispatchEvent(e) { (this.listeners.get(e.type) || []).forEach((fn) => fn(e)); }
+      closest(sel) {
+        let cur = this;
+        const parts = String(sel).split(',').map((s) => s.trim());
+        while (cur) {
+          for (const p of parts) {
+            if (p.startsWith('#') && cur.id === p.slice(1)) return cur;
+            if (p.startsWith('.') && cur.classList.contains(p.slice(1))) return cur;
+          }
+          cur = cur.parentNode;
+        }
+        return null;
+      }
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const ch of n.children || []) {
+            if (sel.startsWith('.') && ch.classList.contains(sel.slice(1))) out.push(ch);
+            else if (sel.startsWith('#') && ch.id === sel.slice(1)) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+      getBoundingClientRect() { return { left: 10, top: 10, right: 200, bottom: 50, width: 190, height: 40 }; }
+    }
+
+    const prevDoc = global.document;
+    const prevWin = global.window;
+    const body = new MockEl('body');
+    const drawer = body.appendChild(new MockEl('div', 'inspector-drawer'));
+    const measPane = drawer.appendChild(new MockEl('div', 'drawer-tab-measure'));
+    measPane.classList.add('drawer-tab-pane');
+    measPane.dataset.tab = 'measure';
+    const measCard = measPane.appendChild(new MockEl('div', 'measure-card'));
+    measCard.style.display = 'flex';
+    measCard.appendChild(new MockEl('div', 'measure-card-title'));
+    measCard.appendChild(new MockEl('div', 'measure-dist'));
+    measCard.appendChild(new MockEl('div', 'measure-deltas'));
+
+    const secPane = drawer.appendChild(new MockEl('div', 'drawer-tab-section'));
+    secPane.classList.add('drawer-tab-pane');
+    secPane.dataset.tab = 'section';
+    const secPanel = secPane.appendChild(new MockEl('div', 'section-panel'));
+    secPanel.style.display = 'flex';
+
+    const anaPane = drawer.appendChild(new MockEl('div', 'drawer-tab-analysis'));
+    anaPane.classList.add('drawer-tab-pane');
+    anaPane.dataset.tab = 'analysis';
+    const anaPanel = anaPane.appendChild(new MockEl('div', 'analysis-panel'));
+    anaPanel.style.display = 'flex';
+
+    const strip = body.appendChild(new MockEl('div', 'active-tools-strip'));
+
+    global.document = {
+      body,
+      documentElement: { style: { setProperty: () => {}, getPropertyValue: () => '' } },
+      getElementById: (id) => byId.get(id) || null,
+      createElement: (tag) => new MockEl(tag),
+      querySelectorAll: (sel) => body.querySelectorAll(sel),
+      querySelector: (sel) => body.querySelector(sel),
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    };
+    global.window = { innerWidth: 1280, innerHeight: 800, addEventListener: () => {}, removeEventListener: () => {} };
+
+    try {
+      const store = createCadStore();
+      const measureEngine = createMeasureEngine({ store, requestRender: () => {}, showToast: () => {} });
+      let draftOn = false;
+      const ui = createWorkbenchUI({
+        store,
+        measureEngine,
+        sectionEngine: { toggleSectionView: (v) => store.set('isSectionActive', v), getState: () => ({ sectionAxis: 'x' }) },
+        cadAnalysis: {
+          isDraftActive: () => draftOn,
+          toggleDraftAngle: (v) => { draftOn = Boolean(v); }
+        }
+      });
+
+      // 1. Measure tab open + Measure ON -> click X on Measure chip -> #measure-card MUST stay 'flex'
+      ui.openDrawer('measure');
+      measureEngine.toggleMeasureMode(true);
+      store.set('isMeasureActive', true);
+      ui.syncToolActiveStateUi();
+      const measClose = strip.querySelector('.active-tool-chip-close');
+      assert.ok(measClose, 'Measure chip close button must render');
+      measClose.dispatchEvent({ type: 'click', stopPropagation: () => {} });
+      assert.equal(store.get('isMeasureActive'), false);
+      assert.equal(measCard.style.display, 'flex', 'Docked #measure-card must stay visible after dismissing Measure chip');
+      assert.equal(byId.get('measure-card-title').innerText, 'Smart Measure');
+
+      // 2. Measure ON + Section ON -> click Reset All while on Measure tab -> #measure-card stays 'flex'
+      measureEngine.toggleMeasureMode(true);
+      store.set('isMeasureActive', true);
+      store.set('isSectionActive', true);
+      ui.syncToolActiveStateUi();
+      const resetBtn = byId.get('btn-reset-workspace-tools');
+      assert.ok(resetBtn, 'Reset All button must render when >=2 chips active');
+      resetBtn.dispatchEvent({ type: 'click', stopPropagation: () => {} });
+      assert.equal(store.get('isMeasureActive'), false);
+      assert.equal(store.get('isSectionActive'), false);
+      assert.equal(measCard.style.display, 'flex', 'Docked #measure-card must stay visible after Reset All');
+
+      // 3. Section tab open + Section ON -> click X on Section chip -> #section-panel stays 'flex'
+      ui.switchDrawerTab('section');
+      store.set('isSectionActive', true);
+      ui.syncToolActiveStateUi();
+      const secClose = strip.querySelector('.active-tool-chip-close');
+      assert.ok(secClose);
+      secClose.dispatchEvent({ type: 'click', stopPropagation: () => {} });
+      assert.equal(store.get('isSectionActive'), false);
+      assert.equal(secPanel.style.display, 'flex', '#section-panel must stay visible after dismissing Section chip');
+
+      // 4. Analysis tab open + Draft ON -> click X on Draft chip -> #analysis-panel stays 'flex'
+      ui.switchDrawerTab('analysis');
+      draftOn = true;
+      ui.syncToolActiveStateUi();
+      const draftClose = strip.querySelector('.active-tool-chip-close');
+      assert.ok(draftClose);
+      draftClose.dispatchEvent({ type: 'click', stopPropagation: () => {} });
+      assert.equal(draftOn, false);
+      assert.equal(anaPanel.style.display, 'flex', '#analysis-panel must stay visible after dismissing Draft chip');
+    } finally {
+      global.document = prevDoc;
+      global.window = prevWin;
+    }
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
