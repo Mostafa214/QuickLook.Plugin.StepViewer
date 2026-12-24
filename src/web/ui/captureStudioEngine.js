@@ -326,6 +326,159 @@ export function extractSwMetadataSeeds(swMeta) {
 }
 
 /**
+ * Compute exact 8-corner oriented bounding box camera framing inside the active safe zone.
+ * Ensures zero corners dip beneath the bottom ISO 7200 footer strip or floating title card.
+ * Pure, unit-testable helper with zero DOM mutation.
+ *
+ * @param {THREE.Box3} box
+ * @param {any} camera
+ * @param {THREE.Vector3} viewDir
+ * @param {THREE.Vector3 | null | undefined} camUp
+ * @param {{ footerRatio?: number, layoutStyle?: string, safeCameraShift?: { offsetX?: number, offsetY?: number } } | null | undefined} layoutSpec
+ * @param {{
+ *   paddingFraction?: number,
+ *   aspectRatio?: number,
+ *   targetW?: number,
+ *   targetH?: number,
+ *   viewportAspect?: number,
+ *   isSnapshotActive?: boolean
+ * }} [options]
+ */
+export function computeCaptureSafeZoneFrame(box, camera, viewDir, camUp, layoutSpec, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const spec = layoutSpec && typeof layoutSpec === 'object' ? layoutSpec : {};
+  const center = box.getCenter(new THREE.Vector3());
+
+  const vDir = viewDir && typeof viewDir.clone === 'function' ? viewDir.clone() : new THREE.Vector3(1, 0.85, 1);
+  if (vDir.lengthSq() < 1e-8) vDir.set(1, 0.85, 1);
+  vDir.normalize();
+
+  const upHint = camUp && typeof camUp.clone === 'function' ? camUp.clone() : new THREE.Vector3(0, 1, 0);
+  if (upHint.lengthSq() < 1e-8) upHint.set(0, 1, 0);
+  upHint.normalize();
+
+  // Right-handed camera basis: camRight (+X) = upHint x viewDir (+Z), orthoUp (+Y) = viewDir x camRight
+  const camRight = new THREE.Vector3().crossVectors(upHint, vDir);
+  if (camRight.lengthSq() < 1e-6) {
+    const fallback = Math.abs(vDir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+    camRight.crossVectors(fallback, vDir);
+  }
+  camRight.normalize();
+  const orthoUp = new THREE.Vector3().crossVectors(vDir, camRight).normalize();
+
+  const xs = [box.min.x, box.max.x];
+  const ys = [box.min.y, box.max.y];
+  const zs = [box.min.z, box.max.z];
+  const cornerVec = new THREE.Vector3();
+
+  let minU = Infinity, maxU = -Infinity;
+  let minV = Infinity, maxV = -Infinity;
+  let minW = Infinity, maxW = -Infinity;
+  for (let ix = 0; ix < 2; ix++) {
+    for (let iy = 0; iy < 2; iy++) {
+      for (let iz = 0; iz < 2; iz++) {
+        cornerVec.set(xs[ix] - center.x, ys[iy] - center.y, zs[iz] - center.z);
+        const u = cornerVec.dot(camRight);
+        const v = cornerVec.dot(orthoUp);
+        const w = cornerVec.dot(vDir);
+        if (u < minU) minU = u;
+        if (u > maxU) maxU = u;
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+        if (w < minW) minW = w;
+        if (w > maxW) maxW = w;
+      }
+    }
+  }
+
+  const projW = Math.max(0.1, maxU - minU);
+  const projH = Math.max(0.1, maxV - minV);
+  const projDepth = Math.max(0, maxW - minW);
+
+  const layoutStyle = String(spec.layoutStyle || 'clean_studio').toLowerCase();
+  const footerRatio = Math.max(0, Math.min(0.45, Number(spec.footerRatio) || 0));
+  const safeShift = spec.safeCameraShift || { offsetX: 0, offsetY: 0 };
+
+  let topRatio = 0;
+  let bottomRatio = 0;
+  let leftRatio = 0;
+  let rightRatio = 0;
+
+  if (footerRatio > 0) {
+    bottomRatio = footerRatio;
+    topRatio = 0.035;
+    leftRatio = 0.02;
+    rightRatio = 0.02;
+  } else if (layoutStyle === 'floating_card') {
+    const sy = Math.max(0, Number(safeShift.offsetY) || 0);
+    const sx = Math.max(0, Number(safeShift.offsetX) || 0);
+    bottomRatio = Math.min(0.32, sy * 2.0 + 0.04);
+    topRatio = 0.03;
+    rightRatio = Math.min(0.28, sx * 2.0 + 0.03);
+    leftRatio = 0.03;
+  }
+
+  const usableH = Math.max(0.45, 1.0 - topRatio - bottomRatio);
+  const usableW = Math.max(0.5, 1.0 - leftRatio - rightRatio);
+  const pad = Math.max(0, Math.min(0.35, opts.paddingFraction !== undefined ? Number(opts.paddingFraction) : 0.10));
+  const fill = Math.max(0.2, 1.0 - 2.0 * pad);
+
+  const effectiveAspect = Math.max(
+    0.1,
+    Number(opts.aspectRatio) ||
+      (opts.targetW && opts.targetH ? Number(opts.targetW) / Number(opts.targetH) : 0) ||
+      Number(opts.viewportAspect) ||
+      Number(camera?.aspect) ||
+      (16 / 9)
+  );
+
+  const reqHalfH_fromH = (projH * 0.5) / (usableH * fill);
+  const reqHalfH_fromW = (projW * 0.5) / (usableW * fill * effectiveAspect);
+  const targetHalfH = Math.max(reqHalfH_fromH, reqHalfH_fromW, 1.0);
+
+  const fov = camera && Number(camera.fov) > 0 ? Number(camera.fov) : 45;
+  const vFovRad = (fov * Math.PI) / 180;
+  const halfTan = Math.max(1e-4, Math.tan(vFovRad / 2));
+  const targetDistance = targetHalfH / halfTan + projDepth * 0.5;
+
+  // Shifting BOTH camera.position and controls.target along -orthoUp moves the rendered model UP into [topRatio .. 1 - bottomRatio]
+  const ndcCenterOffsetY = 0.5 * (bottomRatio - topRatio);
+  const worldShiftY = 2 * targetHalfH * ndcCenterOffsetY;
+  const ndcCenterOffsetX = 0.5 * (rightRatio - leftRatio);
+  const worldShiftX = 2 * targetHalfH * effectiveAspect * ndcCenterOffsetX;
+
+  const shiftedTarget = center
+    .clone()
+    .addScaledVector(orthoUp, -worldShiftY)
+    .addScaledVector(camRight, worldShiftX);
+  const camPos = shiftedTarget.clone().addScaledVector(vDir, targetDistance);
+
+  return {
+    center,
+    target: shiftedTarget,
+    position: camPos,
+    viewDir: vDir,
+    camRight,
+    camUp: orthoUp,
+    projW,
+    projH,
+    projDepth,
+    topRatio,
+    bottomRatio,
+    leftRatio,
+    rightRatio,
+    usableH,
+    usableW,
+    footerRatio,
+    effectiveAspect,
+    targetHalfH,
+    targetDistance,
+    worldShiftY,
+    worldShiftX
+  };
+}
+
+/**
  * Create the v4.5 Capture Studio Pro controller.
  * @param {Record<string, any>} [deps]
  */
@@ -380,11 +533,38 @@ export function createCaptureStudio(deps = {}) {
   let listenersBound = false;
   let storeUnsubModelLoaded = /** @type {(() => void) | null} */ (null);
   let brandingUnsub = /** @type {(() => void) | null} */ (null);
+  let controlsStartUnsub = /** @type {(() => void) | null} */ (null);
   /** @type {AbortController | null} */
   let activeShotPackAbort = null;
   let shotPackRunning = false;
   /** @type {(() => void) | null} */
   let resizeCleanupFn = null;
+
+  /**
+   * Compute active Capture Studio sheet layout spec matching the live viewfinder.
+   * @param {number} [w]
+   * @param {number} [h]
+   */
+  function getActivePreviewLayoutSpec(w, h) {
+    const dims = computeTargetDimensions(w, h, snapExportScale, snapAspectRatio);
+    const use4View = Boolean(snapExport4View && (snapTitleBlockMode === 'full' || snapTitleBlockMode === 'spec_sheet'));
+    const layout = computeSheetLayoutSpec(dims.targetW, dims.targetH, {
+      titleBlockMode: snapTitleBlockMode,
+      is4View: use4View,
+      layoutStyle: use4View ? 'architectural_strip' : snapSheetLayoutStyle,
+      hudScale: snapHudScale,
+      sheetTheme: snapSheetTheme
+    });
+    return { dims, layout };
+  }
+
+  /** Clear cached live safe-zone framing metadata when user manually orbits/pans or switches to clean studio. */
+  function clearCaptureSafeZoneMeta() {
+    const cam = deps.getCamera?.() || store.get('camera') || null;
+    if (cam?.userData && 'captureSafeZoneMeta' in cam.userData) {
+      delete cam.userData.captureSafeZoneMeta;
+    }
+  }
 
   /** @param {string} msg @param {string} [level] */
   function toast(msg, level) {
@@ -1401,32 +1581,95 @@ export function createCaptureStudio(deps = {}) {
 
         const targetAspect = renderW / renderH;
         const cam = session.cameraObj;
-        if (cam.isOrthographicCamera && cam.userData?.baseHalfH) {
-          const halfH = cam.userData.baseHalfH;
-          cam.left = -halfH * targetAspect;
-          cam.right = halfH * targetAspect;
-          cam.top = halfH;
-          cam.bottom = -halfH;
+        const prevLocalPos = cam.position?.clone ? cam.position.clone() : null;
+        const prevLocalTarget = session.controlsObj?.target?.clone ? session.controlsObj.target.clone() : null;
+        const prevLocalMeta = cam.userData?.captureSafeZoneMeta ? Object.assign({}, cam.userData.captureSafeZoneMeta) : null;
+        let appliedSafeZoneUndo = false;
+        let appliedViewOffset = false;
+
+        const matchingSafeMeta =
+          Boolean(layout.footerRect) &&
+          prevLocalMeta &&
+          Number(prevLocalMeta.footerRatio) > 0 &&
+          typeof prevLocalMeta.worldShiftY === 'number' &&
+          Array.isArray(prevLocalMeta.camUp) &&
+          Math.abs(Number(prevLocalMeta.footerRatio) - layout.footerRatio) < 0.08;
+
+        if (matchingSafeMeta && prevLocalMeta) {
+          // 1:1 WYSIWYG handoff: undo live safe-zone shift & scale frustum strictly for vp.h (zero double-shift!)
+          const upVec = new THREE.Vector3(prevLocalMeta.camUp[0], prevLocalMeta.camUp[1], prevLocalMeta.camUp[2]);
+          if (upVec.lengthSq() > 1e-8) {
+            upVec.normalize();
+            const shiftVec = upVec.clone().multiplyScalar(prevLocalMeta.worldShiftY);
+            if (Array.isArray(prevLocalMeta.camRight) && typeof prevLocalMeta.worldShiftX === 'number' && Math.abs(prevLocalMeta.worldShiftX) > 1e-5) {
+              const rVec = new THREE.Vector3(prevLocalMeta.camRight[0], prevLocalMeta.camRight[1], prevLocalMeta.camRight[2]);
+              if (rVec.lengthSq() > 1e-8) {
+                shiftVec.addScaledVector(rVec.normalize(), -prevLocalMeta.worldShiftX);
+              }
+            }
+            const vpScale = Math.max(0.5, renderH / targetH);
+            if (cam.position?.add) cam.position.add(shiftVec);
+            if (session.controlsObj?.target?.add) session.controlsObj.target.add(shiftVec);
+            if (cam.isOrthographicCamera) {
+              const baseH = Number(prevLocalMeta.targetHalfH || cam.userData?.baseHalfH) || Math.abs((cam.top - cam.bottom) * 0.5);
+              const exportHalfH = baseH * vpScale;
+              cam.left = -exportHalfH * targetAspect;
+              cam.right = exportHalfH * targetAspect;
+              cam.top = exportHalfH;
+              cam.bottom = -exportHalfH;
+            } else {
+              cam.aspect = targetAspect;
+              const centerRef = Array.isArray(prevLocalMeta.modelCenter)
+                ? new THREE.Vector3(prevLocalMeta.modelCenter[0], prevLocalMeta.modelCenter[1], prevLocalMeta.modelCenter[2])
+                : (session.controlsObj?.target?.clone ? session.controlsObj.target.clone() : new THREE.Vector3());
+              if (cam.position?.sub && cam.position?.multiplyScalar && cam.position?.add) {
+                cam.position.sub(centerRef).multiplyScalar(vpScale).add(centerRef);
+              }
+            }
+            appliedSafeZoneUndo = true;
+          }
+        } else if (layout.footerRect && typeof cam.setViewOffset === 'function') {
+          // Manual orbit/zoom fallback: capture exact top [0 .. vp.h] sub-rect above the ISO 7200 footer line
+          const fullAspect = targetW / targetH;
+          if (cam.isOrthographicCamera && cam.userData?.baseHalfH) {
+            const halfH = cam.userData.baseHalfH;
+            cam.left = -halfH * fullAspect;
+            cam.right = halfH * fullAspect;
+            cam.top = halfH;
+            cam.bottom = -halfH;
+          } else {
+            cam.aspect = fullAspect;
+          }
+          cam.setViewOffset(targetW, targetH, 0, 0, renderW, renderH);
+          appliedViewOffset = true;
         } else {
-          cam.aspect = targetAspect;
-        }
+          if (cam.isOrthographicCamera && cam.userData?.baseHalfH) {
+            const halfH = cam.userData.baseHalfH;
+            cam.left = -halfH * targetAspect;
+            cam.right = halfH * targetAspect;
+            cam.top = halfH;
+            cam.bottom = -halfH;
+          } else {
+            cam.aspect = targetAspect;
+          }
 
-        const shift = layout.safeCameraShift || { offsetX: 0, offsetY: 0 };
-        const appliedShift =
-          !layout.footerRect &&
-          layout.layoutStyle === 'floating_card' &&
-          (Math.abs(shift.offsetX) > 1e-5 || Math.abs(shift.offsetY) > 1e-5) &&
-          typeof cam.setViewOffset === 'function';
+          const shift = layout.safeCameraShift || { offsetX: 0, offsetY: 0 };
+          appliedViewOffset =
+            !layout.footerRect &&
+            layout.layoutStyle === 'floating_card' &&
+            (Math.abs(shift.offsetX) > 1e-5 || Math.abs(shift.offsetY) > 1e-5) &&
+            typeof cam.setViewOffset === 'function';
 
-        if (appliedShift) {
-          cam.setViewOffset(
-            renderW,
-            renderH,
-            Math.round(renderW * shift.offsetX),
-            Math.round(renderH * shift.offsetY),
-            renderW,
-            renderH
-          );
+          if (appliedViewOffset) {
+            cam.setViewOffset(
+              renderW,
+              renderH,
+              Math.round(renderW * shift.offsetX),
+              Math.round(renderH * shift.offsetY),
+              renderW,
+              renderH
+            );
+          }
         }
         cam.updateProjectionMatrix?.();
 
@@ -1437,8 +1680,15 @@ export function createCaptureStudio(deps = {}) {
         try {
           session.renderPass(renderW, renderH);
         } finally {
-          if (appliedShift && typeof cam.clearViewOffset === 'function') {
+          if (appliedViewOffset && typeof cam.clearViewOffset === 'function') {
             cam.clearViewOffset();
+          }
+          if (appliedSafeZoneUndo) {
+            if (prevLocalPos && cam.position?.copy) cam.position.copy(prevLocalPos);
+            if (prevLocalTarget && session.controlsObj?.target?.copy) session.controlsObj.target.copy(prevLocalTarget);
+            if (prevLocalMeta) {
+              cam.userData = Object.assign({}, cam.userData, { captureSafeZoneMeta: prevLocalMeta });
+            }
           }
         }
         ctx.drawImage(session.rendererObj.domElement, destX, destY, renderW, renderH);
@@ -1649,6 +1899,13 @@ export function createCaptureStudio(deps = {}) {
     }
 
     updateSnapshotUIFromState();
+    if (
+      (key === 'spec_sheet' || key === 'review_shot') &&
+      isSnapshotActive &&
+      (deps.getModelGroup?.() || store.get('modelGroup'))
+    ) {
+      autoFrameModel(0.10);
+    }
     toast(`Preset applied: ${preset.label}`);
     return true;
   }
@@ -1995,7 +2252,7 @@ export function createCaptureStudio(deps = {}) {
     }
   }
 
-  function autoFrameModel(paddingFraction = 0.15) {
+  function autoFrameModel(paddingFraction = 0.10) {
     const grp = deps.getModelGroup?.() || store.get('modelGroup') || null;
     const cam = deps.getCamera?.() || store.get('camera') || null;
     const ctrls = deps.getControls?.() || store.get('controls') || null;
@@ -2004,47 +2261,82 @@ export function createCaptureStudio(deps = {}) {
     const box = new THREE.Box3().setFromObject(grp);
     if (box.isEmpty()) return false;
 
-    const paddingMultiplier = 1 / Math.max(0.2, 1 - Math.max(0, Math.min(0.45, Number(paddingFraction) || 0.15)));
+    const { dims, layout } = getActivePreviewLayoutSpec();
+
+    let drawerWidthPx = 360;
+    if (typeof getComputedStyle === 'function' && typeof document !== 'undefined' && document.documentElement) {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue('--token-drawer-width').trim();
+      const parsed = parseFloat(raw);
+      if (Number.isFinite(parsed) && parsed > 0) drawerWidthPx = parsed;
+    }
+    const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : dims.targetW;
+    const winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : dims.targetH;
+    const freeAvailW = isSnapshotActive ? Math.max(200, winW - drawerWidthPx) : winW;
+    const vpAspect = Math.max(0.1, snapAspectRatio === 'free' ? freeAvailW / Math.max(1, winH) : (dims.aspectRatio || 1.0));
+
     const center = box.getCenter(new THREE.Vector3());
-    const sphere = new THREE.Sphere();
-    box.getBoundingSphere(sphere);
-    const radius = Math.max(sphere.radius, 1.0);
-
-    const dims = computeTargetDimensions(undefined, undefined, snapExportScale, snapAspectRatio);
-    const aspect = Math.max(0.1, dims.aspectRatio || 1.0);
-    const fov = cam.fov && cam.fov > 0 ? cam.fov : 45;
-    const vFovRad = (fov * Math.PI) / 180;
-    const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * aspect);
-    const safeDistance =
-      Math.max(radius / Math.sin(vFovRad / 2), radius / Math.sin(hFovRad / 2), 10) * paddingMultiplier;
-
     const currentTarget = ctrls?.target ? ctrls.target.clone() : center;
     const viewDir = cam.position.clone().sub(currentTarget);
     if (viewDir.lengthSq() < 1e-5) viewDir.set(1, 0.85, 1);
     viewDir.normalize();
 
-    cam.position.copy(center).add(viewDir.multiplyScalar(safeDistance));
-    cam.lookAt(center);
+    const frame = computeCaptureSafeZoneFrame(box, cam, viewDir, cam.up, layout, {
+      paddingFraction,
+      aspectRatio: vpAspect,
+      targetW: dims.targetW,
+      targetH: dims.targetH,
+      viewportAspect: vpAspect,
+      isSnapshotActive
+    });
+
+    cam.position.copy(frame.position);
+    cam.up.copy(frame.camUp);
+    cam.lookAt(frame.target);
     if (cam.isOrthographicCamera) {
-      const vpAspect =
-        typeof window !== 'undefined' && window.innerWidth && window.innerHeight
-          ? window.innerWidth / window.innerHeight
-          : aspect;
-      const halfH = safeDistance * Math.tan(vFovRad / 2);
-      const halfW = halfH * vpAspect;
+      const halfH = frame.targetHalfH;
+      const halfW = halfH * frame.effectiveAspect;
       cam.left = -halfW;
       cam.right = halfW;
       cam.top = halfH;
       cam.bottom = -halfH;
       cam.zoom = 1.0;
-      cam.userData = Object.assign({}, cam.userData, { baseHalfH: halfH, baseDistance: safeDistance });
+      cam.userData = Object.assign({}, cam.userData, {
+        baseHalfH: halfH,
+        baseDistance: frame.targetDistance
+      });
+    } else {
+      cam.aspect = frame.effectiveAspect;
     }
     cam.updateProjectionMatrix?.();
     if (ctrls) {
-      ctrls.target.copy(center);
+      ctrls.target.copy(frame.target);
       ctrls.update?.();
     }
-    toast('Auto-Framed model with 15% studio margin');
+
+    if (frame.footerRatio > 0 || layout.layoutStyle === 'floating_card') {
+      cam.userData = Object.assign({}, cam.userData, {
+        captureSafeZoneMeta: {
+          footerRatio: frame.footerRatio,
+          layoutStyle: layout.layoutStyle,
+          worldShiftY: frame.worldShiftY,
+          worldShiftX: frame.worldShiftX,
+          camUp: frame.camUp.toArray(),
+          camRight: frame.camRight.toArray(),
+          modelCenter: frame.center.toArray(),
+          targetHalfH: frame.targetHalfH,
+          appliedAt: Date.now()
+        }
+      });
+    } else {
+      clearCaptureSafeZoneMeta();
+    }
+
+    deps.requestRender?.(3);
+    toast(
+      frame.footerRatio > 0
+        ? 'Auto-framed cleanly above ISO 7200 footer'
+        : 'Auto-framed model with studio margin'
+    );
     return true;
   }
 
@@ -2474,7 +2766,18 @@ export function createCaptureStudio(deps = {}) {
       });
     });
 
-    document.getElementById('snap-btn-autoframe')?.addEventListener('click', () => autoFrameModel(0.15));
+    document.getElementById('snap-btn-autoframe')?.addEventListener('click', () => autoFrameModel(0.10));
+
+    const boundCtrls = deps.getControls?.() || store.get('controls') || null;
+    if (boundCtrls && typeof boundCtrls.addEventListener === 'function' && !controlsStartUnsub) {
+      const onManualControlStart = () => clearCaptureSafeZoneMeta();
+      boundCtrls.addEventListener('start', onManualControlStart);
+      controlsStartUnsub = () => {
+        if (typeof boundCtrls.removeEventListener === 'function') {
+          boundCtrls.removeEventListener('start', onManualControlStart);
+        }
+      };
+    }
 
     document.getElementById('snap-opt-thirds')?.addEventListener('change', (e) => {
       snapShowThirds = Boolean(/** @type {HTMLInputElement} */ (e.target).checked);
@@ -2546,7 +2849,11 @@ export function createCaptureStudio(deps = {}) {
       if (VALID_SHEET_LAYOUTS.has(layout)) {
         snapSheetLayoutStyle = layout;
         saveLocal('stepviewer_snap_layout_style', layout);
+        if (layout === 'clean_studio') clearCaptureSafeZoneMeta();
         updateSnapshotUIFromState();
+        if (isSnapshotActive && (deps.getModelGroup?.() || store.get('modelGroup'))) {
+          autoFrameModel(0.10);
+        }
       }
     });
     bindSegmentedByIds(HUD_SCALE_BUTTON_IDS, '.snap-hud-btn', 'data-hud', (hud) => {
@@ -2699,6 +3006,7 @@ export function createCaptureStudio(deps = {}) {
     resolveCadFormatStandard,
     computeTargetDimensions,
     computeScaleBarSpec,
+    computeCaptureSafeZoneFrame,
     autoFrameModel,
     updateViewfinderOverlay,
     onCaptureStudioVisibilityChanged,

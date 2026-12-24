@@ -246,6 +246,7 @@ namespace QuickLook.Plugin.StepViewer.Tests
             string script = PluginUpdateService.GenerateUpdaterScript();
 
             Assert.Contains("msedgewebview2.exe", script);
+            Assert.Contains("WebView2_Profile", script);
             Assert.Contains("WebView2_Profiles", script);
             Assert.Contains(".new", script);
             Assert.Contains(".bak", script);

@@ -28,6 +28,7 @@ import { createExplodedView } from './explodedView.js';
 import { createViewCubeEngine } from './viewCubeEngine.js';
 import { createMaterialsEngine } from './materialsEngine.js';
 import { createMaterialPipeline } from './materialPipeline.js';
+import { createReferenceGeometryEngine } from './referenceGeometryEngine.js';
 
 /** @typedef {'auto' | 'dark' | 'light' | 'subtle'} EdgeStyle */
 
@@ -426,6 +427,12 @@ export function createRendererCore(options = {}) {
     requestRender
   });
   const materialsEngine = createMaterialsEngine({ store, requestRender, materialPipeline });
+
+  const referenceGeometryEngine = createReferenceGeometryEngine({
+    store,
+    getModelGroup: () => modelGroup,
+    requestRender
+  });
 
   const sectionEngine = createSectionEngine({
     store,
@@ -1315,6 +1322,7 @@ export function createRendererCore(options = {}) {
     }
 
     // STEP 3: Auto-fit camera with the active drawer inset already applied
+    referenceGeometryEngine.syncToModelBounds();
     if (camera && controls) {
       cameraFraming.autoFitCamera(drawerInsetPx > 0 ? { insetPx: drawerInsetPx } : undefined);
     }
@@ -1384,6 +1392,7 @@ export function createRendererCore(options = {}) {
 
   function clearModel() {
     explodedView.resetExplodedView();
+    referenceGeometryEngine.clearAll();
     if (sectionEngine.getState().isSectionActive) {
       sectionEngine.toggleSectionView(false);
     }
@@ -1497,6 +1506,7 @@ export function createRendererCore(options = {}) {
     scene.add(explodeTrailsGroup);
     scene.add(sectionStencilGroup);
     scene.add(originAxesGroup);
+    scene.add(referenceGeometryEngine.getGroup());
     rebuildOriginAxes(25);
 
     const w = (typeof window !== 'undefined' && window.innerWidth > 0) ? window.innerWidth : 1280;
@@ -1654,6 +1664,7 @@ export function createRendererCore(options = {}) {
     sectionEngine.dispose();
     viewCubeEngine.dispose();
     displayModes.dispose();
+    referenceGeometryEngine.dispose();
     if (studioEnvTexture) {
       studioEnvTexture.dispose();
       studioEnvTexture = null;
@@ -1726,6 +1737,7 @@ export function createRendererCore(options = {}) {
     sectionEngine,
     explodedView,
     viewCubeEngine,
-    materialsEngine
+    materialsEngine,
+    referenceGeometryEngine
   };
 }

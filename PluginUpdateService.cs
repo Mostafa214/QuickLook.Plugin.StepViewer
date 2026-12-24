@@ -604,7 +604,7 @@ if ($qlProcs.Count -gt 0) {
 }
 
 # 2b. Wait for child msedgewebview2.exe processes that belong to the QuickLook/plugin WebView2 profile
-$profileMarkers = @('WebView2_Profiles', 'QuickLook_StepViewer_WebView2')
+$profileMarkers = @('WebView2_Profile', 'WebView2_Profiles', 'QuickLook_StepViewer_WebView2')
 $webViewIds = @(Get-CimInstance -ClassName Win32_Process -Filter ""Name = 'msedgewebview2.exe'"" | Where-Object {
     $cmd = $_.CommandLine
     $cmd -and (@($profileMarkers | Where-Object { $cmd.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0)

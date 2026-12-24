@@ -483,14 +483,26 @@ export function createTurntableRecorder(deps = {}) {
       }
 
       const targetAspect = renderW / renderH;
+      const safeZoneMeta = camAny.userData?.captureSafeZoneMeta || null;
+      const undoSafeZoneShift =
+        usedCompositeCanvas &&
+        layoutStyle === 'architectural_strip' &&
+        Number(overlay?.footerHeightPx) > 0 &&
+        safeZoneMeta &&
+        Number(safeZoneMeta.footerRatio) > 0 &&
+        typeof safeZoneMeta.worldShiftY === 'number' &&
+        Array.isArray(safeZoneMeta.camUp);
+      const vpScaleY = undoSafeZoneShift ? Math.max(0.5, renderH / height) : 1.0;
+
       if (camAny.isOrthographicCamera) {
         const baseHalfH = (camAny.userData && typeof camAny.userData.baseHalfH === 'number' && camAny.userData.baseHalfH > 0)
           ? camAny.userData.baseHalfH
           : Math.abs((prevCamTop ?? 100) - (prevCamBottom ?? -100)) * 0.5;
-        camAny.left = -baseHalfH * targetAspect;
-        camAny.right = baseHalfH * targetAspect;
-        camAny.top = baseHalfH;
-        camAny.bottom = -baseHalfH;
+        const effectiveHalfH = baseHalfH * vpScaleY;
+        camAny.left = -effectiveHalfH * targetAspect;
+        camAny.right = effectiveHalfH * targetAspect;
+        camAny.top = effectiveHalfH;
+        camAny.bottom = -effectiveHalfH;
       } else {
         camAny.aspect = targetAspect;
       }
@@ -575,7 +587,19 @@ export function createTurntableRecorder(deps = {}) {
       if (upVec.lengthSq() < 1e-10) upVec.set(0, 1, 0);
 
       const target = prevTarget ? prevTarget.clone() : new THREE.Vector3(0, 0, 0);
-      const initialOffset = prevCamPos ? prevCamPos.clone().sub(target) : new THREE.Vector3(1, 0.85, 1).normalize().multiplyScalar(100);
+      const baseCamPos = prevCamPos ? prevCamPos.clone() : target.clone().add(new THREE.Vector3(1, 0.85, 1).normalize().multiplyScalar(100));
+      if (undoSafeZoneShift && safeZoneMeta) {
+        const sUp = new THREE.Vector3(safeZoneMeta.camUp[0], safeZoneMeta.camUp[1], safeZoneMeta.camUp[2]);
+        if (sUp.lengthSq() > 1e-8) {
+          const undoVec = sUp.normalize().multiplyScalar(safeZoneMeta.worldShiftY);
+          target.add(undoVec);
+          baseCamPos.add(undoVec);
+        }
+      }
+      const initialOffset = baseCamPos.clone().sub(target);
+      if (undoSafeZoneShift && !camAny.isOrthographicCamera) {
+        initialOffset.multiplyScalar(vpScaleY);
+      }
       if (initialOffset.lengthSq() < 1e-10) {
         const fallbackAxis = Math.abs(upVec.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
         initialOffset.crossVectors(upVec, fallbackAxis).normalize().multiplyScalar(100);
