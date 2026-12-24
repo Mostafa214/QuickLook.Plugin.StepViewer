@@ -4,7 +4,7 @@
  * Canonical internal units: length mm, area mm^2, volume mm^3, mass g, density g/cm^3.
  */
 
-export const APP_CURRENT_VERSION = 'v4.6.5';
+export const APP_CURRENT_VERSION = 'v4.6.6';
 
 /** @typedef {'mm'|'cm'|'m'|'in'|'ft'} UnitId */
 /**

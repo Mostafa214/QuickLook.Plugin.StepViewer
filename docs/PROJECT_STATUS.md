@@ -2,7 +2,7 @@
 
 ## 1. Project Overview & Architecture
 - **Repository:** `Mostafa214/QuickLook.Plugin.StepViewer` (Public on GitHub)
-- **Current Release:** `v4.6.5` (6-Layer `MaterialPipeline`, True `>= 300°` Feature Classifier, Local-Clip 4-Bit Stencil `SectionEngine v2`, `ActiveStateRegistry`, `FormatProfile`, Unified `Mass` & `BrandingStore`, Portal Popovers & C# Host Synergy)
+- **Current Release:** `v4.6.6` (RealView v4 Optical Reflector & Contact AO, Branchless GTAO, Two-Layer Touchpad, Unified RealView, Hierarchical SW FeatureManager Tree, `Taubin` Smart Feature Extraction & Complete `MeasureEngine v3` Matrix)
 - **Stack:** C# .NET Framework 4.8, WPF, Microsoft Edge WebView2 (Persistent Profile), ES2022 Modules (`src/web/`), `esbuild` 0.28.2, TypeScript 7.0 (`checkJs`), Three.js 0.187.0, `three-mesh-bvh` 0.10.0, `fflate` 0.8.3, OpenCASCADE.js WebAssembly (OCCT 7.7 MB).
 - **Core Pattern:** QuickLook Plugin Architecture (`IViewer`), Virtual Host HTTPS Mapping (`https://step-viewer.local/` & `https://cad-stream.local/`), 6 Standalone IIFE Web Workers (`Assets/dist/workers/*.js`), Split-Store IndexedDB Geometry Cache (`ModelCache_v8`) & WASM Bytecode Cache.
 
@@ -21,11 +21,12 @@
 | **37–41** | v4.5.0 Waves 1–5: Orbit/Up-Axis, RealView v3, 2D Blueprint Studio, Capture Pro, SW Intelligence, DFM & Host Upgrades | DONE | `cadOrbitController.js`, `upAxisFrame.js`, `realViewEngine.js`, `blueprintPdfVector.js`, `blueprintDxfExporter.js`, `turntableRecorder.js`, `shotPackExporter.js`, `solidworksFeatureTree.js`, `solidworksProperties.js`, `wallThicknessEngine.js`, `SnapshotExportService.cs`, `StepMetadataParser.cs` | 40 Node suites + 525 C# tests + `pack-plugin.ps1` | 2026-12-14 |
 | **42** | v4.5.1 Wave 6 (`T16–T19`): Zero-Overlap ISO 7200 Sheets, Turntable Video HUD, ISO-E/ASME-A 4-View Alignment & Live WebGL2 Media | DONE | `captureOverlays.js`, `turntableRecorder.js`, `shotPackExporter.js`, `captureStudioEngine.js`, `blueprintCore.js`, `blueprintSvgEngine.js`, `viewer.html`, `viewer.css`, `docs/images/v45_*` | 41 Node suites + 525 C# tests + `pack-plugin.ps1` | 2026-12-14 |
 | **43–47** | v4.6.5 Waves 1–5 (`T20–T30`): `MaterialPipeline`, `>= 300°` Feature Classifier, `SectionEngine v2`, `MeasureEngine v2`, `WallThickness v2`, Unified `Mass`/FDM/SLA, `BrandingStore`/4-View Blueprint, Portal Workbench & C# Host Synergy | DONE | `materialPipeline.js`, `activeStateRegistry.js`, `formatProfile.js`, `brandingStore.js`, `sectionEngine.js`, `measureEngine.js`, `wallThicknessEngine.js`, `materialsEngine.js`, `IpcContracts.cs`, `StepViewerControl.xaml.cs`, `ADR-0014` | 51 Node suites + 555 C# tests + `pack-plugin.ps1` | 2026-12-23 |
+| **48–50** | v4.6.6 Waves 1–3 (`T31–T36`): RealView v4 Optical Reflector & Contact AO, Branchless GTAO (zero `X3595`), Two-Layer Touchpad, Unified RealView, SW FeatureManager Tree, `Taubin` Feature Extraction & `MeasureEngine v3` Matrix | DONE | `reflector.js`, `realViewEngine.js`, `ssaoPipeline.js`, `cadOrbitController.js`, `solidworksFeatureTree.js`, `arcFeatureFitter.js`, `meshFeatureDetector.js`, `stepWorker.js`, `measureEngine.js`, `assemblyTree.js`, `workbenchUiEngine.js` | 55 Node suites + 555 C# tests + Live GPU QA + `pack-plugin.ps1` | 2026-12-24 |
 
 ---
 
 ## 3. Current State & Active Context
-- **Version Synchronized at `v4.6.5`** across `QuickLook.Plugin.StepViewer.csproj`, `QuickLook.Plugin.Metadata.config`, `package.json`, `src/web/core/cadStore.js`, and `Assets/viewer.html` (enforced by `tests/test_version_sync.js` and `pack-plugin.ps1`).
+- **Version Synchronized at `v4.6.6`** across `QuickLook.Plugin.StepViewer.csproj`, `QuickLook.Plugin.Metadata.config`, `package.json`, `src/web/core/cadStore.js`, and `Assets/viewer.html` (enforced by `tests/test_version_sync.js` and `pack-plugin.ps1`).
 - **Build & Bundle Layout:**
   - `npm run check`: `tsc --noEmit` over `src/web/**/*.js` (0 errors).
   - `npm run build`: `scripts/build-web.mjs` emits `Assets/dist/app.bundle.js`, lazy chunks (`Assets/dist/chunks/*`), and 6 IIFE workers (`Assets/dist/workers/{step,stl,solidworks,mesh,blueprint,export}Worker.js`).

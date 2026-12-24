@@ -2,6 +2,23 @@
 
 All notable changes to **QuickLook.Plugin.StepViewer** are documented in this file.
 
+## [4.6.6] - 2026-12-24
+
+### RealView v4 Optical Reflector, Two-Layer Touchpad, Unified RealView, SolidWorks Tree & Smart Measure v3
+- **RealView v4 Optical Reflector, Contact AO & Branchless GTAO (`reflector.js`, `realViewEngine.js`, `ssaoPipeline.js`, `rendererCore.js`):**
+  - Upgraded floor reflections with a `DepthTexture`-driven 3-tier Dual-Kawase blur pyramid, Schlick Fresnel (`uFresnelF0`, capped alpha `0.78`), baked `512x512` Contact AO, `PMREMGenerator.fromScene` lightbox lighting, smart metallic/dielectric HSL tuning, `PCFShadowMap`, and `edgeMesh` reflection suppression (`showroom` glossy semi-mirror; 4 other presets satin).
+  - Eliminated ANGLE/D3D11 HLSL `X3595` shader warnings across all 5 presets x Ortho/Persp x SSAO ON/OFF by making `SSAO_OCCLUSION_FRAGMENT_SHADER` and `SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER` uniform-control-flow without early `continue`/`return` before `texture2D` taps.
+- **Two-Layer Touchpad Orbit/Pinch & Shortcut Activation (`cadOrbitController.js`, `workbenchUiEngine.js`, `Assets/viewer.html`):**
+  - Added Layer 1 (`Alt`/`Shift`+Left-Drag rotate + `ctrlKey` pinch zoom always enabled, preserving Mouse mode) and Layer 2 (`Mouse | Trackpad` mode selector in the `View` popover for 2-finger rotate, `Shift`+2-finger pan, and pinch zoom).
+  - Unified `#btn-realview` with a master `ON/OFF` toggle (`Shift`/`Right-Click` quick toggle) and updated `KeyM`/`KeyS` shortcuts to open the drawer tab AND activate the tool immediately while keeping tab clicks passive.
+- **Authentic SolidWorks FeatureManager Tree & Smart Feature Extraction (`solidworksFeatureTree.js`, `assemblyTree.js`, `arcFeatureFitter.js`, `meshFeatureDetector.js`, `stepWorker.js`):**
+  - Rendered hierarchical SolidWorks FeatureManager Design Trees in `Info` (`Planes`, `Origin`, absorbed nested sketches with connector lines, suppressed badges, expandable `Mates` folder, filter, and Expand/Collapse toolbar) across both Dark and Light themes.
+  - Added shared `arcFeatureFitter.js` (`Taubin` 2D/3D circle fitting, mixed-loop straight+arc decomposition, Law-of-Sines `detectPlanarChamfers`) wired into both `meshFeatureDetector.js` and `stepWorker.js` for open arcs, slot ends, chamfers, cones, and spheres.
+- **`MeasureEngine v3` Complete Smart CAD Matrix & Snap Filter (`measureEngine.js`, `Assets/viewer.html`, `Assets/css/viewer.css`, `workbenchUiEngine.js`):**
+  - Added 1-click & 2-click CAD metrology for Fillets, Slot End Arcs (Pitch, Overall Length, Slot Width, Min Inner Gap), Planar Chamfers (`C x 45°` & asymmetric `d1 x d2`), Conical Countersinks/Tapers, Spheres, Edge+Face angle/min/max, Hole/Arc+Face center/min/max, `Shift+Click` cumulative Multi-Edge/Arc Chain Length (with closed loop detection), and unit-reactive canonical pins (`mm`/`cm`/`in`).
+  - Added `Snap Filter` segmented pills (`Auto | Pt | Edge | Face`) with explicit button wiring and `5.5px` narrow-feature yield in `Auto` mode so small chamfers/fillets are selected effortlessly without fighting straight-edge magnets.
+- **Verification:** `0` TypeScript errors (`tsc --noEmit`), `55/55` Node.js suites (incl. 4 `test_v466_*` suites and `test_version_sync.js`), `555/555` C# xUnit tests (`net48`), Release build (`0` warnings), Live GPU WebGL2 QA (`gl.getError() === 0`, zero `X3595` warnings across 20 matrix permutations), and `.qlplugin` packaging (`8.43 MB`, SHA-256 `a2334abe34b25e00ca426134fb2bf46e11582cb2c9f7db4138dbe1d565a2d2d2`).
+
 ## [4.6.5] - 2026-12-23
 
 ### Unified MaterialPipeline, Angular-Sweep Feature Classifier, Format-Aware UI & Host Synergy

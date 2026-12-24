@@ -8,9 +8,9 @@
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <UseWPF>true</UseWPF>
-    <Version>4.6.5</Version>
-    <AssemblyVersion>4.6.5.0</AssemblyVersion>
-    <FileVersion>4.6.5.0</FileVersion>
+    <Version>4.6.6</Version>
+    <AssemblyVersion>4.6.6.0</AssemblyVersion>
+    <FileVersion>4.6.6.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>

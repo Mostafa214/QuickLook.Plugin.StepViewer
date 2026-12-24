@@ -693,10 +693,12 @@ test('realView regressions: UV-less CAD anisotropy guard, SSAO floor isolation, 
   assert.equal(refl.getBlurRenderTarget().texture.colorSpace, THREE.LinearSRGBColorSpace);
   assert.ok(ReflectorShader.fragmentShader.includes('reflCoverage <= 0.002'));
 
-  // 4. SSAO hides RealView floor meshes & helpers during depth/normal prepasses and computes dFdx before early return
+  // 4. SSAO hides RealView floor meshes & helpers during depth/normal prepasses and keeps dFdx/taps in uniform flow (zero X3595)
   const dFdxIdx = SSAO_OCCLUSION_FRAGMENT_SHADER.indexOf('dFdx(');
-  const earlyReturnIdx = SSAO_OCCLUSION_FRAGMENT_SHADER.indexOf('centerRaw >= 0.99995');
-  assert.ok(dFdxIdx > 0 && earlyReturnIdx > 0 && dFdxIdx < earlyReturnIdx, 'dFdx runs in uniform flow before early return');
+  const bgMaskIdx = SSAO_OCCLUSION_FRAGMENT_SHADER.indexOf('step(0.99995, centerRaw)');
+  assert.ok(dFdxIdx > 0 && bgMaskIdx > dFdxIdx, 'dFdx runs in uniform flow before branchless background mask');
+  assert.ok(!/\bcontinue\s*;/.test(SSAO_OCCLUSION_FRAGMENT_SHADER), 'GTAO loop must stay branchless (zero continue statements / X3595)');
+  assert.ok(!/\breturn\s*;/.test(SSAO_OCCLUSION_FRAGMENT_SHADER), 'GTAO shader must avoid early return before texture2D taps (zero X3595)');
 
   const ssao = createSsaoPipeline({ store });
   ssao.setEnabled(true);

@@ -58,27 +58,19 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
 
   void main() {
     float centerRaw = texture2D(tDepth, vUv).r;
-    // Compute screen-space derivatives in uniform control flow BEFORE early background return
-    // (eliminates HLSL/ANGLE warning X3595 on WebGL2/D3D11)
+    vec4 encNorm = texture2D(tNormal, vUv);
+    // Compute screen-space derivatives in uniform control flow (eliminates HLSL/ANGLE X3595)
     vec3 centerPos = reconstructViewPos(vUv, centerRaw);
     vec3 rawCross = cross(dFdx(centerPos), dFdy(centerPos));
     float crossLen = length(rawCross);
     vec3 derivNormal = crossLen > 1e-6 ? (rawCross / crossLen) : vec3(0.0, 0.0, 1.0);
-    if (centerRaw >= 0.99995) {
-      gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0);
-      return;
-    }
 
     vec3 viewNormal = derivNormal;
-
-    if (uHasNormalTex > 0.5) {
-      vec4 encNorm = texture2D(tNormal, vUv);
-      if (encNorm.a > 0.1) {
-        vec3 decoded = encNorm.xyz * 2.0 - 1.0;
-        float nLen = length(decoded);
-        if (nLen > 0.05) {
-          viewNormal = decoded / nLen;
-        }
+    if (uHasNormalTex > 0.5 && encNorm.a > 0.1) {
+      vec3 decoded = encNorm.xyz * 2.0 - 1.0;
+      float nLen = length(decoded);
+      if (nLen > 0.05) {
+        viewNormal = decoded / nLen;
       }
     }
 
@@ -98,7 +90,7 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
 
     float occ = 0.0;
 
-    // 16 golden-angle rotated GTAO taps split across 2 radii: 8 tight crevice + 8 medium contact
+    // 16 golden-angle rotated GTAO taps without early continue/return so HLSL keeps uniform gradients
     for (int i = 0; i < 16; i++) {
       float fi = float(i);
       float isOuter = step(7.5, fi);
@@ -113,23 +105,23 @@ export const SSAO_OCCLUSION_FRAGMENT_SHADER = /* glsl */ `
 
       vec2 sampleUv = clamp(vUv + dir2d * pxRadius * invRes, vec2(0.001), vec2(0.999));
       float sRaw = texture2D(tDepth, sampleUv).r;
-      if (sRaw >= 0.99995) continue;
-
       vec3 samplePos = reconstructViewPos(sampleUv, sRaw);
       vec3 diffVec = samplePos - centerPos;
       float dist = length(diffVec);
-      if (dist <= 1e-5 || dist > worldRadius) continue;
+      float valid = (1.0 - step(0.99995, sRaw)) * step(1e-5, dist) * (1.0 - step(worldRadius, dist));
 
-      vec3 dir = diffVec / dist;
+      vec3 dir = diffVec / max(dist, 1e-5);
       float cosHorizon = clamp(dot(viewNormal, dir) - 0.06, 0.0, 1.0);
-      float normDist = dist / worldRadius;
+      float normDist = clamp(dist / max(worldRadius, 1e-5), 0.0, 1.0);
       float distAtten = (1.0 - normDist * normDist) * smoothstep(bias * 0.4, bias * 1.8, dist);
       float radiusWeight = mix(1.15, 0.85, isOuter);
-      occ += cosHorizon * distAtten * radiusWeight;
+      occ += valid * cosHorizon * distAtten * radiusWeight;
     }
 
     float ao = 1.0 - clamp((occ / 16.0) * uAoIntensity * 2.6, 0.0, 0.72);
-    gl_FragColor = vec4(ao, ao, ao, 1.0);
+    float isBg = step(0.99995, centerRaw);
+    float outAo = mix(ao, 1.0, isBg);
+    gl_FragColor = vec4(outAo, outAo, outAo, 1.0);
   }
 `;
 
@@ -158,18 +150,12 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec4 baseCol = texture2D(tColor, vUv);
     float centerRaw = texture2D(tDepth, vUv).r;
-    if (centerRaw >= 0.99995) {
-      gl_FragColor = baseCol;
-      #include <tonemapping_fragment>
-      #include <colorspace_fragment>
-      return;
-    }
+    vec4 centerNormEnc = texture2D(tNormal, vUv);
 
     float centerDepth = linearizeDepth(centerRaw);
     float depthSigma = max(uModelRadius * 0.025, 0.1);
     vec2 texel = 1.0 / max(uResolution, vec2(1.0));
 
-    vec4 centerNormEnc = texture2D(tNormal, vUv);
     bool hasCenterNorm = (uHasNormalTex > 0.5 && centerNormEnc.a > 0.1);
     vec3 centerNorm = hasCenterNorm ? normalize(centerNormEnc.xyz * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
 
@@ -181,6 +167,8 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         vec2 offset = vec2(float(x), float(y)) * texel * 1.25;
         vec2 sUv = clamp(vUv + offset, vec2(0.001), vec2(0.999));
         float sRaw = texture2D(tDepth, sUv).r;
+        vec4 sNormEnc = texture2D(tNormal, sUv);
+        float sAo = texture2D(tAo, sUv).r;
         float sDepth = linearizeDepth(sRaw);
         float spatialW = exp(-float(x * x + y * y) * 0.25);
         float depthDiff = abs(sDepth - centerDepth) / depthSigma;
@@ -188,7 +176,6 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
 
         float normalW = 1.0;
         if (hasCenterNorm) {
-          vec4 sNormEnc = texture2D(tNormal, sUv);
           if (sNormEnc.a > 0.1) {
             vec3 sNorm = normalize(sNormEnc.xyz * 2.0 - 1.0);
             normalW = pow(max(0.0, dot(centerNorm, sNorm)), 8.0);
@@ -198,7 +185,7 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
         }
 
         float w = spatialW * depthW * normalW;
-        aoSum += texture2D(tAo, sUv).r * w;
+        aoSum += sAo * w;
         weightSum += w;
       }
     }
@@ -209,7 +196,8 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     float effectiveAo = mix(blurredAo, 1.0, highlightProtect);
     vec3 aoTint = vec3(0.05, 0.065, 0.09);
     vec3 shadedRgb = baseCol.rgb * mix(aoTint, vec3(1.0), effectiveAo);
-    gl_FragColor = vec4(shadedRgb, baseCol.a);
+    float isBg = step(0.99995, centerRaw);
+    gl_FragColor = vec4(mix(shadedRgb, baseCol.rgb, isBg), baseCol.a);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
