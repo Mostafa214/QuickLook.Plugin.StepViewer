@@ -28,7 +28,17 @@ export const VALID_CAD_ICONS = new Set([
  * @property {string} kind
  * @property {string} icon
  * @property {boolean} [suppressed]
+ * @property {boolean} [defaultCollapsed]
  * @property {FeatureTreeNode[]} [children]
+ */
+
+/**
+ * @typedef {Object} SolidWorksFeatureStats
+ * @property {number} totalFeatures
+ * @property {number} sketchCount
+ * @property {number} planeCount
+ * @property {number} mateCount
+ * @property {number} suppressedCount
  */
 
 /**
@@ -51,6 +61,7 @@ export const VALID_CAD_ICONS = new Set([
  * @property {AssemblyMateEntry[]} mates
  * @property {FeatureConfigEntry[]} configurations
  * @property {'sw_streams'|'none'} source
+ * @property {SolidWorksFeatureStats} stats
  */
 
 /** @param {any} raw @returns {Uint8Array|null} */
@@ -318,11 +329,44 @@ function classifyFeatureOrMate(rawName) {
   if (new RegExp('^Concentric\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
     return { name: clean, kind: 'mateConcentric', icon: 'mateConcentric', isMate: true, suppressed };
   }
-  if (new RegExp('^(?:LimitDistance|LimitAngle|Distance|Angle|Width)\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+  if (new RegExp('^LimitDistance\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateLimitDistance', icon: 'mateDistance', isMate: true, suppressed };
+  }
+  if (new RegExp('^LimitAngle\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateLimitAngle', icon: 'mateDistance', isMate: true, suppressed };
+  }
+  if (new RegExp('^Distance\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
     return { name: clean, kind: 'mateDistance', icon: 'mateDistance', isMate: true, suppressed };
   }
-  if (new RegExp('^(?:Parallel|Perpendicular|Tangent|Lock|Symmetric)\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+  if (new RegExp('^Angle\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateAngle', icon: 'mateDistance', isMate: true, suppressed };
+  }
+  if (new RegExp('^Width\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateWidth', icon: 'mateDistance', isMate: true, suppressed };
+  }
+  if (new RegExp('^Parallel\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
     return { name: clean, kind: 'mateParallel', icon: 'mateCoincident', isMate: true, suppressed };
+  }
+  if (new RegExp('^Perpendicular\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'matePerpendicular', icon: 'mateCoincident', isMate: true, suppressed };
+  }
+  if (new RegExp('^Tangent\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateTangent', icon: 'mateCoincident', isMate: true, suppressed };
+  }
+  if (new RegExp('^Lock\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateLock', icon: 'mateCoincident', isMate: true, suppressed };
+  }
+  if (new RegExp('^Symmetric\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateSymmetric', icon: 'mateCoincident', isMate: true, suppressed };
+  }
+  if (new RegExp('^Slot\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateSlot', icon: 'mateConcentric', isMate: true, suppressed };
+  }
+  if (new RegExp('^Gear\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateGear', icon: 'mateConcentric', isMate: true, suppressed };
+  }
+  if (new RegExp('^Cam\\d+' + TRAILING_ANNOTATION_RE, 'i').test(clean)) {
+    return { name: clean, kind: 'mateCam', icon: 'mateConcentric', isMate: true, suppressed };
   }
 
   // 2. Reference Geometry & Material
@@ -404,14 +448,21 @@ function classifyFromXmlHint(name, typeHint, isMateNode) {
   if (!typeHint && !isMateNode) return null;
 
   const t = (typeHint || '').trim().toLowerCase();
-  if (isMateNode || t.includes('mate') || t === 'coincident' || t === 'concentric' || t === 'distance' || t === 'parallel') {
+  if (isMateNode || t.includes('mate') || t === 'coincident' || t === 'concentric' || t === 'distance' || t === 'parallel' || t === 'slot' || t === 'gear' || t === 'cam') {
     if (t.includes('concentric')) return { name, kind: 'mateConcentric', icon: 'mateConcentric', isMate: true, suppressed: false };
-    if (t.includes('distance') || t.includes('angle') || t.includes('width')) {
-      return { name, kind: 'mateDistance', icon: 'mateDistance', isMate: true, suppressed: false };
-    }
-    if (t.includes('parallel') || t.includes('perpendicular') || t.includes('tangent') || t.includes('lock') || t.includes('symmetric')) {
-      return { name, kind: 'mateParallel', icon: 'mateCoincident', isMate: true, suppressed: false };
-    }
+    if (t.includes('slot')) return { name, kind: 'mateSlot', icon: 'mateConcentric', isMate: true, suppressed: false };
+    if (t.includes('gear')) return { name, kind: 'mateGear', icon: 'mateConcentric', isMate: true, suppressed: false };
+    if (t.includes('cam')) return { name, kind: 'mateCam', icon: 'mateConcentric', isMate: true, suppressed: false };
+    if (t.includes('limitdistance')) return { name, kind: 'mateLimitDistance', icon: 'mateDistance', isMate: true, suppressed: false };
+    if (t.includes('limitangle')) return { name, kind: 'mateLimitAngle', icon: 'mateDistance', isMate: true, suppressed: false };
+    if (t.includes('angle')) return { name, kind: 'mateAngle', icon: 'mateDistance', isMate: true, suppressed: false };
+    if (t.includes('width')) return { name, kind: 'mateWidth', icon: 'mateDistance', isMate: true, suppressed: false };
+    if (t.includes('distance')) return { name, kind: 'mateDistance', icon: 'mateDistance', isMate: true, suppressed: false };
+    if (t.includes('perpendicular')) return { name, kind: 'matePerpendicular', icon: 'mateCoincident', isMate: true, suppressed: false };
+    if (t.includes('tangent')) return { name, kind: 'mateTangent', icon: 'mateCoincident', isMate: true, suppressed: false };
+    if (t.includes('lock')) return { name, kind: 'mateLock', icon: 'mateCoincident', isMate: true, suppressed: false };
+    if (t.includes('symmetric')) return { name, kind: 'mateSymmetric', icon: 'mateCoincident', isMate: true, suppressed: false };
+    if (t.includes('parallel')) return { name, kind: 'mateParallel', icon: 'mateCoincident', isMate: true, suppressed: false };
     return { name, kind: 'mateCoincident', icon: 'mateCoincident', isMate: true, suppressed: false };
   }
 
@@ -456,6 +507,157 @@ function normalizePath(pathStr) {
 function baseFileName(normPath) {
   const idx = normPath.lastIndexOf('/');
   return idx >= 0 ? normPath.slice(idx + 1) : normPath;
+}
+
+const SKETCH_ABSORBING_KINDS = new Set([
+  'extrudeBoss',
+  'extrudeCut',
+  'revolve',
+  'sweep',
+  'loft',
+  'holeWizard',
+  'rib'
+]);
+
+/**
+ * @param {FeatureTreeNode} node
+ */
+function isDefaultReferenceNode(node) {
+  if (!node) return false;
+  if (node.kind === 'origin') return true;
+  return node.kind === 'plane' && /^(?:Front|Top|Right)\s+Plane$/i.test(node.name);
+}
+
+/**
+ * Organize extracted SolidWorks FeatureManager items into canonical design-tree hierarchy:
+ * 1. Default reference geometry (Origin, Front/Top/Right Plane) at top while keeping
+ *    user-created mid-history Plane1/Plane2 in chronological position.
+ * 2. Absorbed sketch nesting under sketch-consuming features (both Sketch->Feature and
+ *    trailing Feature->Sketch stream orders when the trailing sketch has no next parent),
+ *    preserving standalone sketches at top level and guaranteeing zero dropped nodes.
+ * 3. Mates folder at bottom when mateNodes is non-empty.
+ *
+ * @param {FeatureTreeNode[]} featureNodes
+ * @param {FeatureTreeNode[]} [mateNodes=[]]
+ * @param {{ defaultCollapseAbsorbed?: boolean }} [options={}]
+ * @returns {{ nodes: FeatureTreeNode[], stats: SolidWorksFeatureStats }}
+ */
+export function organizeSolidWorksFeatureHierarchy(featureNodes, mateNodes = [], options = {}) {
+  const safeFeatures = Array.isArray(featureNodes) ? featureNodes : [];
+  const safeMates = Array.isArray(mateNodes) ? mateNodes : [];
+  const collapseAbsorbed = options.defaultCollapseAbsorbed !== false;
+
+  /** @type {FeatureTreeNode[]} */
+  const clonedFeatures = safeFeatures.map((n) => (
+    Array.isArray(n.children) ? { ...n, children: n.children.slice() } : { ...n }
+  ));
+
+  let sketchCount = 0;
+  let planeCount = 0;
+  let suppressedCount = 0;
+
+  /** @type {FeatureTreeNode[]} */
+  const defaultRefs = [];
+  /** @type {FeatureTreeNode[]} */
+  const bodySequence = [];
+
+  for (let i = 0; i < clonedFeatures.length; i++) {
+    const node = clonedFeatures[i];
+    if (node.kind === 'sketch') sketchCount++;
+    if (node.kind === 'plane') planeCount++;
+    if (node.suppressed) suppressedCount++;
+
+    if (isDefaultReferenceNode(node)) {
+      defaultRefs.push(node);
+    } else {
+      bodySequence.push(node);
+    }
+  }
+
+  /** @type {FeatureTreeNode[]} */
+  const organizedBody = [];
+  /** @type {FeatureTreeNode[]} */
+  const pendingSketches = [];
+
+  const flushPendingSketches = () => {
+    while (pendingSketches.length > 0) {
+      const s = pendingSketches.shift();
+      if (s) organizedBody.push(s);
+    }
+  };
+
+  for (let i = 0; i < bodySequence.length; i++) {
+    const node = bodySequence[i];
+    if (node.kind === 'sketch') {
+      pendingSketches.push(node);
+      if (pendingSketches.length > 2) {
+        const oldest = pendingSketches.shift();
+        if (oldest) organizedBody.push(oldest);
+      }
+      continue;
+    }
+
+    if (SKETCH_ABSORBING_KINDS.has(node.kind)) {
+      if (pendingSketches.length > 0) {
+        const absorbed = pendingSketches.splice(0, pendingSketches.length);
+        node.children = Array.isArray(node.children) ? node.children.concat(absorbed) : absorbed;
+        if (collapseAbsorbed) node.defaultCollapsed = true;
+        organizedBody.push(node);
+        continue;
+      }
+
+      // Alternate MFC stream order (Feature followed by unconsumed Sketch)
+      if (i + 1 < bodySequence.length && bodySequence[i + 1].kind === 'sketch') {
+        let j = i + 1;
+        while (j < bodySequence.length && bodySequence[j].kind === 'sketch') j++;
+        const nextIsParent = j < bodySequence.length && SKETCH_ABSORBING_KINDS.has(bodySequence[j].kind);
+        if (!nextIsParent) {
+          const trailingSketch = bodySequence[i + 1];
+          node.children = Array.isArray(node.children)
+            ? node.children.concat([trailingSketch])
+            : [trailingSketch];
+          if (collapseAbsorbed) node.defaultCollapsed = true;
+          organizedBody.push(node);
+          i += 1;
+          continue;
+        }
+      }
+
+      organizedBody.push(node);
+      continue;
+    }
+
+    flushPendingSketches();
+    organizedBody.push(node);
+  }
+  flushPendingSketches();
+
+  const nodes = defaultRefs.concat(organizedBody);
+
+  for (let m = 0; m < safeMates.length; m++) {
+    if (safeMates[m] && safeMates[m].suppressed) suppressedCount++;
+  }
+
+  if (safeMates.length > 0) {
+    nodes.push({
+      id: 'mates-folder',
+      name: 'Mates',
+      kind: 'folder',
+      icon: 'folder',
+      children: safeMates.map((m) => ({ ...m }))
+    });
+  }
+
+  return {
+    nodes,
+    stats: {
+      totalFeatures: clonedFeatures.length,
+      sketchCount,
+      planeCount,
+      mateCount: safeMates.length,
+      suppressedCount
+    }
+  };
 }
 
 /**
@@ -576,18 +778,9 @@ export function extractSolidWorksFeatureTree(blocks, format, xmlDoc) {
   }
 
   if (!Array.isArray(blocks) || blocks.length === 0) {
-    const nodes = featureNodes.slice();
-    if (mateNodes.length > 0) {
-      nodes.push({
-        id: 'mates-folder',
-        name: 'Mates',
-        kind: 'folder',
-        icon: 'folder',
-        children: mateNodes
-      });
-    }
+    const { nodes, stats } = organizeSolidWorksFeatureHierarchy(featureNodes, mateNodes);
     const source = (nodes.length > 0 || mates.length > 0 || configurations.length > 0) ? 'sw_streams' : 'none';
-    return { nodes, mates, configurations, source };
+    return { nodes, mates, configurations, source, stats };
   }
 
   // Bucket relevant blocks by stream priority: Definition -> History -> Header2 -> Config-*
@@ -715,22 +908,14 @@ export function extractSolidWorksFeatureTree(blocks, format, xmlDoc) {
     }
   }
 
-  const nodes = featureNodes.slice();
-  if (mateNodes.length > 0) {
-    nodes.push({
-      id: 'mates-folder',
-      name: 'Mates',
-      kind: 'folder',
-      icon: 'folder',
-      children: mateNodes
-    });
-  }
+  const { nodes, stats } = organizeSolidWorksFeatureHierarchy(featureNodes, mateNodes);
 
   const hasData = nodes.length > 0 || mates.length > 0 || configurations.length > 0;
   return {
     nodes,
     mates,
     configurations,
-    source: hasData ? 'sw_streams' : 'none'
+    source: hasData ? 'sw_streams' : 'none',
+    stats
   };
 }

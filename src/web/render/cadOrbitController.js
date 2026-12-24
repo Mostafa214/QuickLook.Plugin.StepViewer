@@ -44,6 +44,7 @@ export class CadOrbitController {
    *   target?: THREE.Vector3,
    *   upAxis?: THREE.Vector3,
    *   orbitMode?: 'free' | 'turntable',
+   *   inputMode?: 'mouse' | 'trackpad',
    *   raycastProvider?: ((clientX: number, clientY: number, ndc?: THREE.Vector2) => (THREE.Vector3 | { point: THREE.Vector3 } | null)) | null
    * }} [options]
    */
@@ -79,6 +80,8 @@ export class CadOrbitController {
 
     /** @type {'free' | 'turntable'} */
     this._orbitMode = options.orbitMode === 'turntable' ? 'turntable' : 'free';
+    /** @type {'mouse' | 'trackpad'} */
+    this._inputMode = String(options.inputMode || '').toLowerCase() === 'trackpad' ? 'trackpad' : 'mouse';
     this._upAxis = options.upAxis ? options.upAxis.clone().normalize() : new THREE.Vector3(0, 1, 0);
     if (this._upAxis.lengthSq() < 1e-8) this._upAxis.set(0, 1, 0);
 
@@ -153,6 +156,23 @@ export class CadOrbitController {
   /** @returns {'free' | 'turntable'} */
   getOrbitMode() {
     return this._orbitMode;
+  }
+
+  /**
+   * Set pointer/wheel input mode ('mouse' default | 'trackpad' 2-finger orbit).
+   * @param {'mouse' | 'trackpad' | string} mode
+   * @returns {'mouse' | 'trackpad'}
+   */
+  setInputMode(mode) {
+    const next = String(mode || '').toLowerCase() === 'trackpad' ? 'trackpad' : 'mouse';
+    this._inputMode = next;
+    this._dispatch('inputModeChanged', { mode: this._inputMode });
+    return this._inputMode;
+  }
+
+  /** @returns {'mouse' | 'trackpad'} */
+  getInputMode() {
+    return this._inputMode;
   }
 
   /**
@@ -249,9 +269,18 @@ export class CadOrbitController {
     if (e.button === 2) return;
 
     let action = null;
-    if (e.button === 0) action = this.mouseButtons?.LEFT ?? null;
-    else if (e.button === 1) action = this.mouseButtons?.MIDDLE ?? null;
-    else if (e.pointerType === 'touch') action = this.mouseButtons?.MIDDLE ?? THREE.MOUSE.ROTATE;
+    if (e.button === 0) {
+      // Layer 1 (always active): Alt+Left-Drag or Shift+Left-Drag rotates even in mouse mode
+      if (e.altKey === true || (e.shiftKey === true && !e.ctrlKey && !e.metaKey)) {
+        action = THREE.MOUSE.ROTATE;
+      } else {
+        action = this.mouseButtons?.LEFT ?? null;
+      }
+    } else if (e.button === 1) {
+      action = this.mouseButtons?.MIDDLE ?? null;
+    } else if (e.pointerType === 'touch') {
+      action = this.mouseButtons?.MIDDLE ?? THREE.MOUSE.ROTATE;
+    }
 
     if (action !== THREE.MOUSE.PAN && action !== THREE.MOUSE.ROTATE) {
       return;
@@ -334,14 +363,58 @@ export class CadOrbitController {
 
   /** @param {WheelEvent} e */
   _handleWheel(e) {
-    if (!this._enabled || !this.enableZoom || !e) return;
+    if (!this._enabled || !e) return;
     if (typeof e.preventDefault === 'function') e.preventDefault();
 
+    let dx = Number(e.deltaX) || 0;
     let dy = Number(e.deltaY) || 0;
-    if (e.deltaMode === 1) dy *= 32;
-    else if (e.deltaMode === 2) dy *= 400;
-    if (dy === 0) return;
+    if (e.deltaMode === 1) {
+      dx *= 32;
+      dy *= 32;
+    } else if (e.deltaMode === 2) {
+      dx *= 400;
+      dy *= 400;
+    }
 
+    // Layer 1 (always active): Precision Touchpad two-finger pinch fires wheel with ctrlKey=true
+    if (e.ctrlKey === true) {
+      if (!this.enableZoom || dy === 0) return;
+      const rawPinch = Math.pow(0.985, dy);
+      const scaleFactor = THREE.MathUtils.clamp(rawPinch, 0.65, 1.5);
+      this._zoomAtCursor(scaleFactor, e.clientX, e.clientY);
+      return;
+    }
+
+    // Layer 2: Explicit trackpad mode routes 2-finger slide to orbit and Shift+slide to pan
+    if (this._inputMode === 'trackpad') {
+      if (dx === 0 && dy === 0) return;
+      if (e.shiftKey === true) {
+        if (!this.enablePan) return;
+        this._pendingPanX += -dx;
+        this._pendingPanY += -dy;
+        if (!this.enableDamping) {
+          this.update();
+        } else {
+          this._dispatch('start');
+          this._dispatch('change');
+        }
+        return;
+      }
+      if (!this.enableRotate) return;
+      const bounds = getElementBounds(this.domElement);
+      const rotScale = (1.6 * Math.PI) / Math.max(bounds.height, 240);
+      this._pendingYaw += -dx * rotScale;
+      this._pendingPitch += -dy * rotScale;
+      if (!this.enableDamping) {
+        this.update();
+      } else {
+        this._dispatch('start');
+        this._dispatch('change');
+      }
+      return;
+    }
+
+    if (!this.enableZoom || dy === 0) return;
     // Negative deltaY (scroll up) magnifies (> 1); positive deltaY (scroll down) zooms out (< 1)
     const rawFactor = Math.pow(0.95, dy / 100);
     const scaleFactor = THREE.MathUtils.clamp(rawFactor, 0.5, 2.0);

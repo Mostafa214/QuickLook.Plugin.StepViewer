@@ -204,7 +204,12 @@ export const SSAO_BILATERAL_COMPOSITE_FRAGMENT_SHADER = /* glsl */ `
     }
 
     float blurredAo = aoSum / max(weightSum, 1e-4);
-    gl_FragColor = vec4(baseCol.rgb * blurredAo, baseCol.a);
+    float lum = dot(baseCol.rgb, vec3(0.2126, 0.7152, 0.0722));
+    float highlightProtect = smoothstep(0.65, 2.2, lum) * 0.65;
+    float effectiveAo = mix(blurredAo, 1.0, highlightProtect);
+    vec3 aoTint = vec3(0.05, 0.065, 0.09);
+    vec3 shadedRgb = baseCol.rgb * mix(aoTint, vec3(1.0), effectiveAo);
+    gl_FragColor = vec4(shadedRgb, baseCol.a);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
@@ -586,13 +591,20 @@ export function createSsaoPipeline(deps = {}) {
         if (!obj || obj === scene || !obj.visible) return;
         const anyObj = /** @type {any} */ (obj);
         const nm = typeof obj.name === 'string' ? obj.name : '';
+        const isTransparentMesh = Boolean(anyObj.isMesh && anyObj.material) && (() => {
+          const mats = Array.isArray(anyObj.material) ? anyObj.material : [anyObj.material];
+          if (mats.length === 0) return false;
+          return mats.every((m) => m && m.transparent === true && typeof m.opacity === 'number' && m.opacity < 0.95);
+        })();
         const isHelperOrFloor =
           Boolean(anyObj.userData && anyObj.userData.isViewportHelper === true) ||
           Boolean(anyObj.isReflector) ||
           Boolean(anyObj.isGridHelper) ||
           Boolean(anyObj.isLine) ||
           Boolean(anyObj.isLineSegments) ||
+          isTransparentMesh ||
           nm.startsWith('realview_') ||
+          nm === 'realview_baked_contact_ao' ||
           nm === 'ground_contact_shadow' ||
           nm === 'world_origin_axes' ||
           nm === 'sectionStencilGroup';

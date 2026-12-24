@@ -690,6 +690,94 @@ test('rendererCore: exposes upAxisController/orbitController, toggles grid/shado
 });
 
 // =============================================================
+// 9. v4.6.6 Two-Layer Precision Touchpad Navigation (Layer 1 & Layer 2)
+// =============================================================
+test('CadOrbitController v4.6.6: Layer 1 Alt/Shift+Left-Drag rotate & ctrlKey pinch, Layer 2 trackpad 2-finger orbit/pan', async () => {
+  const THREE = await import('three');
+  const { createCadOrbitController } = await renderMod('cadOrbitController.js');
+
+  const cam = new THREE.PerspectiveCamera(45, 1000 / 800, 0.1, 5000);
+  cam.position.set(0, 0, 100);
+  cam.lookAt(0, 0, 0);
+  const dom = createMockCanvasDom(1000, 800);
+  const ctrl = createCadOrbitController(cam, dom);
+  ctrl.enableDamping = false;
+
+  assert.equal(ctrl.getInputMode(), 'mouse');
+
+  // Alt+Left-Drag rotates in default 'mouse' mode
+  const quat0 = cam.quaternion.clone();
+  const target0 = ctrl.target.clone();
+  dom.dispatch('pointerdown', { button: 0, pointerId: 1, altKey: true, clientX: 500, clientY: 400 });
+  dom.dispatch('pointermove', { button: 0, pointerId: 1, altKey: true, clientX: 620, clientY: 360 });
+  dom.dispatch('pointerup', { button: 0, pointerId: 1, altKey: true, clientX: 620, clientY: 360 });
+  assert.ok(Math.abs(cam.quaternion.dot(quat0)) < 0.99, 'Alt+Left-Drag must rotate in mouse mode');
+  near(ctrl.target.distanceTo(target0), 0, 1e-6);
+
+  // Shift+Left-Drag rotates in default 'mouse' mode
+  const quat1 = cam.quaternion.clone();
+  dom.dispatch('pointerdown', { button: 0, pointerId: 2, shiftKey: true, clientX: 500, clientY: 400 });
+  dom.dispatch('pointermove', { button: 0, pointerId: 2, shiftKey: true, clientX: 400, clientY: 450 });
+  dom.dispatch('pointerup', { button: 0, pointerId: 2, shiftKey: true, clientX: 400, clientY: 450 });
+  assert.ok(Math.abs(cam.quaternion.dot(quat1)) < 0.99, 'Shift+Left-Drag must rotate in mouse mode');
+  near(ctrl.target.distanceTo(target0), 0, 1e-6);
+
+  // Plain Left-Drag still pans and Right-Click still does nothing
+  const posBeforePan = cam.position.clone();
+  dom.dispatch('pointerdown', { button: 0, pointerId: 3, clientX: 500, clientY: 400 });
+  dom.dispatch('pointermove', { button: 0, pointerId: 3, clientX: 560, clientY: 400 });
+  dom.dispatch('pointerup', { button: 0, pointerId: 3, clientX: 560, clientY: 400 });
+  assert.ok(ctrl.target.distanceTo(target0) > 0.5, 'plain Left-Drag still pans');
+  assert.ok(cam.position.distanceTo(posBeforePan) > 0.5);
+
+  const capturesBeforeRight = dom.getCaptureStats().captureCalls;
+  dom.dispatch('pointerdown', { button: 2, pointerId: 4, altKey: true, clientX: 500, clientY: 400 });
+  assert.equal(dom.getCaptureStats().captureCalls, capturesBeforeRight, 'Right-Click never captures pointer');
+
+  // ctrlKey pinch wheel zooms in BOTH 'mouse' and 'trackpad' modes
+  const distMouse0 = cam.position.distanceTo(ctrl.target);
+  const pinchMouseRes = dom.dispatch('wheel', { ctrlKey: true, deltaY: -20, clientX: 500, clientY: 400 });
+  assert.equal(pinchMouseRes.prevented, true);
+  assert.ok(cam.position.distanceTo(ctrl.target) < distMouse0, 'ctrlKey pinch zooms in mouse mode');
+
+  // Switch to trackpad mode and verify event dispatch
+  let lastModeEvent = null;
+  ctrl.addEventListener('inputModeChanged', (ev) => { lastModeEvent = ev.mode; });
+  assert.equal(ctrl.setInputMode('trackpad'), 'trackpad');
+  assert.equal(ctrl.getInputMode(), 'trackpad');
+  assert.equal(lastModeEvent, 'trackpad');
+
+  // ctrlKey pinch still zooms in trackpad mode
+  const distTpPinch0 = cam.position.distanceTo(ctrl.target);
+  const pinchTpRes = dom.dispatch('wheel', { ctrlKey: true, deltaY: -25, clientX: 500, clientY: 400 });
+  assert.equal(pinchTpRes.prevented, true);
+  assert.ok(cam.position.distanceTo(ctrl.target) < distTpPinch0, 'ctrlKey pinch zooms in trackpad mode');
+
+  // 2-finger wheel slide orbits without zooming
+  const distOrbit0 = cam.position.distanceTo(ctrl.target);
+  const quatOrbit0 = cam.quaternion.clone();
+  dom.dispatch('wheel', { deltaX: 80, deltaY: 40, ctrlKey: false, shiftKey: false, clientX: 500, clientY: 400 });
+  near(cam.position.distanceTo(ctrl.target), distOrbit0, 1e-4);
+  assert.ok(Math.abs(cam.quaternion.dot(quatOrbit0)) < 0.999, '2-finger trackpad wheel orbits camera');
+
+  // Shift + 2-finger wheel pans without zooming
+  const targetPan0 = ctrl.target.clone();
+  const distPan0 = cam.position.distanceTo(ctrl.target);
+  dom.dispatch('wheel', { deltaX: 60, deltaY: -30, ctrlKey: false, shiftKey: true, clientX: 500, clientY: 400 });
+  near(cam.position.distanceTo(ctrl.target), distPan0, 1e-4);
+  assert.ok(ctrl.target.distanceTo(targetPan0) > 0.5, 'Shift+2-finger trackpad wheel pans camera');
+
+  // Switching back to mouse restores standard wheel zoom
+  assert.equal(ctrl.setInputMode('mouse'), 'mouse');
+  assert.equal(lastModeEvent, 'mouse');
+  const distBack0 = cam.position.distanceTo(ctrl.target);
+  dom.dispatch('wheel', { deltaY: -120, ctrlKey: false, clientX: 500, clientY: 400 });
+  assert.ok(cam.position.distanceTo(ctrl.target) < distBack0, 'mouse mode restores wheel zoom');
+
+  ctrl.dispose();
+});
+
+// =============================================================
 // Runner
 // =============================================================
 (async () => {

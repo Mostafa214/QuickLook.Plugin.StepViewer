@@ -518,7 +518,14 @@ test('T11-1: Modern 2015+ .SLDPRT & .SLDASM properties, mass props, configs, fea
   assert.equal(tree.source, 'sw_streams');
   assert.equal(tree.mates.length, 0);
 
-  const byName = new Map(tree.nodes.map((n) => [n.name, n]));
+  const byName = new Map();
+  const collectNodes = (list) => {
+    for (const n of list) {
+      byName.set(n.name, n);
+      if (Array.isArray(n.children)) collectNodes(n.children);
+    }
+  };
+  collectNodes(tree.nodes);
   const expectedFeatures = [
     ['Origin', 'origin', 'origin'],
     ['Front Plane', 'plane', 'plane'],
@@ -543,7 +550,16 @@ test('T11-1: Modern 2015+ .SLDPRT & .SLDASM properties, mass props, configs, fea
     ['Draft1', 'draft', 'draft'],
     ['Imported1', 'imported', 'part']
   ];
-  assert.equal(tree.nodes.length, expectedFeatures.length, 'No duplicates or noise nodes should appear');
+  assert.equal(byName.size, expectedFeatures.length, 'No duplicates, dropped nodes, or noise nodes should appear');
+  assert.equal(tree.stats.totalFeatures, expectedFeatures.length);
+  assert.equal(tree.stats.sketchCount, 2);
+  assert.equal(tree.stats.planeCount, 3);
+  assert.equal(tree.stats.mateCount, 0);
+  assert.equal(tree.stats.suppressedCount, 1);
+  // Sketch1 and 3DSketch1 must be absorbed under Boss-Extrude1 with defaultCollapsed=true
+  const boss1 = byName.get('Boss-Extrude1');
+  assert.equal(boss1.defaultCollapsed, true);
+  assert.deepEqual(boss1.children.map((c) => c.name), ['Sketch1', '3DSketch1']);
   for (const [fName, kind, icon] of expectedFeatures) {
     const node = byName.get(fName);
     assert.ok(node, `Missing expected feature ${fName}`);
@@ -683,11 +699,12 @@ test('T11-2: Legacy OLE2 MS-CFB container with \\x05SummaryInformation, Document
     res.featureTree.nodes.map((n) => [n.name, n.kind]),
     [
       ['Front Plane', 'plane'],
-      ['Sketch1', 'sketch'],
       ['Boss-Extrude1', 'extrudeBoss'],
       ['Hole Wizard1', 'holeWizard']
     ]
   );
+  assert.equal(res.featureTree.nodes[1].defaultCollapsed, true);
+  assert.deepEqual(res.featureTree.nodes[1].children.map((c) => c.name), ['Sketch1']);
   assert.deepEqual(res.swMetadata.configurations, [{ name: 'Default', isActive: true }]);
 });
 
@@ -696,7 +713,19 @@ test('T11-3: Adversarial fuzz test on malformed, truncated & random buffers neve
   const { extractSolidWorksFeatureTree } = await loadSwTree();
   const { SolidWorksLoader } = await loadSwLoader();
 
-  const emptyExpectedTree = { nodes: [], mates: [], configurations: [], source: 'none' };
+  const emptyExpectedTree = {
+    nodes: [],
+    mates: [],
+    configurations: [],
+    source: 'none',
+    stats: {
+      totalFeatures: 0,
+      sketchCount: 0,
+      planeCount: 0,
+      mateCount: 0,
+      suppressedCount: 0
+    }
+  };
 
   // Null/invalid inputs
   for (const bad of [null, undefined, [], {}, 123]) {
@@ -816,6 +845,85 @@ test('T11-4: ModelCache_v8 round-trip preserves swMetadata & featureTree intact 
   } finally {
     ModelCache.closeConnection();
     ModelCache.setIndexedDBProvider(null);
+  }
+});
+
+test('T32: FeatureManager reference ordering, absorbed sketches, extended mate subtypes & stats', async () => {
+  const {
+    organizeSolidWorksFeatureHierarchy,
+    extractSolidWorksFeatureTree,
+    VALID_CAD_ICONS
+  } = await loadSwTree();
+
+  const rawFeatures = [
+    { id: 'f0', name: 'Sketch1', kind: 'sketch', icon: 'sketch' },
+    { id: 'f1', name: 'Boss-Extrude1', kind: 'extrudeBoss', icon: 'extrudeBoss' },
+    { id: 'f2', name: 'Plane1', kind: 'plane', icon: 'plane' },
+    { id: 'f3', name: 'Boss-Extrude2', kind: 'extrudeBoss', icon: 'extrudeBoss' },
+    { id: 'f4', name: 'Sketch2', kind: 'sketch', icon: 'sketch' },
+    { id: 'f5', name: 'Boss-Extrude3', kind: 'extrudeBoss', icon: 'extrudeBoss' },
+    { id: 'f6', name: 'Sketch9', kind: 'sketch', icon: 'sketch' },
+    { id: 'f7', name: 'Fillet1', kind: 'fillet', icon: 'fillet' },
+    { id: 'f8', name: 'Front Plane', kind: 'plane', icon: 'plane' },
+    { id: 'f9', name: 'Top Plane', kind: 'plane', icon: 'plane' },
+    { id: 'f10', name: 'Right Plane', kind: 'plane', icon: 'plane' },
+    { id: 'f11', name: 'Origin', kind: 'origin', icon: 'origin' },
+    { id: 'f12', name: 'Cut-Extrude1', kind: 'extrudeCut', icon: 'extrudeCut', suppressed: true },
+    { id: 'f13', name: 'Sketch4', kind: 'sketch', icon: 'sketch' }
+  ];
+
+  const { nodes, stats } = organizeSolidWorksFeatureHierarchy(rawFeatures, []);
+  // Canonical default refs at top, mid-history Plane1 preserved in place
+  assert.deepEqual(nodes.slice(0, 4).map((n) => n.name), ['Front Plane', 'Top Plane', 'Right Plane', 'Origin']);
+  assert.deepEqual(
+    nodes.slice(4).map((n) => n.name),
+    ['Boss-Extrude1', 'Plane1', 'Boss-Extrude2', 'Boss-Extrude3', 'Sketch9', 'Fillet1', 'Cut-Extrude1']
+  );
+
+  const byName = new Map(nodes.map((n) => [n.name, n]));
+  assert.equal(byName.get('Boss-Extrude1').defaultCollapsed, true);
+  assert.deepEqual(byName.get('Boss-Extrude1').children.map((c) => c.name), ['Sketch1']);
+  // Boss-Extrude2->Sketch2->Boss-Extrude3: Sketch2 belongs to Boss-Extrude3 (NOT Boss-Extrude2)
+  assert.equal(byName.get('Boss-Extrude2').children, undefined);
+  assert.deepEqual(byName.get('Boss-Extrude3').children.map((c) => c.name), ['Sketch2']);
+  // Standalone Sketch9 (after already-paired Boss-Extrude3 and before non-absorbing Fillet1) stays top-level
+  assert.ok(nodes.some((n) => n.name === 'Sketch9'));
+  // Trailing Cut-Extrude1 + Sketch4 (no prior sketch, no next parent) absorbs Sketch4
+  assert.deepEqual(byName.get('Cut-Extrude1').children.map((c) => c.name), ['Sketch4']);
+
+  // Zero dropped nodes invariant
+  let totalCount = 0;
+  const countAll = (arr) => {
+    for (const item of arr) {
+      totalCount++;
+      if (Array.isArray(item.children)) countAll(item.children);
+    }
+  };
+  countAll(nodes);
+  assert.equal(totalCount, rawFeatures.length);
+  assert.deepEqual(stats, {
+    totalFeatures: rawFeatures.length,
+    sketchCount: 4,
+    planeCount: 4,
+    mateCount: 0,
+    suppressedCount: 1
+  });
+
+  // Extended mate subtypes
+  const mateNames = [
+    'Parallel1', 'Perpendicular1', 'Tangent1', 'Angle1', 'Lock1',
+    'Width1', 'Symmetric1', 'Slot1', 'Gear1', 'Cam1',
+    'LimitDistance1', 'LimitAngle1'
+  ];
+  const defMates = buildMfcDefinitionStream(mateNames.map((text) => ({ mode: 'mfc_u8', text })));
+  const tree = extractSolidWorksFeatureTree([{ name: 'Contents/Definition', inflate: () => defMates }]);
+  assert.equal(tree.mates.length, mateNames.length);
+  assert.equal(tree.stats.mateCount, mateNames.length);
+  const folder = tree.nodes.find((n) => n.id === 'mates-folder');
+  assert.ok(folder && folder.children.length === mateNames.length);
+  for (const m of tree.mates) {
+    assert.ok(VALID_CAD_ICONS.has(m.icon), `mate ${m.name} uses valid icon ${m.icon}`);
+    assert.ok(typeof m.mateType === 'string' && m.mateType.startsWith('mate'));
   }
 });
 

@@ -199,9 +199,13 @@ test('reflector: Kawase blur, setBlurStrength, setResolution (2048<->1024), zero
   assert.deepEqual(refl.setResolution(2048, 2048), { width: 2048, height: 2048 });
   assert.equal(disposedCount, 2, 'resizing reflector disposes prior renderTarget and blurRenderTarget cleanly');
   assert.equal(refl.getRenderTarget().width, 2048);
-  assert.equal(refl.getBlurRenderTarget().width, 2048);
+  assert.equal(refl.getBlurMip1Target().width, 1024);
+  assert.equal(refl.getBlurRenderTarget().width, 512);
+  assert.equal(refl.getWideBlurRenderTarget().width, 256);
   assert.deepEqual(refl.setResolution(1024, 1024), { width: 1024, height: 1024 });
   assert.equal(refl.getRenderTarget().width, 1024);
+  assert.equal(refl.getBlurRenderTarget().width, 256);
+  assert.equal(refl.getWideBlurRenderTarget().width, 128);
 
   // Render pass on Ortho & Perspective: zero renderer.clippingPlanes.length mutation + blur passes execute
   const scene = new THREE.Scene();
@@ -217,7 +221,7 @@ test('reflector: Kawase blur, setBlurStrength, setResolution (2048<->1024), zero
   refl.onBeforeRender(/** @type {any} */ (mockRenderer), scene, orthoCam);
   assert.equal(mockRenderer.clippingPlanes, clipRef);
   assert.equal(mockRenderer.clippingPlanes.length, 0);
-  assert.equal(mockRenderer._passes.length, 3, '1 scene reflection + 2 separable blur passes');
+  assert.equal(mockRenderer._passes.length, 8, '1 scene reflection + 7 Dual-Kawase pyramid passes');
   assert.ok(mockRenderer._passes.every((p) => p.clipCount === 0));
 
   const perspCam = new THREE.PerspectiveCamera(45, 1.6, 0.1, 1000);

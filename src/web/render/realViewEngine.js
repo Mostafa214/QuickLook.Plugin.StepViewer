@@ -22,13 +22,17 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     backdropStops: ['#c8d6e8', '#e6edf5', '#f8fafc', '#f8fafc'],
     floorFadeRgb: '248, 250, 252',
     reflectorColor: 0xf4f7fb,
-    reflectivity: 0.42,
-    floorBlur: 0.35,
-    shadowOpacity: 0.26,
-    exposure: 1.22,
-    keyMult: 1.42,
-    rimMult: 2.0,
-    ambientMult: 1.30,
+    reflectivity: 0.32,
+    floorBlur: 0.52,
+    fresnelF0: 0.10,
+    depthFalloff: 2.25,
+    floorGrainStrength: 0.03,
+    shadowOpacity: 0.24,
+    contactAoOpacity: 0.36,
+    exposure: 1.14,
+    keyMult: 1.16,
+    rimMult: 1.45,
+    ambientMult: 0.88,
     horizonTint: { cool: [0.36, 0.44, 0.56], warm: [0.56, 0.52, 0.46] },
     floorTint: [0.08, 0.10, 0.13],
     floorBounce: [0.16, 0.19, 0.24],
@@ -51,13 +55,17 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     backdropStops: ['#0a0d14', '#141a26', '#181f2c', '#181f2c'],
     floorFadeRgb: '24, 31, 44',
     reflectorColor: 0x64748b,
-    reflectivity: 0.36,
-    floorBlur: 0.38,
-    shadowOpacity: 0.42,
-    exposure: 1.24,
-    keyMult: 1.48,
-    rimMult: 2.25,
-    ambientMult: 1.18,
+    reflectivity: 0.34,
+    floorBlur: 0.48,
+    fresnelF0: 0.12,
+    depthFalloff: 2.15,
+    floorGrainStrength: 0.035,
+    shadowOpacity: 0.38,
+    contactAoOpacity: 0.48,
+    exposure: 1.16,
+    keyMult: 1.20,
+    rimMult: 1.55,
+    ambientMult: 0.78,
     horizonTint: { cool: [0.20, 0.32, 0.48], warm: [0.42, 0.32, 0.24] },
     floorTint: [0.025, 0.032, 0.048],
     floorBounce: [0.07, 0.09, 0.13],
@@ -81,13 +89,17 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     backdropStops: ['#0e1118', '#1b202b', '#242a36', '#1f2531'],
     floorFadeRgb: '31, 37, 49',
     reflectorColor: 0xdbe4f0,
-    reflectivity: 0.48,
-    floorBlur: 0.26,
-    shadowOpacity: 0.36,
-    exposure: 1.28,
-    keyMult: 1.55,
-    rimMult: 2.45,
-    ambientMult: 1.22,
+    reflectivity: 0.56,
+    floorBlur: 0.14,
+    fresnelF0: 0.24,
+    depthFalloff: 1.55,
+    floorGrainStrength: 0.01,
+    shadowOpacity: 0.34,
+    contactAoOpacity: 0.42,
+    exposure: 1.18,
+    keyMult: 1.24,
+    rimMult: 1.65,
+    ambientMult: 0.80,
     horizonTint: { cool: [0.38, 0.56, 0.78], warm: [0.76, 0.56, 0.38] },
     floorTint: [0.05, 0.06, 0.08],
     floorBounce: [0.14, 0.17, 0.22],
@@ -111,13 +123,17 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     backdropStops: ['#12100e', '#1e1a16', '#26211c', '#1a1714'],
     floorFadeRgb: '26, 23, 20',
     reflectorColor: 0xd6c7b2,
-    reflectivity: 0.38,
-    floorBlur: 0.42,
-    shadowOpacity: 0.40,
-    exposure: 1.24,
-    keyMult: 1.50,
-    rimMult: 2.15,
-    ambientMult: 1.18,
+    reflectivity: 0.30,
+    floorBlur: 0.58,
+    fresnelF0: 0.09,
+    depthFalloff: 2.40,
+    floorGrainStrength: 0.045,
+    shadowOpacity: 0.36,
+    contactAoOpacity: 0.46,
+    exposure: 1.16,
+    keyMult: 1.22,
+    rimMult: 1.50,
+    ambientMult: 0.78,
     horizonTint: { cool: [0.34, 0.44, 0.58], warm: [0.92, 0.64, 0.38] },
     floorTint: [0.055, 0.048, 0.042],
     floorBounce: [0.16, 0.12, 0.09],
@@ -141,13 +157,17 @@ export const REALVIEW_SCENE_PRESETS = Object.freeze({
     backdropStops: ['#e8edf2', '#f4f7fa', '#ffffff', '#ffffff'],
     floorFadeRgb: '255, 255, 255',
     reflectorColor: 0xffffff,
-    reflectivity: 0.34,
-    floorBlur: 0.32,
-    shadowOpacity: 0.22,
-    exposure: 1.18,
-    keyMult: 1.38,
-    rimMult: 1.85,
-    ambientMult: 1.34,
+    reflectivity: 0.28,
+    floorBlur: 0.50,
+    fresnelF0: 0.09,
+    depthFalloff: 2.35,
+    floorGrainStrength: 0.025,
+    shadowOpacity: 0.20,
+    contactAoOpacity: 0.32,
+    exposure: 1.12,
+    keyMult: 1.12,
+    rimMult: 1.38,
+    ambientMult: 0.92,
     horizonTint: { cool: [0.84, 0.88, 0.94], warm: [0.96, 0.94, 0.91] },
     floorTint: [0.38, 0.40, 0.44],
     floorBounce: [0.58, 0.60, 0.64],
@@ -303,7 +323,119 @@ export function buildProceduralHdrEquirectData(width, height, presetOrFlag) {
 }
 
 /**
- * Generate a PMREM environment texture from the 512x256 procedural studio dome.
+ * Build a pinch-free 3D studio lightbox scene for PMREMGenerator.fromScene().
+ * Places HDR emissive softbox panels, rim strips, bounce floor, and dark negative-fill
+ * gobos in 3D space so metallic curvatures reflect sharp studio light ribbons without
+ * equirectangular pole pinching.
+ * @param {string} presetId
+ */
+export function buildStudioPmremScene(presetId) {
+  const preset = resolveRealViewPreset(presetId);
+  const studioScene = new THREE.Scene();
+
+  const bgRgb = preset.domeTint || [0.06, 0.07, 0.09];
+  const bgColor = new THREE.Color().setRGB(bgRgb[0], bgRgb[1], bgRgb[2], THREE.LinearSRGBColorSpace);
+  studioScene.background = bgColor;
+
+  // Inner enclosure dome gives smooth ambient horizon/zenith wrap without pole artifacts
+  const domeGeom = new THREE.SphereGeometry(28, 24, 16);
+  const domeMat = new THREE.MeshBasicMaterial({
+    color: bgColor.clone().multiplyScalar(0.85),
+    side: THREE.BackSide
+  });
+  const domeMesh = new THREE.Mesh(domeGeom, domeMat);
+  domeMesh.name = 'studio_pmrem_dome';
+  studioScene.add(domeMesh);
+
+  // Soft bounce floor below origin
+  const bounceRgb = preset.floorBounce || preset.floorTint || [0.1, 0.12, 0.15];
+  const bounceGeom = new THREE.PlaneGeometry(36, 36);
+  bounceGeom.rotateX(-Math.PI / 2);
+  const bounceMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color().setRGB(bounceRgb[0], bounceRgb[1], bounceRgb[2], THREE.LinearSRGBColorSpace),
+    side: THREE.DoubleSide
+  });
+  const bounceFloor = new THREE.Mesh(bounceGeom, bounceMat);
+  bounceFloor.position.set(0, -6.5, 0);
+  bounceFloor.name = 'studio_pmrem_bounce_floor';
+  bounceFloor.userData.isStudioBounceFloor = true;
+  studioScene.add(bounceFloor);
+
+  // Helper to place an oriented rectangular light panel from equirectangular (u0, v0)
+  const addLightPanel = (box, radius, tag, idx) => {
+    const theta = (box.u0 - 0.5) * Math.PI * 2.0;
+    const phi = (1.0 - box.v0) * Math.PI;
+    const sinPhi = Math.sin(phi);
+    const x = radius * sinPhi * Math.sin(theta);
+    const y = radius * Math.cos(phi);
+    const z = radius * sinPhi * Math.cos(theta);
+
+    const w = Math.max(1.2, box.su * radius * 2.4);
+    const h = Math.max(0.45, box.sv * radius * 2.2);
+    const geom = new THREE.PlaneGeometry(w, h);
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color().setRGB(box.r, box.g, box.b, THREE.LinearSRGBColorSpace),
+      side: THREE.DoubleSide
+    });
+    const panel = new THREE.Mesh(geom, mat);
+    panel.position.set(x, y, z);
+    panel.lookAt(0, 0, 0);
+    panel.name = `${tag}_${idx}`;
+    panel.userData.isSoftboxPanel = true;
+    studioScene.add(panel);
+  };
+
+  for (let i = 0; i < preset.softboxes.length; i++) {
+    addLightPanel(preset.softboxes[i], 14.0, 'studio_softbox', i);
+  }
+  for (let i = 0; i < preset.rimStrips.length; i++) {
+    addLightPanel(preset.rimStrips[i], 13.0, 'studio_rim_strip', i);
+  }
+
+  // Dark negative-fill gobo absorbers carve crisp dark reflection bands into curved metals
+  const goboSpecs = [
+    { pos: [-11.5, 1.5, 0], size: [6.0, 9.0] },
+    { pos: [11.5, 1.2, -3.5], size: [5.5, 8.0] }
+  ];
+  const goboColor = preset.isLight ? 0x1a1f28 : 0x020305;
+  for (let i = 0; i < goboSpecs.length; i++) {
+    const g = goboSpecs[i];
+    const geom = new THREE.PlaneGeometry(g.size[0], g.size[1]);
+    const mat = new THREE.MeshBasicMaterial({ color: goboColor, side: THREE.DoubleSide });
+    const gobo = new THREE.Mesh(geom, mat);
+    gobo.position.set(g.pos[0], g.pos[1], g.pos[2]);
+    gobo.lookAt(0, 0, 0);
+    gobo.name = `studio_negative_fill_${i}`;
+    gobo.userData.isNegativeFillGobo = true;
+    studioScene.add(gobo);
+  }
+
+  return studioScene;
+}
+
+/**
+ * Dispose all geometries and materials inside a temporary studio PMREM scene.
+ * @param {THREE.Scene} studioScene
+ */
+function disposeStudioPmremScene(studioScene) {
+  studioScene.traverse((obj) => {
+    const mesh = /** @type {THREE.Mesh} */ (obj);
+    if (!mesh.isMesh) return;
+    if (mesh.geometry && typeof mesh.geometry.dispose === 'function') {
+      mesh.geometry.dispose();
+    }
+    if (mesh.material) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (m && typeof m.dispose === 'function') m.dispose();
+      }
+    }
+  });
+}
+
+/**
+ * Generate a PMREM environment texture from the geometric 3D studio lightbox scene
+ * (falling back cleanly to the 512x256 procedural equirectangular dome when unavailable).
  * @param {THREE.WebGLRenderer | null} renderer
  * @param {string | boolean} presetOrFlag
  */
@@ -313,9 +445,35 @@ export function generatePmremFromProceduralDome(renderer, presetOrFlag) {
   }
   const width = 512;
   const height = 256;
-  const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, presetOrFlag);
+  const presetId = typeof presetOrFlag === 'string'
+    ? presetOrFlag
+    : (presetOrFlag ? 'industrial_dark' : 'sw_studio_light');
 
   const pmrem = new THREE.PMREMGenerator(renderer);
+
+  if (typeof pmrem.fromScene === 'function' && renderer.capabilities && renderer.capabilities.isWebGL2) {
+    let studioScene = null;
+    try {
+      studioScene = buildStudioPmremScene(presetId);
+      const target = pmrem.fromScene(studioScene, 0.035);
+      disposeStudioPmremScene(studioScene);
+      pmrem.dispose();
+      if (target && target.texture) {
+        target.texture.userData = {
+          isHdrFloatDome: true,
+          isGeometricStudioPmrem: true,
+          domeWidth: width,
+          domeHeight: height,
+          presetId
+        };
+        return target.texture;
+      }
+    } catch (_) {
+      if (studioScene) disposeStudioPmremScene(studioScene);
+    }
+  }
+
+  const { floatData, byteData } = buildProceduralHdrEquirectData(width, height, presetOrFlag);
   pmrem.compileEquirectangularShader();
 
   const canUseFloat = Boolean(
@@ -339,7 +497,7 @@ export function generatePmremFromProceduralDome(renderer, presetOrFlag) {
           isHdrFloatDome: true,
           domeWidth: width,
           domeHeight: height,
-          presetId: typeof presetOrFlag === 'string' ? presetOrFlag : (presetOrFlag ? 'industrial_dark' : 'studio')
+          presetId
         };
         return target.texture;
       }
@@ -560,6 +718,7 @@ function snapshotOriginalMaterialAttrs(mat) {
  *   getDisplayMode?: () => string,
  *   getMaterialPipeline?: () => (any | null),
  *   onSsaoEvaluate?: () => void,
+ *   onRealViewToggled?: (active: boolean) => void,
  *   requestRender?: (frames?: number) => void
  * }} ctx
  */
@@ -598,6 +757,22 @@ export function createRealViewEngine(ctx) {
   let realViewFloorDisc = null;
   /** @type {THREE.Mesh | null} */
   let groundShadowPlane = null;
+  /** @type {THREE.Mesh | null} */
+  let bakedContactShadowPlane = null;
+  /** @type {THREE.WebGLRenderTarget | null} */
+  let contactAoTarget = null;
+  /** @type {THREE.WebGLRenderTarget | null} */
+  let contactAoTempTarget = null;
+  /** @type {THREE.ShaderMaterial | null} */
+  let contactAoHeightMat = null;
+  /** @type {THREE.ShaderMaterial | null} */
+  let contactAoBlurMat = null;
+  /** @type {THREE.PlaneGeometry | null} */
+  let contactAoQuadGeom = null;
+  /** @type {THREE.Scene | null} */
+  let contactAoBlurScene = null;
+  /** @type {THREE.OrthographicCamera | null} */
+  let contactAoBlurCam = null;
   let floorBaseRadius = 100;
 
   /** @type {THREE.Texture | null} */
@@ -741,8 +916,262 @@ export function createRealViewEngine(ctx) {
     return tex;
   }
 
+  function disposeBakedContactAo() {
+    const scene = ctx.getScene();
+    if (bakedContactShadowPlane) {
+      if (scene) scene.remove(bakedContactShadowPlane);
+      if (bakedContactShadowPlane.geometry) bakedContactShadowPlane.geometry.dispose();
+      if (bakedContactShadowPlane.material && !Array.isArray(bakedContactShadowPlane.material)) {
+        bakedContactShadowPlane.material.dispose();
+      }
+      bakedContactShadowPlane = null;
+    }
+    if (contactAoTarget) {
+      contactAoTarget.dispose();
+      contactAoTarget = null;
+    }
+    if (contactAoTempTarget) {
+      contactAoTempTarget.dispose();
+      contactAoTempTarget = null;
+    }
+    if (contactAoHeightMat) {
+      contactAoHeightMat.dispose();
+      contactAoHeightMat = null;
+    }
+    if (contactAoBlurMat) {
+      contactAoBlurMat.dispose();
+      contactAoBlurMat = null;
+    }
+    if (contactAoQuadGeom) {
+      contactAoQuadGeom.dispose();
+      contactAoQuadGeom = null;
+    }
+    contactAoBlurScene = null;
+    contactAoBlurCam = null;
+  }
+
+  /**
+   * Bake a static 512x512 ground contact AO shadow from underneath the model (0 ms/frame).
+   * Safe no-op in headless environments without WebGL2 render target support.
+   * @param {THREE.WebGLRenderer | null} renderer
+   * @param {THREE.Object3D | null} modelGroup
+   * @param {THREE.Box3 | null} box
+   * @param {{ position: THREE.Vector3, normal: THREE.Vector3, span: number }} frame
+   * @param {any} preset
+   */
+  function bakeGroundContactShadow(renderer, modelGroup, box, frame, preset) {
+    const scene = ctx.getScene();
+    if (!scene || !renderer || !modelGroup || !box || box.isEmpty()) return null;
+    if (
+      !renderer.capabilities?.isWebGL2 ||
+      typeof renderer.getRenderTarget !== 'function' ||
+      typeof renderer.setRenderTarget !== 'function' ||
+      typeof renderer.render !== 'function' ||
+      typeof THREE.WebGLRenderTarget !== 'function'
+    ) {
+      return null;
+    }
+
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 10);
+    const halfSpan = Math.max(frame.span * 0.9, maxDim * 0.9, 5.0);
+    const farDist = Math.max(maxDim * 0.65, 5.0);
+    const aoRes = 512;
+
+    if (!contactAoTarget) {
+      contactAoTarget = new THREE.WebGLRenderTarget(aoRes, aoRes, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        depthBuffer: true,
+        stencilBuffer: false
+      });
+    }
+    if (!contactAoTempTarget) {
+      contactAoTempTarget = new THREE.WebGLRenderTarget(aoRes, aoRes, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        depthBuffer: false,
+        stencilBuffer: false
+      });
+    }
+    if (!contactAoHeightMat) {
+      contactAoHeightMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uFloorOrigin: { value: new THREE.Vector3() },
+          uFloorNormal: { value: new THREE.Vector3(0, 1, 0) },
+          uMaxHeight: { value: farDist }
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 uFloorOrigin;
+          uniform vec3 uFloorNormal;
+          uniform float uMaxHeight;
+          varying vec3 vWorldPos;
+          void main() {
+            float h = max(0.0, dot(vWorldPos - uFloorOrigin, normalize(uFloorNormal)));
+            float ao = pow(clamp(1.0 - h / max(uMaxHeight, 0.001), 0.0, 1.0), 1.65);
+            gl_FragColor = vec4(ao, ao, ao, 1.0);
+          }
+        `,
+        side: THREE.DoubleSide,
+        depthWrite: true,
+        depthTest: true,
+        toneMapped: false
+      });
+    }
+    if (!contactAoBlurMat || !contactAoBlurScene || !contactAoBlurCam) {
+      contactAoQuadGeom = new THREE.PlaneGeometry(2, 2);
+      contactAoBlurCam = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
+      contactAoBlurMat = new THREE.ShaderMaterial({
+        uniforms: {
+          tSource: { value: contactAoTarget.texture },
+          uTexelSize: { value: new THREE.Vector2(1.0 / aoRes, 1.0 / aoRes) },
+          uDirection: { value: new THREE.Vector2(1, 0) }
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = vec4(position.xy, 0.0, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform sampler2D tSource;
+          uniform vec2 uTexelSize;
+          uniform vec2 uDirection;
+          varying vec2 vUv;
+          void main() {
+            vec2 s1 = uDirection * uTexelSize * 2.2;
+            vec2 s2 = uDirection * uTexelSize * 5.2;
+            vec4 sum = texture2D(tSource, clamp(vUv, vec2(0.001), vec2(0.999))) * 0.227027;
+            sum += texture2D(tSource, clamp(vUv + s1, vec2(0.001), vec2(0.999))) * 0.316216;
+            sum += texture2D(tSource, clamp(vUv - s1, vec2(0.001), vec2(0.999))) * 0.316216;
+            sum += texture2D(tSource, clamp(vUv + s2, vec2(0.001), vec2(0.999))) * 0.070270;
+            sum += texture2D(tSource, clamp(vUv - s2, vec2(0.001), vec2(0.999))) * 0.070270;
+            gl_FragColor = sum;
+          }
+        `,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false
+      });
+      contactAoBlurScene = new THREE.Scene();
+      contactAoBlurScene.add(new THREE.Mesh(contactAoQuadGeom, contactAoBlurMat));
+    }
+
+    const bakeCam = new THREE.OrthographicCamera(
+      -halfSpan,
+      halfSpan,
+      halfSpan,
+      -halfSpan,
+      0.001,
+      farDist
+    );
+    const upCand = Math.abs(frame.normal.y) > 0.9 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0);
+    bakeCam.up.copy(upCand);
+    bakeCam.position.copy(frame.position).addScaledVector(frame.normal, -0.01);
+    const lookTarget = frame.position.clone().addScaledVector(frame.normal, 1.0);
+    bakeCam.lookAt(lookTarget);
+    bakeCam.updateMatrixWorld(true);
+    bakeCam.updateProjectionMatrix();
+
+    contactAoHeightMat.uniforms.uFloorOrigin.value.copy(frame.position);
+    contactAoHeightMat.uniforms.uFloorNormal.value.copy(frame.normal);
+    contactAoHeightMat.uniforms.uMaxHeight.value = farDist;
+
+    const prevRT = renderer.getRenderTarget();
+    const prevOverride = scene.overrideMaterial;
+    const prevBg = scene.background;
+    const canManageClear = typeof renderer.getClearColor === 'function' &&
+      typeof renderer.getClearAlpha === 'function' &&
+      typeof renderer.setClearColor === 'function';
+    const prevClearColor = canManageClear ? new THREE.Color() : null;
+    const prevClearAlpha = canManageClear ? renderer.getClearAlpha() : 1;
+    if (canManageClear && prevClearColor) renderer.getClearColor(prevClearColor);
+
+    /** @type {Array<{ obj: THREE.Object3D, visible: boolean }>} */
+    const hidden = [];
+    for (let i = 0; i < scene.children.length; i++) {
+      const ch = scene.children[i];
+      if (!ch || ch === modelGroup || !ch.visible) continue;
+      hidden.push({ obj: ch, visible: ch.visible });
+      ch.visible = false;
+    }
+
+    try {
+      scene.background = null;
+      scene.overrideMaterial = contactAoHeightMat;
+      renderer.setRenderTarget(contactAoTarget);
+      if (canManageClear) renderer.setClearColor(0x000000, 0);
+      if (typeof renderer.clear === 'function') renderer.clear(true, true, false);
+      renderer.render(scene, bakeCam);
+
+      scene.overrideMaterial = null;
+
+      // 2-pass separable Gaussian blur for soft grounded contact penumbra
+      contactAoBlurMat.uniforms.tSource.value = contactAoTarget.texture;
+      contactAoBlurMat.uniforms.uDirection.value.set(1, 0);
+      renderer.setRenderTarget(contactAoTempTarget);
+      renderer.render(contactAoBlurScene, contactAoBlurCam);
+
+      contactAoBlurMat.uniforms.tSource.value = contactAoTempTarget.texture;
+      contactAoBlurMat.uniforms.uDirection.value.set(0, 1);
+      renderer.setRenderTarget(contactAoTarget);
+      renderer.render(contactAoBlurScene, contactAoBlurCam);
+    } finally {
+      scene.overrideMaterial = prevOverride;
+      scene.background = prevBg;
+      if (canManageClear && prevClearColor) renderer.setClearColor(prevClearColor, prevClearAlpha);
+      for (let i = 0; i < hidden.length; i++) {
+        hidden[i].obj.visible = hidden[i].visible;
+      }
+      renderer.setRenderTarget(prevRT);
+    }
+
+    const aoOpacity = typeof preset.contactAoOpacity === 'number' ? preset.contactAoOpacity : 0.42;
+    if (!bakedContactShadowPlane) {
+      const aoGeom = new THREE.PlaneGeometry(halfSpan * 2, halfSpan * 2);
+      const aoMat = new THREE.MeshBasicMaterial({
+        color: 0x05070c,
+        alphaMap: contactAoTarget.texture,
+        transparent: true,
+        opacity: aoOpacity,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        toneMapped: false
+      });
+      bakedContactShadowPlane = new THREE.Mesh(aoGeom, aoMat);
+      bakedContactShadowPlane.name = 'realview_baked_contact_ao';
+      bakedContactShadowPlane.renderOrder = 3;
+      scene.add(bakedContactShadowPlane);
+    } else {
+      if (bakedContactShadowPlane.geometry) bakedContactShadowPlane.geometry.dispose();
+      bakedContactShadowPlane.geometry = new THREE.PlaneGeometry(halfSpan * 2, halfSpan * 2);
+      const aoMat = /** @type {THREE.MeshBasicMaterial} */ (bakedContactShadowPlane.material);
+      aoMat.alphaMap = contactAoTarget.texture;
+      aoMat.opacity = aoOpacity;
+      aoMat.needsUpdate = true;
+    }
+
+    // Align plane basis 1:1 with bakeCam so footprint matches without UV mirroring across all Up-Axes
+    bakedContactShadowPlane.quaternion.copy(bakeCam.quaternion);
+    bakedContactShadowPlane.position.copy(frame.position).addScaledVector(frame.normal, -0.008);
+    bakedContactShadowPlane.visible = true;
+    return bakedContactShadowPlane;
+  }
+
   function disposeFloor() {
     const scene = ctx.getScene();
+    disposeBakedContactAo();
     if (groundShadowPlane) {
       if (scene) scene.remove(groundShadowPlane);
       if (groundShadowPlane.geometry) groundShadowPlane.geometry.dispose();
@@ -803,17 +1232,38 @@ export function createRealViewEngine(ctx) {
 
     floorBaseRadius = Math.max(frame.span * 5.5, maxDim * 5.5, 60);
 
-    // 1. Real-Time Planar Floor Reflection (zero per-frame clippingPlanes mutation + Kawase roughness blur)
+    // Aspect-matched reflection target avoids non-uniform texel stretch in Orthographic mode
+    let reflW = 1024;
+    let reflH = 1024;
+    if (renderer && typeof renderer.getSize === 'function') {
+      const sz = new THREE.Vector2();
+      renderer.getSize(sz);
+      if (sz.x > 0 && sz.y > 0) {
+        const aspect = Math.max(0.5, Math.min(2.5, sz.x / sz.y));
+        if (aspect >= 1) {
+          reflW = 1024;
+          reflH = Math.max(256, Math.round(1024 / aspect));
+        } else {
+          reflH = 1024;
+          reflW = Math.max(256, Math.round(1024 * aspect));
+        }
+      }
+    }
+
+    // 1. Real-Time Depth-Driven Dual-Kawase Fresnel Planar Reflection
     const refGeom = new THREE.CircleGeometry(floorBaseRadius, 64);
     realViewReflector = new Reflector(refGeom, {
       clipBias: 0.002,
-      textureWidth: 1024,
-      textureHeight: 1024,
+      textureWidth: reflW,
+      textureHeight: reflH,
       color: preset.reflectorColor,
       fadeStart: maxDim * 0.25,
       fadeEnd: floorBaseRadius * 0.82,
       reflectivity: getEffectiveReflectivity(preset),
       blurStrength: getEffectiveFloorBlur(preset),
+      fresnelF0: preset.fresnelF0,
+      depthFalloff: preset.depthFalloff,
+      floorGrainStrength: preset.floorGrainStrength,
       verticalFadeHeight: maxDim * 2.5
     });
     realViewReflector.quaternion.setFromUnitVectors(_vecZ, frame.normal);
@@ -841,7 +1291,10 @@ export function createRealViewEngine(ctx) {
     realViewFloorDisc.name = 'realview_floor_disc';
     scene.add(realViewFloorDisc);
 
-    // 3. Unified Ground Contact Shadow receiving directional keyLight
+    // 3. Baked Ground Contact AO (512x512 blurred height-proximity shadow, 0 ms/frame)
+    bakeGroundContactShadow(renderer, modelGroup, box, frame, preset);
+
+    // 4. Unified Ground Contact Shadow receiving directional keyLight
     const planeGeom = new THREE.PlaneGeometry(floorBaseRadius * 1.8, floorBaseRadius * 1.8);
     planeGeom.rotateX(-Math.PI / 2);
     const planeMat = new THREE.ShadowMaterial({
@@ -853,7 +1306,7 @@ export function createRealViewEngine(ctx) {
     groundShadowPlane.quaternion.copy(frame.quaternion);
     groundShadowPlane.position.copy(frame.position).addScaledVector(frame.normal, -0.005);
     groundShadowPlane.receiveShadow = true;
-    groundShadowPlane.renderOrder = 3;
+    groundShadowPlane.renderOrder = 4;
     groundShadowPlane.name = 'realview_ground_shadow_plane';
     scene.add(groundShadowPlane);
 
@@ -901,9 +1354,14 @@ export function createRealViewEngine(ctx) {
       groundShadowPlane.scale.set(scaleRatio, 1, scaleRatio);
     }
 
+    const renderer = ctx.getRenderer();
+    if (isRealViewActive && modelGroup && modelGroup.children.length > 0) {
+      const preset = resolveRealViewPreset(activeRealViewScene, store.get('theme') === 'light');
+      bakeGroundContactShadow(renderer, modelGroup, box, frame, preset);
+    }
+
     applyEnvironmentAndLightRotation();
 
-    const renderer = ctx.getRenderer();
     if (renderer && renderer.shadowMap) renderer.shadowMap.needsUpdate = true;
     requestRender(2);
     return true;
@@ -956,6 +1414,11 @@ export function createRealViewEngine(ctx) {
     const baseMetalness = origAttrs.metalness;
     const triSurface = physMat.userData?.triplanarMicroSurface;
     const presetName = String(body?.materialPreset || '');
+    const hsl = { h: 0, s: 0, l: 0 };
+    if (physMat.color && typeof physMat.color.getHSL === 'function') {
+      physMat.color.getHSL(hsl, THREE.SRGBColorSpace);
+    }
+    const isNeutralDefault = hsl.s < 0.22;
 
     if (opacity < 0.99) {
       physMat.ior = 1.49;
@@ -963,10 +1426,10 @@ export function createRealViewEngine(ctx) {
       physMat.clearcoat = 0.85;
       physMat.clearcoatRoughness = Math.min(origAttrs.clearcoatRoughness || 0.08, 0.12);
       physMat.envMapIntensity = isCustom ? 2.2 : 2.3;
-    } else if (!isCustom || baseMetalness >= 0.5) {
+    } else if (isCustom ? baseMetalness >= 0.5 : isNeutralDefault) {
       if (!isCustom) {
-        physMat.metalness = 0.65;
-        physMat.roughness = 0.18;
+        physMat.metalness = 0.72;
+        physMat.roughness = 0.22;
       }
       physMat.clearcoat = 0.14;
       physMat.clearcoatRoughness = 0.18;
@@ -988,6 +1451,14 @@ export function createRealViewEngine(ctx) {
         // no tangent attribute exists; on UV-less CAD B-Rep/STL meshes T=B=0 -> normalize(0)=NaN -> black model!
         physMat.anisotropy = 0.0;
       }
+    } else if (!isCustom) {
+      // Saturated colored default CAD parts: crisp painted/polymer dielectric (never chrome-tinted)
+      physMat.metalness = 0.08;
+      physMat.roughness = 0.28;
+      physMat.clearcoat = 0.38;
+      physMat.clearcoatRoughness = 0.14;
+      physMat.envMapIntensity = 1.85;
+      physMat.anisotropy = 0.0;
     } else {
       physMat.sheen = 0.18;
       physMat.sheenRoughness = 0.55;
@@ -1320,6 +1791,7 @@ export function createRealViewEngine(ctx) {
     }
 
     if (ctx.onSsaoEvaluate) ctx.onSsaoEvaluate();
+    if (typeof ctx.onRealViewToggled === 'function') ctx.onRealViewToggled(Boolean(isRealViewActive));
     store.emit('realViewSceneChanged', { presetId: activeRealViewScene });
     requestRender(3);
     return Boolean(isRealViewActive);
@@ -1678,8 +2150,10 @@ export function createRealViewEngine(ctx) {
       realViewReflector,
       realViewFloorDisc,
       groundShadowPlane,
+      bakedContactShadowPlane,
       realViewBackdropTex
     }),
+    applyPhysicalPbrTuning,
     dispose
   };
 }

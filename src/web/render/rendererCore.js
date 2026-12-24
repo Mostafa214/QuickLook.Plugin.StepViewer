@@ -462,6 +462,9 @@ export function createRendererCore(options = {}) {
       const props = store.get('modelPhysicalProps');
       ssaoPipeline.evaluateAutoSsao(props ? props.triangles || 0 : 0, realViewEngine.isActive());
     },
+    onRealViewToggled: () => {
+      setEdgeStyle(currentEdgeStyle);
+    },
     requestRender
   });
 
@@ -478,7 +481,7 @@ export function createRendererCore(options = {}) {
       if (!scene) return;
       const isLight = store.get('theme') === 'light';
       const isHlr = mode === 'hlr';
-      const rvFloorNames = ['realview_floor_disc', 'realview_ground_shadow_plane', 'realview_floor_reflector'];
+      const rvFloorNames = ['realview_floor_disc', 'realview_ground_shadow_plane', 'realview_floor_reflector', 'realview_baked_contact_ao'];
       for (const nm of rvFloorNames) {
         const obj = scene.getObjectByName(nm);
         if (obj) obj.visible = realViewEngine.isActive() && !isHlr;
@@ -711,7 +714,8 @@ export function createRendererCore(options = {}) {
       } else {
         const lum = computeBodyLuminance(b);
         b.edgesMat.color.setHex(lum < 0.24 ? 0xdbeafe : 0x0f172a);
-        b.edgesMat.opacity = b.isGhosted ? 0.45 : 0.85;
+        const rvSoft = Boolean(realViewEngine && realViewEngine.isActive());
+        b.edgesMat.opacity = b.isGhosted ? (rvSoft ? 0.25 : 0.45) : (rvSoft ? 0.40 : 0.85);
       }
       b.edgesMat.needsUpdate = true;
     }
@@ -1519,7 +1523,7 @@ export function createRendererCore(options = {}) {
     }
     if (renderer.shadowMap) {
       renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type = THREE.PCFShadowMap;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = true;
     }

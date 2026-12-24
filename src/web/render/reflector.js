@@ -1,12 +1,14 @@
 /**
- * QuickLook CAD Studio v4 - Planar Floor Reflector (ES module, Three.js 0.187.0)
+ * QuickLook CAD Studio v4.6.6 - Depth-Driven Dual-Kawase Fresnel Planar Reflector (Three.js 0.187.0)
  *
- * Improvements over legacy vendor Reflector:
- * - Zero per-frame mutation of renderer.clippingPlanes (0->1->0) for orthographic cameras:
- *   uses a persistent THREE.Plane + shader uniform updated in-place -> zero per-frame shader recompiles.
- * - Vertical fade computed from world-space height above floor plane (never screen-space projUv.y).
- * - Uses Three.js r187 outputColorSpace / colorSpace (no deprecated outputEncoding).
- * - Supports in-place transform & fade updates without reallocating geometry.
+ * - Attaches a DepthTexture to the full-res reflection target to compute true optical travel
+ *   distance above the floor plane (crisp base seam, progressive upward blur & exponential fade).
+ * - Uses physical Schlick Fresnel (uFresnelF0) capped at 0.78 alpha so even glossy showroom
+ *   presets stay unmistakably distinct from the real 3D geometry.
+ * - 3-tier Dual-Kawase blur pyramid (full -> half -> quarter -> eighth + separable soften)
+ *   for silky studio satin reflections without blocky texels.
+ * - Zero per-frame mutation of renderer.clippingPlanes length for orthographic cameras.
+ * - Hides edge overlays, viewport helpers, floor siblings, and baked contact AO during reflection.
  */
 
 import * as THREE from 'three';
@@ -22,6 +24,9 @@ import * as THREE from 'three';
  * @property {number} [reflectivity]
  * @property {number} [verticalFadeHeight]
  * @property {number} [blurStrength]
+ * @property {number} [fresnelF0]
+ * @property {number} [depthFalloff]
+ * @property {number} [floorGrainStrength]
  * @property {typeof ReflectorShader} [shader]
  */
 
@@ -30,11 +35,23 @@ export const ReflectorShader = {
     color: { value: null },
     tDiffuse: { value: null },
     tBlurred: { value: null },
+    tBlurWide: { value: null },
+    tDepth: { value: null },
+    uHasDepthTex: { value: 0.0 },
+    uCameraNear: { value: 0.1 },
+    uCameraFar: { value: 1000.0 },
+    uIsOrtho: { value: 1.0 },
+    uVirtualCamPos: { value: new THREE.Vector3(0, -100, 100) },
+    uVirtualViewMatrix: { value: new THREE.Matrix4() },
+    uVirtualInvProj: { value: new THREE.Matrix4() },
     textureMatrix: { value: null },
     uBlurStrength: { value: 0.35 },
     uFadeStart: { value: 0.0 },
     uFadeEnd: { value: 500.0 },
     uReflectivity: { value: 0.42 },
+    uFresnelF0: { value: 0.12 },
+    uDepthFalloff: { value: 2.1 },
+    uFloorGrainStrength: { value: 0.03 },
     uFloorOrigin: { value: new THREE.Vector3(0, 0, 0) },
     uFloorNormal: { value: new THREE.Vector3(0, 1, 0) },
     uCameraPos: { value: new THREE.Vector3(0, 100, 100) },
@@ -61,10 +78,22 @@ export const ReflectorShader = {
     uniform vec3 color;
     uniform sampler2D tDiffuse;
     uniform sampler2D tBlurred;
+    uniform sampler2D tBlurWide;
+    uniform sampler2D tDepth;
+    uniform float uHasDepthTex;
+    uniform float uCameraNear;
+    uniform float uCameraFar;
+    uniform float uIsOrtho;
+    uniform vec3 uVirtualCamPos;
+    uniform mat4 uVirtualViewMatrix;
+    uniform mat4 uVirtualInvProj;
     uniform float uBlurStrength;
     uniform float uFadeStart;
     uniform float uFadeEnd;
     uniform float uReflectivity;
+    uniform float uFresnelF0;
+    uniform float uDepthFalloff;
+    uniform float uFloorGrainStrength;
     uniform vec3 uFloorOrigin;
     uniform vec3 uFloorNormal;
     uniform vec3 uCameraPos;
@@ -74,11 +103,17 @@ export const ReflectorShader = {
     varying vec3 vWorldPos;
     varying float vHeightAboveFloor;
 
+    float linearizeDepth(float d) {
+      if (uIsOrtho > 0.5) {
+        return mix(uCameraNear, uCameraFar, d);
+      }
+      float z = d * 2.0 - 1.0;
+      return (2.0 * uCameraNear * uCameraFar) / max(uCameraFar + uCameraNear - z * (uCameraFar - uCameraNear), 1e-4);
+    }
+
     void main() {
       float wSafe = max(abs(vUv.w), 1e-5);
       vec2 projUv = clamp(vUv.xy / wSafe, vec2(0.001), vec2(0.999));
-      vec4 crisp = texture2D(tDiffuse, projUv);
-      vec4 blurred = texture2D(tBlurred, projUv);
 
       // World-space radial distance from floor origin along the reflector plane
       vec3 floorN = normalize(uFloorNormal);
@@ -88,26 +123,63 @@ export const ReflectorShader = {
       float radialDist = length(planarOffset);
       float radialFade = 1.0 - smoothstep(uFadeStart, max(uFadeEnd, uFadeStart + 0.001), radialDist);
 
-      // Progressive satin floor blur driven by height above floor and radial distance
+      // Subtle world-space micro-satin floor grain breaks synthetic flatness on satin floors
+      float grain = fract(sin(dot(floor(vWorldPos.xz * 6.0 + vWorldPos.y * 2.0), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+      float grainJitter = grain * uFloorGrainStrength * clamp(uBlurStrength, 0.0, 1.0);
+      vec2 sampleUv = clamp(projUv + vec2(grainJitter * 0.004, grainJitter * 0.003), vec2(0.001), vec2(0.999));
+
+      // True depth-based optical travel distance above the floor plane
+      float opticalHeight = max(vHeightAboveFloor, radialDist * 0.45);
+      if (uHasDepthTex > 0.5) {
+        float reflRawDepth = texture2D(tDepth, projUv).r;
+        if (reflRawDepth < 0.99995) {
+          vec4 floorViewPos4 = uVirtualViewMatrix * vec4(vWorldPos, 1.0);
+          float floorViewDist = uIsOrtho > 0.5
+            ? max(0.0, -floorViewPos4.z)
+            : length(vWorldPos - uVirtualCamPos);
+          float reflViewDist = linearizeDepth(reflRawDepth);
+
+          vec4 reflNdc = vec4(projUv * 2.0 - 1.0, reflRawDepth * 2.0 - 1.0, 1.0);
+          vec4 reflViewPos4 = uVirtualInvProj * reflNdc;
+          if (abs(reflViewPos4.w) > 1e-5) {
+            vec3 reflViewPos = reflViewPos4.xyz / reflViewPos4.w;
+            opticalHeight = max(0.0, length(reflViewPos - floorViewPos4.xyz));
+          } else {
+            opticalHeight = max(0.0, reflViewDist - floorViewDist);
+          }
+        }
+      }
+
       float heightScale = max(uVerticalFadeHeight, 1.0);
-      float distFromOriginHeight = clamp(radialDist / heightScale, 0.0, 1.0);
-      float heightProgress = clamp(max(vHeightAboveFloor / heightScale, distFromOriginHeight), 0.0, 1.0);
-      float blurBlend = clamp(uBlurStrength * mix(0.28, 1.0, smoothstep(0.0, 1.0, heightProgress)), 0.0, 1.0);
-      vec4 base = mix(crisp, blurred, blurBlend);
+      float heightProgress = clamp(opticalHeight / heightScale, 0.0, 1.0);
+      float heightFade = exp(-heightProgress * uDepthFalloff);
+
+      // 3-tier Dual-Kawase blend: razor-sharp base seam -> silky wide upward satin blur
+      float blurT = clamp(uBlurStrength * mix(0.22, 1.0, smoothstep(0.0, 0.85, heightProgress)), 0.0, 1.0);
+      vec4 crisp = texture2D(tDiffuse, sampleUv);
+      vec4 midBlur = texture2D(tBlurred, sampleUv);
+      vec4 wideBlur = texture2D(tBlurWide, sampleUv);
+      vec4 base = blurT < 0.5
+        ? mix(crisp, midBlur, blurT * 2.0)
+        : mix(midBlur, wideBlur, (blurT - 0.5) * 2.0);
 
       // Reflect ONLY actual model pixels (background was cleared to alpha=0 during reflector pass)
       float reflCoverage = clamp(base.a, 0.0, 1.0);
       if (reflCoverage <= 0.002) discard;
       vec3 unpremulRgb = base.rgb / max(reflCoverage, 0.002);
 
-      // World-space vertical/height fade relative to floor plane (screen-space independent)
-      float camHeightAboveFloor = max(0.0, dot(uCameraPos - uFloorOrigin, floorN));
-      float heightRatio = clamp(camHeightAboveFloor / heightScale, 0.0, 1.0);
-      float verticalFalloff = mix(1.0, 0.28, smoothstep(0.0, 1.0, distFromOriginHeight))
-                            * mix(0.65, 1.0, smoothstep(0.0, 0.35, heightRatio));
+      // Physical Schlick Fresnel (grazing angles reflect stronger, steep top-down weakens smoothly)
+      vec3 viewToCam = normalize(uCameraPos - vWorldPos);
+      float NoV = clamp(abs(dot(floorN, viewToCam)), 0.0, 1.0);
+      float fresnel = clamp(uFresnelF0 + (1.0 - uFresnelF0) * pow(1.0 - NoV, 4.0), 0.0, 1.0);
 
-      float alpha = clamp(reflCoverage * radialFade * radialFade * verticalFalloff * uReflectivity, 0.0, 0.92);
-      vec3 tinted = mix(unpremulRgb, unpremulRgb * color, 0.22);
+      float alpha = clamp(
+        reflCoverage * fresnel * heightFade * radialFade * radialFade * uReflectivity,
+        0.0,
+        0.78
+      );
+      vec3 grainTint = vec3(1.0 + grainJitter * 0.65);
+      vec3 tinted = mix(unpremulRgb, unpremulRgb * color, 0.22) * grainTint;
 
       gl_FragColor = vec4(tinted, alpha);
       #include <tonemapping_fragment>
@@ -124,15 +196,30 @@ const REFLECTOR_BLUR_VERTEX_SHADER = /* glsl */ `
   }
 `;
 
+// Mode 0: Dual-Kawase 4-tap half-pixel downsample
+// Mode 1: Separable 5-tap Gaussian soften
 const REFLECTOR_BLUR_FRAGMENT_SHADER = /* glsl */ `
   uniform sampler2D tSource;
   uniform vec2 uTexelSize;
   uniform vec2 uDirection;
   uniform float uBlurStrength;
+  uniform float uMode;
+  uniform float uSpread;
   varying vec2 vUv;
 
   void main() {
-    float radius = 0.75 + clamp(uBlurStrength, 0.0, 1.0) * 3.75;
+    if (uMode < 0.5) {
+      vec2 halfPixel = uTexelSize * (0.5 + clamp(uSpread, 0.5, 2.5) * 0.5);
+      vec4 sum = texture2D(tSource, clamp(vUv, vec2(0.001), vec2(0.999))) * 4.0;
+      sum += texture2D(tSource, clamp(vUv - halfPixel, vec2(0.001), vec2(0.999)));
+      sum += texture2D(tSource, clamp(vUv + halfPixel, vec2(0.001), vec2(0.999)));
+      sum += texture2D(tSource, clamp(vUv + vec2(halfPixel.x, -halfPixel.y), vec2(0.001), vec2(0.999)));
+      sum += texture2D(tSource, clamp(vUv + vec2(-halfPixel.x, halfPixel.y), vec2(0.001), vec2(0.999)));
+      gl_FragColor = sum * 0.125;
+      return;
+    }
+
+    float radius = (0.75 + clamp(uBlurStrength, 0.0, 1.0) * 2.75) * max(uSpread, 0.5);
     vec2 step1 = uDirection * uTexelSize * (1.3846153846 * radius);
     vec2 step2 = uDirection * uTexelSize * (3.2307692308 * radius);
 
@@ -147,6 +234,21 @@ const REFLECTOR_BLUR_FRAGMENT_SHADER = /* glsl */ `
 `;
 
 const NON_CLIPPING_CONSTANT = 1e9;
+
+/**
+ * Safely dispose a WebGLRenderTarget and any attached DepthTexture.
+ * @param {THREE.WebGLRenderTarget | null} rt
+ */
+function disposeTargetWithDepth(rt) {
+  if (!rt) return;
+  if (rt.depthTexture && typeof rt.depthTexture.dispose === 'function') {
+    rt.depthTexture.dispose();
+    rt.depthTexture = null;
+  }
+  if (typeof rt.dispose === 'function') {
+    rt.dispose();
+  }
+}
 
 export class Reflector extends THREE.Mesh {
   /**
@@ -170,6 +272,9 @@ export class Reflector extends THREE.Mesh {
     const fadeStart = options.fadeStart !== undefined ? options.fadeStart : 0.0;
     const fadeEnd = options.fadeEnd !== undefined ? options.fadeEnd : 500.0;
     const reflectivity = options.reflectivity !== undefined ? options.reflectivity : 0.42;
+    const fresnelF0 = options.fresnelF0 !== undefined ? options.fresnelF0 : 0.12;
+    const depthFalloff = options.depthFalloff !== undefined ? options.depthFalloff : 2.1;
+    const floorGrainStrength = options.floorGrainStrength !== undefined ? options.floorGrainStrength : 0.03;
     let blurStrength = options.blurStrength !== undefined
       ? Math.max(0.0, Math.min(1.0, Number(options.blurStrength)))
       : 0.35;
@@ -185,9 +290,6 @@ export class Reflector extends THREE.Mesh {
      * eliminating per-frame shader recompilations.
      */
     const persistentOrthoClipPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), NON_CLIPPING_CONSTANT);
-    /**
-     * Mirror uniform for shaders that opt into uniform-based reflection clipping.
-     */
     const clipPlaneUniform = { value: new THREE.Vector4(0, 1, 0, NON_CLIPPING_CONSTANT) };
 
     const normal = new THREE.Vector3();
@@ -209,6 +311,7 @@ export class Reflector extends THREE.Mesh {
     const textureMatrix = new THREE.Matrix4();
     const virtualPerspCamera = new THREE.PerspectiveCamera();
     const virtualOrthoCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1000, 1000);
+    const virtualInvProj = new THREE.Matrix4();
 
     /**
      * @param {number} w
@@ -216,13 +319,26 @@ export class Reflector extends THREE.Mesh {
      * @param {boolean} withDepth
      */
     const createReflectorTarget = (w, h, withDepth) => {
+      /** @type {THREE.DepthTexture | null} */
+      let depthTexture = null;
+      if (withDepth && typeof THREE.DepthTexture === 'function') {
+        try {
+          depthTexture = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
+          depthTexture.format = THREE.DepthFormat;
+          depthTexture.minFilter = THREE.NearestFilter;
+          depthTexture.magFilter = THREE.NearestFilter;
+        } catch (_) {
+          depthTexture = null;
+        }
+      }
       const rt = new THREE.WebGLRenderTarget(w, h, {
         minFilter: THREE.LinearFilter,
         magFilter: THREE.LinearFilter,
         format: THREE.RGBAFormat,
         type: THREE.HalfFloatType,
         depthBuffer: withDepth,
-        stencilBuffer: false
+        stencilBuffer: false,
+        ...(depthTexture ? { depthTexture } : {})
       });
       if (!THREE.MathUtils.isPowerOfTwo(w) || !THREE.MathUtils.isPowerOfTwo(h)) {
         rt.texture.generateMipmaps = false;
@@ -230,9 +346,22 @@ export class Reflector extends THREE.Mesh {
       return rt;
     };
 
+    const mipSizes = (w, h) => ({
+      w1: Math.max(1, w >> 1),
+      h1: Math.max(1, h >> 1),
+      w2: Math.max(1, w >> 2),
+      h2: Math.max(1, h >> 2),
+      w3: Math.max(1, w >> 3),
+      h3: Math.max(1, h >> 3)
+    });
+
+    let sizes = mipSizes(currentWidth, currentHeight);
     let renderTarget = createReflectorTarget(currentWidth, currentHeight, true);
-    let blurTempTarget = createReflectorTarget(currentWidth, currentHeight, false);
-    let blurRenderTarget = createReflectorTarget(currentWidth, currentHeight, false);
+    let blurMip1 = createReflectorTarget(sizes.w1, sizes.h1, false);
+    let blurMidTemp = createReflectorTarget(sizes.w2, sizes.h2, false);
+    let blurRenderTarget = createReflectorTarget(sizes.w2, sizes.h2, false);
+    let blurWideTemp = createReflectorTarget(sizes.w3, sizes.h3, false);
+    let blurWideTarget = createReflectorTarget(sizes.w3, sizes.h3, false);
 
     const blurQuadGeom = new THREE.PlaneGeometry(2, 2);
     const blurCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
@@ -241,7 +370,9 @@ export class Reflector extends THREE.Mesh {
         tSource: { value: renderTarget.texture },
         uTexelSize: { value: new THREE.Vector2(1.0 / currentWidth, 1.0 / currentHeight) },
         uDirection: { value: new THREE.Vector2(1, 0) },
-        uBlurStrength: { value: blurStrength }
+        uBlurStrength: { value: blurStrength },
+        uMode: { value: 0.0 },
+        uSpread: { value: 1.0 }
       },
       vertexShader: REFLECTOR_BLUR_VERTEX_SHADER,
       fragmentShader: REFLECTOR_BLUR_FRAGMENT_SHADER,
@@ -262,18 +393,24 @@ export class Reflector extends THREE.Mesh {
 
     material.uniforms.tDiffuse.value = renderTarget.texture;
     if (material.uniforms.tBlurred) material.uniforms.tBlurred.value = blurRenderTarget.texture;
+    if (material.uniforms.tBlurWide) material.uniforms.tBlurWide.value = blurWideTarget.texture;
+    if (material.uniforms.tDepth) material.uniforms.tDepth.value = renderTarget.depthTexture || null;
+    if (material.uniforms.uHasDepthTex) material.uniforms.uHasDepthTex.value = renderTarget.depthTexture ? 1.0 : 0.0;
     if (material.uniforms.uBlurStrength) material.uniforms.uBlurStrength.value = blurStrength;
     material.uniforms.color.value = color;
     material.uniforms.textureMatrix.value = textureMatrix;
     if (material.uniforms.uFadeStart) material.uniforms.uFadeStart.value = fadeStart;
     if (material.uniforms.uFadeEnd) material.uniforms.uFadeEnd.value = fadeEnd;
     if (material.uniforms.uReflectivity) material.uniforms.uReflectivity.value = reflectivity;
+    if (material.uniforms.uFresnelF0) material.uniforms.uFresnelF0.value = fresnelF0;
+    if (material.uniforms.uDepthFalloff) material.uniforms.uDepthFalloff.value = depthFalloff;
+    if (material.uniforms.uFloorGrainStrength) material.uniforms.uFloorGrainStrength.value = floorGrainStrength;
     if (material.uniforms.uVerticalFadeHeight) material.uniforms.uVerticalFadeHeight.value = verticalFadeHeight;
 
     this.material = material;
 
     /**
-     * Set dual-pass floor roughness blur strength in [0.0 .. 1.0].
+     * Set Dual-Kawase floor roughness blur strength in [0.0 .. 1.0].
      * @param {number} strength
      */
     this.setBlurStrength = function (strength) {
@@ -289,8 +426,8 @@ export class Reflector extends THREE.Mesh {
     };
 
     /**
-     * Resize internal reflection & blur targets cleanly (e.g. 2048x2048 for Capture Studio),
-     * disposing old GPU targets before reallocating.
+     * Resize internal reflection, depth, and 3-tier Dual-Kawase pyramid targets cleanly,
+     * disposing every prior GPU target before reallocating.
      * @param {number} width
      * @param {number} height
      */
@@ -301,19 +438,32 @@ export class Reflector extends THREE.Mesh {
         return { width: currentWidth, height: currentHeight };
       }
 
-      if (renderTarget && typeof renderTarget.dispose === 'function') renderTarget.dispose();
-      if (blurTempTarget && typeof blurTempTarget.dispose === 'function') blurTempTarget.dispose();
-      if (blurRenderTarget && typeof blurRenderTarget.dispose === 'function') blurRenderTarget.dispose();
+      disposeTargetWithDepth(renderTarget);
+      disposeTargetWithDepth(blurMip1);
+      disposeTargetWithDepth(blurMidTemp);
+      disposeTargetWithDepth(blurRenderTarget);
+      disposeTargetWithDepth(blurWideTemp);
+      disposeTargetWithDepth(blurWideTarget);
 
       currentWidth = nextW;
       currentHeight = nextH;
+      sizes = mipSizes(currentWidth, currentHeight);
+
       renderTarget = createReflectorTarget(currentWidth, currentHeight, true);
-      blurTempTarget = createReflectorTarget(currentWidth, currentHeight, false);
-      blurRenderTarget = createReflectorTarget(currentWidth, currentHeight, false);
+      blurMip1 = createReflectorTarget(sizes.w1, sizes.h1, false);
+      blurMidTemp = createReflectorTarget(sizes.w2, sizes.h2, false);
+      blurRenderTarget = createReflectorTarget(sizes.w2, sizes.h2, false);
+      blurWideTemp = createReflectorTarget(sizes.w3, sizes.h3, false);
+      blurWideTarget = createReflectorTarget(sizes.w3, sizes.h3, false);
 
       material.uniforms.tDiffuse.value = renderTarget.texture;
+      if (material.uniforms.tDepth) material.uniforms.tDepth.value = renderTarget.depthTexture || null;
+      if (material.uniforms.uHasDepthTex) material.uniforms.uHasDepthTex.value = renderTarget.depthTexture ? 1.0 : 0.0;
       if (material.uniforms.tBlurred) {
         material.uniforms.tBlurred.value = blurStrength > 0.001 ? blurRenderTarget.texture : renderTarget.texture;
+      }
+      if (material.uniforms.tBlurWide) {
+        material.uniforms.tBlurWide.value = blurStrength > 0.001 ? blurWideTarget.texture : renderTarget.texture;
       }
       blurMaterial.uniforms.tSource.value = renderTarget.texture;
       blurMaterial.uniforms.uTexelSize.value.set(1.0 / currentWidth, 1.0 / currentHeight);
@@ -326,8 +476,17 @@ export class Reflector extends THREE.Mesh {
     };
 
     /**
-     * Update fade, tint, reflectivity, and vertical fade height uniforms in-place.
-     * @param {{ fadeStart?: number, fadeEnd?: number, reflectivity?: number, color?: THREE.ColorRepresentation, verticalFadeHeight?: number }} [opts]
+     * Update fade, tint, reflectivity, Fresnel, falloff, and grain uniforms in-place.
+     * @param {{
+     *   fadeStart?: number,
+     *   fadeEnd?: number,
+     *   reflectivity?: number,
+     *   color?: THREE.ColorRepresentation,
+     *   verticalFadeHeight?: number,
+     *   fresnelF0?: number,
+     *   depthFalloff?: number,
+     *   floorGrainStrength?: number
+     * }} [opts]
      */
     this.setFadeOptions = function (opts = {}) {
       if (opts.fadeStart !== undefined && material.uniforms.uFadeStart) {
@@ -341,6 +500,15 @@ export class Reflector extends THREE.Mesh {
       }
       if (opts.verticalFadeHeight !== undefined && material.uniforms.uVerticalFadeHeight) {
         material.uniforms.uVerticalFadeHeight.value = Math.max(1.0, opts.verticalFadeHeight);
+      }
+      if (opts.fresnelF0 !== undefined && material.uniforms.uFresnelF0) {
+        material.uniforms.uFresnelF0.value = Math.max(0.0, Math.min(1.0, opts.fresnelF0));
+      }
+      if (opts.depthFalloff !== undefined && material.uniforms.uDepthFalloff) {
+        material.uniforms.uDepthFalloff.value = Math.max(0.1, opts.depthFalloff);
+      }
+      if (opts.floorGrainStrength !== undefined && material.uniforms.uFloorGrainStrength) {
+        material.uniforms.uFloorGrainStrength.value = Math.max(0.0, Math.min(0.25, opts.floorGrainStrength));
       }
       if (opts.color !== undefined && material.uniforms.color) {
         material.uniforms.color.value.set(opts.color);
@@ -377,7 +545,6 @@ export class Reflector extends THREE.Mesh {
       normal.applyMatrix4(rotationMatrix);
       normal.normalize();
 
-      // Update world-space floor fade uniforms
       if (material.uniforms.uFloorOrigin) {
         material.uniforms.uFloorOrigin.value.copy(reflectorWorldPosition);
       }
@@ -389,8 +556,6 @@ export class Reflector extends THREE.Mesh {
       }
 
       view.subVectors(reflectorWorldPosition, cameraWorldPosition);
-
-      // Avoid rendering when reflector is facing away from camera
       if (view.dot(normal) > 0) return;
 
       view.reflect(normal).negate();
@@ -482,7 +647,6 @@ export class Reflector extends THREE.Mesh {
         textureMatrix.multiply(virtualOrthoCamera.matrixWorldInverse);
         textureMatrix.multiply(scope.matrixWorld);
 
-        // Update persistent clip plane & uniform IN-PLACE (never mutate renderer.clippingPlanes length!)
         persistentOrthoClipPlane.setFromNormalAndCoplanarPoint(normal, reflectorWorldPosition);
         persistentOrthoClipPlane.constant += clipBias;
         clipPlaneUniform.value.set(
@@ -541,24 +705,46 @@ export class Reflector extends THREE.Mesh {
         projectionMatrix.elements[14] = clipPlane.w;
       }
 
-      // Keep HalfFloatType reflection & blur targets strictly in linear space (never SRGBColorSpace on HalfFloat)
+      // Sync depth-reconstruction uniforms for exact optical height on both Ortho & oblique Perspective
+      if (material.uniforms.uCameraNear) material.uniforms.uCameraNear.value = activeVirtualCamera.near;
+      if (material.uniforms.uCameraFar) material.uniforms.uCameraFar.value = activeVirtualCamera.far;
+      if (material.uniforms.uIsOrtho) material.uniforms.uIsOrtho.value = isOrtho ? 1.0 : 0.0;
+      if (material.uniforms.uVirtualCamPos) material.uniforms.uVirtualCamPos.value.copy(view);
+      if (material.uniforms.uVirtualViewMatrix) {
+        material.uniforms.uVirtualViewMatrix.value.copy(activeVirtualCamera.matrixWorldInverse);
+      }
+      if (material.uniforms.uVirtualInvProj) {
+        virtualInvProj.copy(activeVirtualCamera.projectionMatrix).invert();
+        material.uniforms.uVirtualInvProj.value.copy(virtualInvProj);
+      }
+      if (material.uniforms.uHasDepthTex) {
+        material.uniforms.uHasDepthTex.value = renderTarget.depthTexture ? 1.0 : 0.0;
+      }
+
+      // Keep HalfFloatType reflection & blur pyramid targets strictly in linear space
       renderTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
-      blurTempTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurMip1.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurMidTemp.texture.colorSpace = THREE.LinearSRGBColorSpace;
       blurRenderTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurWideTemp.texture.colorSpace = THREE.LinearSRGBColorSpace;
+      blurWideTarget.texture.colorSpace = THREE.LinearSRGBColorSpace;
       scope.visible = false;
 
-      // Temporarily hide sibling floor overlays, viewport helpers, and section stencil caps
-      // so they never occlude or appear as giant unmasked shapes in the reflection pass.
       /** @type {Array<{ obj: THREE.Object3D, visible: boolean }>} */
       const hiddenFloorSiblings = [];
       /** @param {THREE.Object3D} obj */
       const shouldHideInReflection = (obj) => {
         if (!obj || obj === scope || obj === scene || !obj.visible) return false;
-        if (obj.userData && obj.userData.isViewportHelper === true) return true;
+        const anyObj = /** @type {any} */ (obj);
+        if (anyObj.userData && (anyObj.userData.isViewportHelper === true || anyObj.userData.isEdgeOverlay === true)) {
+          return true;
+        }
+        if (anyObj.isLineSegments || anyObj.isLine) return true;
         const nm = obj.name;
         return (
           nm === 'realview_floor_disc' ||
           nm === 'realview_ground_shadow_plane' ||
+          nm === 'realview_baked_contact_ao' ||
           nm === 'ground_contact_shadow' ||
           nm === 'sectionStencilGroup'
         );
@@ -595,8 +781,6 @@ export class Reflector extends THREE.Mesh {
         if (renderer.xr) renderer.xr.enabled = false;
         if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
 
-        // Render reflection against transparent background so ONLY the 3D model reflects on the studio floor
-        // (eliminating backdrop double-blend haze & dark halos around blurred reflections on light studios).
         scene.background = null;
         renderer.setRenderTarget(renderTarget);
         if (renderer.state && renderer.state.buffers && renderer.state.buffers.depth) {
@@ -607,21 +791,59 @@ export class Reflector extends THREE.Mesh {
         renderer.render(scene, activeVirtualCamera);
 
         if (blurStrength > 0.001) {
+          // Tier 1: full -> half Dual-Kawase downsample
+          blurMaterial.uniforms.uMode.value = 0.0;
+          blurMaterial.uniforms.uSpread.value = 1.0;
           blurMaterial.uniforms.tSource.value = renderTarget.texture;
-          blurMaterial.uniforms.uDirection.value.set(1, 0);
-          renderer.setRenderTarget(blurTempTarget);
+          blurMaterial.uniforms.uTexelSize.value.set(1.0 / currentWidth, 1.0 / currentHeight);
+          renderer.setRenderTarget(blurMip1);
           renderer.render(blurScene, blurCamera);
 
-          blurMaterial.uniforms.tSource.value = blurTempTarget.texture;
+          // Tier 2: half -> quarter Dual-Kawase downsample + separable soften -> tBlurred
+          blurMaterial.uniforms.tSource.value = blurMip1.texture;
+          blurMaterial.uniforms.uTexelSize.value.set(1.0 / sizes.w1, 1.0 / sizes.h1);
+          renderer.setRenderTarget(blurRenderTarget);
+          renderer.render(blurScene, blurCamera);
+
+          blurMaterial.uniforms.uMode.value = 1.0;
+          blurMaterial.uniforms.uSpread.value = 1.0;
+          blurMaterial.uniforms.tSource.value = blurRenderTarget.texture;
+          blurMaterial.uniforms.uTexelSize.value.set(1.0 / sizes.w2, 1.0 / sizes.h2);
+          blurMaterial.uniforms.uDirection.value.set(1, 0);
+          renderer.setRenderTarget(blurMidTemp);
+          renderer.render(blurScene, blurCamera);
+
+          blurMaterial.uniforms.tSource.value = blurMidTemp.texture;
           blurMaterial.uniforms.uDirection.value.set(0, 1);
           renderer.setRenderTarget(blurRenderTarget);
           renderer.render(blurScene, blurCamera);
 
-          if (material.uniforms.tBlurred) {
-            material.uniforms.tBlurred.value = blurRenderTarget.texture;
-          }
-        } else if (material.uniforms.tBlurred) {
-          material.uniforms.tBlurred.value = renderTarget.texture;
+          // Tier 3: quarter -> eighth wide Dual-Kawase downsample + wide separable soften -> tBlurWide
+          blurMaterial.uniforms.uMode.value = 0.0;
+          blurMaterial.uniforms.uSpread.value = 1.75;
+          blurMaterial.uniforms.tSource.value = blurRenderTarget.texture;
+          blurMaterial.uniforms.uTexelSize.value.set(1.0 / sizes.w2, 1.0 / sizes.h2);
+          renderer.setRenderTarget(blurWideTarget);
+          renderer.render(blurScene, blurCamera);
+
+          blurMaterial.uniforms.uMode.value = 1.0;
+          blurMaterial.uniforms.uSpread.value = 1.45;
+          blurMaterial.uniforms.tSource.value = blurWideTarget.texture;
+          blurMaterial.uniforms.uTexelSize.value.set(1.0 / sizes.w3, 1.0 / sizes.h3);
+          blurMaterial.uniforms.uDirection.value.set(1, 0);
+          renderer.setRenderTarget(blurWideTemp);
+          renderer.render(blurScene, blurCamera);
+
+          blurMaterial.uniforms.tSource.value = blurWideTemp.texture;
+          blurMaterial.uniforms.uDirection.value.set(0, 1);
+          renderer.setRenderTarget(blurWideTarget);
+          renderer.render(blurScene, blurCamera);
+
+          if (material.uniforms.tBlurred) material.uniforms.tBlurred.value = blurRenderTarget.texture;
+          if (material.uniforms.tBlurWide) material.uniforms.tBlurWide.value = blurWideTarget.texture;
+        } else {
+          if (material.uniforms.tBlurred) material.uniforms.tBlurred.value = renderTarget.texture;
+          if (material.uniforms.tBlurWide) material.uniforms.tBlurWide.value = renderTarget.texture;
         }
       } finally {
         scene.background = savedBackground;
@@ -630,7 +852,6 @@ export class Reflector extends THREE.Mesh {
           hiddenFloorSiblings[hi].obj.visible = hiddenFloorSiblings[hi].visible;
         }
         if (isOrtho) {
-          // Disable persistent clip plane IN-PLACE without altering renderer.clippingPlanes length
           persistentOrthoClipPlane.set(normal, NON_CLIPPING_CONSTANT);
           clipPlaneUniform.value.set(normal.x, normal.y, normal.z, NON_CLIPPING_CONSTANT);
         }
@@ -651,8 +872,16 @@ export class Reflector extends THREE.Mesh {
       return renderTarget;
     };
 
+    this.getBlurMip1Target = function () {
+      return blurMip1;
+    };
+
     this.getBlurRenderTarget = function () {
       return blurRenderTarget;
+    };
+
+    this.getWideBlurRenderTarget = function () {
+      return blurWideTarget;
     };
 
     this.getBlurMaterial = function () {
@@ -660,15 +889,12 @@ export class Reflector extends THREE.Mesh {
     };
 
     this.dispose = function () {
-      if (renderTarget && typeof renderTarget.dispose === 'function') {
-        renderTarget.dispose();
-      }
-      if (blurTempTarget && typeof blurTempTarget.dispose === 'function') {
-        blurTempTarget.dispose();
-      }
-      if (blurRenderTarget && typeof blurRenderTarget.dispose === 'function') {
-        blurRenderTarget.dispose();
-      }
+      disposeTargetWithDepth(renderTarget);
+      disposeTargetWithDepth(blurMip1);
+      disposeTargetWithDepth(blurMidTemp);
+      disposeTargetWithDepth(blurRenderTarget);
+      disposeTargetWithDepth(blurWideTemp);
+      disposeTargetWithDepth(blurWideTarget);
       if (blurMaterial && typeof blurMaterial.dispose === 'function') {
         blurMaterial.dispose();
       }

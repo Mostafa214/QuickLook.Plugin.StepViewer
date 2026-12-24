@@ -94,7 +94,7 @@ describe('Wave 4.1: Reflector.js True Orthographic + Perspective Reflection & FB
     // Must execute mirrored orthographic reflection pass cleanly without NaN
     reflector.onBeforeRender(mockRenderer, env.scene, orthoCam);
     assertEqual(renderCalls, 1, 'Reflector executes true planar reflection pass in orthographic mode');
-    assertEqual(totalRenderPasses, 3, 'Reflector executes 1 scene pass + 2 separable roughness blur passes');
+    assertEqual(totalRenderPasses, 8, 'Reflector executes 1 scene pass + 7 Dual-Kawase pyramid blur passes');
     assertTrue(Boolean(renderedCam && renderedCam.isOrthographicCamera), 'Virtual reflection camera is an OrthographicCamera');
     // Camera at y = +50 mirrored across floor y = -10 -> y = -70
     assertCloseTo(renderedCam.position.y, -70, 1e-4, 'Virtual ortho camera mirrored across floorY = -10');
