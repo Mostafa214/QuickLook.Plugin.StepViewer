@@ -346,6 +346,70 @@ test('executeEngineeringExport: architectural_strip undoes captureSafeZoneMeta d
   assert.ok(camera.userData.captureSafeZoneMeta, 'expected captureSafeZoneMeta preserved after export');
 });
 
+test('autoFrameModel: preserves live canvas 1:1 pixel aspect ratio (never stretches Ortho or Persp when drawer is open or aspect preset differs)', async () => {
+  const THREE = await import('three');
+  const { createCaptureStudio } = await uiMod('captureStudioEngine.js');
+  const { createCadStore } = await coreMod('cadStore.js');
+
+  const prevWindow = global.window;
+  global.window = { innerWidth: 1280, innerHeight: 800 };
+  try {
+    const canvasAspect = 1280 / 800; // 1.60 physical canvas
+    const store = createCadStore();
+    const modelGroup = new THREE.Group();
+    modelGroup.add(new THREE.Mesh(new THREE.BoxGeometry(80, 156, 16), new THREE.MeshBasicMaterial()));
+    const controls = { target: new THREE.Vector3(), update() {} };
+    const renderer = { domElement: { clientWidth: 1280, clientHeight: 800 } };
+
+    // 1. OrthographicCamera with drawer open (isSnapshotActive = true) in 'free' and '1:1' modes
+    const orthoCam = new THREE.OrthographicCamera(-100 * canvasAspect, 100 * canvasAspect, 100, -100, 0.1, 5000);
+    orthoCam.position.set(150, 120, 150);
+    const studioOrtho = createCaptureStudio({
+      store,
+      getCamera: () => orthoCam,
+      getControls: () => controls,
+      getModelGroup: () => modelGroup,
+      getRenderer: () => renderer
+    });
+    studioOrtho.onCaptureStudioVisibilityChanged(true);
+
+    for (const aspectPreset of ['free', '1:1', '4:3', '16:9']) {
+      studioOrtho.setState({
+        snapTitleBlockMode: 'full',
+        snapSheetLayoutStyle: 'architectural_strip',
+        snapAspectRatio: aspectPreset
+      });
+      assert.equal(studioOrtho.autoFrameModel(0.10), true);
+      const actualOrthoAspect = (orthoCam.right - orthoCam.left) / (orthoCam.top - orthoCam.bottom);
+      near(actualOrthoAspect, canvasAspect, 1e-6);
+    }
+
+    // 2. PerspectiveCamera with drawer open in 'free' and '1:1' modes
+    const perspCam = new THREE.PerspectiveCamera(45, canvasAspect, 0.1, 5000);
+    perspCam.position.set(150, 120, 150);
+    const studioPersp = createCaptureStudio({
+      store,
+      getCamera: () => perspCam,
+      getControls: () => controls,
+      getModelGroup: () => modelGroup,
+      getRenderer: () => renderer
+    });
+    studioPersp.onCaptureStudioVisibilityChanged(true);
+
+    for (const aspectPreset of ['free', '1:1', '4:3']) {
+      studioPersp.setState({
+        snapTitleBlockMode: 'full',
+        snapSheetLayoutStyle: 'architectural_strip',
+        snapAspectRatio: aspectPreset
+      });
+      assert.equal(studioPersp.autoFrameModel(0.10), true);
+      near(perspCam.aspect, canvasAspect, 1e-6);
+    }
+  } finally {
+    global.window = prevWindow;
+  }
+});
+
 async function run() {
   for (const t of pending) {
     try {

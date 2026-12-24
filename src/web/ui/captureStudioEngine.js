@@ -2271,8 +2271,22 @@ export function createCaptureStudio(deps = {}) {
     }
     const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : dims.targetW;
     const winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : dims.targetH;
+    const rendEl = (deps.getRenderer?.() || store.get('renderer'))?.domElement;
+    const existingCamAspect = cam.isOrthographicCamera
+      ? Math.abs((cam.right - cam.left) / Math.max(1e-6, cam.top - cam.bottom))
+      : (Number(cam.aspect) > 0 ? Number(cam.aspect) : 0);
+    // Live WebGL canvas fills the full window; camera projection MUST always match the
+    // physical canvas aspect ratio (drawer inset uses setViewOffset) so geometry is never stretched.
+    const canvasAspect = Math.max(
+      0.1,
+      (rendEl && rendEl.clientWidth > 0 && rendEl.clientHeight > 0)
+        ? (rendEl.clientWidth / rendEl.clientHeight)
+        : (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0)
+          ? (window.innerWidth / window.innerHeight)
+          : (existingCamAspect || (dims.aspectRatio || 1.0))
+    );
     const freeAvailW = isSnapshotActive ? Math.max(200, winW - drawerWidthPx) : winW;
-    const vpAspect = Math.max(0.1, snapAspectRatio === 'free' ? freeAvailW / Math.max(1, winH) : (dims.aspectRatio || 1.0));
+    const fitAspect = Math.max(0.1, snapAspectRatio === 'free' ? freeAvailW / Math.max(1, winH) : (dims.aspectRatio || 1.0));
 
     const center = box.getCenter(new THREE.Vector3());
     const currentTarget = ctrls?.target ? ctrls.target.clone() : center;
@@ -2282,10 +2296,10 @@ export function createCaptureStudio(deps = {}) {
 
     const frame = computeCaptureSafeZoneFrame(box, cam, viewDir, cam.up, layout, {
       paddingFraction,
-      aspectRatio: vpAspect,
+      aspectRatio: fitAspect,
       targetW: dims.targetW,
       targetH: dims.targetH,
-      viewportAspect: vpAspect,
+      viewportAspect: fitAspect,
       isSnapshotActive
     });
 
@@ -2294,7 +2308,7 @@ export function createCaptureStudio(deps = {}) {
     cam.lookAt(frame.target);
     if (cam.isOrthographicCamera) {
       const halfH = frame.targetHalfH;
-      const halfW = halfH * frame.effectiveAspect;
+      const halfW = halfH * canvasAspect;
       cam.left = -halfW;
       cam.right = halfW;
       cam.top = halfH;
@@ -2305,7 +2319,7 @@ export function createCaptureStudio(deps = {}) {
         baseDistance: frame.targetDistance
       });
     } else {
-      cam.aspect = frame.effectiveAspect;
+      cam.aspect = canvasAspect;
     }
     cam.updateProjectionMatrix?.();
     if (ctrls) {
