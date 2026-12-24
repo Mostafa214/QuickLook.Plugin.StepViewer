@@ -50,6 +50,7 @@ export function resolveFormatFamily(format) {
  * @param {number} [input.bodyCount]
  * @param {boolean} [input.hasBrepFaces]
  * @param {number} [input.analyticFaceCount]
+ * @param {number} [input.detectedFeatureCount]
  * @param {boolean} [input.hasSwFeatures]
  * @param {boolean} [input.hasSwMetadata]
  * @param {boolean} [input.hasSwSavedMass]
@@ -73,6 +74,7 @@ export function buildFormatProfile(input) {
   const openEdgeCount = Math.max(0, Number.isFinite(Number(src.openEdgeCount)) ? Math.floor(Number(src.openEdgeCount)) : 0);
   const invertedNormalEdges = Math.max(0, Number.isFinite(Number(src.invertedNormalEdges)) ? Math.floor(Number(src.invertedNormalEdges)) : 0);
   const analyticFaceCount = Math.max(0, Number.isFinite(Number(src.analyticFaceCount)) ? Math.floor(Number(src.analyticFaceCount)) : 0);
+  const detectedFeatureCount = Math.max(0, Number.isFinite(Number(src.detectedFeatureCount)) ? Math.floor(Number(src.detectedFeatureCount)) : 0);
   const missingSwPartsCount = Math.max(0, Number.isFinite(Number(src.missingSwPartsCount)) ? Math.floor(Number(src.missingSwPartsCount)) : 0);
 
   const capabilities = Object.freeze({
@@ -90,7 +92,8 @@ export function buildFormatProfile(input) {
     showSourceUnitScale: UNITLESS_MESH_FORMATS.has(normFormat),
     autoExpand3DPrinting: family === FORMAT_FAMILIES.MESH_PRINT,
     defaultMaterialCategory: family === FORMAT_FAMILIES.MESH_PRINT ? '3D Printing' : 'Aluminum',
-    showBrepFacesAccordion: Boolean(src.hasBrepFaces) && (family !== FORMAT_FAMILIES.MESH_PRINT || analyticFaceCount > 0),
+    showBrepFacesAccordion: Boolean(src.hasBrepFaces || detectedFeatureCount > 0) && (family !== FORMAT_FAMILIES.MESH_PRINT || analyticFaceCount > 0 || detectedFeatureCount > 0),
+    showFeaturesSubtab: Boolean(src.hasBrepFaces || analyticFaceCount > 0 || detectedFeatureCount > 0),
     showGltfMaterialsInInfo: family === FORMAT_FAMILIES.PBR_WEB,
     preferRealViewLighting: family === FORMAT_FAMILIES.PBR_WEB,
     hasTextures: Boolean(src.hasTextures),

@@ -10,6 +10,7 @@ import { createUndoManager } from './core/undoManager.js';
 import { createBrandingStore } from './core/brandingStore.js';
 import { createActiveStateRegistry } from './core/activeStateRegistry.js';
 import { buildFormatProfile } from './core/formatProfile.js';
+import { buildDetectedFeaturesCatalog } from './core/detectedFeaturesCatalog.js';
 import {
   ModelCache,
   computeCacheKey,
@@ -17,6 +18,7 @@ import {
   setupCachePurgeButton
 } from './core/modelCache.js';
 import { createRendererCore, detectCadFormat } from './render/index.js';
+import { createReferenceGeometryEngine } from './render/referenceGeometryEngine.js';
 import {
   createMeasureEngine,
   createCadAnalysisEngine,
@@ -423,6 +425,12 @@ export function bootstrapCadStudio() {
   const materialPipeline = (/** @type {any} */ (rendererCore)).materialPipeline || null;
   cadStore.set('materialPipeline', materialPipeline, { silent: true });
   cadStore.set('materialsEngine', rendererCore.materialsEngine, { silent: true });
+  const referenceGeometryEngine = createReferenceGeometryEngine({
+    store: cadStore,
+    getModelGroup: () => rendererCore.getModelGroup(),
+    requestRender: (n) => rendererCore.requestRender(n)
+  });
+  cadStore.set('referenceGeometryEngine', referenceGeometryEngine, { silent: true });
 
   const blueprintSvgEngine = createBlueprintSvgEngine({
     store: cadStore,
@@ -478,7 +486,10 @@ export function bootstrapCadStudio() {
     store: cadStore,
     materialPipeline,
     activeStateRegistry,
+    referenceGeometryEngine,
     rendererCore,
+    switchDrawerTab: (tab) => workbenchUi?.switchDrawerTab?.(tab),
+    openDrawer: (tab) => workbenchUi?.openDrawer?.(tab),
     getScene: () => rendererCore.getScene(),
     getCamera: () => rendererCore.getCamera(),
     getControls: () => rendererCore.getControls(),
@@ -616,6 +627,7 @@ export function bootstrapCadStudio() {
     captureStudio,
     cadInteractions,
     autoUpdater,
+    referenceGeometryEngine,
     setGridVisible: (v) => rendererCore.setGridVisible(v),
     setContactShadowVisible: (v) => rendererCore.setContactShadowVisible(v),
     setOriginAxesVisible: (v) => rendererCore.setOriginAxesVisible(v),
@@ -673,6 +685,7 @@ export function bootstrapCadStudio() {
       requestId: opts.requestId
     });
     measureEngine.indexModelVertices();
+    referenceGeometryEngine.syncToModelBounds();
 
     const bodies = rendererCore.getModelBodies();
     if (data.assemblyTree) {
@@ -693,12 +706,17 @@ export function bootstrapCadStudio() {
       }
     }
     const hasBrepFaces = bodies.some((b) => Array.isArray(b?.data?.brepFaces) && b.data.brepFaces.length > 0);
+    const detectedCatalog = buildDetectedFeaturesCatalog(bodies, {
+      unitId: cadStore.get('currentUnit') || 'mm'
+    });
+    cadStore.set('detectedFeaturesCatalog', detectedCatalog, { silent: true });
     const stepHeaderMeta = data?.stepMetadata || cadStore.get('stepHeaderMetadata') || null;
     const formatProfile = buildFormatProfile({
       format: activeFormat,
       bodyCount: bodies.length,
       hasBrepFaces,
-      analyticFaceCount: hasBrepFaces ? 1 : 0,
+      analyticFaceCount: detectedCatalog.totalCount > 0 ? detectedCatalog.totalCount : (hasBrepFaces ? 1 : 0),
+      detectedFeatureCount: detectedCatalog.totalCount,
       hasSwFeatures: Boolean(featureTree && Array.isArray(featureTree.nodes) && featureTree.nodes.length > 0),
       hasSwMetadata: Boolean(swMetadata),
       hasSwSavedMass: Boolean(swMetadata?.savedMassProperties),
@@ -944,6 +962,7 @@ export function bootstrapCadStudio() {
   // -------------------------------------------------------------------------
   const container = typeof document !== 'undefined' ? document.getElementById('canvas-container') : null;
   rendererCore.initViewport(container);
+  rendererCore.getScene()?.add?.(referenceGeometryEngine.getGroup());
   cadAnalysisEngine.bindCanvasListeners?.(rendererCore.getRenderer()?.domElement || container);
   rendererCore.viewCubeEngine.init();
   measureEngine.initMeasureEngine();
@@ -1403,6 +1422,7 @@ export function bootstrapCadStudio() {
     (/** @type {any} */ (assemblyTree)).renderHolesAndFacesTab?.();
     (/** @type {any} */ (assemblyTree)).renderPropertiesTab?.();
   });
+  cadStore.on('upAxisChanged', () => referenceGeometryEngine.syncToModelBounds());
   cadStore.on('analysisModeChanged', () => syncWallThicknessUi());
   cadStore.on('sectionChanged', (st) => {
     syncSectionProUi(st);
@@ -1469,6 +1489,7 @@ export function bootstrapCadStudio() {
       captureStudio,
       cadInteractions,
       autoUpdater,
+      referenceGeometryEngine,
       loadModelFromUrl,
       terminateAllWorkers,
       renderMassBreakdownUi,
@@ -1477,6 +1498,7 @@ export function bootstrapCadStudio() {
 
     window.addEventListener('beforeunload', () => {
       terminateAllWorkers();
+      referenceGeometryEngine.dispose();
       workbenchUi.dispose();
       cadInteractions.dispose();
       rendererCore.dispose();
@@ -1500,6 +1522,7 @@ export function bootstrapCadStudio() {
     captureStudio,
     cadInteractions,
     autoUpdater,
+    referenceGeometryEngine,
     loadModelFromUrl,
     terminateAllWorkers,
     renderMassBreakdownUi,

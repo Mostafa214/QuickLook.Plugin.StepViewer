@@ -235,6 +235,10 @@ export function createWorkbenchUI(deps = {}) {
     return deps.appearancePopover || null;
   }
 
+  function getReferenceGeometryEngine() {
+    return deps.referenceGeometryEngine || store.get('referenceGeometryEngine') || null;
+  }
+
   function getAutoUpdater() {
     return deps.autoUpdater || null;
   }
@@ -1225,6 +1229,69 @@ export function createWorkbenchUI(deps = {}) {
     });
 
     syncDisplayModeToolbarUi(getDisplayModes()?.getDisplayMode?.() || store.get('displayMode') || 'shaded_edges');
+    syncReferenceGeometryUi();
+  }
+
+  /** @param {any} [stateArg] */
+  function syncReferenceGeometryUi(stateArg) {
+    if (typeof document === 'undefined') return;
+    const refGeo = getReferenceGeometryEngine();
+    const st = stateArg || refGeo?.getState?.() || {};
+    const pinnedPlanes = Array.isArray(st.pinnedPlanes) ? st.pinnedPlanes : [];
+    const pinnedSet = new Set(pinnedPlanes);
+    const originPinned = Boolean(st.originPinned);
+
+    for (const pid of ['front', 'top', 'right']) {
+      const btn = document.getElementById(`btn-ref-${pid}`);
+      if (btn) {
+        const active = pinnedSet.has(pid);
+        btn.classList?.toggle('active', active);
+        btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+      }
+    }
+    const originBtn = document.getElementById('btn-ref-origin');
+    if (originBtn) {
+      originBtn.classList?.toggle('active', originPinned);
+      originBtn.setAttribute?.('aria-pressed', originPinned ? 'true' : 'false');
+    }
+
+    const bar = document.getElementById('ref-plane-action-bar');
+    if (!bar) return;
+    const labelEl = document.getElementById('ref-plane-action-label');
+    const metaEl = document.getElementById('ref-plane-action-meta');
+    const btnNormal = document.getElementById('btn-refplane-normal-to');
+    const btnSection = document.getElementById('btn-refplane-section');
+
+    if (pinnedPlanes.length > 0) {
+      const activeId = pinnedPlanes[pinnedPlanes.length - 1];
+      /** @type {Record<string, string>} */
+      const planeLabels = {
+        front: 'Front Plane (XY)',
+        top: 'Top Plane (XZ)',
+        right: 'Right Plane (YZ)'
+      };
+      bar.style.display = 'flex';
+      bar.dataset.activeRef = `plane:${activeId}`;
+      if (labelEl) labelEl.textContent = planeLabels[activeId] || 'Reference Plane';
+      if (metaEl) metaEl.style.display = 'none';
+      if (btnNormal) btnNormal.style.display = '';
+      if (btnSection) btnSection.style.display = '';
+    } else if (originPinned) {
+      bar.style.display = 'flex';
+      bar.dataset.activeRef = 'origin';
+      if (labelEl) labelEl.textContent = 'Origin (0, 0, 0)';
+      if (metaEl) {
+        const dist = Number(st.originOffsetMm?.dist || 0);
+        const unit = store.get('currentUnit') || 'mm';
+        metaEl.textContent = dist < 0.05 ? 'Centered on Origin' : `Part Center \u0394: ${formatLength(dist, unit)}`;
+        metaEl.style.display = 'inline';
+      }
+      if (btnNormal) btnNormal.style.display = 'none';
+      if (btnSection) btnSection.style.display = 'none';
+    } else {
+      bar.style.display = 'none';
+      if (bar.dataset) delete bar.dataset.activeRef;
+    }
   }
 
   /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
@@ -2203,10 +2270,24 @@ export function createWorkbenchUI(deps = {}) {
       syncToolActiveStateUi();
       return 'hole-highlight';
     }
+    if (store.get('activeFeatureId')) {
+      tree?.clearFeatureHighlight?.();
+      syncToolActiveStateUi();
+      return 'feature-highlight';
+    }
     if (store.get('selectedFaceInfo') || store.get('selectedFaceGroup')) {
       tree?.deselectFace?.();
       syncToolActiveStateUi();
       return 'face-selection';
+    }
+
+    // 4d. Pinned Reference Plane / Origin
+    const refGeo = getReferenceGeometryEngine();
+    const refSt = refGeo?.getState?.();
+    if (refSt && ((Array.isArray(refSt.pinnedPlanes) && refSt.pinnedPlanes.length > 0) || refSt.originPinned)) {
+      refGeo.clearAll?.();
+      syncReferenceGeometryUi(refGeo.getState?.());
+      return 'reference-geometry';
     }
 
     // 5. Right Inspector Drawer
@@ -2265,6 +2346,8 @@ export function createWorkbenchUI(deps = {}) {
     tree?.deselectBody?.();
     tree?.resetBodyIsolation?.();
     tree?.solidAllBodies?.();
+    getReferenceGeometryEngine()?.clearAll?.();
+    syncReferenceGeometryUi();
 
     if (isBoundingBoxActive) {
       toggleBoundingBox(false);
@@ -2712,8 +2795,10 @@ export function createWorkbenchUI(deps = {}) {
     strip.textContent = '';
     if (chips.length === 0) {
       strip.style.display = 'none';
+      document.body?.classList?.remove('has-active-tools-strip');
       return;
     }
+    document.body?.classList?.add('has-active-tools-strip');
 
     for (const c of chips) {
       const chipEl = document.createElement('span');
@@ -3712,6 +3797,92 @@ export function createWorkbenchUI(deps = {}) {
         if (isFinite(freq)) setZebraOptionsState({ frequency: freq });
       });
     }
+
+    setupReferenceGeometryControls();
+  }
+
+  function setupReferenceGeometryControls() {
+    if (typeof document === 'undefined') return;
+    /** @type {Array<[string, 'front' | 'top' | 'right']>} */
+    const planeBtns = [
+      ['btn-ref-front', 'front'],
+      ['btn-ref-top', 'top'],
+      ['btn-ref-right', 'right']
+    ];
+    for (const [id, planeId] of planeBtns) {
+      const btn = /** @type {any} */ (document.getElementById(id));
+      if (!btn || btn._v4RefBound) continue;
+      btn._v4RefBound = true;
+      btn.addEventListener('mouseenter', () => getReferenceGeometryEngine()?.hoverPlane?.(planeId));
+      btn.addEventListener('mouseleave', () => getReferenceGeometryEngine()?.hoverPlane?.(null));
+      btn.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        getReferenceGeometryEngine()?.togglePinPlane?.(planeId);
+        syncReferenceGeometryUi();
+      });
+    }
+
+    const originBtn = /** @type {any} */ (document.getElementById('btn-ref-origin'));
+    if (originBtn && !originBtn._v4RefBound) {
+      originBtn._v4RefBound = true;
+      originBtn.addEventListener('mouseenter', () => getReferenceGeometryEngine()?.hoverOrigin?.(true));
+      originBtn.addEventListener('mouseleave', () => getReferenceGeometryEngine()?.hoverOrigin?.(false));
+      originBtn.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        getReferenceGeometryEngine()?.togglePinOrigin?.();
+        syncReferenceGeometryUi();
+      });
+    }
+
+    const btnNormal = /** @type {any} */ (document.getElementById('btn-refplane-normal-to'));
+    if (btnNormal && !btnNormal._v4RefBound) {
+      btnNormal._v4RefBound = true;
+      btnNormal.addEventListener('click', () => {
+        const plane = getReferenceGeometryEngine()?.getActivePinnedPlane?.();
+        if (!plane) return;
+        const framing = getCameraFraming();
+        if (typeof framing?.alignNormalToFace === 'function') {
+          framing.alignNormalToFace(plane.normal, plane.point);
+        } else if (typeof framing?.setStandardView === 'function') {
+          framing.setStandardView(plane.id);
+        }
+      });
+    }
+
+    const btnSection = /** @type {any} */ (document.getElementById('btn-refplane-section'));
+    if (btnSection && !btnSection._v4RefBound) {
+      btnSection._v4RefBound = true;
+      btnSection.addEventListener('click', () => {
+        const plane = getReferenceGeometryEngine()?.getActivePinnedPlane?.();
+        if (!plane) return;
+        const sec = getSectionEngine();
+        if (typeof sec?.alignToFace === 'function') {
+          sec.alignToFace(plane.normal, plane.point);
+        } else {
+          sec?.toggleSectionView?.(true);
+        }
+        store.set('isSectionActive', true);
+        syncToolActiveStateUi();
+      });
+    }
+
+    const btnHide = /** @type {any} */ (document.getElementById('btn-refplane-hide'));
+    if (btnHide && !btnHide._v4RefBound) {
+      btnHide._v4RefBound = true;
+      btnHide.addEventListener('click', () => {
+        const refGeo = getReferenceGeometryEngine();
+        if (!refGeo) return;
+        const plane = refGeo.getActivePinnedPlane?.();
+        if (plane) {
+          refGeo.togglePinPlane?.(plane.id, false);
+        } else if (refGeo.getState?.()?.originPinned) {
+          refGeo.togglePinOrigin?.(false);
+        } else {
+          refGeo.clearAll?.();
+        }
+        syncReferenceGeometryUi(refGeo.getState?.());
+      });
+    }
   }
 
   // =========================================================================
@@ -4394,7 +4565,13 @@ export function createWorkbenchUI(deps = {}) {
       store.on('unitChanged', (/** @type {any} */ payload) => {
         const unit = payload?.value || store.get('currentUnit');
         syncUnitUi(unit);
+        syncReferenceGeometryUi();
         savePreferences({ defaultUnit: unit });
+      })
+    );
+    unsubscribers.push(
+      store.on('referenceGeometryChanged', (/** @type {any} */ payload) => {
+        syncReferenceGeometryUi(payload);
       })
     );
     unsubscribers.push(
@@ -4638,6 +4815,7 @@ export function createWorkbenchUI(deps = {}) {
     syncInfoBadgeMetadata,
     syncToolActiveStateUi,
     syncActiveToolsStrip,
+    syncReferenceGeometryUi,
     resetWorkspaceTools,
     reflowToolbarDock,
     setDockOverflowOpen,

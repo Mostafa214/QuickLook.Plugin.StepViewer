@@ -12,7 +12,12 @@
  */
 
 import * as THREE from 'three';
-import { cadStore, formatArea, formatLength, formatMass, formatVolume, getUnitMeta } from '../core/cadStore.js';
+import { cadStore, convertFromMm, formatArea, formatLength, formatMass, formatVolume, getUnitMeta } from '../core/cadStore.js';
+import {
+  buildDetectedFeaturesCatalog,
+  formatDetectedFeatureSummary,
+  isSwNodeDirectlyInteractive
+} from '../core/detectedFeaturesCatalog.js';
 import { buildFormatProfile } from '../core/formatProfile.js';
 import { escapeHtml } from '../core/sanitize.js';
 import { renderCadIcon } from './cadIcons.js';
@@ -238,12 +243,22 @@ export function createAssemblyTree(deps = {}) {
   let cachedSwMetadata = null;
   /** @type {any[]} */
   let cachedHoleGroups = [];
+  /** @type {any} */
+  let cachedCatalog = null;
   /** @type {THREE.Group | null} */
   let holeHighlightGroup = null;
+  /** @type {THREE.Group | null} */
+  let previewFeatureGroup = null;
+  /** @type {THREE.Group | null} */
+  let pinnedFeatureGroup = null;
   /** @type {string | null} */
   let activeHoleId = null;
   /** @type {any} */
   let activeHoleBodyId = null;
+  /** @type {string | null} */
+  let activeFeatureId = null;
+  /** @type {string | null} */
+  let activeSwCategory = null;
   let activeHoleOpenedFace = false;
   /** @type {HTMLElement | null} */
   let treeContextMenuEl = null;
@@ -388,6 +403,76 @@ export function createAssemblyTree(deps = {}) {
       refreshMassDisplayFromEngine('materialsChanged');
       updateAllTreeNodes();
     });
+    store.on('referenceGeometryChanged', (/** @type {any} */ state) => {
+      syncReferenceGeometryHighlights(state);
+    });
+  }
+
+  function getRefGeoEngine() {
+    return deps.referenceGeometryEngine || store.get('referenceGeometryEngine') || null;
+  }
+
+  /** @param {any} [stateArg] */
+  function syncReferenceGeometryHighlights(stateArg) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const st = stateArg || getRefGeoEngine()?.getState?.() || {};
+    const pinnedSet = new Set(Array.isArray(st.pinnedPlanes) ? st.pinnedPlanes : []);
+    const originPinned = Boolean(st.originPinned);
+
+    document.querySelectorAll('[data-ref-plane]').forEach((node) => {
+      const el = /** @type {HTMLElement} */ (node);
+      const pid = el.dataset?.refPlane || el.getAttribute?.('data-ref-plane') || '';
+      const active = pinnedSet.has(pid);
+      if (el.classList?.contains('sw-feature-row')) {
+        el.classList.toggle('sw-row-pinned', active);
+        el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+        el.querySelector?.('.sw-row-live-cue')?.classList?.toggle('active', active);
+      } else {
+        el.classList?.toggle('active', active);
+        el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+      }
+    });
+
+    document.querySelectorAll('[data-ref-origin]').forEach((node) => {
+      const el = /** @type {HTMLElement} */ (node);
+      if (el.classList?.contains('sw-feature-row')) {
+        el.classList.toggle('sw-row-pinned', originPinned);
+        el.setAttribute?.('aria-pressed', originPinned ? 'true' : 'false');
+        el.querySelector?.('.sw-row-live-cue')?.classList?.toggle('active', originPinned);
+      } else {
+        el.classList?.toggle('active', originPinned);
+        el.setAttribute?.('aria-pressed', originPinned ? 'true' : 'false');
+      }
+    });
+  }
+
+  function syncSwCategoryHighlights() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('[data-linked-category]').forEach((node) => {
+      const el = /** @type {HTMLElement} */ (node);
+      const cat = el.dataset?.linkedCategory || el.getAttribute?.('data-linked-category') || '';
+      el.classList?.toggle('sw-row-pinned', Boolean(activeSwCategory && cat === activeSwCategory));
+    });
+  }
+
+  /** @param {any} value */
+  function cleanNegZeroText(value) {
+    return String(value ?? '').replace(/-0(\.0+)?(?=\b|\s|[^0-9]|$)/g, '0$1');
+  }
+
+  /** @param {any[]} [bodiesArg] */
+  function ensureCatalog(bodiesArg) {
+    const unit = store.get('currentUnit') || 'mm';
+    const bodies = Array.isArray(bodiesArg) ? bodiesArg : getBodies();
+    const catalog = buildDetectedFeaturesCatalog(bodies, {
+      unitId: unit,
+      convertFromMmFn: convertFromMm
+    });
+    if (!bodiesArg) {
+      cachedCatalog = catalog;
+      store.set('detectedFeaturesCatalog', catalog, { silent: true });
+    }
+    return catalog;
   }
 
   function toast(/** @type {string} */ msg) {
@@ -433,6 +518,12 @@ export function createAssemblyTree(deps = {}) {
     const bodies = getBodies();
     for (let i = 0; i < bodies.length; i++) {
       if (bodies[i] && bodies[i].id === bodyId) return bodies[i];
+    }
+    if (bodyId !== null && bodyId !== undefined && bodyId !== '') {
+      const target = String(bodyId);
+      for (let i = 0; i < bodies.length; i++) {
+        if (bodies[i] && String(bodies[i].id) === target) return bodies[i];
+      }
     }
     return null;
   }
@@ -566,7 +657,10 @@ export function createAssemblyTree(deps = {}) {
     bind('btn-tree-multi-isolate', () => isolateSelectedBodies());
     bind('btn-tree-multi-clear', () => clearMultiSelection());
     bind('btn-copy-sw-properties', () => copyPropertiesMarkdown());
-    bind('btn-clear-hole-highlight', () => clearHoleHighlight());
+    bind('btn-clear-hole-highlight', () => {
+      clearHoleHighlight();
+      clearFeatureHighlight();
+    });
 
     const subTabIds = [
       { id: 'btn-tree-tab-bodies', tab: /** @type {const} */ ('bodies') },
@@ -1360,6 +1454,12 @@ export function createAssemblyTree(deps = {}) {
     root.appendChild(treeList);
 
     // 1. Root Document Node
+    const catalog = ensureCatalog(safeBodies);
+    const refGeo = getRefGeoEngine();
+    const refState = refGeo?.getState?.() || {};
+    const pinnedPlanes = new Set(Array.isArray(refState.pinnedPlanes) ? refState.pinnedPlanes : []);
+    const originPinned = Boolean(refState.originPinned);
+
     const fmtRaw = String(store.get('activeCadFormat') || '').toUpperCase();
     const hasMatesFolder = nodes.some((n) => n && (String(n.id || '') === 'mates-folder' || String(n.name || '').toLowerCase() === 'mates'));
     const isAsmDoc = fmtRaw === 'SLDASM' || hasMatesFolder || safeBodies.length > 1;
@@ -1369,7 +1469,7 @@ export function createAssemblyTree(deps = {}) {
       : null;
     const cfgLabel = activeCfg?.name || swMetadata?.activeConfiguration || 'Default';
     const docRow = document.createElement('div');
-    docRow.className = 'sw-feature-row sw-tree-doc-row';
+    docRow.className = 'sw-feature-row sw-tree-doc-row sw-row-readonly';
     docRow.innerHTML =
       `<span class="sw-feature-spacer"></span>` +
       `<span class="sw-feature-icon">${renderCadIcon(isAsmDoc ? 'assembly' : 'part', { size: 15 })}</span>` +
@@ -1377,24 +1477,39 @@ export function createAssemblyTree(deps = {}) {
       `<span class="sw-tree-doc-config">(${escapeHtml(cfgLabel)})</span>`;
     treeList.appendChild(docRow);
 
-    // 2. Material Node (when metadata specifies a material)
+    // 2. Material Node (clickable -> switches cleanly to Mass drawer tab)
     if (swMetadata?.material && String(swMetadata.material).trim()) {
       const matName = String(swMetadata.material).trim();
       const matRow = document.createElement('div');
-      matRow.className = 'sw-feature-row sw-tree-material-row';
+      matRow.className = 'sw-feature-row sw-tree-material-row sw-row-interactive';
+      matRow.setAttribute('role', 'button');
+      matRow.setAttribute('tabindex', '0');
+      matRow.title = 'View mass & material properties';
       matRow.innerHTML =
         `<span class="sw-feature-spacer"></span>` +
         `<span class="sw-feature-icon">${renderCadIcon('material', { size: 15, fallback: 'solidBody' })}</span>` +
         `<span class="sw-feature-name" title="${escapeHtml(matName)}">Material &lt;${escapeHtml(matName)}&gt;</span>`;
+      const openMassTab = () => {
+        if (typeof deps.switchDrawerTab === 'function') deps.switchDrawerTab('mass');
+        else if (typeof deps.openDrawer === 'function') deps.openDrawer('mass');
+        else store.emit?.('drawerTabRequested', { tab: 'mass' });
+      };
+      matRow.addEventListener('click', openMassTab);
+      matRow.addEventListener('keydown', (/** @type {any} */ e) => {
+        if (e?.key === 'Enter' || e?.key === ' ') {
+          e.preventDefault?.();
+          openMassTab();
+        }
+      });
       treeList.appendChild(matRow);
     }
 
-    // 3. Solid / Surface Bodies Folder (interactive: clicking selects & highlights body in 3D)
+    // 3. Solid / Surface Bodies Folder (interactive: hover previews, click selects & focuses body)
     if (safeBodies.length > 0) {
       const bodiesWrap = document.createElement('div');
       bodiesWrap.className = 'sw-feature-node-wrap';
       const bodiesRow = document.createElement('div');
-      bodiesRow.className = 'sw-feature-row sw-feature-folder sw-tree-folder-row';
+      bodiesRow.className = 'sw-feature-row sw-feature-folder sw-tree-folder-row sw-row-interactive';
       bodiesRow.setAttribute('role', 'button');
       bodiesRow.setAttribute('tabindex', '0');
       bodiesRow.dataset.featureKind = 'bodiesFolder';
@@ -1415,7 +1530,7 @@ export function createAssemblyTree(deps = {}) {
         const bWrap = document.createElement('div');
         bWrap.className = 'sw-feature-node-wrap';
         const bRow = document.createElement('div');
-        bRow.className = 'sw-feature-row sw-tree-body-row';
+        bRow.className = 'sw-feature-row sw-tree-body-row sw-row-interactive';
         bRow.setAttribute('role', 'button');
         bRow.setAttribute('tabindex', '0');
         bRow.dataset.bodyId = String(b.id ?? '');
@@ -1428,6 +1543,8 @@ export function createAssemblyTree(deps = {}) {
           `<span class="sw-tree-body-swatch" style="background:${escapeHtml(swatch)};" aria-hidden="true"></span>` +
           `<span class="sw-feature-name" title="${escapeHtml(bName)}">${escapeHtml(bName)}</span>`;
         const onPickBody = () => selectAndFocusBody(b.id);
+        bRow.addEventListener('mouseenter', () => previewBodyInScene(b.id));
+        bRow.addEventListener('mouseleave', () => clearBodyPreview());
         bRow.addEventListener('click', onPickBody);
         bRow.addEventListener('keydown', (/** @type {any} */ e) => {
           if (e?.key === 'Enter' || e?.key === ' ') {
@@ -1466,7 +1583,24 @@ export function createAssemblyTree(deps = {}) {
       });
     }
 
-    // 4. Recursive FeatureManager Nodes (Reference Geometry, Features, Absorbed Sketches, Mates)
+    // 4. Recursive FeatureManager Nodes (partitioned into Top Ref Zone / Feature History / Mates)
+    /** @type {Record<string, string>} */
+    const CATEGORY_SINGULAR = {
+      holes: 'hole',
+      slots: 'slot',
+      fillets: 'fillet',
+      chamfers: 'chamfer',
+      spheres: 'sphere'
+    };
+    /** @type {Record<string, string>} */
+    const CATEGORY_PLURAL = {
+      holes: 'holes',
+      slots: 'slots',
+      fillets: 'fillets',
+      chamfers: 'chamfers',
+      spheres: 'spheres'
+    };
+
     const buildFeatureNodeEl = (/** @type {any} */ node, /** @type {HTMLElement | null} */ parentWrap) => {
       const rowWrap = document.createElement('div');
       rowWrap.className = 'sw-feature-node-wrap';
@@ -1475,15 +1609,28 @@ export function createAssemblyTree(deps = {}) {
       const isSuppressed = Boolean(node.suppressed);
       const isMatesFolder = String(node.id || '') === 'mates-folder' || String(node.name || '').toLowerCase() === 'mates';
       const defaultCollapsed = Boolean(node.defaultCollapsed);
+      const interactivity = isSwNodeDirectlyInteractive(node, catalog);
+      const isRefPlane = interactivity.interactive && interactivity.mode === 'ref_plane';
+      const isRefOrigin = interactivity.interactive && interactivity.mode === 'ref_origin';
+      const isCatLink = interactivity.interactive && interactivity.mode === 'category_link';
+      const isInteractive = isRefPlane || isRefOrigin || isCatLink;
+      const isPinnedRef = (isRefPlane && pinnedPlanes.has(String(interactivity.target || '')))
+        || (isRefOrigin && originPinned);
+      const isPinnedCat = Boolean(isCatLink && activeSwCategory && interactivity.category === activeSwCategory);
 
       const row = document.createElement('div');
       row.className =
         'sw-feature-row' +
         (isSuppressed ? ' sw-feature-suppressed' : '') +
         (hasChildren ? ' sw-feature-folder' : '') +
-        (String(node.kind || '').startsWith('mate') ? ' sw-mate-row' : '');
+        (String(node.kind || '').startsWith('mate') ? ' sw-mate-row' : '') +
+        (isInteractive ? ' sw-row-interactive' : (hasChildren ? '' : ' sw-row-readonly')) +
+        ((isPinnedRef || isPinnedCat) ? ' sw-row-pinned' : '');
       row.dataset.featureKind = String(node.kind || '');
       if (isMatesFolder) row.dataset.folderRole = 'mates';
+      if (isRefPlane) row.dataset.refPlane = String(interactivity.target || '');
+      if (isRefOrigin) row.dataset.refOrigin = 'true';
+      if (isCatLink) row.dataset.linkedCategory = String(interactivity.category || '');
 
       const iconName = node.icon || node.kind || 'part';
       const iconHtml = renderCadIcon(iconName, { size: 15, className: 'sw-feature-svg', fallback: 'part' });
@@ -1493,6 +1640,15 @@ export function createAssemblyTree(deps = {}) {
       const suppressedHtml = isSuppressed
         ? `<span class="sw-suppressed-badge" title="Suppressed">${renderCadIcon('suppressed', { size: 12 })} Suppressed</span>`
         : '';
+      let cueHtml = '';
+      if (isRefPlane || isRefOrigin) {
+        cueHtml = `<span class="sw-row-live-cue${isPinnedRef ? ' active' : ''}" aria-hidden="true">${TREE_ICONS.eye}</span>`;
+      } else if (isCatLink) {
+        const catKey = String(interactivity.category || '');
+        const catPlural = CATEGORY_PLURAL[catKey] || catKey;
+        const cnt = Number(interactivity.count) || 0;
+        cueHtml = `<span class="sw-row-category-pill" title="Highlight all detected ${escapeHtml(catPlural)} in 3D">${cnt} detected</span>`;
+      }
       const nodeName = String(node.name || '');
 
       row.innerHTML =
@@ -1500,7 +1656,8 @@ export function createAssemblyTree(deps = {}) {
         `<span class="sw-feature-icon">${iconHtml}</span>` +
         `<span class="sw-feature-name" title="${escapeHtml(nodeName)}">${escapeHtml(nodeName)}</span>` +
         (hasChildren ? `<span class="sw-feature-count">(${node.children.length})</span>` : '') +
-        suppressedHtml;
+        suppressedHtml +
+        cueHtml;
 
       rowWrap.appendChild(row);
 
@@ -1516,15 +1673,90 @@ export function createAssemblyTree(deps = {}) {
           if (ch) kidsEl.appendChild(buildFeatureNodeEl(ch, rowWrap));
         }
         const toggleNode = () => setFolderExpanded(row, /** @type {HTMLElement} */ (kidsEl), /** @type {HTMLElement} */ (kidsEl).style.display === 'none');
-        row.addEventListener('click', toggleNode);
+        if (isCatLink) {
+          row.addEventListener('click', (/** @type {any} */ e) => {
+            const target = e?.target;
+            const clickedChevron = Boolean(
+              target?.classList?.contains?.('sw-feature-chevron') ||
+              target?.closest?.('.sw-feature-chevron')
+            );
+            if (clickedChevron) {
+              toggleNode();
+              return;
+            }
+            highlightFeatureCategory(/** @type {any} */ (interactivity.category), { pin: true });
+          });
+        } else {
+          row.addEventListener('click', toggleNode);
+        }
         row.addEventListener('keydown', (/** @type {any} */ e) => {
           if (e?.key === 'Enter' || e?.key === ' ') {
             e.preventDefault?.();
-            toggleNode();
+            if (isCatLink) highlightFeatureCategory(/** @type {any} */ (interactivity.category), { pin: true });
+            else toggleNode();
           }
         });
         rowWrap.appendChild(kidsEl);
         folders.push({ kidsEl, row, defaultCollapsed });
+      }
+
+      if (isRefPlane) {
+        const targetId = String(interactivity.target || 'front');
+        row.setAttribute('role', 'button');
+        row.setAttribute('tabindex', '0');
+        row.setAttribute('aria-pressed', isPinnedRef ? 'true' : 'false');
+        row.addEventListener('mouseenter', () => getRefGeoEngine()?.hoverPlane?.(targetId));
+        row.addEventListener('mouseleave', () => getRefGeoEngine()?.hoverPlane?.(null));
+        const onTogglePlane = () => {
+          getRefGeoEngine()?.togglePinPlane?.(targetId);
+          syncReferenceGeometryHighlights();
+        };
+        row.addEventListener('click', onTogglePlane);
+        row.addEventListener('keydown', (/** @type {any} */ e) => {
+          if (e?.key === 'Enter' || e?.key === ' ') {
+            e.preventDefault?.();
+            onTogglePlane();
+          }
+        });
+      } else if (isRefOrigin) {
+        row.setAttribute('role', 'button');
+        row.setAttribute('tabindex', '0');
+        row.setAttribute('aria-pressed', isPinnedRef ? 'true' : 'false');
+        row.addEventListener('mouseenter', () => getRefGeoEngine()?.hoverOrigin?.(true));
+        row.addEventListener('mouseleave', () => getRefGeoEngine()?.hoverOrigin?.(false));
+        const onToggleOrigin = () => {
+          getRefGeoEngine()?.togglePinOrigin?.();
+          syncReferenceGeometryHighlights();
+        };
+        row.addEventListener('click', onToggleOrigin);
+        row.addEventListener('keydown', (/** @type {any} */ e) => {
+          if (e?.key === 'Enter' || e?.key === ' ') {
+            e.preventDefault?.();
+            onToggleOrigin();
+          }
+        });
+      } else if (isCatLink) {
+        const catKey = String(interactivity.category || '');
+        row.addEventListener('mouseenter', () => highlightFeatureCategory(catKey, { hover: true }));
+        row.addEventListener('mouseleave', () => clearFeaturePreview());
+        if (!hasChildren) {
+          row.setAttribute('role', 'button');
+          row.setAttribute('tabindex', '0');
+          row.setAttribute('aria-pressed', isPinnedCat ? 'true' : 'false');
+          row.addEventListener('click', () => {
+            highlightFeatureCategory(catKey, { pin: true });
+            const lbl = (Number(interactivity.count) || 0) === 1
+              ? (CATEGORY_SINGULAR[catKey] || catKey)
+              : (CATEGORY_PLURAL[catKey] || catKey);
+            void lbl;
+          });
+          row.addEventListener('keydown', (/** @type {any} */ e) => {
+            if (e?.key === 'Enter' || e?.key === ' ') {
+              e.preventDefault?.();
+              highlightFeatureCategory(catKey, { pin: true });
+            }
+          });
+        }
       }
 
       filterEntries.push({
@@ -1538,9 +1770,62 @@ export function createAssemblyTree(deps = {}) {
       return rowWrap;
     };
 
+    /** @param {any} n */
+    const isTopRefNode = (n) => {
+      const k = String(n?.kind || '').trim();
+      const lower = String(n?.name || '').trim().toLowerCase();
+      return lower === 'front plane' || lower === 'top plane' || lower === 'right plane'
+        || (k === 'plane' && (lower === 'front' || lower === 'top' || lower === 'right'))
+        || k === 'origin' || lower === 'origin';
+    };
+    /** @param {any} n */
+    const isMatesRootNode = (n) =>
+      String(n?.id || '') === 'mates-folder' || String(n?.name || '').toLowerCase() === 'mates';
+
+    /** @type {any[]} */
+    const topRefNodes = [];
+    /** @type {any[]} */
+    const historyNodes = [];
+    /** @type {any[]} */
+    const matesNodes = [];
     for (const node of nodes) {
-      if (node) treeList.appendChild(buildFeatureNodeEl(node, null));
+      if (!node) continue;
+      if (isTopRefNode(node)) topRefNodes.push(node);
+      else if (isMatesRootNode(node)) matesNodes.push(node);
+      else historyNodes.push(node);
     }
+
+    // Guarantee Front, Top, Right Plane & Origin live in the Top Zone even if omitted by metadata
+    /** @type {Array<{ id: string, name: string, kind: string, icon: string }>} */
+    const defaultRefs = [
+      { id: 'sw-default-front', name: 'Front Plane', kind: 'plane', icon: 'plane' },
+      { id: 'sw-default-top', name: 'Top Plane', kind: 'plane', icon: 'plane' },
+      { id: 'sw-default-right', name: 'Right Plane', kind: 'plane', icon: 'plane' },
+      { id: 'sw-default-origin', name: 'Origin', kind: 'origin', icon: 'origin' }
+    ];
+    for (const dRef of defaultRefs) {
+      const exists = topRefNodes.some((n) => {
+        const l = String(n?.name || '').trim().toLowerCase();
+        const k = String(n?.kind || '').trim();
+        if (dRef.kind === 'origin') return k === 'origin' || l === 'origin';
+        const base = dRef.name.toLowerCase().replace(' plane', '');
+        return l === dRef.name.toLowerCase() || (k === 'plane' && l === base);
+      });
+      if (!exists) topRefNodes.push(dRef);
+    }
+
+    const appendDivider = () => {
+      const div = document.createElement('div');
+      div.className = 'sw-tree-divider';
+      div.setAttribute('role', 'separator');
+      treeList.appendChild(div);
+    };
+
+    for (const n of topRefNodes) treeList.appendChild(buildFeatureNodeEl(n, null));
+    if (historyNodes.length > 0 || matesNodes.length > 0) appendDivider();
+    for (const n of historyNodes) treeList.appendChild(buildFeatureNodeEl(n, null));
+    if (matesNodes.length > 0 && historyNodes.length > 0) appendDivider();
+    for (const n of matesNodes) treeList.appendChild(buildFeatureNodeEl(n, null));
 
     const emptyFilterNote = document.createElement('div');
     emptyFilterNote.className = 'sw-tree-empty-filter';
@@ -1872,8 +2157,10 @@ export function createAssemblyTree(deps = {}) {
     }
     if (typeof document !== 'undefined') {
       document.querySelectorAll('.hole-instance-btn.active').forEach((el) => el.classList.remove('active'));
-      const clearBtn = document.getElementById('btn-clear-hole-highlight');
-      if (clearBtn) clearBtn.remove?.();
+      if (!activeFeatureId && !activeSwCategory) {
+        const clearBtn = document.getElementById('btn-clear-hole-highlight');
+        if (clearBtn) clearBtn.remove?.();
+      }
     }
     deps.activeStateRegistry?.unregister?.('hole-highlight');
     if (hadHole) {
@@ -1881,7 +2168,331 @@ export function createAssemblyTree(deps = {}) {
     }
   }
 
+  /** @param {THREE.Vector3} center @param {THREE.Vector3} axis @param {number} radius @param {number} spanDeg @param {number} color @param {any[]} clipPlanes */
+  function createArcOverlayLine(center, axis, radius, spanDeg, color, clipPlanes) {
+    const n = axis.clone();
+    if (n.lengthSq() < 1e-10) n.set(0, 0, 1);
+    n.normalize();
+    const uVec = (Math.abs(n.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(n).normalize();
+    const vVec = new THREE.Vector3().crossVectors(n, uVec).normalize();
+    const clampedSpan = Math.max(10, Math.min(360, Number.isFinite(spanDeg) ? spanDeg : 360));
+    const radSpan = (clampedSpan * Math.PI) / 180;
+    const segs = Math.max(16, Math.round(clampedSpan / 6));
+    const pts = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * radSpan;
+      pts.push(
+        center.clone()
+          .addScaledVector(uVec, Math.cos(a) * radius)
+          .addScaledVector(vVec, Math.sin(a) * radius)
+      );
+    }
+    const geom = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.96,
+      depthTest: true,
+      depthWrite: false,
+      clippingPlanes: clipPlanes
+    });
+    const line = new THREE.Line(geom, mat);
+    line.renderOrder = 1002;
+    return line;
+  }
+
+  /** @param {any[]} items @param {boolean} isPersistent */
+  function buildFeatureOverlayGroup(items, isPersistent) {
+    const list = Array.isArray(items) ? items : [items];
+    const grp = new THREE.Group();
+    grp.name = isPersistent ? 'feature_highlight_pinned' : 'feature_highlight_preview';
+    grp.userData = { ...(grp.userData || {}), isViewportHelper: true };
+
+    const clipPlanes = getActiveClippingPlanes();
+    const lineColor = isPersistent ? 0xf97316 : 0xfb923c;
+    const seenFaces = new Set();
+
+    /** @param {any} item */
+    const collectFromItem = (item) => {
+      if (!item || typeof item !== 'object') return;
+      if (Array.isArray(item.instances) && item.instances.length > 0) {
+        for (const inst of item.instances) collectFromItem(inst);
+        return;
+      }
+
+      const bId = item.bodyId ?? (Array.isArray(item.bodyIds) ? item.bodyIds[0] : null);
+      const body = bId !== null && bId !== undefined ? findBodyById(bId) : null;
+      const faces = Array.isArray(item.brepFaces) && item.brepFaces.length > 0
+        ? item.brepFaces
+        : (item.brepFace ? [item.brepFace] : []);
+
+      for (const f of faces) {
+        if (!f || !body) continue;
+        const faceKey = `${body.id}:${f.id ?? f.faceIndex ?? Math.random()}`;
+        if (seenFaces.has(faceKey)) continue;
+        seenFaces.add(faceKey);
+        const faceGrp = buildFaceHighlightGroupFromBody(body, f, isPersistent);
+        if (faceGrp) grp.add(faceGrp);
+      }
+
+      const edgeList = [];
+      if (item.edgeFeature) edgeList.push(item.edgeFeature);
+      if (item.arcFeature) edgeList.push(item.arcFeature);
+      if (Array.isArray(item.arcFeatures)) edgeList.push(...item.arcFeatures);
+      for (const ef of edgeList) {
+        if (!ef || !ef.center) continue;
+        const r = Number(ef.radius || (ef.diameter ? ef.diameter * 0.5 : 0));
+        if (!Number.isFinite(r) || r <= 0) continue;
+        const c = new THREE.Vector3(Number(ef.center[0]) || 0, Number(ef.center[1]) || 0, Number(ef.center[2]) || 0);
+        const ax = Array.isArray(ef.normal || ef.axis)
+          ? new THREE.Vector3(Number((ef.normal || ef.axis)[0]) || 0, Number((ef.normal || ef.axis)[1]) || 0, Number((ef.normal || ef.axis)[2]) || 1)
+          : new THREE.Vector3(0, 0, 1);
+        const span = Number(ef.arcSpanDeg ?? (ef.type === 'circle' || ef.isFullCircle ? 360 : 180));
+        grp.add(createArcOverlayLine(c, ax, r, span, lineColor, clipPlanes));
+      }
+
+      if (item.category === 'slots' && Array.isArray(item.endCenters) && item.endCenters.length === 2 && Number(item.radiusMm) > 0) {
+        const ax = Array.isArray(item.axis)
+          ? new THREE.Vector3(Number(item.axis[0]) || 0, Number(item.axis[1]) || 0, Number(item.axis[2]) || 1)
+          : new THREE.Vector3(0, 0, 1);
+        const c0 = new THREE.Vector3(item.endCenters[0][0] || 0, item.endCenters[0][1] || 0, item.endCenters[0][2] || 0);
+        const c1 = new THREE.Vector3(item.endCenters[1][0] || 0, item.endCenters[1][1] || 0, item.endCenters[1][2] || 0);
+        grp.add(createArcOverlayLine(c0, ax, Number(item.radiusMm), 360, lineColor, clipPlanes));
+        grp.add(createArcOverlayLine(c1, ax, Number(item.radiusMm), 360, lineColor, clipPlanes));
+        const connGeom = new THREE.BufferGeometry().setFromPoints([c0, c1]);
+        const connLine = new THREE.Line(
+          connGeom,
+          new THREE.LineBasicMaterial({ color: lineColor, depthTest: true, depthWrite: false, clippingPlanes: clipPlanes })
+        );
+        connLine.renderOrder = 1002;
+        grp.add(connLine);
+      }
+
+      if (faces.length === 0 && edgeList.length === 0 && item.category !== 'slots' && Array.isArray(item.center)) {
+        const r = Math.max(Number(item.radiusMm || (item.diameterMm ? item.diameterMm * 0.5 : 1)), 0.5);
+        const c = new THREE.Vector3(item.center[0] || 0, item.center[1] || 0, item.center[2] || 0);
+        const ax = Array.isArray(item.axis)
+          ? new THREE.Vector3(item.axis[0] || 0, item.axis[1] || 0, item.axis[2] || 1)
+          : new THREE.Vector3(0, 0, 1);
+        grp.add(createArcOverlayLine(c, ax, r, Number(item.arcSpanDeg || 360), lineColor, clipPlanes));
+      }
+    };
+
+    for (const it of list) collectFromItem(it);
+    return grp.children.length > 0 ? grp : null;
+  }
+
+  function clearFeaturePreview() {
+    if (previewFeatureGroup) {
+      if (previewFeatureGroup.parent && typeof previewFeatureGroup.parent.remove === 'function') {
+        previewFeatureGroup.parent.remove(previewFeatureGroup);
+      }
+      disposeHighlightGroup(previewFeatureGroup);
+      previewFeatureGroup = null;
+      requestTreeRender('clearFeaturePreview', true);
+    }
+  }
+
+  /** @param {any} itemOrItems */
+  function previewFeatureInScene(itemOrItems) {
+    clearFeaturePreview();
+    const grp = buildFeatureOverlayGroup(Array.isArray(itemOrItems) ? itemOrItems : [itemOrItems], false);
+    const scene = deps.getScene?.() || store.get('scene');
+    if (grp && scene) {
+      scene.add(grp);
+      previewFeatureGroup = grp;
+      requestTreeRender('previewFeature', true);
+    }
+  }
+
+  function clearFeatureHighlight() {
+    const had = Boolean(pinnedFeatureGroup || activeFeatureId !== null || activeSwCategory !== null);
+    if (pinnedFeatureGroup) {
+      if (pinnedFeatureGroup.parent && typeof pinnedFeatureGroup.parent.remove === 'function') {
+        pinnedFeatureGroup.parent.remove(pinnedFeatureGroup);
+      }
+      disposeHighlightGroup(pinnedFeatureGroup);
+      pinnedFeatureGroup = null;
+    }
+    activeFeatureId = null;
+    activeSwCategory = null;
+    store.set('activeFeatureId', null, { silent: true });
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('.feature-group-header.active, .feature-instance-btn.active').forEach((el) => el.classList.remove('active'));
+      if (!activeHoleId) {
+        const clearBtn = document.getElementById('btn-clear-hole-highlight');
+        if (clearBtn) clearBtn.remove?.();
+      }
+    }
+    syncSwCategoryHighlights();
+    deps.activeStateRegistry?.unregister?.('feature-highlight');
+    if (had) requestTreeRender('clearFeatureHighlight', true);
+  }
+
+  function ensureClearHighlightButton() {
+    if (typeof document === 'undefined') return;
+    const holesContent = document.getElementById('tree-holes-content');
+    if (holesContent && !document.getElementById('btn-clear-hole-highlight')) {
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.id = 'btn-clear-hole-highlight';
+      clearBtn.className = 'btn-clear-hole-highlight';
+      clearBtn.textContent = 'Clear Highlight';
+      clearBtn.addEventListener('click', () => {
+        clearHoleHighlight();
+        clearFeatureHighlight();
+      });
+      if (holesContent.firstChild && typeof holesContent.insertBefore === 'function') {
+        holesContent.insertBefore(clearBtn, holesContent.firstChild);
+      } else {
+        holesContent.appendChild(clearBtn);
+      }
+    }
+  }
+
+  /** @param {any} itemOrId @param {{ focusCamera?: boolean }} [opts] */
+  function focusFeatureItem(itemOrId, opts = {}) {
+    const catalog = cachedCatalog || ensureCatalog();
+    const item = typeof itemOrId === 'string' ? catalog.allItemsById?.get?.(itemOrId) : itemOrId;
+    if (!item || typeof item !== 'object') return false;
+
+    const itemId = String(item.id || '');
+    if (itemId && activeFeatureId === itemId) {
+      clearFeatureHighlight();
+      return false;
+    }
+
+    clearHoleHighlight();
+    clearFeaturePreview();
+    clearFeatureHighlight();
+
+    activeFeatureId = itemId || null;
+    activeSwCategory = null;
+    store.set('activeFeatureId', activeFeatureId, { silent: true });
+
+    const grp = buildFeatureOverlayGroup([item], true);
+    const scene = deps.getScene?.() || store.get('scene');
+    if (grp && scene) {
+      scene.add(grp);
+      pinnedFeatureGroup = grp;
+    }
+
+    const focusCenterArr = Array.isArray(item.center)
+      ? item.center
+      : (Array.isArray(item.instances?.[0]?.center) ? item.instances[0].center : null);
+    if (opts.focusCamera !== false && focusCenterArr) {
+      const center = new THREE.Vector3(focusCenterArr[0] || 0, focusCenterArr[1] || 0, focusCenterArr[2] || 0);
+      const camera = deps.getCamera?.() || store.get('camera');
+      const controls = deps.getControls?.() || store.get('controls');
+      if (camera && controls) {
+        const r = Math.max(Number(item.radiusMm || item.sizeMm || item.widthMm || 2), 1);
+        const box = new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(r * 5, r * 5, r * 5));
+        const dist = (deps.cameraFraming && typeof deps.cameraFraming.computeSafeCameraDistance === 'function')
+          ? deps.cameraFraming.computeSafeCameraDistance(box, 1.8)
+          : Math.max(r * 10, 24);
+        const dir = camera.position.clone().sub(controls.target);
+        if (dir.lengthSq() < 1e-6) dir.set(1, 0.85, 1);
+        dir.normalize();
+        const targetPos = center.clone().addScaledVector(dir, dist);
+        if (deps.cameraFraming && typeof deps.cameraFraming.tweenCamera === 'function') {
+          deps.cameraFraming.tweenCamera(targetPos, center.clone(), camera.up.clone(), 300);
+        } else {
+          camera.position.copy(targetPos);
+          controls.target.copy(center);
+          controls.update?.();
+        }
+      }
+    }
+
+    const unit = store.get('currentUnit') || 'mm';
+    const label = cleanNegZeroText(formatDetectedFeatureSummary(item, unit, convertFromMm) || item.label || 'CAD Feature');
+    deps.activeStateRegistry?.register?.({
+      id: 'feature-highlight',
+      category: 'highlight',
+      tab: 'tree',
+      subtab: 'holes',
+      isActive: () => activeFeatureId !== null || activeSwCategory !== null,
+      getChipLabel: () => label,
+      onDismiss: () => clearFeatureHighlight(),
+      resetOnNewModel: () => clearFeatureHighlight()
+    });
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('.feature-group-header, .feature-instance-btn').forEach((el) => {
+        el.classList.toggle('active', Boolean(activeFeatureId && el.getAttribute('data-feature-id') === activeFeatureId));
+      });
+      ensureClearHighlightButton();
+    }
+    syncSwCategoryHighlights();
+    toast(label);
+    requestTreeRender('focusFeatureItem', true);
+    return true;
+  }
+
+  /**
+   * Highlight a detected feature category honestly from a SolidWorks history row.
+   * @param {string} categoryKey
+   * @param {{ hover?: boolean, pin?: boolean }} [opts]
+   */
+  function highlightFeatureCategory(categoryKey, opts = {}) {
+    const catalog = cachedCatalog || ensureCatalog();
+    const items = catalog?.categories?.[categoryKey];
+    if (!Array.isArray(items) || items.length === 0) return false;
+
+    if (opts.hover) {
+      previewFeatureInScene(items);
+      return true;
+    }
+
+    if (activeSwCategory === categoryKey) {
+      clearFeatureHighlight();
+      return false;
+    }
+
+    clearHoleHighlight();
+    clearFeaturePreview();
+    clearFeatureHighlight();
+
+    activeSwCategory = categoryKey;
+    activeFeatureId = null;
+    const grp = buildFeatureOverlayGroup(items, true);
+    const scene = deps.getScene?.() || store.get('scene');
+    if (grp && scene) {
+      scene.add(grp);
+      pinnedFeatureGroup = grp;
+    }
+
+    const total = items.reduce((s, it) => s + (Number(it?.count) > 0 ? Number(it.count) : 1), 0);
+    /** @type {Record<string, [string, string]>} */
+    const names = {
+      holes: ['hole', 'holes'],
+      slots: ['slot', 'slots'],
+      fillets: ['fillet', 'fillets'],
+      chamfers: ['chamfer', 'chamfers'],
+      spheres: ['sphere', 'spheres']
+    };
+    const [sing, plur] = names[categoryKey] || [categoryKey, categoryKey];
+    const msg = `Showing ${total} detected ${total === 1 ? sing : plur} in 3D`;
+
+    deps.activeStateRegistry?.register?.({
+      id: 'feature-highlight',
+      category: 'highlight',
+      tab: 'tree',
+      subtab: 'holes',
+      isActive: () => activeFeatureId !== null || activeSwCategory !== null,
+      getChipLabel: () => `${total} ${total === 1 ? sing : plur}`,
+      onDismiss: () => clearFeatureHighlight(),
+      resetOnNewModel: () => clearFeatureHighlight()
+    });
+    syncSwCategoryHighlights();
+    ensureClearHighlightButton();
+    toast(msg);
+    requestTreeRender('highlightFeatureCategory', true);
+    return true;
+  }
+
   function clearAllHighlights() {
+    clearFeaturePreview();
+    clearFeatureHighlight();
     clearHoleHighlight();
     deselectFace();
     deselectBody();
@@ -1915,6 +2526,8 @@ export function createAssemblyTree(deps = {}) {
     }
 
     clearHoleHighlight();
+    clearFeaturePreview();
+    clearFeatureHighlight();
     activeHoleId = holeItem.id;
     activeHoleBodyId = holeItem.bodyId;
     store.set('activeHoleId', holeItem.id);
@@ -2075,89 +2688,208 @@ export function createAssemblyTree(deps = {}) {
 
   function renderHolesAndFacesTab() {
     const groups = detectHolesAndCylinders();
+    const catalog = ensureCatalog();
     if (typeof document === 'undefined') return groups;
 
-    const totalHoles = groups.reduce((s, g) => s + g.items.length, 0);
+    const legacyHoleCount = groups.reduce((s, g) => s + g.items.length, 0);
+    const catalogHoleCount = (catalog.categories?.holes || []).reduce((s, g) => s + (g.count || g.instances?.length || 1), 0);
+    const nonHoleCount =
+      (catalog.categories?.slots || []).length +
+      (catalog.categories?.fillets || []).reduce((s, g) => s + (g.count || g.instances?.length || 1), 0) +
+      (catalog.categories?.chamfers || []).reduce((s, g) => s + (g.count || g.instances?.length || 1), 0) +
+      (catalog.categories?.spheres || []).reduce((s, g) => s + (g.count || g.instances?.length || 1), 0);
+    const totalFeatures = (legacyHoleCount > 0 ? legacyHoleCount : catalogHoleCount) + nonHoleCount;
+
     const badge = document.getElementById('tree-holes-badge');
     if (badge) {
-      badge.textContent = String(totalHoles);
-      if (badge.style) badge.style.display = totalHoles > 0 ? 'inline-flex' : 'none';
+      badge.textContent = String(totalFeatures);
+      if (badge.style) badge.style.display = totalFeatures > 0 ? 'inline-flex' : 'none';
     }
 
     const container = document.getElementById('tree-holes-content');
     if (!container) return groups;
     container.innerHTML = '';
 
-    if (activeHoleId !== null) {
+    if (activeHoleId !== null || activeFeatureId !== null || activeSwCategory !== null) {
       const clearBtn = document.createElement('button');
       clearBtn.type = 'button';
       clearBtn.id = 'btn-clear-hole-highlight';
       clearBtn.className = 'btn-clear-hole-highlight';
       clearBtn.textContent = 'Clear Highlight';
-      clearBtn.addEventListener('click', () => clearHoleHighlight());
+      clearBtn.addEventListener('click', () => {
+        clearHoleHighlight();
+        clearFeatureHighlight();
+      });
       container.appendChild(clearBtn);
     }
 
-    if (groups.length === 0) {
+    if (totalFeatures === 0) {
       const empty = document.createElement('div');
       empty.className = 'tree-subtab-empty';
-      empty.textContent = 'No full circular holes (>=300 deg) or cylindrical features detected in this model.';
+      empty.textContent = 'No analytic CAD features (holes, slots, fillets, chamfers, or spheres) detected in this model.';
       container.appendChild(empty);
       return groups;
     }
 
     const unit = store.get('currentUnit') || 'mm';
-    for (const g of groups) {
-      const groupWrap = document.createElement('div');
-      groupWrap.className = 'hole-group-wrap';
-
-      const headerBtn = document.createElement('button');
-      headerBtn.type = 'button';
-      headerBtn.className = 'hole-group-header';
-      const iconHtml = renderCadIcon(g.isHole ? 'holeFeature' : 'cylinderFeature', { size: 15 });
-      const dimLabel = formatLength(g.diameterMm, unit);
-      headerBtn.innerHTML =
+    /** @param {string} title @param {number} count */
+    const makeCategorySection = (title, count) => {
+      const section = document.createElement('div');
+      section.className = 'feature-category-section';
+      const header = document.createElement('button');
+      header.type = 'button';
+      header.className = 'feature-category-header';
+      header.setAttribute('aria-expanded', 'true');
+      header.innerHTML =
         `<span class="hole-group-chevron">${TREE_ICONS.chevronDown}</span>` +
-        `<span class="hole-group-icon">${iconHtml}</span>` +
-        `<span class="hole-group-title selectable-text">Ø${escapeHtml(dimLabel)} (×${g.items.length})</span>` +
-        `<span class="hole-group-kind">${g.isHole ? 'Hole' : 'Cylinder'}</span>`;
-
-      const listEl = document.createElement('div');
-      listEl.className = 'hole-group-items';
-      for (let i = 0; i < g.items.length; i++) {
-        const item = g.items[i];
-        const itemBtn = document.createElement('button');
-        itemBtn.type = 'button';
-        itemBtn.className = 'hole-instance-btn' + (activeHoleId === item.id ? ' active' : '');
-        itemBtn.dataset.holeId = item.id;
-        const depthPart = item.depthMm > 0.05 ? ` · D ${formatLength(item.depthMm, unit)}` : '';
-        const fmtCoord = (/** @type {number} */ v) => (Math.abs(v) < 0.05 ? 0 : v).toFixed(1);
-        itemBtn.innerHTML =
-          `<span class="hole-inst-name">${escapeHtml(item.bodyName)} #${i + 1}</span>` +
-          `<span class="hole-inst-meta selectable-text">(${fmtCoord(item.center.x)}, ${fmtCoord(item.center.y)}, ${fmtCoord(item.center.z)})${escapeHtml(depthPart)}</span>`;
-        itemBtn.addEventListener('click', () => focusHoleFeature(item));
-        listEl.appendChild(itemBtn);
-      }
-
-      headerBtn.addEventListener('click', () => {
-        if (g.items.length === 1) {
-          focusHoleFeature(g.items[0]);
-          if (listEl.style.display === 'none') {
-            listEl.style.display = 'flex';
-            const chev = headerBtn.querySelector('.hole-group-chevron');
-            if (chev) chev.innerHTML = TREE_ICONS.chevronDown;
-          }
-          return;
-        }
-        const collapsed = listEl.style.display === 'none';
-        listEl.style.display = collapsed ? 'flex' : 'none';
-        const chev = headerBtn.querySelector('.hole-group-chevron');
-        if (chev) chev.innerHTML = collapsed ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+        `<span class="feature-category-title">${escapeHtml(title)}</span>` +
+        `<span class="feature-category-count">${count}</span>`;
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'feature-category-body';
+      bodyEl.style.display = 'flex';
+      header.addEventListener('click', () => {
+        const nextOpen = bodyEl.style.display === 'none';
+        bodyEl.style.display = nextOpen ? 'flex' : 'none';
+        header.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        const chev = header.querySelector('.hole-group-chevron');
+        if (chev) chev.innerHTML = nextOpen ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
       });
+      section.appendChild(header);
+      section.appendChild(bodyEl);
+      container.appendChild(section);
+      return bodyEl;
+    };
 
-      groupWrap.appendChild(headerBtn);
-      groupWrap.appendChild(listEl);
-      container.appendChild(groupWrap);
+    // 1. Holes & Cylinders (preserves exact legacy hole IDs, ×N counts & -0.0 normalization)
+    if (groups.length > 0) {
+      const holesBody = makeCategorySection('Holes & Cylinders', legacyHoleCount);
+      for (const g of groups) {
+        const groupWrap = document.createElement('div');
+        groupWrap.className = 'hole-group-wrap';
+
+        const headerBtn = document.createElement('button');
+        headerBtn.type = 'button';
+        headerBtn.className = 'hole-group-header';
+        const iconHtml = renderCadIcon(g.isHole ? 'holeFeature' : 'cylinderFeature', { size: 15 });
+        const dimLabel = cleanNegZeroText(formatLength(g.diameterMm, unit));
+        headerBtn.innerHTML =
+          `<span class="hole-group-chevron">${TREE_ICONS.chevronDown}</span>` +
+          `<span class="hole-group-icon">${iconHtml}</span>` +
+          `<span class="hole-group-title selectable-text">\u00D8${escapeHtml(dimLabel)} (\u00D7${g.items.length})</span>` +
+          `<span class="hole-group-kind">${g.isHole ? 'Hole' : 'Cylinder'}</span>`;
+
+        const listEl = document.createElement('div');
+        listEl.className = 'hole-group-items';
+        for (let i = 0; i < g.items.length; i++) {
+          const item = g.items[i];
+          const itemBtn = document.createElement('button');
+          itemBtn.type = 'button';
+          itemBtn.className = 'hole-instance-btn' + (activeHoleId === item.id ? ' active' : '');
+          itemBtn.dataset.holeId = item.id;
+          const depthPart = item.depthMm > 0.05 ? ` · D ${cleanNegZeroText(formatLength(item.depthMm, unit))}` : '';
+          const fmtCoord = (/** @type {number} */ v) => (Math.abs(v) < 0.05 ? 0 : v).toFixed(1);
+          itemBtn.innerHTML =
+            `<span class="hole-inst-name">${escapeHtml(item.bodyName)} #${i + 1}</span>` +
+            `<span class="hole-inst-meta selectable-text">(${fmtCoord(item.center.x)}, ${fmtCoord(item.center.y)}, ${fmtCoord(item.center.z)})${escapeHtml(depthPart)}</span>`;
+          itemBtn.addEventListener('mouseenter', () => previewFeatureInScene([item]));
+          itemBtn.addEventListener('mouseleave', () => clearFeaturePreview());
+          itemBtn.addEventListener('click', () => focusHoleFeature(item));
+          listEl.appendChild(itemBtn);
+        }
+
+        headerBtn.addEventListener('click', () => {
+          if (g.items.length === 1) {
+            focusHoleFeature(g.items[0]);
+            if (listEl.style.display === 'none') {
+              listEl.style.display = 'flex';
+              const chev = headerBtn.querySelector('.hole-group-chevron');
+              if (chev) chev.innerHTML = TREE_ICONS.chevronDown;
+            }
+            return;
+          }
+          const collapsed = listEl.style.display === 'none';
+          listEl.style.display = collapsed ? 'flex' : 'none';
+          const chev = headerBtn.querySelector('.hole-group-chevron');
+          if (chev) chev.innerHTML = collapsed ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+        });
+
+        groupWrap.appendChild(headerBtn);
+        groupWrap.appendChild(listEl);
+        holesBody.appendChild(groupWrap);
+      }
+    }
+
+    // 2..5. Unified Analytic Categories (Slots, Fillets & Rounds, Chamfers & Countersinks, Spheres)
+    /** @type {Array<{ key: 'slots' | 'fillets' | 'chamfers' | 'spheres', title: string, fallbackIcon: 'extrudeCut' | 'fillet' | 'chamfer' }>} */
+    const extraCategories = [
+      { key: 'slots', title: 'Slots', fallbackIcon: 'extrudeCut' },
+      { key: 'fillets', title: 'Fillets & Rounds', fallbackIcon: 'fillet' },
+      { key: 'chamfers', title: 'Chamfers & Countersinks', fallbackIcon: 'chamfer' },
+      { key: 'spheres', title: 'Spheres', fallbackIcon: 'fillet' }
+    ];
+
+    for (const catDef of extraCategories) {
+      const catItems = catalog.categories?.[catDef.key];
+      if (!Array.isArray(catItems) || catItems.length === 0) continue;
+      const totalInCat = catItems.reduce((s, it) => s + (Number(it?.count) > 0 ? Number(it.count) : 1), 0);
+      const catBody = makeCategorySection(catDef.title, totalInCat);
+
+      for (const grp of catItems) {
+        const groupWrap = document.createElement('div');
+        groupWrap.className = 'hole-group-wrap feature-group-wrap';
+        const summaryLabel = cleanNegZeroText(formatDetectedFeatureSummary(grp, unit, convertFromMm) || grp.label || catDef.title);
+        const isGrpActive = Boolean(activeFeatureId && activeFeatureId === grp.id);
+
+        const headerBtn = document.createElement('button');
+        headerBtn.type = 'button';
+        headerBtn.className = 'hole-group-header feature-group-header' + (isGrpActive ? ' active' : '');
+        headerBtn.dataset.featureId = String(grp.id || '');
+        headerBtn.dataset.featureCategory = catDef.key;
+        const iconHtml = renderCadIcon(grp.icon || catDef.fallbackIcon, { size: 15, fallback: catDef.fallbackIcon });
+        headerBtn.innerHTML =
+          `<span class="hole-group-chevron">${TREE_ICONS.chevronRight}</span>` +
+          `<span class="hole-group-icon">${iconHtml}</span>` +
+          `<span class="hole-group-title selectable-text">${escapeHtml(summaryLabel)}</span>`;
+        headerBtn.addEventListener('mouseenter', () => previewFeatureInScene(grp));
+        headerBtn.addEventListener('mouseleave', () => clearFeaturePreview());
+
+        const rawInstances = /** @type {any} */ (grp).instances;
+        const instances = Array.isArray(rawInstances) ? rawInstances : [];
+        if (instances.length > 1) {
+          const listEl = document.createElement('div');
+          listEl.className = 'hole-group-items';
+          listEl.style.display = 'none';
+          for (let idx = 0; idx < instances.length; idx++) {
+            const inst = instances[idx];
+            const instBtn = document.createElement('button');
+            instBtn.type = 'button';
+            instBtn.className = 'hole-instance-btn feature-instance-btn' + (activeFeatureId === inst.id ? ' active' : '');
+            instBtn.dataset.featureId = String(inst.id || '');
+            const cx = Array.isArray(inst.center) ? inst.center : [0, 0, 0];
+            const fmtC = (/** @type {number} */ v) => (Math.abs(v) < 0.05 ? 0 : v).toFixed(1);
+            instBtn.innerHTML =
+              `<span class="hole-inst-name">${escapeHtml(inst.bodyName || 'Body')} #${idx + 1}</span>` +
+              `<span class="hole-inst-meta selectable-text">(${fmtC(cx[0])}, ${fmtC(cx[1])}, ${fmtC(cx[2])})</span>`;
+            instBtn.addEventListener('mouseenter', () => previewFeatureInScene(inst));
+            instBtn.addEventListener('mouseleave', () => clearFeaturePreview());
+            instBtn.addEventListener('click', () => focusFeatureItem(inst));
+            listEl.appendChild(instBtn);
+          }
+          headerBtn.addEventListener('click', () => {
+            const willExpand = listEl.style.display === 'none';
+            listEl.style.display = willExpand ? 'flex' : 'none';
+            const chev = headerBtn.querySelector('.hole-group-chevron');
+            if (chev) chev.innerHTML = willExpand ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+            focusFeatureItem(grp);
+          });
+          groupWrap.appendChild(headerBtn);
+          groupWrap.appendChild(listEl);
+        } else {
+          headerBtn.addEventListener('click', () => focusFeatureItem(grp));
+          groupWrap.appendChild(headerBtn);
+        }
+        catBody.appendChild(groupWrap);
+      }
     }
 
     return groups;
@@ -2289,6 +3021,57 @@ export function createAssemblyTree(deps = {}) {
       ).join('') +
       `</div>`;
     container.appendChild(summarySection);
+
+    // 0a. Universal Reference Geometry card for non-SolidWorks formats (STEP, IGES, STL, etc.)
+    if (fp.family !== 'solidworks') {
+      const refSt = getRefGeoEngine()?.getState?.() || {};
+      const pinnedSet = new Set(Array.isArray(refSt.pinnedPlanes) ? refSt.pinnedPlanes : []);
+      const refCard = document.createElement('div');
+      refCard.className = 'sw-props-card info-ref-geometry-card';
+      const refHead = document.createElement('div');
+      refHead.className = 'sw-props-heading';
+      refHead.textContent = 'Reference Geometry';
+      refCard.appendChild(refHead);
+
+      const grid = document.createElement('div');
+      grid.className = 'info-ref-geometry-grid';
+      /** @type {Array<{ id: 'front' | 'top' | 'right' | 'origin', label: string }>} */
+      const defs = [
+        { id: 'front', label: 'Front Plane (XY)' },
+        { id: 'top', label: 'Top Plane (XZ)' },
+        { id: 'right', label: 'Right Plane (YZ)' },
+        { id: 'origin', label: 'Origin (0, 0, 0)' }
+      ];
+      for (const def of defs) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        const isActive = def.id === 'origin' ? Boolean(refSt.originPinned) : pinnedSet.has(def.id);
+        chip.className = 'ref-geom-chip' + (isActive ? ' active' : '');
+        chip.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        if (def.id === 'origin') {
+          chip.dataset.refOrigin = 'true';
+          chip.innerHTML = `${renderCadIcon('origin', { size: 13 })}<span>${escapeHtml(def.label)}</span>`;
+          chip.addEventListener('mouseenter', () => getRefGeoEngine()?.hoverOrigin?.(true));
+          chip.addEventListener('mouseleave', () => getRefGeoEngine()?.hoverOrigin?.(false));
+          chip.addEventListener('click', () => {
+            getRefGeoEngine()?.togglePinOrigin?.();
+            syncReferenceGeometryHighlights();
+          });
+        } else {
+          chip.dataset.refPlane = def.id;
+          chip.innerHTML = `${renderCadIcon('plane', { size: 13 })}<span>${escapeHtml(def.label)}</span>`;
+          chip.addEventListener('mouseenter', () => getRefGeoEngine()?.hoverPlane?.(def.id));
+          chip.addEventListener('mouseleave', () => getRefGeoEngine()?.hoverPlane?.(null));
+          chip.addEventListener('click', () => {
+            getRefGeoEngine()?.togglePinPlane?.(def.id);
+            syncReferenceGeometryHighlights();
+          });
+        }
+        grid.appendChild(chip);
+      }
+      refCard.appendChild(grid);
+      container.appendChild(refCard);
+    }
 
     // 0b. Mesh Health & Source Unit Scale (STL / 3MF / OBJ / PLY / Open Shells)
     if (fp.capabilities.showMeshHealthBadge) {
@@ -3094,6 +3877,12 @@ export function createAssemblyTree(deps = {}) {
     renderHolesAndFacesTab,
     focusHoleFeature,
     clearHoleHighlight,
+    focusFeatureItem,
+    highlightFeatureCategory,
+    previewFeatureInScene,
+    clearFeaturePreview,
+    clearFeatureHighlight,
+    getDetectedFeaturesCatalog: () => cachedCatalog || ensureCatalog(),
     clearAllHighlights,
     renderPropertiesTab,
     buildPropertiesMarkdown,

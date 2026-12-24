@@ -5139,6 +5139,7 @@ body.drawer-open .hints .hint-drawer-compact {
 
 body.clean-hud #info-badge,
 body.clean-hud #active-tools-strip,
+body.clean-hud #ref-plane-action-bar,
 body.clean-hud #toolbar-dock,
 body.clean-hud #dock-overflow-popover,
 body.clean-hud #hud-top-right,
@@ -7487,4 +7488,318 @@ body.theme-light .com-axis-z { color: #1d4ed8; }
   color: #ea580c;
   font-size: 11px;
   font-weight: 600;
+}
+
+/* Reference Plane Quick Action Pill (Top-Center, non-overlapping) */
+.ref-plane-action-bar {
+  position: fixed;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--token-z-isolate);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 5px 11px;
+  border-radius: var(--token-radius-lg);
+  background: var(--token-bg-panel);
+  border: 1px solid var(--token-border-active);
+  color: var(--token-text-primary);
+  box-shadow: var(--token-shadow-card);
+  white-space: nowrap;
+  max-width: calc(100vw - 28px);
+}
+
+body.has-active-tools-strip .ref-plane-action-bar {
+  top: 108px;
+}
+
+body.drawer-open .ref-plane-action-bar {
+  left: calc((100vw - var(--token-drawer-width)) / 2);
+  max-width: calc(100vw - var(--token-drawer-width) - 28px);
+}
+
+.ref-plane-action-label {
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--token-text-primary);
+}
+
+.ref-plane-action-meta {
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--token-text-secondary);
+  padding: 0 4px;
+}
+
+.ref-plane-action-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-medium);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-primary);
+  font-family: var(--token-font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ref-plane-action-btn:hover {
+  border-color: var(--token-accent);
+  color: var(--token-accent-hover);
+}
+
+.ref-plane-action-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+.ref-plane-action-hide {
+  color: var(--token-text-secondary);
+}
+
+/* Divided SolidWorks FeatureManager Tree & Honest Live Cues */
+.sw-tree-divider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--token-border-subtle);
+  flex-shrink: 0;
+}
+
+.sw-row-interactive {
+  cursor: pointer;
+}
+
+.sw-row-readonly {
+  cursor: default;
+}
+
+.sw-feature-row.sw-row-readonly:hover {
+  background: transparent;
+}
+
+.sw-feature-row.sw-row-interactive:hover {
+  background: var(--token-bg-item-hover);
+}
+
+.sw-feature-row.sw-row-pinned {
+  background: var(--token-accent-subtle);
+  border-color: var(--token-border-active);
+}
+
+.sw-tree-material-row.sw-row-interactive:hover .sw-feature-name {
+  color: var(--token-accent-hover);
+}
+
+.sw-row-live-cue {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--token-radius-sm);
+  color: var(--token-text-muted);
+  flex-shrink: 0;
+}
+
+.sw-row-live-cue.active,
+.sw-feature-row.sw-row-pinned .sw-row-live-cue {
+  color: var(--token-accent-hover);
+}
+
+.sw-row-category-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-subtle);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sw-feature-row.sw-row-interactive:hover .sw-row-category-pill,
+.sw-feature-row.sw-row-pinned .sw-row-category-pill {
+  border-color: var(--token-border-active);
+  color: var(--token-accent-hover);
+  background: var(--token-accent-subtle);
+}
+
+/* Non-SolidWorks Reference Geometry Card inside Info Tab */
+.info-ref-geometry-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ref-geom-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-medium);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ref-geom-chip:hover {
+  border-color: var(--token-border-strong);
+  color: var(--token-text-primary);
+}
+
+.ref-geom-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+.ref-geom-chip.active {
+  border-color: var(--token-border-active);
+  background: var(--token-accent-subtle);
+  color: var(--token-accent-hover);
+}
+
+/* Unified Features Sub-Tab Sections */
+.feature-category-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feature-category-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm);
+  background: var(--token-bg-panel);
+  color: var(--token-text-primary);
+  font-family: var(--token-font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  text-align: left;
+  cursor: pointer;
+}
+
+.feature-category-header:hover {
+  border-color: var(--token-border-strong);
+}
+
+.feature-category-header:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+.feature-category-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.feature-category-count {
+  font-family: var(--token-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--token-text-secondary);
+}
+
+.feature-category-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feature-group-header.active,
+.feature-instance-btn.active {
+  background: var(--token-accent-subtle);
+  border-color: var(--token-border-active);
+  color: var(--token-accent-hover);
+}
+
+.view-seg-refplanes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+/* Light Mode Parity for T39 Surfaces */
+[data-theme="light"] .ref-plane-action-bar,
+body.theme-light .ref-plane-action-bar {
+  background: #F8FAFC;
+  color: #0F172A;
+  border-color: #EA580C;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="light"] .ref-plane-action-btn,
+body.theme-light .ref-plane-action-btn,
+[data-theme="light"] .ref-geom-chip,
+body.theme-light .ref-geom-chip,
+[data-theme="light"] .feature-category-header,
+body.theme-light .feature-category-header {
+  background: #FFFFFF;
+  color: #1E293B;
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] .ref-plane-action-btn:hover,
+body.theme-light .ref-plane-action-btn:hover,
+[data-theme="light"] .ref-geom-chip:hover,
+body.theme-light .ref-geom-chip:hover,
+[data-theme="light"] .feature-category-header:hover,
+body.theme-light .feature-category-header:hover {
+  background: #F1F5F9;
+  color: #0F172A;
+  border-color: #64748B;
+}
+
+[data-theme="light"] .ref-geom-chip.active,
+body.theme-light .ref-geom-chip.active,
+[data-theme="light"] .sw-feature-row.sw-row-pinned,
+body.theme-light .sw-feature-row.sw-row-pinned,
+[data-theme="light"] .sw-feature-row.sw-row-interactive:hover .sw-row-category-pill,
+body.theme-light .sw-feature-row.sw-row-interactive:hover .sw-row-category-pill,
+[data-theme="light"] .sw-feature-row.sw-row-pinned .sw-row-category-pill,
+body.theme-light .sw-feature-row.sw-row-pinned .sw-row-category-pill,
+[data-theme="light"] .feature-group-header.active,
+body.theme-light .feature-group-header.active,
+[data-theme="light"] .feature-instance-btn.active,
+body.theme-light .feature-instance-btn.active {
+  background: rgba(234, 88, 12, 0.14);
+  border-color: #EA580C;
+  color: #9A3412;
+}
+
+[data-theme="light"] .sw-row-live-cue.active,
+body.theme-light .sw-row-live-cue.active,
+[data-theme="light"] .sw-feature-row.sw-row-pinned .sw-row-live-cue,
+body.theme-light .sw-feature-row.sw-row-pinned .sw-row-live-cue,
+[data-theme="light"] .sw-tree-material-row.sw-row-interactive:hover .sw-feature-name,
+body.theme-light .sw-tree-material-row.sw-row-interactive:hover .sw-feature-name {
+  color: #9A3412;
+}
+
+[data-theme="light"] .sw-tree-divider,
+body.theme-light .sw-tree-divider {
+  background: #CBD5E1;
 }

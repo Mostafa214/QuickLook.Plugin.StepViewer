@@ -248,6 +248,15 @@
   <!-- Active Tools HUD Strip (Dismissible Chips for Live Overlays + 1-Click Reset) -->
   <div id="active-tools-strip" class="active-tools-strip" role="region" aria-label="Active Viewport Tools" style="display: none;"></div>
 
+  <!-- Floating Reference Plane / Origin Quick Action Pill -->
+  <div id="ref-plane-action-bar" class="ref-plane-action-bar" role="region" aria-label="Pinned Reference Geometry Actions" style="display: none;">
+    <span id="ref-plane-action-label" class="ref-plane-action-label selectable-text">Front Plane (XY)</span>
+    <span id="ref-plane-action-meta" class="ref-plane-action-meta selectable-text" style="display: none;"></span>
+    <button type="button" id="btn-refplane-normal-to" class="ref-plane-action-btn" title="Align camera perpendicular to the pinned reference plane">Normal To</button>
+    <button type="button" id="btn-refplane-section" class="ref-plane-action-btn" title="Activate section view aligned on the pinned reference plane">Section Here</button>
+    <button type="button" id="btn-refplane-hide" class="ref-plane-action-btn ref-plane-action-hide" title="Unpin and hide pinned reference geometry [Esc]">Hide</button>
+  </div>
+
   <!-- Bottom-Left Floating Compact Tool Dock -->
   <div class="toolbar" id="toolbar-dock" role="toolbar" aria-label="Engineering Workbench Toolbar">
     <!-- Group 1: Navigation & Camera -->
@@ -557,6 +566,18 @@
 
     <div class="view-pop-section">
       <div class="view-pop-row-header">
+        <span class="view-pop-section-label">REFERENCE PLANES</span>
+      </div>
+      <div class="view-seg-group view-seg-refplanes" role="group" aria-label="Reference Planes and Origin">
+        <button type="button" id="btn-ref-front" class="view-seg-btn" data-ref-plane="front" aria-pressed="false" title="Pin or unpin Front Plane (XY)">Front</button>
+        <button type="button" id="btn-ref-top" class="view-seg-btn" data-ref-plane="top" aria-pressed="false" title="Pin or unpin Top Plane (XZ)">Top</button>
+        <button type="button" id="btn-ref-right" class="view-seg-btn" data-ref-plane="right" aria-pressed="false" title="Pin or unpin Right Plane (YZ)">Right</button>
+        <button type="button" id="btn-ref-origin" class="view-seg-btn" data-ref-origin="true" aria-pressed="false" title="Pin or unpin Origin (0,0,0)">Origin</button>
+      </div>
+    </div>
+
+    <div class="view-pop-section">
+      <div class="view-pop-row-header">
         <span class="view-pop-section-label">INPUT DEVICE</span>
       </div>
       <div class="view-seg-group" role="group" aria-label="Input Device Mode">
@@ -760,8 +781,8 @@
             <button type="button" id="btn-tree-tab-bodies" class="tree-subtab-btn active" role="tab" aria-selected="true" data-tree-tab="bodies" title="Model Bodies &amp; Assemblies">
               <span class="tree-subtab-label">Bodies</span>
             </button>
-            <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes" title="Holes &amp; Cylindrical Faces">
-              <span class="tree-subtab-label">Holes</span>
+            <button type="button" id="btn-tree-tab-holes" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="holes" title="Detected CAD Features: Holes, Slots, Fillets, Chamfers &amp; Spheres">
+              <span class="tree-subtab-label">Features</span>
               <span id="tree-holes-badge" class="tree-subtab-badge" style="display: none;">0</span>
             </button>
             <button type="button" id="btn-tree-tab-props" class="tree-subtab-btn" role="tab" aria-selected="false" data-tree-tab="props" title="CAD Info, Metadata &amp; SolidWorks Properties">
@@ -1548,9 +1569,9 @@
             <div class="snap-accordion-body">
               <div class="snap-label-row">
                 <label class="snap-label">VIEWFINDER ASPECT RATIO</label>
-                <button type="button" id="snap-btn-autoframe" class="btn-xs snap-autoframe-btn" title="Auto-Frame model inside safe frame with 15% margin">
+                <button type="button" id="snap-btn-autoframe" class="btn-xs snap-autoframe-btn" title="Auto-Frame model cleanly inside unobstructed Capture Safe Zone above ISO 7200 footer">
                   <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-                  <span>Auto-Frame 15%</span>
+                  <span>Safe Auto-Frame</span>
                 </button>
               </div>
               <div class="snap-aspect-grid">
