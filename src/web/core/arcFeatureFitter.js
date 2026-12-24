@@ -793,8 +793,10 @@ export function decomposePolylineToLinesAndArcs(orderedPoints3D, isClosed, optio
     const medNbr = medianNeighborLength(segLens, s, numSegs, isClosed);
     const leftOk = !hasPrev || dotPrev >= SMOOTH_ADJ_DOT || dotPrev < SHARP_CORNER_DOT;
     const rightOk = !hasNext || dotNext >= SMOOTH_ADJ_DOT || dotNext < SHARP_CORNER_DOT;
+    const bothSmoothEnds = hasPrev && hasNext && dotPrev >= SMOOTH_ADJ_DOT && dotNext >= SMOOTH_ADJ_DOT;
     const hasSmoothEnd = (hasPrev && dotPrev >= SMOOTH_ADJ_DOT) || (hasNext && dotNext >= SMOOTH_ADJ_DOT);
-    if (medNbr > 1e-12 && segLens[s] >= 2.2 * medNbr && leftOk && rightOk && hasSmoothEnd) {
+    const lengthRatioThreshold = bothSmoothEnds ? 1.85 : 2.2;
+    if (medNbr > 1e-12 && segLens[s] >= lengthRatioThreshold * medNbr && leftOk && rightOk && hasSmoothEnd) {
       isStraightSeg[s] = 1;
     }
   }

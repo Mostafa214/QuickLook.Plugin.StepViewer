@@ -309,6 +309,16 @@ function sub3(a, b) {
 }
 
 /**
+ * Euclidean 3D distance between two vectors.
+ * @param {Vec3} a
+ * @param {Vec3} b
+ * @returns {number}
+ */
+function dist3(a, b) {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+/**
  * Normalize a 3D vector, returning fallback if degenerate.
  * @param {ArrayLike<number> | null | undefined} v
  * @param {Vec3} [fallback]
@@ -887,7 +897,9 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
         const diameterMm = cleanZero(rawD * scale);
         const depthMm = cleanZero(Math.max(0, (Number(cyl.depth) || 0) * scale));
         const arcSpanDeg = cyl.arcSpanDeg !== undefined ? Number(cyl.arcSpanDeg) : undefined;
-        const isFullCircle = cyl.isFullCircle !== false && (arcSpanDeg === undefined || arcSpanDeg >= 300);
+        const isFullCircle = arcSpanDeg !== undefined
+          ? (cyl.isFullCircle !== false && arcSpanDeg >= 300)
+          : (cyl.isFullCircle === true);
         const center = transformPoint(cyl.center, xform);
         const axis = transformDir(cyl.axis, xform);
 
@@ -1207,8 +1219,12 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
       const bf = faces[f];
       if (!bf || bf.surfaceType !== 'cylinder' || !bf.cylinder) continue;
       const cyl = bf.cylinder;
-      if (cyl.isFullCircle !== false) continue;
-      const arcSpanDeg = Number(cyl.arcSpanDeg) || 0;
+      const rawSpan = cyl.arcSpanDeg !== undefined ? Number(cyl.arcSpanDeg) : undefined;
+      const isFull = rawSpan !== undefined
+        ? (cyl.isFullCircle !== false && rawSpan >= 300)
+        : (cyl.isFullCircle === true);
+      if (isFull) continue;
+      const arcSpanDeg = rawSpan !== undefined && Number.isFinite(rawSpan) ? rawSpan : 0;
       if (arcSpanDeg < 25) continue;
 
       const rawR = Number(cyl.radius) > 0
@@ -1297,14 +1313,130 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
     }
   }
 
+  // Spatial 3D-coincident deduplication across overlapping assembly bodies
+  // (collapses identical holes/slots/fillets/chamfers/spheres occupying the exact same 3D space
+  //  while preserving distinct stacked coaxial holes in separate plates).
+  /** @type {DetectedHoleInstance[]} */
+  const dedupedHoles = [];
+  for (let i = 0; i < rawHoles.length; i++) {
+    const cand = rawHoles[i];
+    let dupIdx = -1;
+    for (let k = 0; k < dedupedHoles.length; k++) {
+      const ex = dedupedHoles[k];
+      if (ex.isHole !== cand.isHole) continue;
+      const refD = Math.max(ex.diameterMm, cand.diameterMm);
+      if (Math.abs(ex.diameterMm - cand.diameterMm) > Math.max(0.08, 0.015 * refD)) continue;
+      if (Math.abs(dot3(ex.axis, cand.axis)) < 0.985) continue;
+      if (dist3(ex.center, cand.center) > Math.max(0.25, 0.05 * refD)) continue;
+      const refDepth = Math.max(ex.depthMm, cand.depthMm, 1);
+      if (Math.abs(ex.depthMm - cand.depthMm) > Math.max(0.25, 0.05 * refDepth)) continue;
+      dupIdx = k;
+      break;
+    }
+    if (dupIdx < 0) {
+      dedupedHoles.push(cand);
+    } else if (dedupedHoles[dupIdx].brepFaces.length === 0 && cand.brepFaces.length > 0) {
+      dedupedHoles[dupIdx] = cand;
+    }
+  }
+  for (let i = 0; i < dedupedHoles.length; i++) {
+    dedupedHoles[i].id = `hole-${i + 1}`;
+  }
+
+  /** @type {typeof rawSlots} */
+  const dedupedSlots = [];
+  for (let i = 0; i < rawSlots.length; i++) {
+    const cand = rawSlots[i];
+    let isDup = false;
+    for (let k = 0; k < dedupedSlots.length; k++) {
+      const ex = dedupedSlots[k];
+      if (ex.isConcave !== cand.isConcave) continue;
+      const refR = Math.max(ex.radiusMm, cand.radiusMm);
+      if (Math.abs(ex.radiusMm - cand.radiusMm) > Math.max(0.08, 0.02 * refR)) continue;
+      if (Math.abs(ex.pitchMm - cand.pitchMm) > Math.max(0.15, 0.02 * Math.max(ex.pitchMm, cand.pitchMm))) continue;
+      if (Math.abs(dot3(ex.axis, cand.axis)) < 0.985) continue;
+      if (dist3(ex.center, cand.center) > Math.max(0.25, 0.05 * refR)) continue;
+      if (Math.abs(ex.depthMm - cand.depthMm) > Math.max(0.25, 0.05 * Math.max(ex.depthMm, cand.depthMm, 1))) continue;
+      isDup = true;
+      break;
+    }
+    if (!isDup) dedupedSlots.push(cand);
+  }
+
+  /** @type {DetectedFilletInstance[]} */
+  const dedupedFillets = [];
+  for (let i = 0; i < rawFillets.length; i++) {
+    const cand = rawFillets[i];
+    let dupIdx = -1;
+    for (let k = 0; k < dedupedFillets.length; k++) {
+      const ex = dedupedFillets[k];
+      if (ex.isConcave !== cand.isConcave) continue;
+      const refR = Math.max(ex.radiusMm, cand.radiusMm);
+      if (Math.abs(ex.radiusMm - cand.radiusMm) > Math.max(0.08, 0.02 * refR)) continue;
+      if (Math.abs(dot3(ex.axis, cand.axis)) < 0.985) continue;
+      if (dist3(ex.center, cand.center) > Math.max(0.25, 0.05 * refR)) continue;
+      if (Math.abs(ex.lengthMm - cand.lengthMm) > Math.max(0.25, 0.05 * Math.max(ex.lengthMm, cand.lengthMm, 1))) continue;
+      dupIdx = k;
+      break;
+    }
+    if (dupIdx < 0) {
+      dedupedFillets.push(cand);
+    } else if (!dedupedFillets[dupIdx].brepFace && cand.brepFace) {
+      dedupedFillets[dupIdx] = cand;
+    }
+  }
+  for (let i = 0; i < dedupedFillets.length; i++) {
+    dedupedFillets[i].id = `fillet-${i + 1}`;
+  }
+
+  /** @type {DetectedChamferInstance[]} */
+  const dedupedChamfers = [];
+  for (let i = 0; i < rawChamfers.length; i++) {
+    const cand = rawChamfers[i];
+    let isDup = false;
+    for (let k = 0; k < dedupedChamfers.length; k++) {
+      const ex = dedupedChamfers[k];
+      if (ex.subKind !== cand.subKind) continue;
+      if (dist3(ex.center, cand.center) > 0.25) continue;
+      if (Math.abs(ex.sizeMm - cand.sizeMm) > 0.08) continue;
+      if (Math.abs(ex.chamferLegMm - cand.chamferLegMm) > 0.08) continue;
+      isDup = true;
+      break;
+    }
+    if (!isDup) dedupedChamfers.push(cand);
+  }
+  for (let i = 0; i < dedupedChamfers.length; i++) {
+    dedupedChamfers[i].id = `chamfer-${i + 1}`;
+  }
+
+  /** @type {DetectedSphereInstance[]} */
+  const dedupedSpheres = [];
+  for (let i = 0; i < rawSpheres.length; i++) {
+    const cand = rawSpheres[i];
+    let isDup = false;
+    for (let k = 0; k < dedupedSpheres.length; k++) {
+      const ex = dedupedSpheres[k];
+      if (ex.isConcave !== cand.isConcave) continue;
+      const refR = Math.max(ex.radiusMm, cand.radiusMm);
+      if (Math.abs(ex.radiusMm - cand.radiusMm) > Math.max(0.08, 0.02 * refR)) continue;
+      if (dist3(ex.center, cand.center) > Math.max(0.25, 0.05 * refR)) continue;
+      isDup = true;
+      break;
+    }
+    if (!isDup) dedupedSpheres.push(cand);
+  }
+  for (let i = 0; i < dedupedSpheres.length; i++) {
+    dedupedSpheres[i].id = `sphere-${i + 1}`;
+  }
+
   /** @type {Map<string, any>} */
   const allItemsById = new Map();
 
   // Group holes & bosses by (isHole, diameterMm within max(0.05, 0.01 * D)).
   /** @type {DetectedHoleGroup[]} */
   const holeGroups = [];
-  for (let i = 0; i < rawHoles.length; i++) {
-    const inst = rawHoles[i];
+  for (let i = 0; i < dedupedHoles.length; i++) {
+    const inst = dedupedHoles[i];
     /** @type {DetectedHoleGroup | null} */
     let target = null;
     for (let g = 0; g < holeGroups.length; g++) {
@@ -1361,8 +1493,8 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
   // Finalize slots.
   /** @type {DetectedSlotItem[]} */
   const slots = [];
-  for (let i = 0; i < rawSlots.length; i++) {
-    const s = rawSlots[i];
+  for (let i = 0; i < dedupedSlots.length; i++) {
+    const s = dedupedSlots[i];
     /** @type {DetectedSlotItem} */
     const item = {
       id: `slot-${i + 1}`,
@@ -1394,8 +1526,8 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
   // Group fillets & rounds by (isConcave, radiusMm within max(0.05, 0.02 * R)).
   /** @type {DetectedFilletGroup[]} */
   const filletGroups = [];
-  for (let i = 0; i < rawFillets.length; i++) {
-    const inst = rawFillets[i];
+  for (let i = 0; i < dedupedFillets.length; i++) {
+    const inst = dedupedFillets[i];
     /** @type {DetectedFilletGroup | null} */
     let target = null;
     for (let g = 0; g < filletGroups.length; g++) {
@@ -1449,8 +1581,8 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
   // Group chamfers & countersinks by subKind and size / angle tolerances (0.08 mm / 1.0 deg).
   /** @type {DetectedChamferGroup[]} */
   const chamferGroups = [];
-  for (let i = 0; i < rawChamfers.length; i++) {
-    const inst = rawChamfers[i];
+  for (let i = 0; i < dedupedChamfers.length; i++) {
+    const inst = dedupedChamfers[i];
     /** @type {DetectedChamferGroup | null} */
     let target = null;
     for (let g = 0; g < chamferGroups.length; g++) {
@@ -1518,8 +1650,8 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
   // Group spheres & ball fillets by (isConcave, radiusMm within max(0.05, 0.02 * R)).
   /** @type {DetectedSphereGroup[]} */
   const sphereGroups = [];
-  for (let i = 0; i < rawSpheres.length; i++) {
-    const inst = rawSpheres[i];
+  for (let i = 0; i < dedupedSpheres.length; i++) {
+    const inst = dedupedSpheres[i];
     /** @type {DetectedSphereGroup | null} */
     let target = null;
     for (let g = 0; g < sphereGroups.length; g++) {
@@ -1568,11 +1700,11 @@ export function buildDetectedFeaturesCatalog(modelBodies, options = {}) {
   }
 
   const totalCount =
-    rawHoles.length +
+    dedupedHoles.length +
     slots.length +
-    rawFillets.length +
-    rawChamfers.length +
-    rawSpheres.length;
+    dedupedFillets.length +
+    dedupedChamfers.length +
+    dedupedSpheres.length;
 
   return {
     totalCount,

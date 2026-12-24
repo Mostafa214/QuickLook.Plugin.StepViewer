@@ -2323,6 +2323,7 @@ export function mergeAnalyticAndPaintedFaces(paintedFaces, analyticFaces) {
       if (af.cylinder) merged.cylinder = af.cylinder;
       if (af.cone) merged.cone = af.cone;
       if (af.sphere) merged.sphere = af.sphere;
+      if (af.chamfer) merged.chamfer = af.chamfer;
       return merged;
     }
     return pf;

@@ -277,7 +277,8 @@ export class CadOrbitController {
         action = this.mouseButtons?.LEFT ?? null;
       }
     } else if (e.button === 1) {
-      action = this.mouseButtons?.MIDDLE ?? null;
+      // CATIA-style pan gesture: Ctrl + Middle-Drag pans
+      action = e.ctrlKey === true ? THREE.MOUSE.PAN : (this.mouseButtons?.MIDDLE ?? null);
     } else if (e.pointerType === 'touch') {
       action = this.mouseButtons?.MIDDLE ?? THREE.MOUSE.ROTATE;
     }

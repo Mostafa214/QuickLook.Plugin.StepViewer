@@ -13,6 +13,7 @@ import { buildFormatProfile } from './core/formatProfile.js';
 import { buildDetectedFeaturesCatalog } from './core/detectedFeaturesCatalog.js';
 import {
   ModelCache,
+  FEATURE_SCHEMA_VERSION,
   computeCacheKey,
   getCachedModel,
   setupCachePurgeButton
@@ -820,7 +821,12 @@ export function bootstrapCadStudio() {
     try {
       const cached = await getCachedModel(cacheKey);
       if (loadId !== activeLoadId) return;
-      if (cached && Array.isArray(cached.meshes) && cached.meshes.length > 0) {
+      if (
+        cached &&
+        cached.featureSchemaVersion === FEATURE_SCHEMA_VERSION &&
+        Array.isArray(cached.meshes) &&
+        cached.meshes.length > 0
+      ) {
         cached.isCached = true;
         cached.fileName = activeFileName;
         cached.format = cached.format || activeFormat;

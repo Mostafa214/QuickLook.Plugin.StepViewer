@@ -17,6 +17,7 @@ export const DB_VERSION = 1;
 export const META_STORE = 'meta';
 export const PAYLOAD_STORE = 'payloads';
 export const CACHE_KEY_VERSION = 'v8';
+export const FEATURE_SCHEMA_VERSION = 2;
 export const MAX_CACHE_ENTRIES = 60;
 export const MAX_CACHE_BYTES = 300 * 1024 * 1024; // 300 MB cap
 const SAMPLE_CHUNK_BYTES = 4096;
@@ -43,7 +44,8 @@ const PRESERVED_TOP_LEVEL_KEYS = [
   'wasmSource',
   'siblingManifest',
   'swMetadata',
-  'featureTree'
+  'featureTree',
+  'featureSchemaVersion'
 ];
 
 // IEEE 802.3 CRC-32 lookup table
@@ -630,6 +632,9 @@ export async function saveCachedModel(key, modelData, metadataOrHint) {
   if (payloadRecord.partCount === undefined) {
     payloadRecord.partCount = modelData.meshes.length;
   }
+  if (payloadRecord.featureSchemaVersion === undefined) {
+    payloadRecord.featureSchemaVersion = FEATURE_SCHEMA_VERSION;
+  }
 
   await pruneCache(db, { reserveBytes: realByteSize, excludeKey: key });
 
@@ -739,6 +744,7 @@ export const ModelCache = {
   META_STORE,
   PAYLOAD_STORE,
   CACHE_KEY_VERSION,
+  FEATURE_SCHEMA_VERSION,
   MAX_CACHE_ENTRIES,
   MAX_CACHE_BYTES,
   SUPPORTED_FORMATS,

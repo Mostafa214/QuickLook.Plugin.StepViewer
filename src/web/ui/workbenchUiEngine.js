@@ -2364,6 +2364,28 @@ export function createWorkbenchUI(deps = {}) {
   function resetUiForNewModel() {
     userPausedMeasure = false;
     userPausedSection = false;
+
+    // Deactivate transient inspection tools so they never leak from a previous file
+    const meas = getMeasureEngine();
+    if (meas) {
+      if (typeof meas.toggleMeasureMode === 'function') meas.toggleMeasureMode(false);
+      else if (typeof meas.resetAll === 'function') meas.resetAll();
+    }
+    store.set('isMeasureActive', false);
+    store.set('measureSnapFilter', 'auto');
+
+    if (store.get('isSectionActive')) {
+      getSectionEngine()?.toggleSectionView?.(false);
+    }
+    store.set('isSectionActive', false);
+
+    getCadAnalysis()?.resetAnalysisState?.();
+
+    if (Number(store.get('currentExplodePercent')) > 0) {
+      getExplodedView()?.resetExplodedView?.();
+    }
+    store.set('currentExplodePercent', 0);
+
     getCadInteractions()?.closeContextMenu?.();
     getAppearancePopover()?.closeColorPickerPopover?.();
     setUnitPopoverOpen(false);

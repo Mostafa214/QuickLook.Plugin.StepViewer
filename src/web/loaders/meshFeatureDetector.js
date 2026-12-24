@@ -20,6 +20,7 @@ import {
 const DEFAULT_INV_TOL = 1000;
 const CREASE_COS_THRESHOLD = 0.9063077870366499; // cos(25 deg)
 const SMOOTH_PATCH_COS_THRESHOLD = CREASE_COS_THRESHOLD;
+const CURVED_PATCH_GROW_COS_THRESHOLD = 0.7431448254773942; // cos(42 deg) for coarse curved CAD walls
 const PLANAR_FIRST_COS_THRESHOLD = 0.9992; // cos(2.29 deg) for planar-first pre-segmentation
 const COPLANAR_COS_THRESHOLD = 0.999; // cos(2.5 deg)
 const MAX_RADIAL_RESIDUAL_RATIO = 0.035;
@@ -989,9 +990,6 @@ export function detectFeatures(input, preWelded) {
 
   // Stage 3: Sharp Crease Edge Detection (> 25 deg, boundary, non-manifold)
   const isCrease = new Uint8Array(edgeCount);
-  const creaseEdges = new Int32Array(edgeCount);
-  let creaseCount = 0;
-  const cDeg = new Int32Array(uniqueCount);
 
   for (let e = 0; e < edgeCount; e++) {
     const eu = eU[e];
@@ -1023,10 +1021,360 @@ export function detectFeatures(input, preWelded) {
 
     if (edgeIsCrease) {
       isCrease[e] = 1;
-      creaseEdges[creaseCount++] = e;
-      cDeg[eu]++;
-      cDeg[ev]++;
     }
+  }
+
+  // Stage 4: Planar-First Pre-Segmentation, Analytic Surface Classification & Chamfers
+  // Runs BEFORE edge loop/arc extraction so interior tessellation seams on coarse
+  // SolidWorks cylinders, cones, and spheres (25..42 deg per facet) are suppressed cleanly.
+  const visitedPatch = new Uint8Array(numTriangles);
+  const checkedPlanar = new Uint8Array(numTriangles);
+  const triToFace = new Int32Array(numTriangles).fill(-1);
+  const patchQueue = new Int32Array(numTriangles);
+  /** @type {any[]} */
+  const brepFaces = [];
+
+  /**
+   * Distinguish substantial flat walls tangent to curved faces from single cylinder quad strips.
+   * @param {Int32Array} queue
+   * @param {number} count
+   * @param {number} seedNx
+   * @param {number} seedNy
+   * @param {number} seedNz
+   * @param {Array<{ edge: number, nbr: number }>} smoothEdges
+   */
+  const isSubstantialCoplanarPatch = (queue, count, seedNx, seedNy, seedNz, smoothEdges) => {
+    if (smoothEdges.length === 0) return true;
+
+    let maxEdgeLen = 0;
+    const edgeLens = new Float64Array(smoothEdges.length);
+    for (let i = 0; i < smoothEdges.length; i++) {
+      const e = smoothEdges[i].edge;
+      const u3 = eU[e] * 3, v3 = eV[e] * 3;
+      const len = Math.hypot(
+        uniquePositions[v3] - uniquePositions[u3],
+        uniquePositions[v3 + 1] - uniquePositions[u3 + 1],
+        uniquePositions[v3 + 2] - uniquePositions[u3 + 2]
+      );
+      edgeLens[i] = len;
+      if (len > maxEdgeLen) maxEdgeLen = len;
+    }
+    if (maxEdgeLen <= 1e-9) return true;
+
+    let minNbrWidth = Infinity;
+    let refEx = 0, refEy = 0, refEz = 0;
+    for (let i = 0; i < smoothEdges.length; i++) {
+      const len = edgeLens[i];
+      if (len < 0.2 * maxEdgeLen) continue;
+      const nbr = smoothEdges[i].nbr;
+      const hNbr = (2.0 * faceAreas[nbr]) / len;
+      if (hNbr > 0 && hNbr < minNbrWidth) {
+        minNbrWidth = hNbr;
+        const e = smoothEdges[i].edge;
+        const u3 = eU[e] * 3, v3 = eV[e] * 3;
+        refEx = (uniquePositions[v3] - uniquePositions[u3]) / len;
+        refEy = (uniquePositions[v3 + 1] - uniquePositions[u3 + 1]) / len;
+        refEz = (uniquePositions[v3 + 2] - uniquePositions[u3 + 2]) / len;
+      }
+    }
+    if (!isFinite(minNbrWidth) || minNbrWidth <= 1e-9) return true;
+
+    const px = seedNy * refEz - seedNz * refEy;
+    const py = seedNz * refEx - seedNx * refEz;
+    const pz = seedNx * refEy - seedNy * refEx;
+    const pLen = Math.hypot(px, py, pz);
+    if (pLen <= 1e-9) return true;
+    const ux = px / pLen, uy = py / pLen, uz = pz / pLen;
+
+    let pMin = Infinity, pMax = -Infinity;
+    const stride = count > 600 ? Math.floor(count / 600) : 1;
+    for (let i = 0; i < count; i += stride) {
+      const t3 = queue[i] * 3;
+      for (let c = 0; c < 3; c++) {
+        const v3 = triIndices[t3 + c] * 3;
+        const proj = uniquePositions[v3] * ux + uniquePositions[v3 + 1] * uy + uniquePositions[v3 + 2] * uz;
+        if (proj < pMin) pMin = proj;
+        if (proj > pMax) pMax = proj;
+      }
+    }
+    return (pMax - pMin) >= 1.6 * minNbrWidth;
+  };
+
+  // Pass 4A: strictly coplanar faces (keeps coarse curved facets unpeeled for Pass 4B)
+  for (let t = 0; t < numTriangles; t++) {
+    if (visitedPatch[t] || checkedPlanar[t] || isDegenerateTri[t]) continue;
+
+    const seedNx = faceNormals[t * 3];
+    const seedNy = faceNormals[t * 3 + 1];
+    const seedNz = faceNormals[t * 3 + 2];
+    const seedV0 = triIndices[t * 3] * 3;
+    const p0x = uniquePositions[seedV0];
+    const p0y = uniquePositions[seedV0 + 1];
+    const p0z = uniquePositions[seedV0 + 2];
+    const D_seed = -(seedNx * p0x + seedNy * p0y + seedNz * p0z);
+
+    checkedPlanar[t] = 1;
+    patchQueue[0] = t;
+    let pHead = 0;
+    let pTail = 1;
+    let patchArea = 0;
+    let sumCx = 0, sumCy = 0, sumCz = 0;
+    let sumNx = 0, sumNy = 0, sumNz = 0;
+    let minTri = t, maxTri = t;
+    /** @type {Array<{ edge: number, nbr: number }>} */
+    const smoothEdges = [];
+
+    while (pHead < pTail) {
+      const curTri = patchQueue[pHead++];
+      if (curTri < minTri) minTri = curTri;
+      if (curTri > maxTri) maxTri = curTri;
+
+      const curArea = faceAreas[curTri];
+      patchArea += curArea;
+
+      const curTri3 = curTri * 3;
+      const cv0 = triIndices[curTri3] * 3;
+      const cv1 = triIndices[curTri3 + 1] * 3;
+      const cv2 = triIndices[curTri3 + 2] * 3;
+      const cNx = faceNormals[curTri3];
+      const cNy = faceNormals[curTri3 + 1];
+      const cNz = faceNormals[curTri3 + 2];
+
+      sumCx += curArea * (uniquePositions[cv0] + uniquePositions[cv1] + uniquePositions[cv2]) / 3.0;
+      sumCy += curArea * (uniquePositions[cv0 + 1] + uniquePositions[cv1 + 1] + uniquePositions[cv2 + 1]) / 3.0;
+      sumCz += curArea * (uniquePositions[cv0 + 2] + uniquePositions[cv1 + 2] + uniquePositions[cv2 + 2]) / 3.0;
+      sumNx += curArea * cNx;
+      sumNy += curArea * cNy;
+      sumNz += curArea * cNz;
+
+      for (let edgeSlot = 0; edgeSlot < 3; edgeSlot++) {
+        const triEdge = triEdges[curTri3 + edgeSlot];
+        if (triEdge === -1 || eTriCount[triEdge] !== 2) continue;
+        const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
+        if (nbr === -1 || isDegenerateTri[nbr]) continue;
+        const nbr3 = nbr * 3;
+        const nDot = faceNormals[nbr3] * seedNx + faceNormals[nbr3 + 1] * seedNy + faceNormals[nbr3 + 2] * seedNz;
+        if (visitedPatch[nbr]) {
+          if (nDot >= CURVED_PATCH_GROW_COS_THRESHOLD) smoothEdges.push({ edge: triEdge, nbr });
+          continue;
+        }
+        if (checkedPlanar[nbr]) {
+          if (nDot < PLANAR_FIRST_COS_THRESHOLD && nDot >= CURVED_PATCH_GROW_COS_THRESHOLD) {
+            smoothEdges.push({ edge: triEdge, nbr });
+          }
+          continue;
+        }
+
+        if (!isCrease[triEdge] && nDot >= PLANAR_FIRST_COS_THRESHOLD) {
+          const nv0 = triIndices[nbr3] * 3;
+          const nv1 = triIndices[nbr3 + 1] * 3;
+          const nv2 = triIndices[nbr3 + 2] * 3;
+          const d0 = seedNx * uniquePositions[nv0] + seedNy * uniquePositions[nv0 + 1] + seedNz * uniquePositions[nv0 + 2] + D_seed;
+          const d1 = seedNx * uniquePositions[nv1] + seedNy * uniquePositions[nv1 + 1] + seedNz * uniquePositions[nv1 + 2] + D_seed;
+          const d2 = seedNx * uniquePositions[nv2] + seedNy * uniquePositions[nv2 + 1] + seedNz * uniquePositions[nv2 + 2] + D_seed;
+          if (Math.abs(d0) < tols.planeDistTol && Math.abs(d1) < tols.planeDistTol && Math.abs(d2) < tols.planeDistTol) {
+            checkedPlanar[nbr] = 1;
+            patchQueue[pTail++] = nbr;
+            continue;
+          }
+        }
+        if (nDot >= CURVED_PATCH_GROW_COS_THRESHOLD) {
+          smoothEdges.push({ edge: triEdge, nbr });
+        }
+      }
+    }
+
+    if (pTail < 2 && smoothEdges.length > 0) continue;
+    if (pTail < 2 && patchArea < tols.planeDistTol * tols.planeDistTol * 1e-2) continue;
+    if (!isSubstantialCoplanarPatch(patchQueue, pTail, seedNx, seedNy, seedNz, smoothEdges)) continue;
+
+    const faceIdx = brepFaces.length;
+    for (let k = 0; k < pTail; k++) {
+      const triId = patchQueue[k];
+      visitedPatch[triId] = 1;
+      triToFace[triId] = faceIdx;
+    }
+
+    const normMag = Math.hypot(sumNx, sumNy, sumNz);
+    const finalNormal = normMag > 1e-12 ? [sumNx / normMag, sumNy / normMag, sumNz / normMag] : [seedNx, seedNy, seedNz];
+    const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
+    const trisCopy = new Uint32Array(pTail);
+    trisCopy.set(patchQueue.subarray(0, pTail));
+
+    brepFaces.push({
+      id: faceIdx + 1,
+      surfaceType: 'plane',
+      areaMm2: patchArea,
+      centroid: finalCentroid,
+      normal: finalNormal,
+      triangles: trisCopy,
+      triangleCount: pTail,
+      first: minTri,
+      last: maxTri
+    });
+  }
+
+  // Pass 4B: curved smooth-patch extraction on remaining unvisited triangles (up to 42 deg per facet)
+  for (let t = 0; t < numTriangles; t++) {
+    if (visitedPatch[t] || isDegenerateTri[t]) continue;
+
+    visitedPatch[t] = 1;
+    patchQueue[0] = t;
+    let pHead = 0;
+    let pTail = 1;
+
+    const seedNx = faceNormals[t * 3];
+    const seedNy = faceNormals[t * 3 + 1];
+    const seedNz = faceNormals[t * 3 + 2];
+    const seedV0 = triIndices[t * 3] * 3;
+    const p0x = uniquePositions[seedV0];
+    const p0y = uniquePositions[seedV0 + 1];
+    const p0z = uniquePositions[seedV0 + 2];
+    const D_seed = -(seedNx * p0x + seedNy * p0y + seedNz * p0z);
+
+    let patchArea = 0;
+    let sumCx = 0, sumCy = 0, sumCz = 0;
+    let sumNx = 0, sumNy = 0, sumNz = 0;
+    let minTri = t, maxTri = t;
+    let isEntirePatchPlanar = true;
+
+    while (pHead < pTail) {
+      const curTri = patchQueue[pHead++];
+      if (curTri < minTri) minTri = curTri;
+      if (curTri > maxTri) maxTri = curTri;
+
+      const curArea = faceAreas[curTri];
+      patchArea += curArea;
+
+      const curTri3 = curTri * 3;
+      const cv0 = triIndices[curTri3] * 3;
+      const cv1 = triIndices[curTri3 + 1] * 3;
+      const cv2 = triIndices[curTri3 + 2] * 3;
+      const cNx = faceNormals[curTri3];
+      const cNy = faceNormals[curTri3 + 1];
+      const cNz = faceNormals[curTri3 + 2];
+
+      sumCx += curArea * (uniquePositions[cv0] + uniquePositions[cv1] + uniquePositions[cv2]) / 3.0;
+      sumCy += curArea * (uniquePositions[cv0 + 1] + uniquePositions[cv1 + 1] + uniquePositions[cv2 + 1]) / 3.0;
+      sumCz += curArea * (uniquePositions[cv0 + 2] + uniquePositions[cv1 + 2] + uniquePositions[cv2 + 2]) / 3.0;
+      sumNx += curArea * cNx;
+      sumNy += curArea * cNy;
+      sumNz += curArea * cNz;
+
+      if (isEntirePatchPlanar) {
+        if (cNx * seedNx + cNy * seedNy + cNz * seedNz < COPLANAR_COS_THRESHOLD) {
+          isEntirePatchPlanar = false;
+        } else {
+          const d0 = seedNx * uniquePositions[cv0] + seedNy * uniquePositions[cv0 + 1] + seedNz * uniquePositions[cv0 + 2] + D_seed;
+          const d1 = seedNx * uniquePositions[cv1] + seedNy * uniquePositions[cv1 + 1] + seedNz * uniquePositions[cv1 + 2] + D_seed;
+          const d2 = seedNx * uniquePositions[cv2] + seedNy * uniquePositions[cv2 + 1] + seedNz * uniquePositions[cv2 + 2] + D_seed;
+          if (Math.abs(d0) >= tols.planeDistTol || Math.abs(d1) >= tols.planeDistTol || Math.abs(d2) >= tols.planeDistTol) {
+            isEntirePatchPlanar = false;
+          }
+        }
+      }
+
+      for (let edgeSlot = 0; edgeSlot < 3; edgeSlot++) {
+        const triEdge = triEdges[curTri3 + edgeSlot];
+        if (triEdge === -1 || eTriCount[triEdge] !== 2) continue;
+        const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
+        if (nbr === -1 || visitedPatch[nbr] || isDegenerateTri[nbr]) continue;
+        const nbr3 = nbr * 3;
+        const adjDot = cNx * faceNormals[nbr3] + cNy * faceNormals[nbr3 + 1] + cNz * faceNormals[nbr3 + 2];
+        if (adjDot < CURVED_PATCH_GROW_COS_THRESHOLD) continue;
+        visitedPatch[nbr] = 1;
+        patchQueue[pTail++] = nbr;
+      }
+    }
+
+    const normMag = Math.hypot(sumNx, sumNy, sumNz);
+    const finalNormal = normMag > 1e-12 ? [sumNx / normMag, sumNy / normMag, sumNz / normMag] : [seedNx, seedNy, seedNz];
+    const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
+    const trisCopy = new Uint32Array(pTail);
+    trisCopy.set(patchQueue.subarray(0, pTail));
+    const faceIdx = brepFaces.length;
+    for (let k = 0; k < pTail; k++) {
+      triToFace[patchQueue[k]] = faceIdx;
+    }
+
+    if (isEntirePatchPlanar) {
+      brepFaces.push({
+        id: faceIdx + 1,
+        surfaceType: 'plane',
+        areaMm2: patchArea,
+        centroid: finalCentroid,
+        normal: finalNormal,
+        triangles: trisCopy,
+        triangleCount: pTail,
+        first: minTri,
+        last: maxTri
+      });
+      continue;
+    }
+
+    const analytic = classifyCurvedPatch(
+      patchQueue, pTail, patchArea, finalCentroid,
+      triIndices, uniquePositions, faceNormals, faceAreas, tols
+    );
+    if (analytic) {
+      /** @type {Record<string, any>} */
+      const faceObj = {
+        id: faceIdx + 1,
+        surfaceType: analytic.surfaceType,
+        areaMm2: patchArea,
+        centroid: finalCentroid,
+        normal: finalNormal,
+        triangles: trisCopy,
+        triangleCount: pTail,
+        first: minTri,
+        last: maxTri
+      };
+      if (analytic.cylinder) faceObj.cylinder = analytic.cylinder;
+      if (analytic.sphere) faceObj.sphere = analytic.sphere;
+      if (analytic.cone) faceObj.cone = analytic.cone;
+      brepFaces.push(faceObj);
+      continue;
+    }
+
+    // Freeform curved patch: preserve as a single 'freeform' B-Rep face instead of exploding into 1-tri planes
+    brepFaces.push({
+      id: faceIdx + 1,
+      surfaceType: 'freeform',
+      areaMm2: patchArea,
+      centroid: finalCentroid,
+      normal: finalNormal,
+      triangles: trisCopy,
+      triangleCount: pTail,
+      first: minTri,
+      last: maxTri
+    });
+  }
+
+  detectPlanarChamfers(brepFaces, uniquePositions, triIndices, triToFace, edgeTable, modelRadius);
+
+  // Suppress interior tessellation creases inside confirmed analytic curved surfaces
+  // so coarse SolidWorks slots, holes, and fillets yield clean degree-2 rim loops and arcs.
+  for (let e = 0; e < edgeCount; e++) {
+    if (!isCrease[e] || eTriCount[e] !== 2) continue;
+    const t1 = eTri1[e];
+    const t2 = eTri2[e];
+    if (t1 < 0 || t2 < 0) continue;
+    const f1 = triToFace[t1];
+    if (f1 < 0 || f1 !== triToFace[t2]) continue;
+    const st = brepFaces[f1] && brepFaces[f1].surfaceType;
+    if (st === 'cylinder' || st === 'cone' || st === 'sphere') {
+      isCrease[e] = 0;
+    }
+  }
+
+  const creaseEdges = new Int32Array(edgeCount);
+  let creaseCount = 0;
+  const cDeg = new Int32Array(uniqueCount);
+  for (let e = 0; e < edgeCount; e++) {
+    if (!isCrease[e]) continue;
+    creaseEdges[creaseCount++] = e;
+    cDeg[eU[e]]++;
+    cDeg[eV[e]]++;
   }
 
   const cOffset = new Int32Array(uniqueCount + 1);
@@ -1052,7 +1400,7 @@ export function detectFeatures(input, preWelded) {
     cEdge[posV] = ce0;
   }
 
-  // Stage 4: Closed Circular Loop Extraction & Centered Kåsa Circle Fit
+  // Stage 5: Closed Circular Loop Extraction, Centered Kåsa Circle Fit & Taubin Arc Decomposition
   const visitedLoopNodes = new Uint8Array(uniqueCount);
   const isCircleEdge = new Uint8Array(edgeCount);
   /** @type {any[]} */
@@ -1325,330 +1673,6 @@ export function detectFeatures(input, preWelded) {
     }
     emitDecomposedChain(chainNodes, chainEdges, isClosedChain);
   }
-
-  // Stage 5: Planar-First Pre-Segmentation, Analytic Surface Classification & Chamfers
-  // Pass 5A peels off strictly coplanar faces first so tangent slot sidewalls do not absorb
-  // adjacent 180 deg semicircles or 90 deg fillets in Pass 5B.
-  const visitedPatch = new Uint8Array(numTriangles);
-  const checkedPlanar = new Uint8Array(numTriangles);
-  const triToFace = new Int32Array(numTriangles).fill(-1);
-  const patchQueue = new Int32Array(numTriangles);
-  /** @type {any[]} */
-  const brepFaces = [];
-
-  /**
-   * Distinguish substantial flat walls tangent to curved faces from single cylinder quad strips.
-   * @param {Int32Array} queue
-   * @param {number} count
-   * @param {number} seedNx
-   * @param {number} seedNy
-   * @param {number} seedNz
-   * @param {Array<{ edge: number, nbr: number }>} smoothEdges
-   */
-  const isSubstantialCoplanarPatch = (queue, count, seedNx, seedNy, seedNz, smoothEdges) => {
-    if (smoothEdges.length === 0) return true;
-
-    let maxEdgeLen = 0;
-    const edgeLens = new Float64Array(smoothEdges.length);
-    for (let i = 0; i < smoothEdges.length; i++) {
-      const e = smoothEdges[i].edge;
-      const u3 = eU[e] * 3, v3 = eV[e] * 3;
-      const len = Math.hypot(
-        uniquePositions[v3] - uniquePositions[u3],
-        uniquePositions[v3 + 1] - uniquePositions[u3 + 1],
-        uniquePositions[v3 + 2] - uniquePositions[u3 + 2]
-      );
-      edgeLens[i] = len;
-      if (len > maxEdgeLen) maxEdgeLen = len;
-    }
-    if (maxEdgeLen <= 1e-9) return true;
-
-    let minNbrWidth = Infinity;
-    let refEx = 0, refEy = 0, refEz = 0;
-    for (let i = 0; i < smoothEdges.length; i++) {
-      const len = edgeLens[i];
-      if (len < 0.2 * maxEdgeLen) continue;
-      const nbr = smoothEdges[i].nbr;
-      const hNbr = (2.0 * faceAreas[nbr]) / len;
-      if (hNbr > 0 && hNbr < minNbrWidth) {
-        minNbrWidth = hNbr;
-        const e = smoothEdges[i].edge;
-        const u3 = eU[e] * 3, v3 = eV[e] * 3;
-        refEx = (uniquePositions[v3] - uniquePositions[u3]) / len;
-        refEy = (uniquePositions[v3 + 1] - uniquePositions[u3 + 1]) / len;
-        refEz = (uniquePositions[v3 + 2] - uniquePositions[u3 + 2]) / len;
-      }
-    }
-    if (!isFinite(minNbrWidth) || minNbrWidth <= 1e-9) return true;
-
-    const px = seedNy * refEz - seedNz * refEy;
-    const py = seedNz * refEx - seedNx * refEz;
-    const pz = seedNx * refEy - seedNy * refEx;
-    const pLen = Math.hypot(px, py, pz);
-    if (pLen <= 1e-9) return true;
-    const ux = px / pLen, uy = py / pLen, uz = pz / pLen;
-
-    let pMin = Infinity, pMax = -Infinity;
-    const stride = count > 600 ? Math.floor(count / 600) : 1;
-    for (let i = 0; i < count; i += stride) {
-      const t3 = queue[i] * 3;
-      for (let c = 0; c < 3; c++) {
-        const v3 = triIndices[t3 + c] * 3;
-        const proj = uniquePositions[v3] * ux + uniquePositions[v3 + 1] * uy + uniquePositions[v3 + 2] * uz;
-        if (proj < pMin) pMin = proj;
-        if (proj > pMax) pMax = proj;
-      }
-    }
-    return (pMax - pMin) >= 2.2 * minNbrWidth;
-  };
-
-  // Pass 5A: strictly coplanar faces
-  for (let t = 0; t < numTriangles; t++) {
-    if (visitedPatch[t] || checkedPlanar[t] || isDegenerateTri[t]) continue;
-
-    const seedNx = faceNormals[t * 3];
-    const seedNy = faceNormals[t * 3 + 1];
-    const seedNz = faceNormals[t * 3 + 2];
-    const seedV0 = triIndices[t * 3] * 3;
-    const p0x = uniquePositions[seedV0];
-    const p0y = uniquePositions[seedV0 + 1];
-    const p0z = uniquePositions[seedV0 + 2];
-    const D_seed = -(seedNx * p0x + seedNy * p0y + seedNz * p0z);
-
-    checkedPlanar[t] = 1;
-    patchQueue[0] = t;
-    let pHead = 0;
-    let pTail = 1;
-    let patchArea = 0;
-    let sumCx = 0, sumCy = 0, sumCz = 0;
-    let sumNx = 0, sumNy = 0, sumNz = 0;
-    let minTri = t, maxTri = t;
-    /** @type {Array<{ edge: number, nbr: number }>} */
-    const smoothEdges = [];
-
-    while (pHead < pTail) {
-      const curTri = patchQueue[pHead++];
-      if (curTri < minTri) minTri = curTri;
-      if (curTri > maxTri) maxTri = curTri;
-
-      const curArea = faceAreas[curTri];
-      patchArea += curArea;
-
-      const curTri3 = curTri * 3;
-      const cv0 = triIndices[curTri3] * 3;
-      const cv1 = triIndices[curTri3 + 1] * 3;
-      const cv2 = triIndices[curTri3 + 2] * 3;
-      const cNx = faceNormals[curTri3];
-      const cNy = faceNormals[curTri3 + 1];
-      const cNz = faceNormals[curTri3 + 2];
-
-      sumCx += curArea * (uniquePositions[cv0] + uniquePositions[cv1] + uniquePositions[cv2]) / 3.0;
-      sumCy += curArea * (uniquePositions[cv0 + 1] + uniquePositions[cv1 + 1] + uniquePositions[cv2 + 1]) / 3.0;
-      sumCz += curArea * (uniquePositions[cv0 + 2] + uniquePositions[cv1 + 2] + uniquePositions[cv2 + 2]) / 3.0;
-      sumNx += curArea * cNx;
-      sumNy += curArea * cNy;
-      sumNz += curArea * cNz;
-
-      for (let edgeSlot = 0; edgeSlot < 3; edgeSlot++) {
-        const triEdge = triEdges[curTri3 + edgeSlot];
-        if (triEdge === -1 || isCrease[triEdge]) continue;
-        const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
-        if (nbr === -1 || isDegenerateTri[nbr]) continue;
-        if (visitedPatch[nbr]) {
-          smoothEdges.push({ edge: triEdge, nbr });
-          continue;
-        }
-        const nbr3 = nbr * 3;
-        const nDot = faceNormals[nbr3] * seedNx + faceNormals[nbr3 + 1] * seedNy + faceNormals[nbr3 + 2] * seedNz;
-        if (checkedPlanar[nbr]) {
-          if (nDot < PLANAR_FIRST_COS_THRESHOLD) smoothEdges.push({ edge: triEdge, nbr });
-          continue;
-        }
-
-        if (nDot >= PLANAR_FIRST_COS_THRESHOLD) {
-          const nv0 = triIndices[nbr3] * 3;
-          const nv1 = triIndices[nbr3 + 1] * 3;
-          const nv2 = triIndices[nbr3 + 2] * 3;
-          const d0 = seedNx * uniquePositions[nv0] + seedNy * uniquePositions[nv0 + 1] + seedNz * uniquePositions[nv0 + 2] + D_seed;
-          const d1 = seedNx * uniquePositions[nv1] + seedNy * uniquePositions[nv1 + 1] + seedNz * uniquePositions[nv1 + 2] + D_seed;
-          const d2 = seedNx * uniquePositions[nv2] + seedNy * uniquePositions[nv2 + 1] + seedNz * uniquePositions[nv2 + 2] + D_seed;
-          if (Math.abs(d0) < tols.planeDistTol && Math.abs(d1) < tols.planeDistTol && Math.abs(d2) < tols.planeDistTol) {
-            checkedPlanar[nbr] = 1;
-            patchQueue[pTail++] = nbr;
-            continue;
-          }
-        }
-        smoothEdges.push({ edge: triEdge, nbr });
-      }
-    }
-
-    if (pTail < 2 && smoothEdges.length > 0) continue;
-    if (pTail < 2 && patchArea < tols.planeDistTol * tols.planeDistTol * 1e-2) continue;
-    if (!isSubstantialCoplanarPatch(patchQueue, pTail, seedNx, seedNy, seedNz, smoothEdges)) continue;
-
-    const faceIdx = brepFaces.length;
-    for (let k = 0; k < pTail; k++) {
-      const triId = patchQueue[k];
-      visitedPatch[triId] = 1;
-      triToFace[triId] = faceIdx;
-    }
-
-    const normMag = Math.hypot(sumNx, sumNy, sumNz);
-    const finalNormal = normMag > 1e-12 ? [sumNx / normMag, sumNy / normMag, sumNz / normMag] : [seedNx, seedNy, seedNz];
-    const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
-    const trisCopy = new Uint32Array(pTail);
-    trisCopy.set(patchQueue.subarray(0, pTail));
-
-    brepFaces.push({
-      id: faceIdx + 1,
-      surfaceType: 'plane',
-      areaMm2: patchArea,
-      centroid: finalCentroid,
-      normal: finalNormal,
-      triangles: trisCopy,
-      triangleCount: pTail,
-      first: minTri,
-      last: maxTri
-    });
-  }
-
-  // Pass 5B: curved smooth-patch extraction on remaining unvisited triangles
-  for (let t = 0; t < numTriangles; t++) {
-    if (visitedPatch[t] || isDegenerateTri[t]) continue;
-
-    visitedPatch[t] = 1;
-    patchQueue[0] = t;
-    let pHead = 0;
-    let pTail = 1;
-
-    const seedNx = faceNormals[t * 3];
-    const seedNy = faceNormals[t * 3 + 1];
-    const seedNz = faceNormals[t * 3 + 2];
-    const seedV0 = triIndices[t * 3] * 3;
-    const p0x = uniquePositions[seedV0];
-    const p0y = uniquePositions[seedV0 + 1];
-    const p0z = uniquePositions[seedV0 + 2];
-    const D_seed = -(seedNx * p0x + seedNy * p0y + seedNz * p0z);
-
-    let patchArea = 0;
-    let sumCx = 0, sumCy = 0, sumCz = 0;
-    let sumNx = 0, sumNy = 0, sumNz = 0;
-    let minTri = t, maxTri = t;
-    let isEntirePatchPlanar = true;
-
-    while (pHead < pTail) {
-      const curTri = patchQueue[pHead++];
-      if (curTri < minTri) minTri = curTri;
-      if (curTri > maxTri) maxTri = curTri;
-
-      const curArea = faceAreas[curTri];
-      patchArea += curArea;
-
-      const curTri3 = curTri * 3;
-      const cv0 = triIndices[curTri3] * 3;
-      const cv1 = triIndices[curTri3 + 1] * 3;
-      const cv2 = triIndices[curTri3 + 2] * 3;
-      const cNx = faceNormals[curTri3];
-      const cNy = faceNormals[curTri3 + 1];
-      const cNz = faceNormals[curTri3 + 2];
-
-      sumCx += curArea * (uniquePositions[cv0] + uniquePositions[cv1] + uniquePositions[cv2]) / 3.0;
-      sumCy += curArea * (uniquePositions[cv0 + 1] + uniquePositions[cv1 + 1] + uniquePositions[cv2 + 1]) / 3.0;
-      sumCz += curArea * (uniquePositions[cv0 + 2] + uniquePositions[cv1 + 2] + uniquePositions[cv2 + 2]) / 3.0;
-      sumNx += curArea * cNx;
-      sumNy += curArea * cNy;
-      sumNz += curArea * cNz;
-
-      if (isEntirePatchPlanar) {
-        if (cNx * seedNx + cNy * seedNy + cNz * seedNz < COPLANAR_COS_THRESHOLD) {
-          isEntirePatchPlanar = false;
-        } else {
-          const d0 = seedNx * uniquePositions[cv0] + seedNy * uniquePositions[cv0 + 1] + seedNz * uniquePositions[cv0 + 2] + D_seed;
-          const d1 = seedNx * uniquePositions[cv1] + seedNy * uniquePositions[cv1 + 1] + seedNz * uniquePositions[cv1 + 2] + D_seed;
-          const d2 = seedNx * uniquePositions[cv2] + seedNy * uniquePositions[cv2 + 1] + seedNz * uniquePositions[cv2 + 2] + D_seed;
-          if (Math.abs(d0) >= tols.planeDistTol || Math.abs(d1) >= tols.planeDistTol || Math.abs(d2) >= tols.planeDistTol) {
-            isEntirePatchPlanar = false;
-          }
-        }
-      }
-
-      for (let edgeSlot = 0; edgeSlot < 3; edgeSlot++) {
-        const triEdge = triEdges[curTri3 + edgeSlot];
-        if (triEdge === -1 || isCrease[triEdge]) continue;
-        const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
-        if (nbr === -1 || visitedPatch[nbr] || isDegenerateTri[nbr]) continue;
-        const nbr3 = nbr * 3;
-        const adjDot = cNx * faceNormals[nbr3] + cNy * faceNormals[nbr3 + 1] + cNz * faceNormals[nbr3 + 2];
-        if (adjDot < SMOOTH_PATCH_COS_THRESHOLD) continue;
-        visitedPatch[nbr] = 1;
-        patchQueue[pTail++] = nbr;
-      }
-    }
-
-    const normMag = Math.hypot(sumNx, sumNy, sumNz);
-    const finalNormal = normMag > 1e-12 ? [sumNx / normMag, sumNy / normMag, sumNz / normMag] : [seedNx, seedNy, seedNz];
-    const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
-    const trisCopy = new Uint32Array(pTail);
-    trisCopy.set(patchQueue.subarray(0, pTail));
-    const faceIdx = brepFaces.length;
-    for (let k = 0; k < pTail; k++) {
-      triToFace[patchQueue[k]] = faceIdx;
-    }
-
-    if (isEntirePatchPlanar) {
-      brepFaces.push({
-        id: faceIdx + 1,
-        surfaceType: 'plane',
-        areaMm2: patchArea,
-        centroid: finalCentroid,
-        normal: finalNormal,
-        triangles: trisCopy,
-        triangleCount: pTail,
-        first: minTri,
-        last: maxTri
-      });
-      continue;
-    }
-
-    const analytic = classifyCurvedPatch(
-      patchQueue, pTail, patchArea, finalCentroid,
-      triIndices, uniquePositions, faceNormals, faceAreas, tols
-    );
-    if (analytic) {
-      /** @type {Record<string, any>} */
-      const faceObj = {
-        id: faceIdx + 1,
-        surfaceType: analytic.surfaceType,
-        areaMm2: patchArea,
-        centroid: finalCentroid,
-        normal: finalNormal,
-        triangles: trisCopy,
-        triangleCount: pTail,
-        first: minTri,
-        last: maxTri
-      };
-      if (analytic.cylinder) faceObj.cylinder = analytic.cylinder;
-      if (analytic.sphere) faceObj.sphere = analytic.sphere;
-      if (analytic.cone) faceObj.cone = analytic.cone;
-      brepFaces.push(faceObj);
-      continue;
-    }
-
-    // Freeform curved patch: preserve as a single 'freeform' B-Rep face instead of exploding into 1-tri planes
-    brepFaces.push({
-      id: faceIdx + 1,
-      surfaceType: 'freeform',
-      areaMm2: patchArea,
-      centroid: finalCentroid,
-      normal: finalNormal,
-      triangles: trisCopy,
-      triangleCount: pTail,
-      first: minTri,
-      last: maxTri
-    });
-  }
-
-  detectPlanarChamfers(brepFaces, uniquePositions, triIndices, triToFace, edgeTable, modelRadius);
 
   // Stage 6: Edge Line Indices Packing for THREE.LineSegments
   const edgeIndices = new Uint32Array(creaseCount * 2);
