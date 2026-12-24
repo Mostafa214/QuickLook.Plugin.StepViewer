@@ -1228,7 +1228,7 @@ export function createRendererCore(options = {}) {
 
       if (Array.isArray(m.edgeFeatures)) {
         for (const ef of m.edgeFeatures) {
-          if (ef) modelEdgeFeatures.push({ ...ef, mesh, bodyId: i });
+          if (ef) modelEdgeFeatures.push({ ...ef, mesh, bodyId: i, bodyIndex: i });
         }
       }
     }

@@ -1949,9 +1949,7 @@ export function createAssemblyTree(deps = {}) {
         const cyl = bf.cylinder;
         if (cyl.isFullCircle === false) continue;
         if (cyl.arcSpanDeg !== undefined && Number(cyl.arcSpanDeg) < 300) continue;
-        if (cyl.isFullCircle === undefined && cyl.arcSpanDeg === undefined) {
-          // Legacy fixtures omitting both flags default to full circle only if no partial tag exists
-        }
+        if (cyl.featureKind === 'concave_arc' || cyl.featureKind === 'convex_arc') continue;
         const rawDiam = Number(cyl.diameter || (cyl.radius ? cyl.radius * 2 : 0));
         if (!Number.isFinite(rawDiam) || rawDiam <= 1e-4) continue;
         const cArr = Array.isArray(cyl.center) ? cyl.center : [0, 0, 0];
@@ -2063,26 +2061,61 @@ export function createAssemblyTree(deps = {}) {
       if (ef.arcSpanDeg !== undefined && Number(ef.arcSpanDeg) < 300) continue;
       const rawDiam = Number(ef.diameter || (ef.radius ? ef.radius * 2 : 0));
       if (!Number.isFinite(rawDiam) || rawDiam <= 1e-4) continue;
-      const ownerBody = (typeof ef.bodyIndex === 'number' && bodies[ef.bodyIndex]) ? bodies[ef.bodyIndex] : bodies[0];
+      let ownerBody = null;
+      if (typeof ef.bodyIndex === 'number' && bodies[ef.bodyIndex]) {
+        ownerBody = bodies[ef.bodyIndex];
+      } else if (typeof ef._bodyIndex === 'number' && bodies[ef._bodyIndex]) {
+        ownerBody = bodies[ef._bodyIndex];
+      } else if (ef.bodyId !== undefined && ef.bodyId !== null) {
+        ownerBody = bodies.find((b) => b && (b.id === ef.bodyId || String(b.id) === String(ef.bodyId))) || null;
+      }
+      if (!ownerBody) ownerBody = bodies[0];
       const ownerBodyId = ownerBody ? ownerBody.id : 0;
+
+      /** @type {THREE.Matrix4 | null} */
+      let gMatWorld = ownerBody?.mesh?.matrixWorld ? ownerBody.mesh.matrixWorld.clone() : null;
+      if (ownerBody?.mesh?.isInstancedMesh && typeof ownerBody.instanceId === 'number' && typeof ownerBody.mesh.getMatrixAt === 'function') {
+        const instMat = new THREE.Matrix4();
+        ownerBody.mesh.getMatrixAt(ownerBody.instanceId, instMat);
+        gMatWorld = gMatWorld ? gMatWorld.multiply(instMat) : instMat;
+      }
+      let gScale = 1;
+      if (gMatWorld) {
+        const e = gMatWorld.elements;
+        const avg = (Math.hypot(e[0], e[1], e[2]) + Math.hypot(e[4], e[5], e[6]) + Math.hypot(e[8], e[9], e[10])) / 3;
+        if (Number.isFinite(avg) && avg > 1e-6) gScale = avg;
+      }
+
       const cArr = Array.isArray(ef.center) ? ef.center : [0, 0, 0];
       const nArr = Array.isArray(ef.normal) ? ef.normal : [0, 0, 1];
       const centerVec = new THREE.Vector3(cArr[0] || 0, cArr[1] || 0, cArr[2] || 0);
       const axisVec = new THREE.Vector3(nArr[0] || 0, nArr[1] || 0, nArr[2] || 0);
+      if (gMatWorld) {
+        centerVec.applyMatrix4(gMatWorld);
+        axisVec.transformDirection(gMatWorld);
+      }
       if (axisVec.lengthSq() < 1e-10) axisVec.set(0, 0, 1);
       axisVec.normalize();
 
-      const maxAxialMergeMm = Math.max(rawDiam * 8, 120);
+      const diamMm = rawDiam * gScale;
+      const efDepthMm = Number(ef.depth || 0) * gScale;
+      const maxAxialMergeMm = Math.max(diamMm * 8, 120);
       const matchedGlobal = rawItems.find((existing) => {
         if (existing.bodyId !== ownerBodyId) return false;
-        if (Math.abs(existing.diameterMm - rawDiam) > Math.max(0.2, rawDiam * 0.03)) return false;
+        if (Math.abs(existing.diameterMm - diamMm) > Math.max(0.2, diamMm * 0.03)) return false;
+        if (existing.brepFace) {
+          const diff = centerVec.clone().sub(existing.center);
+          const axial = Math.abs(diff.dot(existing.axis));
+          const radial = diff.sub(existing.axis.clone().multiplyScalar(diff.dot(existing.axis))).length();
+          return radial < Math.max(0.25, diamMm * 0.1) && axial <= existing.depthMm + 0.5;
+        }
         if (existing.center.distanceTo(centerVec) < 0.05) return true;
         if (Math.abs(existing.axis.dot(axisVec)) > 0.96 && existing.isHole === (ef.isHole !== false)) {
           const diff = centerVec.clone().sub(existing.center);
           const proj = diff.dot(existing.axis);
           if (Math.abs(proj) > maxAxialMergeMm) return false;
           const radial = diff.sub(existing.axis.clone().multiplyScalar(proj)).length();
-          return radial < Math.max(0.3, rawDiam * 0.1);
+          return radial < Math.max(0.3, diamMm * 0.1);
         }
         return false;
       });
@@ -2093,7 +2126,7 @@ export function createAssemblyTree(deps = {}) {
             matchedGlobal._minProj = Math.min(matchedGlobal._minProj, proj);
             matchedGlobal._maxProj = Math.max(matchedGlobal._maxProj, proj);
             const span = matchedGlobal._maxProj - matchedGlobal._minProj;
-            matchedGlobal.depthMm = Math.max(matchedGlobal.depthMm, Number(ef.depth || 0), span);
+            matchedGlobal.depthMm = Math.max(matchedGlobal.depthMm, efDepthMm, span);
             const midProj = 0.5 * (matchedGlobal._minProj + matchedGlobal._maxProj);
             const curProj = matchedGlobal.center.dot(matchedGlobal.axis);
             matchedGlobal.center.addScaledVector(matchedGlobal.axis, midProj - curProj);
@@ -2106,9 +2139,9 @@ export function createAssemblyTree(deps = {}) {
         id: `hole-${rawItems.length + 1}`,
         bodyId: ownerBodyId,
         bodyName: ownerBody ? ownerBody.name : 'Model',
-        diameterMm: rawDiam,
-        radiusMm: rawDiam * 0.5,
-        depthMm: Number(ef.depth || 0),
+        diameterMm: diamMm,
+        radiusMm: diamMm * 0.5,
+        depthMm: efDepthMm,
         isHole: ef.isHole !== false,
         center: centerVec,
         axis: axisVec,
@@ -2119,9 +2152,38 @@ export function createAssemblyTree(deps = {}) {
       });
     }
 
+    // Spatial 3D-coincident deduplication across overlapping assembly bodies
+    // (preserves stacked coaxial holes at distinct axial coordinates).
+    /** @type {any[]} */
+    const dedupedItems = [];
+    for (let i = 0; i < rawItems.length; i++) {
+      const cand = rawItems[i];
+      let dupIdx = -1;
+      for (let k = 0; k < dedupedItems.length; k++) {
+        const ex = dedupedItems[k];
+        if (ex.isHole !== cand.isHole) continue;
+        const refD = Math.max(ex.diameterMm, cand.diameterMm);
+        if (Math.abs(ex.diameterMm - cand.diameterMm) > Math.max(0.08, 0.015 * refD)) continue;
+        if (Math.abs(ex.axis.dot(cand.axis)) < 0.985) continue;
+        if (ex.center.distanceTo(cand.center) > Math.max(0.25, 0.05 * refD)) continue;
+        const refDepth = Math.max(ex.depthMm, cand.depthMm, 1);
+        if (Math.abs(ex.depthMm - cand.depthMm) > Math.max(0.25, 0.05 * refDepth)) continue;
+        dupIdx = k;
+        break;
+      }
+      if (dupIdx < 0) {
+        dedupedItems.push(cand);
+      } else if (!dedupedItems[dupIdx].brepFace && cand.brepFace) {
+        dedupedItems[dupIdx] = cand;
+      }
+    }
+    for (let i = 0; i < dedupedItems.length; i++) {
+      dedupedItems[i].id = `hole-${i + 1}`;
+    }
+
     /** @type {Map<string, { diameterKey: number, diameterMm: number, isHole: boolean, items: any[] }>} */
     const groupsMap = new Map();
-    for (const item of rawItems) {
+    for (const item of dedupedItems) {
       const roundedKey = Math.round(item.diameterMm * 100) / 100;
       const key = `${item.isHole ? 'H' : 'C'}:${roundedKey.toFixed(2)}`;
       let g = groupsMap.get(key);

@@ -216,6 +216,7 @@ function createMinimalMockIdb() {
   } = await loadMod('src/web/core/modelCache.js');
   const { createCadStore } = await loadMod('src/web/core/cadStore.js');
   const { createWorkbenchUI } = await loadMod('src/web/ui/workbenchUiEngine.js');
+  const { createAssemblyTree } = await loadMod('src/web/ui/assemblyTree.js');
   const { createCadOrbitController } = await loadMod('src/web/render/cadOrbitController.js');
 
   await test('1. Coarse 6-facet (30 deg) & 5-facet (36 deg) SolidWorks slotted plate detects slot cylinders, rim arcs & 1 unified slot', () => {
@@ -459,6 +460,76 @@ function createMinimalMockIdb() {
     assert.equal(merged.length, 1);
     assert.equal(merged[0].surfaceType, 'plane');
     assert.ok(merged[0].chamfer && merged[0].chamfer.size === 2, 'Painted face must preserve analytic chamfer metadata');
+  });
+
+  await test('8. assemblyTree.detectHolesAndCylinders resolves bodyId in modelEdgeFeatures, dedupes 3D-coincident assembly holes, and rejects undefined-span/partial cylinders', () => {
+    const store = createCadStore();
+    const m0 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+    const m1 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+    const m2 = new THREE.Mesh(new THREE.BoxGeometry(10, 10, 10), new THREE.MeshStandardMaterial());
+    m0.updateMatrixWorld(true);
+    m1.updateMatrixWorld(true);
+    m2.updateMatrixWorld(true);
+
+    const holeRimTop = { type: 'circle', diameter: 5.5, radius: 2.75, center: [-24.9, 156.7, 32.5], normal: [0, 0, 1], isClosed: true, isFullCircle: true, isHole: true };
+    const holeRimBot = { type: 'circle', diameter: 5.5, radius: 2.75, center: [-24.9, 156.7, 24.5], normal: [0, 0, 1], isClosed: true, isFullCircle: true, isHole: true };
+
+    const bodies = [
+      {
+        id: 0,
+        name: 'Copy of Base2^PosStand_Rev2-1',
+        mesh: m0,
+        data: {
+          brepFaces: [
+            // Overlapping duplicate of body 2's hole at exact same 3D coords
+            { id: 1, surfaceType: 'cylinder', cylinder: { diameter: 5.5, radius: 2.75, depth: 8, center: [-24.9, 156.7, 28.5], axis: [0, 0, 1], isHole: true, isFullCircle: true, arcSpanDeg: 360 } }
+          ],
+          edgeFeatures: []
+        }
+      },
+      {
+        id: 1,
+        name: 'Copy of Grippers2^PosStand_Rev2-1',
+        mesh: m1,
+        data: {
+          brepFaces: [
+            // Distinct stacked coaxial hole 8 mm below (must NOT be deduplicated)
+            { id: 2, surfaceType: 'cylinder', cylinder: { diameter: 5.5, radius: 2.75, depth: 8, center: [-24.9, 156.7, 20.5], axis: [0, 0, 1], isHole: true, isFullCircle: true, arcSpanDeg: 360 } }
+          ],
+          edgeFeatures: []
+        }
+      },
+      {
+        id: 2,
+        name: 'Copy of PosItsSelf^PosStand_Rev2-2',
+        mesh: m2,
+        data: {
+          brepFaces: [
+            { id: 3, surfaceType: 'cylinder', cylinder: { diameter: 5.5, radius: 2.75, depth: 8, center: [-24.9, 156.7, 28.5], axis: [0, 0, 1], isHole: true, isFullCircle: true, arcSpanDeg: 360 } },
+            // 60 deg concave fillet -> MUST NOT enter Holes & Cylinders
+            { id: 4, surfaceType: 'cylinder', cylinder: { diameter: 26.79, radius: 13.395, depth: 79.88, center: [0, 62.5, 33.2], axis: [1, 0, 0], isHole: true, isFullCircle: false, arcSpanDeg: 60 } },
+            // 90 deg outer convex round -> MUST NOT enter Holes & Cylinders
+            { id: 5, surfaceType: 'cylinder', cylinder: { diameter: 70.79, radius: 35.395, depth: 79.88, center: [0, 10, 50], axis: [1, 0, 0], isHole: false, isFullCircle: false, arcSpanDeg: 90 } },
+            // Partial cylinder tagged concave_arc without explicit arcSpanDeg -> MUST NOT enter Holes & Cylinders
+            { id: 6, surfaceType: 'cylinder', cylinder: { diameter: 14, radius: 7, depth: 10, center: [5, 5, 5], axis: [0, 0, 1], isHole: true, featureKind: 'concave_arc' } }
+          ],
+          edgeFeatures: [holeRimTop, holeRimBot]
+        }
+      }
+    ];
+
+    // Simulate rendererCore modelEdgeFeatures populated with bodyId (without bodyIndex)
+    store.set('modelBodies', bodies);
+    store.set('modelEdgeFeatures', [
+      { ...holeRimTop, bodyId: 2, mesh: m2 },
+      { ...holeRimBot, bodyId: 2, mesh: m2 }
+    ]);
+
+    const tree = createAssemblyTree({ store, getModelBodies: () => bodies });
+    const groups = tree.detectHolesAndCylinders(bodies);
+    assert.equal(groups.length, 1, 'Only true Ø5.50 mm hole group should exist (zero partial fillets / undefined-span cylinders)');
+    assert.equal(groups[0].diameterMm, 5.5);
+    assert.equal(groups[0].items.length, 2, 'Overlapping duplicate + bodyId globalEdges must collapse to 1 upper hole + 1 distinct stacked lower hole = 2');
   });
 
   console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
