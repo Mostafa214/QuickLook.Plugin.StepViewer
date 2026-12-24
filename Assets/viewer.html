@@ -899,6 +899,15 @@
           <span class="panel-tool-toggle-label">Caliper Mode</span>
           <button type="button" id="btn-measure-active-toggle" class="tool-active-pill" aria-pressed="false" title="Enable or disable Smart Measure Caliper">Measure: OFF</button>
         </div>
+        <div class="measure-snap-filter-row" role="group" aria-label="Measure snap filter">
+          <span class="measure-snap-filter-label">Snap</span>
+          <div class="measure-snap-filter-pills">
+            <button type="button" id="btn-snap-auto" class="measure-snap-pill active" data-snap-filter="auto" aria-pressed="true" title="Auto snap (vertices, edges, narrow CAD faces)">Auto</button>
+            <button type="button" id="btn-snap-vertex" class="measure-snap-pill" data-snap-filter="vertex" aria-pressed="false" title="Snap to corners, midpoints, and centers only">Pt</button>
+            <button type="button" id="btn-snap-edge" class="measure-snap-pill" data-snap-filter="edge" aria-pressed="false" title="Snap to lines, arcs, and circle rims only">Edge</button>
+            <button type="button" id="btn-snap-face" class="measure-snap-pill" data-snap-filter="face" aria-pressed="false" title="Snap to planar, chamfer, fillet, cone, and sphere faces only">Face</button>
+          </div>
+        </div>
         <div id="measure-card" class="measure-card" style="display: flex;">
           <div class="measure-header-row">
             <div class="measure-title-wrap">

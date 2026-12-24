@@ -189,6 +189,8 @@ export function createMeasureEngine(deps = {}) {
   let modelCadVertices = [];
   /** @type {any[]} */
   let selectedCadEntities = [];
+  /** @type {any[]} */
+  let chainEntities = [];
   let currentMeasuredValue = '';
 
   let controlsChangeHooked = false;
@@ -889,6 +891,22 @@ export function createMeasureEngine(deps = {}) {
         const c = new THREE.Vector3(feat.center[0], feat.center[1], feat.center[2]);
         circleRims.push({ center: c, radius: feat.radius, bodyIndex: bIdx });
         addVertex(c, 'center', feat.isHole === false ? 'Shaft Center' : 'Hole Center', feat, bIdx, mObj);
+      } else if (feat.type === 'arc') {
+        if (Array.isArray(feat.start)) {
+          addVertex(new THREE.Vector3(feat.start[0], feat.start[1], feat.start[2]), 'corner', 'Corner / Endpoint', feat, bIdx, mObj);
+        }
+        if (Array.isArray(feat.end)) {
+          addVertex(new THREE.Vector3(feat.end[0], feat.end[1], feat.end[2]), 'corner', 'Corner / Endpoint', feat, bIdx, mObj);
+        }
+        if (Array.isArray(feat.center)) {
+          addVertex(new THREE.Vector3(feat.center[0], feat.center[1], feat.center[2]), 'arc_center', 'Arc Center', feat, bIdx, mObj);
+        }
+        if (Array.isArray(feat.midpoint)) {
+          addVertex(new THREE.Vector3(feat.midpoint[0], feat.midpoint[1], feat.midpoint[2]), 'midpoint', 'Arc Midpoint', feat, bIdx, mObj);
+        } else if (feat.points && feat.points.length >= 9) {
+          const midIdx = Math.floor(Math.floor(feat.points.length / 3) / 2);
+          addVertex(new THREE.Vector3(feat.points[midIdx * 3], feat.points[midIdx * 3 + 1], feat.points[midIdx * 3 + 2]), 'midpoint', 'Arc Midpoint', feat, bIdx, mObj);
+        }
       }
     }
 
@@ -898,11 +916,32 @@ export function createMeasureEngine(deps = {}) {
         const meshObj = (m && m.isMesh) ? m : null;
         const faces = (m && m.brepFaces) || (m && m.userData && m.userData.brepFaces) || [];
         for (let f = 0; f < faces.length; f++) {
-          if (faces[f].surfaceType === 'cylinder' && faces[f].cylinder) {
-            const cyl = faces[f].cylinder;
-            if (cyl.isFullCircle === false) continue;
+          const bf = faces[f];
+          if (bf.surfaceType === 'cylinder' && bf.cylinder) {
+            const cyl = bf.cylinder;
             const c = new THREE.Vector3(cyl.center[0], cyl.center[1], cyl.center[2]);
             const axis = new THREE.Vector3(cyl.axis[0], cyl.axis[1], cyl.axis[2]).normalize();
+            const isPartialArc = cyl.isFullCircle === false || (typeof cyl.arcSpanDeg === 'number' && cyl.arcSpanDeg < 300);
+
+            if (isPartialArc) {
+              if (typeof cyl.arcSpanDeg === 'number' && cyl.arcSpanDeg >= 25) {
+                addVertex(c, 'arc_center', 'Arc Center', {
+                  type: 'arc_surface',
+                  cylinder: cyl,
+                  center: cyl.center,
+                  radius: cyl.radius,
+                  diameter: cyl.diameter || cyl.radius * 2,
+                  depth: cyl.depth || 0,
+                  axis: cyl.axis,
+                  arcSpanDeg: cyl.arcSpanDeg,
+                  isHole: Boolean(cyl.isHole),
+                  isFullCircle: false,
+                  _bodyIndex: i,
+                  _mesh: meshObj
+                }, i, meshObj);
+              }
+              continue;
+            }
 
             let hasCoaxialRim = false;
             for (let cr = 0; cr < circleRims.length; cr++) {
@@ -927,6 +966,42 @@ export function createMeasureEngine(deps = {}) {
               depth: cyl.depth,
               axis: cyl.axis,
               isHole: cyl.isHole,
+              _bodyIndex: i,
+              _mesh: meshObj
+            }, i, meshObj);
+          } else if (bf.surfaceType === 'sphere' && bf.sphere && bf.sphere.radius > 0) {
+            const sp = bf.sphere;
+            const c = new THREE.Vector3(sp.center[0], sp.center[1], sp.center[2]);
+            addVertex(c, 'arc_center', 'Sphere Center', {
+              type: 'sphere_surface',
+              sphere: sp,
+              center: sp.center,
+              radius: sp.radius,
+              diameter: sp.diameter || sp.radius * 2,
+              isConcave: Boolean(sp.isConcave),
+              _bodyIndex: i,
+              _mesh: meshObj
+            }, i, meshObj);
+          } else if (bf.surfaceType === 'cone' && bf.cone && bf.cone.radiusMax > 0) {
+            const cn = bf.cone;
+            const ax = new THREE.Vector3(cn.axis[0], cn.axis[1], cn.axis[2]).normalize();
+            const ap = new THREE.Vector3(cn.apex[0], cn.apex[1], cn.apex[2]);
+            const tanHalf = Math.tan(THREE.MathUtils.degToRad(cn.halfAngleDeg || 45));
+            const hMid = tanHalf > 1e-5
+              ? ((cn.radiusMin || 0) + cn.radiusMax) / (2 * tanHalf)
+              : (cn.height || 0) * 0.5;
+            const c = ap.clone().addScaledVector(ax, hMid);
+            addVertex(c, 'arc_center', 'Cone Center', {
+              type: 'cone_surface',
+              cone: cn,
+              apex: cn.apex,
+              axis: cn.axis,
+              center: [c.x, c.y, c.z],
+              halfAngleDeg: cn.halfAngleDeg,
+              radiusMin: cn.radiusMin || 0,
+              radiusMax: cn.radiusMax,
+              height: cn.height || 0,
+              isHole: Boolean(cn.isHole),
               _bodyIndex: i,
               _mesh: meshObj
             }, i, meshObj);
@@ -1196,25 +1271,33 @@ export function createMeasureEngine(deps = {}) {
       const isPartialArc = cyl.isFullCircle === false || (typeof cyl.arcSpanDeg === 'number' && cyl.arcSpanDeg < 300);
 
       if (isPartialArc) {
+        const wRadius = cyl.radius * scaleFactor;
+        const wDiam = (cyl.diameter || cyl.radius * 2) * scaleFactor;
+        const spanDeg = typeof cyl.arcSpanDeg === 'number' ? cyl.arcSpanDeg : 0;
+        const isHoleWall = Boolean(cyl.isHole);
+        const isSlotEnd = Boolean(isHoleWall && spanDeg >= 165 && spanDeg <= 195);
+        const arcLen = spanDeg > 0 ? wRadius * (spanDeg * Math.PI / 180) : 0;
         return {
           type: 'arc_surface',
-          subType: cyl.isHole ? 'concave_arc' : 'convex_arc',
+          subType: isSlotEnd ? 'slot_arc' : (isHoleWall ? 'concave_arc' : 'convex_arc'),
           point: hit.point,
           normal: worldNormal,
           localNormal,
           center: worldCenter,
           axis: worldAxis,
-          radius: cyl.radius * scaleFactor,
-          diameter: cyl.diameter * scaleFactor,
+          radius: wRadius,
+          diameter: wDiam,
           depth: (cyl.depth || 0) * scaleFactor,
           arcSpanDeg: cyl.arcSpanDeg,
+          arcLength: arcLen,
+          isSlotEnd,
           isFullCircle: false,
-          isHole: false,
+          isHole: isHoleWall,
           areaMm2: (matchedBrepFace.areaMm2 || 0) * scaleFactor * scaleFactor,
           faceIndex: hit.faceIndex,
           brepFace: matchedBrepFace,
           mesh: hit.object,
-          label: cyl.isHole ? 'Fillet / Concave Arc' : 'Fillet / Convex Arc'
+          label: isSlotEnd ? 'Slot End Arc' : (isHoleWall ? 'Fillet / Concave Arc' : 'Fillet / Convex Arc')
         };
       }
 
@@ -1240,6 +1323,131 @@ export function createMeasureEngine(deps = {}) {
       };
     }
 
+    if (matchedBrepFace && matchedBrepFace.surfaceType === 'cone' && matchedBrepFace.cone) {
+      const cn = matchedBrepFace.cone;
+      const worldApex = new THREE.Vector3(cn.apex[0], cn.apex[1], cn.apex[2]).applyMatrix4(hit.object.matrixWorld);
+      const worldAxis = new THREE.Vector3(cn.axis[0], cn.axis[1], cn.axis[2]).transformDirection(hit.object.matrixWorld).normalize();
+      const halfAngleDeg = Number(cn.halfAngleDeg) || 45;
+      const includedAngleDeg = halfAngleDeg * 2;
+      const radiusMin = Math.max(0, (Number(cn.radiusMin) || 0) * scaleFactor);
+      const radiusMax = Math.max(radiusMin, (Number(cn.radiusMax) || 0) * scaleFactor);
+      const height = Math.max(0, (Number(cn.height) || 0) * scaleFactor);
+      const tanHalf = Math.tan(THREE.MathUtils.degToRad(halfAngleDeg));
+      const hMid = tanHalf > 1e-5
+        ? (radiusMin + radiusMax) / (2 * tanHalf)
+        : height * 0.5;
+      const worldCenter = worldApex.clone().addScaledVector(worldAxis, hMid);
+      const chamferLeg = Math.max(0, radiusMax - radiusMin);
+      const isHole = Boolean(cn.isHole);
+      const isCountersink = Boolean(isHole && includedAngleDeg >= 55 && includedAngleDeg <= 135);
+      const isChamfer45 = Math.abs(halfAngleDeg - 45) <= 1.5 && height <= radiusMax * 0.6;
+      const label = isHole
+        ? (isChamfer45 ? 'Hole Chamfer / Countersink' : (isCountersink ? 'Countersink' : 'Internal Cone'))
+        : (isChamfer45 ? 'Shaft Chamfer' : 'Conical Taper');
+      return {
+        type: 'cone_surface',
+        subType: isChamfer45 ? 'chamfer_cone' : (isCountersink ? 'countersink' : 'taper'),
+        point: hit.point,
+        normal: worldNormal,
+        localNormal,
+        apex: worldApex,
+        axis: worldAxis,
+        center: worldCenter,
+        halfAngleDeg,
+        includedAngleDeg,
+        radiusMin,
+        radiusMax,
+        diameterMin: radiusMin * 2,
+        diameterMax: radiusMax * 2,
+        height,
+        chamferLeg,
+        isHole,
+        isCountersink,
+        isChamfer45,
+        areaMm2: (matchedBrepFace.areaMm2 || 0) * scaleFactor * scaleFactor,
+        faceIndex: hit.faceIndex,
+        brepFace: matchedBrepFace,
+        mesh: hit.object,
+        label
+      };
+    }
+
+    if (matchedBrepFace && matchedBrepFace.surfaceType === 'sphere' && matchedBrepFace.sphere) {
+      const sp = matchedBrepFace.sphere;
+      const worldCenter = new THREE.Vector3(sp.center[0], sp.center[1], sp.center[2]).applyMatrix4(hit.object.matrixWorld);
+      const radius = (Number(sp.radius) || 0) * scaleFactor;
+      const isConcave = Boolean(sp.isConcave);
+      return {
+        type: 'sphere_surface',
+        subType: isConcave ? 'concave_sphere' : 'convex_sphere',
+        point: hit.point,
+        normal: worldNormal,
+        localNormal,
+        center: worldCenter,
+        radius,
+        diameter: radius * 2,
+        isConcave,
+        areaMm2: (matchedBrepFace.areaMm2 || 0) * scaleFactor * scaleFactor,
+        faceIndex: hit.faceIndex,
+        brepFace: matchedBrepFace,
+        mesh: hit.object,
+        label: isConcave ? 'Spherical Corner Fillet' : 'Sphere / Ball End'
+      };
+    }
+
+    if (matchedBrepFace && matchedBrepFace.surfaceType === 'plane' && matchedBrepFace.chamfer) {
+      const ch = matchedBrepFace.chamfer;
+      const wPMin = Array.isArray(ch.pMinWidth)
+        ? new THREE.Vector3(ch.pMinWidth[0], ch.pMinWidth[1], ch.pMinWidth[2]).applyMatrix4(hit.object.matrixWorld)
+        : hit.point.clone();
+      const wPMax = Array.isArray(ch.pMaxWidth)
+        ? new THREE.Vector3(ch.pMaxWidth[0], ch.pMaxWidth[1], ch.pMaxWidth[2]).applyMatrix4(hit.object.matrixWorld)
+        : hit.point.clone();
+      const wCenter = Array.isArray(ch.center)
+        ? new THREE.Vector3(ch.center[0], ch.center[1], ch.center[2]).applyMatrix4(hit.object.matrixWorld)
+        : wPMin.clone().lerp(wPMax, 0.5);
+      const wEdgeDir = Array.isArray(ch.edgeDir)
+        ? new THREE.Vector3(ch.edgeDir[0], ch.edgeDir[1], ch.edgeDir[2]).transformDirection(hit.object.matrixWorld).normalize()
+        : null;
+      const wWidthDir = Array.isArray(ch.widthDir)
+        ? new THREE.Vector3(ch.widthDir[0], ch.widthDir[1], ch.widthDir[2]).transformDirection(hit.object.matrixWorld).normalize()
+        : null;
+      const scaledBevel = (Number(ch.bevelWidth) || 0) * scaleFactor;
+      const scaledLen = (Number(ch.stripLength) || 0) * scaleFactor;
+      const chamferArea = (typeof matchedBrepFace.areaMm2 === 'number' && matchedBrepFace.areaMm2 > 0)
+        ? matchedBrepFace.areaMm2 * scaleFactor * scaleFactor
+        : scaledBevel * scaledLen;
+      return {
+        type: 'chamfer_surface',
+        subType: 'chamfer',
+        point: hit.point,
+        normal: worldNormal,
+        localNormal,
+        areaMm2: chamferArea,
+        chamfer: {
+          leg1: (Number(ch.leg1) || 0) * scaleFactor,
+          leg2: (Number(ch.leg2) || 0) * scaleFactor,
+          size: (Number(ch.size) || 0) * scaleFactor,
+          bevelWidth: scaledBevel,
+          stripLength: scaledLen,
+          angleDeg: Number(ch.angleDeg) || 45,
+          thetaADeg: Number(ch.thetaADeg) || 45,
+          thetaBDeg: Number(ch.thetaBDeg) || 45,
+          parentAngleDeg: Number(ch.parentAngleDeg) || 90,
+          isSymmetric45: Boolean(ch.isSymmetric45),
+          edgeDir: wEdgeDir,
+          widthDir: wWidthDir,
+          pMinWidth: wPMin,
+          pMaxWidth: wPMax,
+          center: wCenter
+        },
+        faceIndex: hit.faceIndex,
+        brepFace: matchedBrepFace,
+        mesh: hit.object,
+        label: 'Planar Chamfer'
+      };
+    }
+
     let areaMm2 = 0;
     if (matchedBrepFace && typeof matchedBrepFace.areaMm2 === 'number' && matchedBrepFace.areaMm2 > 0) {
       areaMm2 = matchedBrepFace.areaMm2 * scaleFactor * scaleFactor;
@@ -1247,9 +1455,10 @@ export function createMeasureEngine(deps = {}) {
       areaMm2 = computeCoplanarArea(hit.object, hit.faceIndex, localNormal, hit.point);
     }
 
+    const isFreeform = Boolean(matchedBrepFace && matchedBrepFace.surfaceType === 'freeform');
     return {
       type: 'surface',
-      subType: 'planar',
+      subType: isFreeform ? 'freeform' : 'planar',
       point: hit.point,
       normal: worldNormal,
       localNormal,
@@ -1257,7 +1466,7 @@ export function createMeasureEngine(deps = {}) {
       faceIndex: hit.faceIndex,
       brepFace: matchedBrepFace,
       mesh: hit.object,
-      label: 'Planar Face'
+      label: isFreeform ? 'Curved / Freeform Face' : 'Planar Face'
     };
   }
 
@@ -1365,189 +1574,265 @@ export function createMeasureEngine(deps = {}) {
       return wallSurface;
     }
 
-    // Priority 1: CAD Vertex / Endpoint / Corner / Center (within 12px)
-    let bestVertex = null;
-    let bestWorldPt = null;
-    let minVertexDist = 12;
+    const rawFilter = String(store.get('measureSnapFilter') || 'auto').toLowerCase();
+    const snapFilter = (rawFilter === 'vertex' || rawFilter === 'edge' || rawFilter === 'face') ? rawFilter : 'auto';
+    const allowVertex = snapFilter === 'auto' || snapFilter === 'vertex';
+    const allowEdge = snapFilter === 'auto' || snapFilter === 'edge';
+    const allowFace = snapFilter === 'auto' || snapFilter === 'face';
 
-    for (let i = 0; i < modelCadVertices.length; i++) {
-      const v = modelCadVertices[i];
-      if (_isFeatureHidden(v)) continue;
-      const worldPt = _transformPointByItem(v.point, v);
-      if (!worldPt || _isPointClippedBySection(worldPt)) continue;
+    // Priority 1: CAD Vertex / Endpoint / Corner / Center (9px in auto, 14px in vertex filter)
+    if (allowVertex) {
+      let bestVertex = null;
+      let bestWorldPt = null;
+      let minVertexDist = snapFilter === 'vertex' ? 14 : 9;
 
-      const proj = worldPt.clone().project(cam);
-      if (proj.z > 1 || proj.z < -1) continue;
-      const px = (proj.x * 0.5 + 0.5) * rect.width + rect.left;
-      const py = (-proj.y * 0.5 + 0.5) * rect.height + rect.top;
-      const dist = Math.hypot(mouseX - px, mouseY - py);
-      if (dist < minVertexDist) {
-        const isSolidCenter = v.subType === 'center' && v.feature && v.feature.isHole === false;
-        if (isSolidCenter || !isPointOccluded(worldPt)) {
-          minVertexDist = dist;
-          bestVertex = v;
-          bestWorldPt = worldPt;
+      for (let i = 0; i < modelCadVertices.length; i++) {
+        const v = modelCadVertices[i];
+        if (_isFeatureHidden(v)) continue;
+        const worldPt = _transformPointByItem(v.point, v);
+        if (!worldPt || _isPointClippedBySection(worldPt)) continue;
+
+        const proj = worldPt.clone().project(cam);
+        if (proj.z > 1 || proj.z < -1) continue;
+        const px = (proj.x * 0.5 + 0.5) * rect.width + rect.left;
+        const py = (-proj.y * 0.5 + 0.5) * rect.height + rect.top;
+        const dist = Math.hypot(mouseX - px, mouseY - py);
+        if (dist < minVertexDist) {
+          const isSolidCenter =
+            (v.subType === 'center' && v.feature && v.feature.isHole === false) ||
+            (v.subType === 'arc_center' && v.feature && (v.feature.type === 'sphere_surface' || v.feature.isHole === false));
+          if (isSolidCenter || !isPointOccluded(worldPt)) {
+            minVertexDist = dist;
+            bestVertex = v;
+            bestWorldPt = worldPt;
+          }
         }
       }
+
+      if (bestVertex && bestWorldPt) {
+        return {
+          type: 'point',
+          subType: bestVertex.subType || bestVertex.type,
+          point: bestWorldPt.clone(),
+          label: bestVertex.label,
+          feature: bestVertex.feature,
+          mesh: _getFeatureMesh(bestVertex),
+          bodyIndex: bestVertex.bodyIndex
+        };
+      }
+      if (snapFilter === 'vertex') return null;
     }
 
-    if (bestVertex && bestWorldPt) {
-      return {
-        type: 'point',
-        subType: bestVertex.subType || bestVertex.type,
-        point: bestWorldPt.clone(),
-        label: bestVertex.label,
-        feature: bestVertex.feature,
-        mesh: _getFeatureMesh(bestVertex),
-        bodyIndex: bestVertex.bodyIndex
-      };
-    }
+    // Priority 2: CAD Edge, Open Arc Polyline, or Oblique Circle Perimeter
+    if (allowEdge) {
+      let bestFeature = null;
+      let bestEdgeDist = Infinity;
+      let bestEdgePoint = null;
+      let bestFeatureMesh = null;
+      const curveMaxDist = snapFilter === 'edge' ? 14 : 11;
+      const lineMaxDist = snapFilter === 'edge' ? 14 : 9;
 
-    // Priority 2: CAD Edge or Oblique Circle Perimeter (within 15px)
-    let bestFeature = null;
-    let minEdgeDist = 15;
-    let bestEdgePoint = null;
-    let bestFeatureMesh = null;
+      for (let i = 0; i < edgeFeatures.length; i++) {
+        const feat = edgeFeatures[i];
+        if (_isFeatureHidden(feat)) continue;
+        const featMat = _getFeatureMatrixWorld(feat);
 
-    for (let i = 0; i < edgeFeatures.length; i++) {
-      const feat = edgeFeatures[i];
-      if (_isFeatureHidden(feat)) continue;
-      const featMat = _getFeatureMatrixWorld(feat);
-
-      if (feat.type === 'circle') {
-        const rimPts = [];
-        if (feat.points && feat.points.length >= 9) {
-          const pCount = Math.floor(feat.points.length / 3);
-          const step = pCount > 48 ? Math.floor(pCount / 48) : 1;
-          for (let k = 0; k < pCount; k += step) {
-            const wp = new THREE.Vector3(feat.points[k * 3], feat.points[k * 3 + 1], feat.points[k * 3 + 2]);
-            if (featMat) wp.applyMatrix4(featMat);
-            rimPts.push(wp);
-          }
-        } else if (feat.center && feat.radius > 0) {
-          const cW = _transformPointByItem(feat.center, feat);
-          const nW = _transformDirectionByItem(feat.normal || [0, 0, 1], feat);
-          const rW = feat.radius * _getUniformScaleFromMatrix(featMat);
-          const uVec = (Math.abs(nW.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(nW).normalize();
-          const vVec = new THREE.Vector3().crossVectors(nW, uVec).normalize();
-          for (let k = 0; k < 24; k++) {
-            const ang = (k / 24) * Math.PI * 2;
-            rimPts.push(cW.clone().addScaledVector(uVec, Math.cos(ang) * rW).addScaledVector(vVec, Math.sin(ang) * rW));
-          }
-        }
-
-        if (rimPts.length < 3) continue;
-
-        let localMinDist = minEdgeDist;
-        let closestRimPt = null;
-        const projPts = new Array(rimPts.length);
-        for (let k = 0; k < rimPts.length; k++) {
-          const pr = rimPts[k].clone().project(cam);
-          projPts[k] = {
-            x: (pr.x * 0.5 + 0.5) * rect.width + rect.left,
-            y: (-pr.y * 0.5 + 0.5) * rect.height + rect.top,
-            z: pr.z
-          };
-        }
-
-        for (let k = 0; k < rimPts.length; k++) {
-          const kNext = (k + 1) % rimPts.length;
-          const a2 = projPts[k];
-          const b2 = projPts[kNext];
-          if ((a2.z > 1 && b2.z > 1) || (a2.z < -1 && b2.z < -1)) continue;
-          const seg = _pointToSegmentDist2D(mouseX, mouseY, a2.x, a2.y, b2.x, b2.y);
-          if (seg.dist < localMinDist) {
-            const candPt = rimPts[k].clone().lerp(rimPts[kNext], seg.t);
-            if (!_isPointClippedBySection(candPt)) {
-              localMinDist = seg.dist;
-              closestRimPt = candPt;
+        if (feat.type === 'circle' || feat.type === 'arc') {
+          const isClosed = feat.type === 'circle';
+          const rimPts = [];
+          if (feat.points && feat.points.length >= (isClosed ? 9 : 6)) {
+            const pCount = Math.floor(feat.points.length / 3);
+            const step = pCount > 48 ? Math.floor(pCount / 48) : 1;
+            for (let k = 0; k < pCount; k += step) {
+              const wp = new THREE.Vector3(feat.points[k * 3], feat.points[k * 3 + 1], feat.points[k * 3 + 2]);
+              if (featMat) wp.applyMatrix4(featMat);
+              rimPts.push(wp);
+            }
+            if (!isClosed && (pCount - 1) % step !== 0) {
+              const lastIdx = pCount - 1;
+              const wpLast = new THREE.Vector3(feat.points[lastIdx * 3], feat.points[lastIdx * 3 + 1], feat.points[lastIdx * 3 + 2]);
+              if (featMat) wpLast.applyMatrix4(featMat);
+              rimPts.push(wpLast);
+            }
+          } else if (isClosed && feat.center && feat.radius > 0) {
+            const cW = _transformPointByItem(feat.center, feat);
+            const nW = _transformDirectionByItem(feat.normal || [0, 0, 1], feat);
+            const rW = feat.radius * _getUniformScaleFromMatrix(featMat);
+            const uVec = (Math.abs(nW.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(nW).normalize();
+            const vVec = new THREE.Vector3().crossVectors(nW, uVec).normalize();
+            for (let k = 0; k < 24; k++) {
+              const ang = (k / 24) * Math.PI * 2;
+              rimPts.push(cW.clone().addScaledVector(uVec, Math.cos(ang) * rW).addScaledVector(vVec, Math.sin(ang) * rW));
             }
           }
-        }
 
-        if (closestRimPt && localMinDist < minEdgeDist && !isPointOccluded(closestRimPt)) {
-          minEdgeDist = localMinDist;
-          bestFeature = feat;
-          bestEdgePoint = _transformPointByItem(feat.center, feat) || closestRimPt;
-          bestFeatureMesh = _getFeatureMesh(feat);
-        }
-      } else if (feat.type === 'line') {
-        const wStart = _transformPointByItem(feat.start, feat);
-        const wEnd = _transformPointByItem(feat.end, feat);
-        if (!wStart || !wEnd) continue;
+          if (rimPts.length < (isClosed ? 3 : 2)) continue;
 
-        const pA = wStart.clone().project(cam);
-        const pB = wEnd.clone().project(cam);
-        if ((pA.z > 1 && pB.z > 1) || (pA.z < -1 && pB.z < -1)) continue;
-
-        const ax = (pA.x * 0.5 + 0.5) * rect.width + rect.left;
-        const ay = (-pA.y * 0.5 + 0.5) * rect.height + rect.top;
-        const bx = (pB.x * 0.5 + 0.5) * rect.width + rect.left;
-        const by = (-pB.y * 0.5 + 0.5) * rect.height + rect.top;
-
-        const seg = _pointToSegmentDist2D(mouseX, mouseY, ax, ay, bx, by);
-        if (seg.dist < minEdgeDist) {
-          const edgePt = wStart.clone().lerp(wEnd, seg.t);
-          if (!_isPointClippedBySection(edgePt) && !isPointOccluded(edgePt)) {
-            minEdgeDist = seg.dist;
-            bestFeature = feat;
-            bestEdgePoint = edgePt;
-            bestFeatureMesh = _getFeatureMesh(feat);
+          let localMinDist = Math.min(bestEdgeDist, curveMaxDist);
+          let closestRimPt = null;
+          const projPts = new Array(rimPts.length);
+          for (let k = 0; k < rimPts.length; k++) {
+            const pr = rimPts[k].clone().project(cam);
+            projPts[k] = {
+              x: (pr.x * 0.5 + 0.5) * rect.width + rect.left,
+              y: (-pr.y * 0.5 + 0.5) * rect.height + rect.top,
+              z: pr.z
+            };
           }
-        }
-      }
-    }
 
-    if (bestFeature) {
-      if (bestFeature.type === 'circle' && !bestFeature.cylinder) {
-        const bodies = _getModelBodies();
-        const cCenter = new THREE.Vector3(bestFeature.center[0], bestFeature.center[1], bestFeature.center[2]);
-        const cRadius = bestFeature.radius;
-        for (let b = 0; b < bodies.length; b++) {
-          const faces = (bodies[b].data && bodies[b].data.brepFaces) ||
-            (bodies[b].mesh && bodies[b].mesh.userData && bodies[b].mesh.userData.brepFaces) || [];
-          for (let f = 0; f < faces.length; f++) {
-            if (faces[f].surfaceType === 'cylinder' && faces[f].cylinder) {
-              const cyl = faces[f].cylinder;
-              if (Math.abs(cyl.radius - cRadius) <= Math.max(0.2, cRadius * 0.1)) {
-                const cylC = new THREE.Vector3(cyl.center[0], cyl.center[1], cyl.center[2]);
-                const cylA = new THREE.Vector3(cyl.axis[0], cyl.axis[1], cyl.axis[2]).normalize();
-                const v = cCenter.clone().sub(cylC);
-                const perp = v.clone().sub(cylA.clone().multiplyScalar(v.dot(cylA)));
-                if (perp.length() < Math.max(0.3, cRadius * 0.15)) {
-                  bestFeature.cylinder = cyl;
-                  break;
-                }
+          const segCount = isClosed ? rimPts.length : rimPts.length - 1;
+          for (let k = 0; k < segCount; k++) {
+            const kNext = isClosed ? (k + 1) % rimPts.length : k + 1;
+            const a2 = projPts[k];
+            const b2 = projPts[kNext];
+            if ((a2.z > 1 && b2.z > 1) || (a2.z < -1 && b2.z < -1)) continue;
+            const seg = _pointToSegmentDist2D(mouseX, mouseY, a2.x, a2.y, b2.x, b2.y);
+            if (seg.dist < localMinDist) {
+              const candPt = rimPts[k].clone().lerp(rimPts[kNext], seg.t);
+              if (!_isPointClippedBySection(candPt)) {
+                localMinDist = seg.dist;
+                closestRimPt = candPt;
               }
             }
           }
-          if (bestFeature.cylinder) break;
+
+          if (closestRimPt && localMinDist < Math.min(bestEdgeDist, curveMaxDist) && !isPointOccluded(closestRimPt)) {
+            bestEdgeDist = localMinDist;
+            bestFeature = feat;
+            bestEdgePoint = isClosed
+              ? (_transformPointByItem(feat.center, feat) || closestRimPt)
+              : closestRimPt;
+            bestFeatureMesh = _getFeatureMesh(feat);
+          }
+        } else if (feat.type === 'line') {
+          const wStart = _transformPointByItem(feat.start, feat);
+          const wEnd = _transformPointByItem(feat.end, feat);
+          if (!wStart || !wEnd) continue;
+
+          const pA = wStart.clone().project(cam);
+          const pB = wEnd.clone().project(cam);
+          if ((pA.z > 1 && pB.z > 1) || (pA.z < -1 && pB.z < -1)) continue;
+
+          const ax = (pA.x * 0.5 + 0.5) * rect.width + rect.left;
+          const ay = (-pA.y * 0.5 + 0.5) * rect.height + rect.top;
+          const bx = (pB.x * 0.5 + 0.5) * rect.width + rect.left;
+          const by = (-pB.y * 0.5 + 0.5) * rect.height + rect.top;
+
+          const seg = _pointToSegmentDist2D(mouseX, mouseY, ax, ay, bx, by);
+          if (seg.dist < Math.min(bestEdgeDist, lineMaxDist)) {
+            const edgePt = wStart.clone().lerp(wEnd, seg.t);
+            if (!_isPointClippedBySection(edgePt) && !isPointOccluded(edgePt)) {
+              bestEdgeDist = seg.dist;
+              bestFeature = feat;
+              bestEdgePoint = edgePt;
+              bestFeatureMesh = _getFeatureMesh(feat);
+            }
+          }
         }
       }
-      return {
-        type: bestFeature.type,
-        feature: bestFeature,
-        point: bestEdgePoint,
-        mesh: bestFeatureMesh
-      };
+
+      if (bestFeature) {
+        // Smart Narrow-Feature Face Yield: if pointer is >5.5px from a straight line over a specialized CAD face, pick the face
+        if (snapFilter === 'auto' && bestFeature.type === 'line' && bestEdgeDist > 5.5) {
+          const yieldFace = findSurfaceTarget(e, { computeArea: false });
+          if (
+            yieldFace &&
+            (yieldFace.type === 'chamfer_surface' ||
+              yieldFace.type === 'arc_surface' ||
+              yieldFace.type === 'cone_surface' ||
+              yieldFace.type === 'sphere_surface' ||
+              yieldFace.type === 'cylinder')
+          ) {
+            return yieldFace;
+          }
+        }
+
+        if (bestFeature.type === 'circle' && !bestFeature.cylinder) {
+          const bodies = _getModelBodies();
+          const cCenter = new THREE.Vector3(bestFeature.center[0], bestFeature.center[1], bestFeature.center[2]);
+          const cRadius = bestFeature.radius;
+          for (let b = 0; b < bodies.length; b++) {
+            const faces = (bodies[b].data && bodies[b].data.brepFaces) ||
+              (bodies[b].mesh && bodies[b].mesh.userData && bodies[b].mesh.userData.brepFaces) || [];
+            for (let f = 0; f < faces.length; f++) {
+              if (faces[f].surfaceType === 'cylinder' && faces[f].cylinder) {
+                const cyl = faces[f].cylinder;
+                if (Math.abs(cyl.radius - cRadius) <= Math.max(0.2, cRadius * 0.1)) {
+                  const cylC = new THREE.Vector3(cyl.center[0], cyl.center[1], cyl.center[2]);
+                  const cylA = new THREE.Vector3(cyl.axis[0], cyl.axis[1], cyl.axis[2]).normalize();
+                  const v = cCenter.clone().sub(cylC);
+                  const perp = v.clone().sub(cylA.clone().multiplyScalar(v.dot(cylA)));
+                  if (perp.length() < Math.max(0.3, cRadius * 0.15)) {
+                    bestFeature.cylinder = cyl;
+                    break;
+                  }
+                }
+              }
+            }
+            if (bestFeature.cylinder) break;
+          }
+        }
+
+        if (bestFeature.type === 'arc') {
+          const featMat = _getFeatureMatrixWorld(bestFeature);
+          const scaleW = _getUniformScaleFromMatrix(featMat);
+          const rW = (Number(bestFeature.radius) || 0) * scaleW;
+          const spanDeg = Number(bestFeature.arcSpanDeg) || 0;
+          const isHoleArc = Boolean(bestFeature.isHole);
+          const isSlotEnd = Boolean(bestFeature.isSlotEnd || (isHoleArc && spanDeg >= 165 && spanDeg <= 195));
+          return {
+            type: 'arc',
+            feature: bestFeature,
+            point: bestEdgePoint,
+            center: Array.isArray(bestFeature.center) ? _transformPointByItem(bestFeature.center, bestFeature) : null,
+            normal: Array.isArray(bestFeature.normal) ? _transformDirectionByItem(bestFeature.normal, bestFeature) : null,
+            radius: rW,
+            diameter: rW * 2,
+            arcSpanDeg: spanDeg,
+            arcLength: (Number(bestFeature.arcLength) || (rW * spanDeg * Math.PI / 180)) * (bestFeature.arcLength ? scaleW : 1),
+            isHole: isHoleArc,
+            isSlotEnd,
+            mesh: bestFeatureMesh
+          };
+        }
+
+        return {
+          type: bestFeature.type,
+          feature: bestFeature,
+          point: bestEdgePoint,
+          mesh: bestFeatureMesh
+        };
+      }
+      if (snapFilter === 'edge') return null;
     }
 
     // Priority 3: Fallback Surface Raycast (no coplanar BFS on hover)
-    const snapSurface = findSurfaceTarget(e, { computeArea: false });
-    if (snapSurface) {
-      if (snapSurface.type === 'cylinder') return snapSurface;
-      return {
-        type: 'point',
-        subType: 'surface',
-        point: snapSurface.point.clone(),
-        normal: snapSurface.normal,
-        localNormal: snapSurface.localNormal,
-        areaMm2: snapSurface.areaMm2,
-        faceIndex: snapSurface.faceIndex,
-        brepFace: snapSurface.brepFace,
-        mesh: snapSurface.mesh,
-        label: 'Planar Face'
-      };
+    if (allowFace) {
+      const snapSurface = findSurfaceTarget(e, { computeArea: false });
+      if (snapSurface) {
+        if (
+          snapSurface.type === 'cylinder' ||
+          snapSurface.type === 'arc_surface' ||
+          snapSurface.type === 'cone_surface' ||
+          snapSurface.type === 'sphere_surface' ||
+          snapSurface.type === 'chamfer_surface'
+        ) {
+          return snapSurface;
+        }
+        return {
+          type: 'point',
+          subType: 'surface',
+          surfaceKind: snapSurface.subType || 'planar',
+          point: snapSurface.point.clone(),
+          normal: snapSurface.normal,
+          localNormal: snapSurface.localNormal,
+          areaMm2: snapSurface.areaMm2,
+          faceIndex: snapSurface.faceIndex,
+          brepFace: snapSurface.brepFace,
+          mesh: snapSurface.mesh,
+          label: snapSurface.label || 'Planar Face'
+        };
+      }
     }
 
     return null;
@@ -1593,8 +1878,8 @@ export function createMeasureEngine(deps = {}) {
       return;
     }
     if (hoverMesh.material && hoverMesh.material.color) {
-      const isCircleFeat = feat.type === 'circle' || feat.type === 'cylinder';
-      hoverMesh.material.color.setHex(isCircleFeat ? MEASURE_COLORS.accentHex : MEASURE_COLORS.primaryHex);
+      const isCurveFeat = feat.type === 'circle' || feat.type === 'cylinder' || feat.type === 'arc';
+      hoverMesh.material.color.setHex(isCurveFeat ? MEASURE_COLORS.accentHex : MEASURE_COLORS.primaryHex);
     }
     if (hoverMesh.geometry) hoverMesh.geometry.dispose();
     hoverMesh.geometry = new THREE.BufferGeometry().setFromPoints(pts);
@@ -1963,6 +2248,183 @@ export function createMeasureEngine(deps = {}) {
     return { leaderLine, worldPerPx, leaderEnd, leaderKnee };
   }
 
+  /**
+   * Draw an open 3D arc polyline without closing the loop (last -> 0).
+   * @param {any} arcFeat
+   * @param {number} [colorHex]
+   */
+  function drawArcCurve(arcFeat, colorHex = MEASURE_COLORS.accentHex) {
+    const mg = _getMeasureGroup();
+    if (!mg || !arcFeat) return null;
+    const pts = [];
+    const matWorld = arcFeat.isWorldSpace ? null : _getFeatureMatrixWorld(arcFeat);
+    if (arcFeat.points && arcFeat.points.length >= 6) {
+      const pCount = Math.floor(arcFeat.points.length / 3);
+      for (let i = 0; i < pCount; i++) {
+        const p = new THREE.Vector3(arcFeat.points[i * 3], arcFeat.points[i * 3 + 1], arcFeat.points[i * 3 + 2]);
+        if (matWorld) p.applyMatrix4(matWorld);
+        pts.push(p);
+      }
+    } else if (arcFeat.center && arcFeat.radius > 0 && (arcFeat.arcSpanDeg || 0) > 0) {
+      const c = arcFeat.isWorldSpace ? _toVector3(arcFeat.center) : _transformPointByItem(arcFeat.center, arcFeat);
+      const a = arcFeat.isWorldSpace
+        ? _toVector3(arcFeat.axis || arcFeat.normal || [0, 0, 1]).normalize()
+        : _transformDirectionByItem(arcFeat.axis || arcFeat.normal || [0, 0, 1], arcFeat);
+      const r = arcFeat.radius * (arcFeat.isWorldSpace ? 1 : _getUniformScaleFromMatrix(matWorld));
+      const spanRad = THREE.MathUtils.degToRad(Math.min(359, Number(arcFeat.arcSpanDeg) || 90));
+      const refDir = arcFeat.point
+        ? _toVector3(arcFeat.point).sub(c).addScaledVector(a, -_toVector3(arcFeat.point).sub(c).dot(a))
+        : (Math.abs(a.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0)).cross(a);
+      if (refDir.lengthSq() < 1e-10) {
+        refDir.set(Math.abs(a.x) < 0.8 ? 1 : 0, Math.abs(a.x) < 0.8 ? 0 : 1, 0).cross(a);
+      }
+      refDir.normalize();
+      const vVec = new THREE.Vector3().crossVectors(a, refDir).normalize();
+      const segs = Math.max(12, Math.round((arcFeat.arcSpanDeg || 90) / 5));
+      for (let i = 0; i <= segs; i++) {
+        const ang = -spanRad * 0.5 + (i / segs) * spanRad;
+        pts.push(c.clone().addScaledVector(refDir, Math.cos(ang) * r).addScaledVector(vVec, Math.sin(ang) * r));
+      }
+    }
+    if (pts.length < 2) return null;
+    const geom = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineBasicMaterial({ color: colorHex, linewidth: 2, depthTest: false });
+    const line = new THREE.Line(geom, mat);
+    line.renderOrder = 997;
+    line.name = 'measure_element';
+    mg.add(line);
+    return line;
+  }
+
+  /**
+   * Draw a crisp radius leader line from center to rim point with optional text sprite.
+   * @param {THREE.Vector3} centerPt
+   * @param {THREE.Vector3} rimPt
+   * @param {string} labelText
+   * @param {number} [colorHex]
+   */
+  function drawRadiusLeader(centerPt, rimPt, labelText, colorHex = MEASURE_COLORS.accentHex) {
+    const mg = _getMeasureGroup();
+    const cam = _getCamera();
+    if (!mg || !centerPt || !rimPt) return null;
+    const c = _toVector3(centerPt);
+    const p = _toVector3(rimPt);
+    const geom = new THREE.BufferGeometry().setFromPoints([c, p]);
+    const mat = new THREE.LineBasicMaterial({ color: colorHex, linewidth: 2, depthTest: false });
+    const line = new THREE.Line(geom, mat);
+    line.renderOrder = 998;
+    line.name = 'measure_element';
+    line.userData.isRadiusLeader = true;
+    mg.add(line);
+
+    const mid = c.clone().lerp(p, 0.55);
+    const sprite = _createSafeTextSprite(labelText, mid);
+    if (sprite) {
+      const worldPerPx = computeWorldPerPixel(cam, mid, _getViewportHeight(), _getModelDistance());
+      const camUpScreen = (cam && cam.quaternion)
+        ? new THREE.Vector3(0, 1, 0).applyQuaternion(cam.quaternion).normalize()
+        : new THREE.Vector3(0, 1, 0);
+      sprite.position.copy(mid).addScaledVector(camUpScreen, worldPerPx * 14);
+      sprite.renderOrder = 1000;
+      sprite.name = 'measure_element';
+      mg.add(sprite);
+    }
+    return { line, sprite };
+  }
+
+  /**
+   * Draw chamfer bevel width leader line between pMinWidth and pMaxWidth + label sprite.
+   */
+  function drawChamferBevelLeader(pMin, pMax, normal, labelText, colorHex = MEASURE_COLORS.accentHex) {
+    const mg = _getMeasureGroup();
+    const cam = _getCamera();
+    if (!mg || !pMin || !pMax) return null;
+    const a = _toVector3(pMin);
+    const b = _toVector3(pMax);
+    drawPointPin(a, colorHex);
+    drawPointPin(b, colorHex);
+    const geom = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const mat = new THREE.LineBasicMaterial({ color: colorHex, linewidth: 2, depthTest: false });
+    const line = new THREE.Line(geom, mat);
+    line.renderOrder = 998;
+    line.name = 'measure_element';
+    mg.add(line);
+    const mid = a.clone().lerp(b, 0.5);
+    if (normal) drawNormalIndicator(mid, normal, MEASURE_COLORS.primaryHex);
+    const sprite = _createSafeTextSprite(labelText, mid);
+    if (sprite) {
+      const worldPerPx = computeWorldPerPixel(cam, mid, _getViewportHeight(), _getModelDistance());
+      const offsetDir = normal ? _toVector3(normal).normalize() : new THREE.Vector3(0, 1, 0);
+      sprite.position.copy(mid).addScaledVector(offsetDir, worldPerPx * 24);
+      sprite.renderOrder = 1000;
+      sprite.name = 'measure_element';
+      mg.add(sprite);
+    }
+    return { line, sprite };
+  }
+
+  /**
+   * Draw cone axis + top/bottom radius rings + label sprite.
+   */
+  function drawConeAnnotation(coneSnap, colorHex = MEASURE_COLORS.accentHex) {
+    const mg = _getMeasureGroup();
+    const cam = _getCamera();
+    if (!mg || !coneSnap) return null;
+    const axis = coneSnap.axis ? _toVector3(coneSnap.axis).normalize() : new THREE.Vector3(0, 0, 1);
+    const apex = coneSnap.apex ? _toVector3(coneSnap.apex) : null;
+    const center = coneSnap.center ? _toVector3(coneSnap.center) : _toVector3(coneSnap.point);
+    const rMax = Number(coneSnap.radiusMax) || 0;
+    const rMin = Number(coneSnap.radiusMin) || 0;
+    const height = Number(coneSnap.height) || 0;
+    const halfDeg = Number(coneSnap.halfAngleDeg) || 45;
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(halfDeg));
+
+    drawPointPin(center, colorHex);
+    drawCylinderAxisLine(center, axis, Math.max(height * 0.75, rMax * 1.1), colorHex);
+    if (apex && tanHalf > 1e-5) {
+      const cMax = apex.clone().addScaledVector(axis, rMax / tanHalf);
+      const cMin = apex.clone().addScaledVector(axis, rMin / tanHalf);
+      if (rMax > 1e-4) draw3DCircleRing(cMax, axis, rMax, colorHex);
+      if (rMin > 1e-4) draw3DCircleRing(cMin, axis, rMin, MEASURE_COLORS.primaryHex);
+    } else {
+      if (rMax > 1e-4) draw3DCircleRing(center.clone().addScaledVector(axis, height * 0.5), axis, rMax, colorHex);
+      if (rMin > 1e-4) draw3DCircleRing(center.clone().addScaledVector(axis, -height * 0.5), axis, rMin, MEASURE_COLORS.primaryHex);
+    }
+    const label = coneSnap.isChamfer45
+      ? `C ${_formatDim(coneSnap.chamferLeg)} x 45°`
+      : `∠ ${(halfDeg * 2).toFixed(1)}°`;
+    const sprite = _createSafeTextSprite(label, center);
+    if (sprite) {
+      const worldPerPx = computeWorldPerPixel(cam, center, _getViewportHeight(), _getModelDistance());
+      sprite.position.copy(center).addScaledVector(axis, Math.max(height * 0.65, worldPerPx * 22));
+      sprite.renderOrder = 1000;
+      sprite.name = 'measure_element';
+      mg.add(sprite);
+    }
+    return true;
+  }
+
+  /**
+   * Draw sphere center pin + equatorial ring + radius leader line.
+   */
+  function drawSphereAnnotation(center, radius, hitPoint, colorHex = MEASURE_COLORS.accentHex) {
+    const mg = _getMeasureGroup();
+    if (!mg || !center || !(radius > 0)) return null;
+    const c = _toVector3(center);
+    drawPointPin(c, colorHex);
+    const cam = _getCamera();
+    const eqAxis = cam && cam.quaternion
+      ? new THREE.Vector3(0, 0, 1).applyQuaternion(cam.quaternion).normalize()
+      : new THREE.Vector3(0, 1, 0);
+    draw3DCircleRing(c, eqAxis, radius, colorHex);
+    const rimDir = hitPoint && _toVector3(hitPoint).distanceToSquared(c) > 1e-8
+      ? _toVector3(hitPoint).sub(c).normalize()
+      : new THREE.Vector3(1, 0, 0);
+    const rimPt = c.clone().addScaledVector(rimDir, radius);
+    drawRadiusLeader(c, rimPt, `R ${_formatDim(radius)}`, colorHex);
+    return true;
+  }
+
   // =========================================================================
   // Zero-GC Reusable Rubberband Line & Live Midpoint Preview Sprite
   // =========================================================================
@@ -2077,16 +2539,20 @@ export function createMeasureEngine(deps = {}) {
   // =========================================================================
   function getEntityOriginPoint(entity) {
     if (!entity) return null;
-    if (entity.type === 'point' && entity.point) return entity.point.clone();
+    if ((entity.type === 'point' || entity.subType === 'arc_center' || entity.subType === 'center') && entity.point && entity.type !== 'arc' && entity.type !== 'circle') {
+      return entity.point.clone();
+    }
     if (entity.type === 'line' && entity.feature) {
       const s = _transformPointByItem(entity.feature.start, entity.feature);
       const e = _transformPointByItem(entity.feature.end, entity.feature);
-      return s.add(e).multiplyScalar(0.5);
+      return s && e ? s.add(e).multiplyScalar(0.5) : null;
     }
-    if (entity.type === 'circle' && entity.feature) {
-      return _transformPointByItem(entity.feature.center, entity.feature);
+    if ((entity.type === 'circle' || entity.type === 'arc') && entity.feature) {
+      return entity.center
+        ? _toVector3(entity.center)
+        : (entity.feature.center ? _transformPointByItem(entity.feature.center, entity.feature) : (entity.point ? entity.point.clone() : null));
     }
-    if (entity.type === 'cylinder') {
+    if (entity.type === 'cylinder' || entity.type === 'arc_surface' || entity.type === 'cone_surface' || entity.type === 'sphere_surface') {
       return entity.center ? _toVector3(entity.center) : (entity.point ? entity.point.clone() : null);
     }
     return entity.point ? entity.point.clone() : null;
@@ -2151,16 +2617,188 @@ export function createMeasureEngine(deps = {}) {
     return null;
   }
 
+  function isCircularOrAxialEntity(ent) {
+    if (!ent) return false;
+    if (
+      ent.type === 'circle' ||
+      ent.type === 'cylinder' ||
+      ent.type === 'arc' ||
+      ent.type === 'arc_surface' ||
+      ent.type === 'cone_surface' ||
+      ent.type === 'sphere_surface'
+    ) {
+      return true;
+    }
+    if (ent.subType === 'hole' || ent.subType === 'center' || ent.subType === 'arc_center') return true;
+    if (ent.feature && (
+      ent.feature.type === 'circle' ||
+      ent.feature.type === 'cylinder' ||
+      ent.feature.type === 'arc' ||
+      ent.feature.type === 'arc_surface' ||
+      ent.feature.type === 'cone_surface' ||
+      ent.feature.type === 'sphere_surface'
+    )) {
+      return true;
+    }
+    return false;
+  }
+
+  function getCircularOrAxialInfo(ent) {
+    if (!ent) return null;
+    if (ent.type === 'circle' || ent.type === 'cylinder' || ent.subType === 'center' || ent.subType === 'hole') {
+      const h = getHoleInfo(ent);
+      if (!h) return null;
+      return {
+        center: h.center,
+        axis: h.axis,
+        radius: h.radius,
+        diameter: h.diameter,
+        depth: h.depth || 0,
+        isHole: h.isHole,
+        isSphere: false,
+        isSlotEnd: false,
+        arcSpanDeg: 360,
+        kind: ent.type === 'cylinder' ? 'cylinder' : 'circle',
+        feature: h.feature
+      };
+    }
+    if (ent.type === 'arc') {
+      const feat = ent.feature || {};
+      const mat = _getFeatureMatrixWorld(feat);
+      const scale = _getUniformScaleFromMatrix(mat);
+      const center = ent.center
+        ? _toVector3(ent.center)
+        : (Array.isArray(feat.center) ? _transformPointByItem(feat.center, feat) : _toVector3(ent.point));
+      const axis = ent.normal
+        ? _toVector3(ent.normal).normalize()
+        : (Array.isArray(feat.normal) ? _transformDirectionByItem(feat.normal, feat) : new THREE.Vector3(0, 0, 1));
+      const radius = typeof ent.radius === 'number' ? ent.radius : (Number(feat.radius) || 0) * scale;
+      const diameter = typeof ent.diameter === 'number' ? ent.diameter : radius * 2;
+      const arcSpanDeg = typeof ent.arcSpanDeg === 'number' ? ent.arcSpanDeg : (Number(feat.arcSpanDeg) || 0);
+      const isHole = ent.isHole !== undefined ? Boolean(ent.isHole) : Boolean(feat.isHole);
+      const isSlotEnd = Boolean(ent.isSlotEnd || feat.isSlotEnd || (isHole && arcSpanDeg >= 165 && arcSpanDeg <= 195));
+      const arcLength = typeof ent.arcLength === 'number'
+        ? ent.arcLength
+        : (Number(feat.arcLength) ? Number(feat.arcLength) * scale : radius * arcSpanDeg * Math.PI / 180);
+      return {
+        center, axis, radius, diameter, depth: 0,
+        arcSpanDeg, arcLength, isHole, isSphere: false, isSlotEnd,
+        kind: 'arc', feature: feat
+      };
+    }
+    if (ent.type === 'arc_surface') {
+      const radius = Number(ent.radius) || 0;
+      const arcSpanDeg = Number(ent.arcSpanDeg) || 0;
+      const isHole = Boolean(ent.isHole);
+      const isSlotEnd = Boolean(ent.isSlotEnd || (isHole && arcSpanDeg >= 165 && arcSpanDeg <= 195));
+      return {
+        center: ent.center ? _toVector3(ent.center) : _toVector3(ent.point),
+        axis: ent.axis ? _toVector3(ent.axis).normalize() : new THREE.Vector3(0, 0, 1),
+        radius,
+        diameter: Number(ent.diameter) || radius * 2,
+        depth: Number(ent.depth) || 0,
+        arcSpanDeg,
+        arcLength: Number(ent.arcLength) || (radius * arcSpanDeg * Math.PI / 180),
+        isHole,
+        isSphere: false,
+        isSlotEnd,
+        kind: 'arc_surface',
+        feature: ent
+      };
+    }
+    if (ent.type === 'cone_surface') {
+      const rMax = Number(ent.radiusMax) || Number(ent.radius) || 0;
+      return {
+        center: ent.center ? _toVector3(ent.center) : _toVector3(ent.point),
+        axis: ent.axis ? _toVector3(ent.axis).normalize() : new THREE.Vector3(0, 0, 1),
+        radius: rMax,
+        diameter: Number(ent.diameterMax) || rMax * 2,
+        depth: Number(ent.height) || 0,
+        isHole: Boolean(ent.isHole),
+        isSphere: false,
+        isSlotEnd: false,
+        arcSpanDeg: 360,
+        kind: 'cone_surface',
+        feature: ent
+      };
+    }
+    if (ent.type === 'sphere_surface') {
+      const r = Number(ent.radius) || 0;
+      return {
+        center: ent.center ? _toVector3(ent.center) : _toVector3(ent.point),
+        axis: null,
+        radius: r,
+        diameter: Number(ent.diameter) || r * 2,
+        depth: 0,
+        isHole: Boolean(ent.isConcave),
+        isSphere: true,
+        isSlotEnd: false,
+        arcSpanDeg: 360,
+        kind: 'sphere_surface',
+        feature: ent
+      };
+    }
+    if (ent.subType === 'arc_center' && ent.feature) {
+      const feat = ent.feature;
+      const mat = _getFeatureMatrixWorld(ent);
+      const scale = _getUniformScaleFromMatrix(mat);
+      const isSphere = feat.type === 'sphere_surface';
+      const rRaw = feat.radiusMax || feat.radius || (feat.cylinder ? feat.cylinder.radius : 0);
+      const r = (Number(rRaw) || 0) * scale;
+      const spanDeg = Number(feat.arcSpanDeg) || (feat.cylinder ? Number(feat.cylinder.arcSpanDeg) : 0) || 0;
+      const isHole = Boolean(feat.isHole || feat.isConcave);
+      const axisVec = isSphere ? null : _transformDirectionByItem(feat.axis || feat.normal || [0, 0, 1], ent);
+      return {
+        center: ent.point ? ent.point.clone() : _transformPointByItem(feat.center || [0, 0, 0], ent),
+        axis: axisVec,
+        radius: r,
+        diameter: r * 2,
+        depth: (Number(feat.height || feat.depth) || 0) * scale,
+        arcSpanDeg: spanDeg,
+        isHole,
+        isSphere,
+        isSlotEnd: Boolean(feat.isSlotEnd || (isHole && spanDeg >= 165 && spanDeg <= 195)),
+        kind: feat.type || 'arc_center',
+        feature: feat
+      };
+    }
+    return null;
+  }
+
   function isSurfaceTarget(t) {
-    return !!(t && (t.type === 'surface' || t.subType === 'surface') && t.type !== 'cylinder');
+    return !!(
+      t &&
+      (t.type === 'surface' || t.type === 'chamfer_surface' || t.subType === 'surface') &&
+      t.type !== 'cylinder' &&
+      t.type !== 'arc_surface' &&
+      t.type !== 'cone_surface' &&
+      t.type !== 'sphere_surface'
+    );
   }
 
   function isPurePointTarget(t) {
-    return !!(t && (t.type === 'point' || t.type === 'corner' || t.type === 'midpoint' || t.type === 'center') && t.subType !== 'surface' && t.type !== 'cylinder');
+    return !!(
+      t &&
+      (t.type === 'point' || t.type === 'corner' || t.type === 'midpoint' || t.type === 'center' || t.subType === 'arc_center') &&
+      t.subType !== 'surface' &&
+      t.type !== 'surface' &&
+      t.type !== 'chamfer_surface' &&
+      t.type !== 'cylinder' &&
+      t.type !== 'arc_surface' &&
+      t.type !== 'cone_surface' &&
+      t.type !== 'sphere_surface'
+    );
   }
 
   function isPointTarget(t) {
-    return !!(t && (t.type === 'point' || t.type === 'corner' || t.type === 'midpoint' || t.type === 'center' || t.subType === 'surface' || t.type === 'surface') && t.type !== 'cylinder');
+    return !!(
+      t &&
+      (t.type === 'point' || t.type === 'corner' || t.type === 'midpoint' || t.type === 'center' || t.subType === 'arc_center' || t.subType === 'surface' || t.type === 'surface' || t.type === 'chamfer_surface') &&
+      t.type !== 'cylinder' &&
+      t.type !== 'arc_surface' &&
+      t.type !== 'cone_surface' &&
+      t.type !== 'sphere_surface'
+    );
   }
 
   // =========================================================================
@@ -2178,6 +2816,16 @@ export function createMeasureEngine(deps = {}) {
         return canonical.depthMm > 0 ? `${base} | D ${_formatDim(canonical.depthMm)}` : base;
       }
       case 'arc':
+        return `R ${_formatDim(canonical.radiusMm)} (Ø ${_formatDim(canonical.diameterMm)})`;
+      case 'chamfer':
+        return canonical.isSymmetric45
+          ? `C ${_formatDim(canonical.sizeMm)} x 45°`
+          : `${_formatDim(canonical.leg1Mm)} x ${_formatDim(canonical.leg2Mm)} (${Number(canonical.angleDeg).toFixed(1)}°)`;
+      case 'cone':
+        return canonical.isChamfer45
+          ? `C ${_formatDim(canonical.chamferLegMm)} x 45° (${Number(canonical.includedAngleDeg).toFixed(1)}°)`
+          : `∠ ${Number(canonical.includedAngleDeg).toFixed(1)}° (Ø${_formatDim(canonical.diameterMaxMm)} / Ø${_formatDim(canonical.diameterMinMm)})`;
+      case 'sphere':
         return `R ${_formatDim(canonical.radiusMm)} (Ø ${_formatDim(canonical.diameterMm)})`;
       case 'area':
         return canonical.areaMm2 > 0.01 ? `Area: ${_formatArea(canonical.areaMm2)}` : `Face (${canonical.orient || 'Planar'})`;
@@ -3590,8 +4238,60 @@ export function createMeasureEngine(deps = {}) {
   // =========================================================================
   // Unified Click Dispatcher
   // =========================================================================
-  function handleUnifiedClick(snap) {
+  function _isChainableEntity(s) {
+    return !!(s && (s.type === 'line' || s.type === 'arc' || s.type === 'circle'));
+  }
+
+  function _getChainEntityKey(s) {
+    if (!s) return '';
+    if (s.type === 'line' && s.feature) {
+      const a = _transformPointByItem(s.feature.start, s.feature);
+      const b = _transformPointByItem(s.feature.end, s.feature);
+      if (a && b) {
+        const ka = `${Math.round(a.x * 100)}_${Math.round(a.y * 100)}_${Math.round(a.z * 100)}`;
+        const kb = `${Math.round(b.x * 100)}_${Math.round(b.y * 100)}_${Math.round(b.z * 100)}`;
+        return ka < kb ? `line:${ka}|${kb}` : `line:${kb}|${ka}`;
+      }
+    }
+    if ((s.type === 'arc' || s.type === 'circle') && s.feature) {
+      const info = getCircularOrAxialInfo(s);
+      if (info && info.center) {
+        return `${s.type}:${Math.round(info.center.x * 100)}_${Math.round(info.center.y * 100)}_${Math.round(info.center.z * 100)}:${Math.round(info.radius * 100)}:${Math.round((info.arcSpanDeg || 360) * 10)}`;
+      }
+    }
+    return '';
+  }
+
+  function _getChainSegmentLengthAndEndpoints(s) {
+    if (!s) return { lengthMm: 0, start: null, end: null, isClosed: false };
+    if (s.type === 'line' && s.feature) {
+      const a = _transformPointByItem(s.feature.start, s.feature);
+      const b = _transformPointByItem(s.feature.end, s.feature);
+      return { lengthMm: a && b ? a.distanceTo(b) : 0, start: a, end: b, isClosed: false };
+    }
+    if (s.type === 'arc') {
+      const info = getCircularOrAxialInfo(s);
+      const feat = s.feature || {};
+      const mat = _getFeatureMatrixWorld(feat);
+      const scale = _getUniformScaleFromMatrix(mat);
+      const len = feat.arcLength
+        ? Number(feat.arcLength) * scale
+        : (info ? info.radius * (info.arcSpanDeg * Math.PI / 180) : 0);
+      const st = Array.isArray(feat.start) ? _transformPointByItem(feat.start, feat) : null;
+      const en = Array.isArray(feat.end) ? _transformPointByItem(feat.end, feat) : null;
+      return { lengthMm: len, start: st, end: en, isClosed: false };
+    }
+    if (s.type === 'circle') {
+      const info = getCircularOrAxialInfo(s);
+      const len = info ? Math.PI * 2 * info.radius : 0;
+      return { lengthMm: len, start: null, end: null, isClosed: true };
+    }
+    return { lengthMm: 0, start: null, end: null, isClosed: false };
+  }
+
+  function handleUnifiedClick(snap, opts = {}) {
     if (!snap) return;
+    const shiftKey = Boolean(opts && opts.shiftKey);
 
     if (isWallThicknessMode) {
       const hasValidNormal = snap.normal && typeof snap.normal.lengthSq === 'function' && snap.normal.lengthSq() > 1e-12;
@@ -3685,6 +4385,125 @@ export function createMeasureEngine(deps = {}) {
     const mg = _getMeasureGroup();
     const cam = _getCamera();
 
+    // Shift + Click Multi-Edge / Arc Chain Cumulative Length
+    if (shiftKey && _isChainableEntity(snap)) {
+      const nextChain = chainEntities.slice();
+      if (nextChain.length === 0 && selectedCadEntities.length === 1 && _isChainableEntity(selectedCadEntities[0])) {
+        nextChain.push(selectedCadEntities[0]);
+      }
+      const snapKey = _getChainEntityKey(snap);
+      const alreadyAdded = nextChain.some((ent) =>
+        (ent.feature && snap.feature && ent.feature === snap.feature) ||
+        (snapKey && _getChainEntityKey(ent) === snapKey)
+      );
+      if (!alreadyAdded) nextChain.push(snap);
+
+      _clearActiveMeasurementInternal(false, false, { keepChain: true });
+      chainEntities = nextChain;
+      selectedCadEntities = [];
+      store.set('selectedCadEntities', [], { silent: true });
+
+      let totalLenMm = 0;
+      let lineCount = 0;
+      let arcCount = 0;
+      let openCount = 0;
+      /** @type {Map<string, number>} */
+      const vertexDeg = new Map();
+      /** @type {THREE.Vector3[]} */
+      const allPts = [];
+
+      const qKey = (p) => `${Math.round(p.x * 10)}_${Math.round(p.y * 10)}_${Math.round(p.z * 10)}`;
+
+      for (let i = 0; i < chainEntities.length; i++) {
+        const seg = chainEntities[i];
+        const segInfo = _getChainSegmentLengthAndEndpoints(seg);
+        totalLenMm += segInfo.lengthMm;
+        if (seg.type === 'line') {
+          lineCount++;
+          if (segInfo.start && segInfo.end && mg) {
+            const geom = new THREE.BufferGeometry().setFromPoints([segInfo.start, segInfo.end]);
+            const mat = new THREE.LineBasicMaterial({ color: MEASURE_COLORS.primaryHex, linewidth: 2, depthTest: false });
+            const lineMesh = new THREE.Line(geom, mat);
+            lineMesh.renderOrder = 997;
+            lineMesh.name = 'measure_element';
+            mg.add(lineMesh);
+            drawPointPin(segInfo.start, MEASURE_COLORS.primaryHex);
+            drawPointPin(segInfo.end, MEASURE_COLORS.primaryHex);
+          }
+        } else if (seg.type === 'arc') {
+          arcCount++;
+          const info = getCircularOrAxialInfo(seg);
+          drawArcCurve(seg.feature || seg, MEASURE_COLORS.accentHex);
+          if (info && info.center) drawPointPin(info.center, MEASURE_COLORS.accentHex);
+        } else if (seg.type === 'circle') {
+          arcCount++;
+          const info = getCircularOrAxialInfo(seg);
+          if (seg.feature) {
+            const ring = drawCircleRing(seg.feature, MEASURE_COLORS.accentHex);
+            if (!ring && info && info.radius > 0) draw3DCircleRing(info.center, info.axis, info.radius, MEASURE_COLORS.accentHex);
+          } else if (info && info.radius > 0) {
+            draw3DCircleRing(info.center, info.axis, info.radius, MEASURE_COLORS.accentHex);
+          }
+        }
+        if (!segInfo.isClosed && segInfo.start && segInfo.end) {
+          openCount++;
+          const ka = qKey(segInfo.start);
+          const kb = qKey(segInfo.end);
+          vertexDeg.set(ka, (vertexDeg.get(ka) || 0) + 1);
+          vertexDeg.set(kb, (vertexDeg.get(kb) || 0) + 1);
+          allPts.push(segInfo.start.clone(), segInfo.end.clone());
+        } else if (seg.point) {
+          allPts.push(_toVector3(seg.point));
+        }
+      }
+
+      let isClosedLoop = false;
+      if (openCount >= 2 && vertexDeg.size > 0) {
+        isClosedLoop = true;
+        for (const deg of vertexDeg.values()) {
+          if (deg < 2 || deg % 2 !== 0) {
+            isClosedLoop = false;
+            break;
+          }
+        }
+      } else if (openCount === 0 && chainEntities.length === 1 && chainEntities[0].type === 'circle') {
+        isClosedLoop = true;
+      }
+
+      const chainTitle = isClosedLoop ? 'Closed Perimeter Chain' : 'Chain Length (Multi-Edge)';
+      const valTxt = `Total: ${_formatDim(totalLenMm)}`;
+      if (titleEl) titleEl.innerText = chainTitle;
+      if (distEl) distEl.innerText = valTxt;
+      if (deltasEl) {
+        deltasEl.innerHTML = `${chainEntities.length} segment${chainEntities.length === 1 ? '' : 's'} (${lineCount} line${lineCount === 1 ? '' : 's'}, ${arcCount} arc${arcCount === 1 ? '' : 's'})`;
+      }
+      if (extraEl) {
+        extraEl.innerHTML = 'Hold Shift + Click more edges to accumulate length; Click normally to reset';
+        extraEl.style.display = 'block';
+      }
+      if (angleEl) angleEl.style.display = 'none';
+
+      currentMeasuredValue = valTxt;
+      store.set('currentMeasuredValue', valTxt, { silent: true });
+      const anchor = allPts.length > 0
+        ? allPts.reduce((acc, p) => acc.add(p), new THREE.Vector3()).multiplyScalar(1 / allPts.length)
+        : new THREE.Vector3();
+      lastActiveMeasurement = {
+        type: 'chain',
+        title: chainTitle,
+        valueText: valTxt,
+        distanceMm: totalLenMm,
+        canonical: { kind: 'length', distanceMm: totalLenMm, prefix: 'Chain' },
+        points: allPts.slice(0, 2),
+        anchorPoint: anchor
+      };
+      _requestRender();
+      return;
+    }
+
+    // Normal (non-shift) click clears any active multi-edge chain
+    chainEntities = [];
+
     // First-Click Single-Entity Inspection
     if (selectedCadEntities.length === 0) {
       clearMeasurement(false);
@@ -3706,7 +4525,7 @@ export function createMeasureEngine(deps = {}) {
         if (distEl) distEl.innerText = _formatDim(edgeLen);
         if (deltasEl) deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.axisXCss}">ΔX:</span> ${_formatCoord(dx)} &nbsp;<span style="color:${MEASURE_COLORS.axisYCss}">ΔY:</span> ${_formatCoord(dy)} &nbsp;<span style="color:${MEASURE_COLORS.axisZCss}">ΔZ:</span> ${_formatCoord(dz)}`;
         if (extraEl) {
-          extraEl.innerHTML = `<span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Click 2nd Point, Edge, or Hole for dual dimension</span>`;
+          extraEl.innerHTML = `<span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Click 2nd Point, Edge, Hole, or Face (Shift+Click to chain)</span>`;
           extraEl.style.display = 'block';
         }
         if (angleEl) angleEl.style.display = 'none';
@@ -3723,19 +4542,43 @@ export function createMeasureEngine(deps = {}) {
           points: [wStart.clone(), wEnd.clone()],
           anchorPoint: wStart.clone().add(wEnd).multiplyScalar(0.5)
         };
-      } else if (snap.type === 'arc_surface') {
-        drawPointPin(snap.point, MEASURE_COLORS.accentHex);
-        const kind = snap.label || 'Fillet / Arc';
-        const rad = Number(snap.radius) || 0;
-        const valTxt = `R ${_formatDim(rad)}`;
+      } else if (snap.type === 'arc' || snap.type === 'arc_surface') {
+        const info = getCircularOrAxialInfo(snap);
+        const rad = info ? info.radius : (Number(snap.radius) || 0);
+        const diam = rad * 2;
+        const sweep = info ? info.arcSpanDeg : (Number(snap.arcSpanDeg) || 0);
+        const arcLen = info ? info.arcLength : (rad * sweep * Math.PI / 180);
+        const center = info && info.center ? info.center : _toVector3(snap.point);
+        const isHoleArc = info ? info.isHole : Boolean(snap.isHole);
+        const isSlotEnd = info ? info.isSlotEnd : Boolean(snap.isSlotEnd || (isHoleArc && sweep >= 165 && sweep <= 195));
+        const defaultTitle = isSlotEnd
+          ? 'Slot End Arc'
+          : (isHoleArc ? 'Internal Fillet Radius' : 'External Round / Arc');
+        const kind = snap.label || defaultTitle;
+        const valTxt = `R ${_formatDim(rad)} (Ø ${_formatDim(diam)})`;
+
+        drawArcCurve(snap.feature && snap.feature.points ? snap.feature : snap, MEASURE_COLORS.accentHex);
+        drawPointPin(center, MEASURE_COLORS.accentHex);
+        const featMid = snap.feature && Array.isArray(snap.feature.midpoint)
+          ? _transformPointByItem(snap.feature.midpoint, snap.feature)
+          : (snap.point ? _toVector3(snap.point) : center.clone().add(new THREE.Vector3(rad, 0, 0)));
+        const rimDir = featMid.clone().sub(center);
+        const rimPt = rimDir.lengthSq() > 1e-10
+          ? center.clone().addScaledVector(rimDir.normalize(), rad)
+          : center.clone().add(new THREE.Vector3(rad, 0, 0));
+        drawRadiusLeader(center, rimPt, `R ${_formatDim(rad)}`, MEASURE_COLORS.accentHex);
+
         if (titleEl) titleEl.innerText = kind;
         if (distEl) distEl.innerText = valTxt;
-        if (deltasEl) deltasEl.innerHTML = `Radius (R): <strong>${_formatDim(rad)}</strong>${typeof snap.arcSpanDeg === 'number' ? ` &nbsp;|&nbsp; Sweep: <strong>${Math.round(snap.arcSpanDeg)}&deg;</strong>` : ''}`;
+        if (deltasEl) {
+          deltasEl.innerHTML = `Sweep: <strong>${Math.round(sweep)}&deg;</strong> &nbsp;|&nbsp; Arc Len: <strong>${_formatDim(arcLen)}</strong>`;
+        }
         if (extraEl) {
-          extraEl.innerHTML = 'Partial cylindrical arc (&lt; 300&deg;) — not a full hole';
+          extraEl.innerHTML = `Center: (${_formatCoord(center.x)}, ${_formatCoord(center.y)}, ${_formatCoord(center.z)})<br><span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Click 2nd Arc, Hole, Edge, or Face for Pitch / Min / Max</span>`;
           extraEl.style.display = 'block';
         }
         if (angleEl) angleEl.style.display = 'none';
+
         currentMeasuredValue = valTxt;
         store.set('currentMeasuredValue', valTxt, { silent: true });
         lastActiveMeasurement = {
@@ -3743,9 +4586,135 @@ export function createMeasureEngine(deps = {}) {
           title: kind,
           valueText: valTxt,
           distanceMm: rad,
-          canonical: { kind: 'length', distanceMm: rad, prefix: 'R ' },
-          points: [snap.point.clone()],
-          anchorPoint: snap.point.clone()
+          canonical: { kind: 'arc', radiusMm: rad, diameterMm: diam, arcLengthMm: arcLen, arcSpanDeg: sweep },
+          points: [center.clone(), rimPt.clone()],
+          anchorPoint: center.clone()
+        };
+      } else if (snap.type === 'chamfer_surface' && snap.chamfer) {
+        const ch = snap.chamfer;
+        const valTxt = ch.isSymmetric45
+          ? `C ${_formatDim(ch.size)} x 45°`
+          : `${_formatDim(ch.leg1)} x ${_formatDim(ch.leg2)} (${Number(ch.angleDeg).toFixed(1)}°)`;
+        const areaVal = Number(snap.areaMm2) || (ch.bevelWidth * ch.stripLength) || 0;
+        drawChamferBevelLeader(ch.pMinWidth, ch.pMaxWidth, snap.normal, valTxt, MEASURE_COLORS.accentHex);
+
+        if (titleEl) titleEl.innerText = 'Planar Chamfer';
+        if (distEl) distEl.innerText = valTxt;
+        if (deltasEl) {
+          deltasEl.innerHTML = `Bevel Width: <strong>${_formatDim(ch.bevelWidth)}</strong> &nbsp;|&nbsp; Length: <strong>${_formatDim(ch.stripLength)}</strong>`;
+        }
+        if (extraEl) {
+          extraEl.innerHTML = `Corner Angle: <strong>${Number(ch.parentAngleDeg).toFixed(1)}&deg;</strong> &nbsp;|&nbsp; Area: <strong>${_formatArea(areaVal)}</strong><br><span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Click 2nd Face for Dihedral Angle or Distance</span>`;
+          extraEl.style.display = 'block';
+        }
+        if (angleEl) angleEl.style.display = 'none';
+
+        currentMeasuredValue = valTxt;
+        store.set('currentMeasuredValue', valTxt, { silent: true });
+        lastActiveMeasurement = {
+          type: 'chamfer',
+          title: 'Planar Chamfer',
+          valueText: valTxt,
+          distanceMm: ch.size,
+          canonical: {
+            kind: 'chamfer',
+            sizeMm: ch.size,
+            leg1Mm: ch.leg1,
+            leg2Mm: ch.leg2,
+            bevelWidthMm: ch.bevelWidth,
+            angleDeg: ch.angleDeg,
+            isSymmetric45: Boolean(ch.isSymmetric45)
+          },
+          points: [
+            ch.pMinWidth ? _toVector3(ch.pMinWidth) : snap.point.clone(),
+            ch.pMaxWidth ? _toVector3(ch.pMaxWidth) : snap.point.clone()
+          ],
+          anchorPoint: ch.center ? _toVector3(ch.center) : snap.point.clone()
+        };
+      } else if (snap.type === 'cone_surface') {
+        const halfDeg = Number(snap.halfAngleDeg) || 45;
+        const incDeg = Number(snap.includedAngleDeg) || halfDeg * 2;
+        const rMax = Number(snap.radiusMax) || 0;
+        const rMin = Number(snap.radiusMin) || 0;
+        const dMax = Number(snap.diameterMax) || rMax * 2;
+        const dMin = Number(snap.diameterMin) || rMin * 2;
+        const height = Number(snap.height) || 0;
+        const chamferLeg = typeof snap.chamferLeg === 'number' ? snap.chamferLeg : Math.max(0, rMax - rMin);
+        const isHole = Boolean(snap.isHole);
+        const isChamfer45 = Boolean(snap.isChamfer45);
+        const isCountersink = Boolean(snap.isCountersink);
+        const kind = isHole
+          ? (isChamfer45 ? 'Hole Chamfer / Countersink' : (isCountersink ? 'Countersink' : 'Internal Cone'))
+          : (isChamfer45 ? 'Shaft Chamfer' : 'Conical Taper');
+        const valTxt = isChamfer45
+          ? `C ${_formatDim(chamferLeg)} x 45° (${incDeg.toFixed(1)}°)`
+          : `∠ ${incDeg.toFixed(1)}° (Half: ${halfDeg.toFixed(1)}°)`;
+        const center = snap.center ? _toVector3(snap.center) : _toVector3(snap.point);
+
+        drawConeAnnotation(snap, MEASURE_COLORS.accentHex);
+
+        if (titleEl) titleEl.innerText = kind;
+        if (distEl) distEl.innerText = valTxt;
+        if (deltasEl) {
+          deltasEl.innerHTML = `Ø Max: <strong>${_formatDim(dMax)}</strong> &nbsp;|&nbsp; Ø Min: <strong>${_formatDim(dMin)}</strong> &nbsp;|&nbsp; Depth: <strong>${_formatDim(height)}</strong>`;
+        }
+        if (extraEl) {
+          extraEl.innerHTML = `Radial Leg C: <strong>${_formatDim(chamferLeg)}</strong> &nbsp;|&nbsp; Center: (${_formatCoord(center.x)}, ${_formatCoord(center.y)}, ${_formatCoord(center.z)})`;
+          extraEl.style.display = 'block';
+        }
+        if (angleEl) angleEl.style.display = 'none';
+
+        currentMeasuredValue = valTxt;
+        store.set('currentMeasuredValue', valTxt, { silent: true });
+        lastActiveMeasurement = {
+          type: 'cone',
+          title: kind,
+          valueText: valTxt,
+          distanceMm: height,
+          canonical: {
+            kind: 'cone',
+            includedAngleDeg: incDeg,
+            halfAngleDeg: halfDeg,
+            diameterMaxMm: dMax,
+            diameterMinMm: dMin,
+            heightMm: height,
+            chamferLegMm: chamferLeg,
+            isChamfer45
+          },
+          points: [center.clone()],
+          anchorPoint: center.clone()
+        };
+      } else if (snap.type === 'sphere_surface') {
+        const r = Number(snap.radius) || 0;
+        const d = Number(snap.diameter) || r * 2;
+        const isConcave = Boolean(snap.isConcave);
+        const center = snap.center ? _toVector3(snap.center) : _toVector3(snap.point);
+        const kind = isConcave ? 'Spherical Corner Fillet' : 'Sphere / Ball End';
+        const valTxt = `R ${_formatDim(r)} (Ø ${_formatDim(d)})`;
+
+        drawSphereAnnotation(center, r, snap.point, MEASURE_COLORS.accentHex);
+
+        if (titleEl) titleEl.innerText = kind;
+        if (distEl) distEl.innerText = valTxt;
+        if (deltasEl) {
+          deltasEl.innerHTML = `Center: (${_formatCoord(center.x)}, ${_formatCoord(center.y)}, ${_formatCoord(center.z)})`;
+        }
+        if (extraEl) {
+          extraEl.innerHTML = `<span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Click 2nd Sphere, Hole, Edge, or Face for Center / Min / Max</span>`;
+          extraEl.style.display = 'block';
+        }
+        if (angleEl) angleEl.style.display = 'none';
+
+        currentMeasuredValue = valTxt;
+        store.set('currentMeasuredValue', valTxt, { silent: true });
+        lastActiveMeasurement = {
+          type: 'sphere',
+          title: kind,
+          valueText: valTxt,
+          distanceMm: r,
+          canonical: { kind: 'sphere', radiusMm: r, diameterMm: d },
+          points: [center.clone()],
+          anchorPoint: center.clone()
         };
       } else if (isHoleEntity(snap)) {
         const hInfo = getHoleInfo(snap);
@@ -3786,7 +4755,12 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(snap.point, MEASURE_COLORS.primaryHex);
 
         if (isSurfaceTarget(snap)) {
-          if (!(snap.areaMm2 > 0) && snap.mesh && snap.faceIndex !== undefined) {
+          const isFreeform = Boolean(
+            (snap.brepFace && snap.brepFace.surfaceType === 'freeform') ||
+            snap.surfaceKind === 'freeform' ||
+            snap.subType === 'freeform'
+          );
+          if (!isFreeform && !(snap.areaMm2 > 0) && snap.mesh && snap.faceIndex !== undefined) {
             const locNorm = snap.localNormal || snap.normal;
             snap.areaMm2 = computeCoplanarArea(snap.mesh, snap.faceIndex, locNorm, snap.point);
           }
@@ -3810,8 +4784,8 @@ export function createMeasureEngine(deps = {}) {
           }
 
           const areaVal = snap.areaMm2 || 0;
-          const areaStr = areaVal > 0.01 ? _formatArea(areaVal) : 'Solid Face';
-          const faceBadgeText = areaVal > 0.01 ? `Area: ${_formatArea(areaVal)}` : `Face (${orient})`;
+          const areaStr = areaVal > 0.01 ? _formatArea(areaVal) : (isFreeform ? 'Curved / Freeform Surface' : 'Solid Face');
+          const faceBadgeText = areaVal > 0.01 ? `Area: ${_formatArea(areaVal)}` : (isFreeform ? 'Freeform Face' : `Face (${orient})`);
 
           const faceSprite = _createSafeTextSprite(faceBadgeText, snap.point);
           if (faceSprite && mg) {
@@ -3822,11 +4796,13 @@ export function createMeasureEngine(deps = {}) {
             mg.add(faceSprite);
           }
 
-          if (titleEl) titleEl.innerText = 'Planar Face Selected';
-          if (distEl) distEl.innerText = areaVal > 0.01 ? `Area: ${areaStr}` : 'Planar Surface';
+          if (titleEl) titleEl.innerText = isFreeform ? 'Curved / Freeform Surface' : 'Planar Face Selected';
+          if (distEl) distEl.innerText = areaVal > 0.01 ? `Area: ${areaStr}` : (isFreeform ? 'Curved / Freeform Surface' : 'Planar Surface');
           if (deltasEl) deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.primaryCss}">Orientation:</span> <strong>${orient}</strong> &nbsp;|&nbsp; <span style="color:${MEASURE_COLORS.mutedCss}">Center: (${_formatCoord(snap.point.x)}, ${_formatCoord(snap.point.y)}, ${_formatCoord(snap.point.z)})</span>`;
           if (extraEl) {
-            extraEl.innerHTML = `<span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Select 2nd entity (Point, Edge, Hole, or Face) to measure distance or angle.</span>`;
+            extraEl.innerHTML = isFreeform
+              ? 'Tip: Use 3-Pt Arc sub-mode for local curvature radius'
+              : `<span style="color:${MEASURE_COLORS.primaryCss}; font-weight:600;">Select 2nd entity (Point, Edge, Hole, or Face) to measure distance or angle.</span>`;
             extraEl.style.display = 'block';
           }
           if (angleEl) angleEl.style.display = 'none';
@@ -3835,7 +4811,7 @@ export function createMeasureEngine(deps = {}) {
           store.set('currentMeasuredValue', faceBadgeText, { silent: true });
           lastActiveMeasurement = {
             type: 'surface',
-            title: 'Planar Face',
+            title: isFreeform ? 'Curved / Freeform Surface' : 'Planar Face',
             valueText: faceBadgeText,
             distanceMm: null,
             areaMm2: areaVal,
@@ -3844,7 +4820,9 @@ export function createMeasureEngine(deps = {}) {
             anchorPoint: snap.point.clone()
           };
         } else {
-          const sub = snap.subType === 'midpoint' ? 'Midpoint' : (snap.subType === 'center' ? 'Hole Center' : 'Point');
+          const sub = snap.subType === 'midpoint'
+            ? 'Midpoint'
+            : (snap.subType === 'center' ? 'Hole Center' : (snap.subType === 'arc_center' ? 'Arc Center' : 'Point'));
           const coordText = `(${_formatCoord(snap.point.x)}, ${_formatCoord(snap.point.y)}, ${_formatCoord(snap.point.z)})`;
           if (titleEl) titleEl.innerText = `${sub} 1 Selected`;
           if (distEl) distEl.innerText = coordText;
@@ -3874,7 +4852,7 @@ export function createMeasureEngine(deps = {}) {
       const e1 = selectedCadEntities[0];
       const e2 = snap;
 
-      if (isPointTarget(e1) && isPointTarget(e2) && e1.point && e2.point && e1.point.distanceTo(e2.point) < 0.001) {
+      if (isPointTarget(e1) && isPointTarget(e2) && !isCircularOrAxialEntity(e1) && !isCircularOrAxialEntity(e2) && e1.point && e2.point && e1.point.distanceTo(e2.point) < 0.001) {
         return;
       }
 
@@ -3887,34 +4865,61 @@ export function createMeasureEngine(deps = {}) {
       let pinDistanceMm = null;
       let valTxt = '';
 
-      // 1. Hole + Hole
-      if (isHoleEntity(e1) && isHoleEntity(e2)) {
-        const h1 = getHoleInfo(e1);
-        const h2 = getHoleInfo(e2);
+      const isCirc1 = isCircularOrAxialEntity(e1);
+      const isCirc2 = isCircularOrAxialEntity(e2);
+
+      // 1. Circular/Arc/Hole/Cone/Sphere + Circular/Arc/Hole/Cone/Sphere
+      if (isCirc1 && isCirc2) {
+        const h1 = getCircularOrAxialInfo(e1);
+        const h2 = getCircularOrAxialInfo(e2);
         const c1 = h1.center;
         const c2 = h2.center;
         const cDist = c1.distanceTo(c2);
 
-        drawPointPin(c1, MEASURE_COLORS.primaryHex);
-        if (e1.type === 'circle' && e1.feature) drawCircleRing(e1.feature, MEASURE_COLORS.primaryHex);
-        else draw3DCircleRing(c1, h1.axis, h1.radius, MEASURE_COLORS.primaryHex);
-
-        drawPointPin(c2, MEASURE_COLORS.secondaryHex);
-        if (e2.type === 'circle' && e2.feature) drawCircleRing(e2.feature, MEASURE_COLORS.secondaryHex);
-        else draw3DCircleRing(c2, h2.axis, h2.radius, MEASURE_COLORS.secondaryHex);
+        const drawCircEntity = (ent, info, color) => {
+          drawPointPin(info.center, color);
+          if (info.isSphere) {
+            if (info.radius > 0) drawSphereAnnotation(info.center, info.radius, ent.point, color);
+          } else if (ent.type === 'circle' && ent.feature) {
+            const ring = drawCircleRing(ent.feature, color);
+            if (!ring && info.radius > 0) draw3DCircleRing(info.center, info.axis, info.radius, color);
+          } else if (ent.type === 'arc' || ent.type === 'arc_surface') {
+            drawArcCurve(ent.feature && ent.feature.points ? ent.feature : ent, color);
+          } else if (info.radius > 0 && info.axis) {
+            draw3DCircleRing(info.center, info.axis, info.radius, color);
+          }
+        };
+        drawCircEntity(e1, h1, MEASURE_COLORS.primaryHex);
+        drawCircEntity(e2, h2, MEASURE_COLORS.secondaryHex);
 
         const dx = Math.abs(c2.x - c1.x);
         const dy = Math.abs(c2.y - c1.y);
         const dz = Math.abs(c2.z - c1.z);
 
-        const axisDot = Math.abs(h1.axis.dot(h2.axis));
+        const bothHaveAxis = Boolean(h1.axis && h2.axis && !h1.isSphere && !h2.isSphere);
+        const axisDot = bothHaveAxis ? Math.max(0, Math.min(1, Math.abs(h1.axis.dot(h2.axis)))) : 1;
         const diffVec = c2.clone().sub(c1);
-        const axialOffset = Math.abs(diffVec.dot(h1.axis));
-        const radialOffset = diffVec.clone().addScaledVector(h1.axis, -diffVec.dot(h1.axis)).length();
+        const axialOffset = bothHaveAxis ? Math.abs(diffVec.dot(h1.axis)) : 0;
+        const radialOffset = bothHaveAxis
+          ? diffVec.clone().addScaledVector(h1.axis, -diffVec.dot(h1.axis)).length()
+          : cDist;
 
         pinPoints = [c1.clone(), c2.clone()];
 
-        if (axisDot > 0.95 && radialOffset < 0.15 && Math.abs(h1.radius - h2.radius) < 0.15 && axialOffset > 0.1) {
+        const bothFullHoles =
+          (h1.kind === 'circle' || h1.kind === 'cylinder') &&
+          (h2.kind === 'circle' || h2.kind === 'cylinder') &&
+          isHoleEntity(e1) && isHoleEntity(e2);
+        const isArc1 = h1.kind === 'arc' || h1.kind === 'arc_surface';
+        const isArc2 = h2.kind === 'arc' || h2.kind === 'arc_surface';
+        const sameRad2pct = h1.radius > 0 && h2.radius > 0 &&
+          Math.abs(h1.radius - h2.radius) <= 0.02 * Math.max(h1.radius, h2.radius);
+        const isSlotLike1 = h1.isSlotEnd || (h1.arcSpanDeg >= 165 && h1.arcSpanDeg <= 195);
+        const isSlotLike2 = h2.isSlotEnd || (h2.arcSpanDeg >= 165 && h2.arcSpanDeg <= 195);
+        const isSlotPair = isArc1 && isArc2 && isSlotLike1 && isSlotLike2 &&
+          sameRad2pct && (!bothHaveAxis || (axisDot > 0.985 && axialOffset < Math.max(0.5, 0.2 * Math.max(h1.radius, h2.radius))));
+
+        if (bothFullHoles && axisDot > 0.95 && radialOffset < 0.15 && Math.abs(h1.radius - h2.radius) < 0.15 && axialOffset > 0.1) {
           drawCADDimensionLine(c1, c2, axialOffset, `Depth: ${_formatDim(axialOffset)}`);
           drawAxisComponentTriad(c1, c2);
           if (titleEl) titleEl.innerText = 'Through-Hole Depth & Diameter';
@@ -3928,20 +4933,41 @@ export function createMeasureEngine(deps = {}) {
           valTxt = `Depth: ${_formatDim(axialOffset)}`;
           pinDistanceMm = axialOffset;
           pinCanonical = { kind: 'length', distanceMm: axialOffset, prefix: 'Depth' };
+        } else if (isSlotPair) {
+          const overallLen = cDist + h1.radius + h2.radius;
+          const minInnerGap = Math.max(0, cDist - h1.radius - h2.radius);
+          const slotWidth = h1.radius * 2;
+          drawCADDimensionLine(c1, c2, cDist, `Pitch: ${_formatDim(cDist)}`);
+          drawAxisComponentTriad(c1, c2);
+          if (titleEl) titleEl.innerText = 'Slot Pitch & Overall Length';
+          if (distEl) distEl.innerText = `Pitch: ${_formatDim(cDist)} | Overall: ${_formatDim(overallLen)}`;
+          if (deltasEl) deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.axisXCss}">ΔX:</span> ${_formatCoord(dx)} &nbsp;<span style="color:${MEASURE_COLORS.axisYCss}">ΔY:</span> ${_formatCoord(dy)} &nbsp;<span style="color:${MEASURE_COLORS.axisZCss}">ΔZ:</span> ${_formatCoord(dz)}`;
+          if (extraEl) {
+            extraEl.innerHTML = `<strong>Overall Length (Max):</strong> ${_formatDim(overallLen)} &nbsp;|&nbsp; <strong>Slot Width:</strong> ${_formatDim(slotWidth)} &nbsp;|&nbsp; <strong>Min Inner Gap:</strong> ${_formatDim(minInnerGap)}`;
+            extraEl.style.display = 'block';
+          }
+          if (angleEl) angleEl.style.display = 'none';
+          valTxt = `Pitch: ${_formatDim(cDist)} | Overall: ${_formatDim(overallLen)}`;
+          pinDistanceMm = cDist;
+          pinCanonical = { kind: 'length', distanceMm: cDist, prefix: 'Pitch' };
         } else {
           const minDist = Math.max(0, cDist - h1.radius - h2.radius);
           const maxDist = cDist + h1.radius + h2.radius;
           drawCADDimensionLine(c1, c2, cDist, `Pitch: ${_formatDim(cDist)}`);
           drawAxisComponentTriad(c1, c2);
-          let parallelNote = '';
-          if (axisDot > 0.96 && axialOffset > 0.05) {
-            parallelNote = ` &nbsp;|&nbsp; Planar Pitch: <strong>${_formatDim(radialOffset)}</strong> &nbsp;|&nbsp; Axial Offset: <strong>${_formatDim(axialOffset)}</strong>`;
+          let extraNotes = '';
+          if (bothHaveAxis && axisDot > 0.96 && axialOffset > 0.05) {
+            extraNotes += ` &nbsp;|&nbsp; Planar Pitch: <strong>${_formatDim(radialOffset)}</strong> &nbsp;|&nbsp; Axial Offset: <strong>${_formatDim(axialOffset)}</strong>`;
           }
-          if (titleEl) titleEl.innerText = 'Center-to-Center Holes (Pitch)';
+          if (bothHaveAxis && axisDot < 0.985) {
+            const axisAngleDeg = THREE.MathUtils.radToDeg(Math.acos(axisDot));
+            extraNotes += ` &nbsp;|&nbsp; Axis Angle: <strong>∠ ${axisAngleDeg.toFixed(1)}&deg;</strong>`;
+          }
+          if (titleEl) titleEl.innerText = bothFullHoles ? 'Center-to-Center Holes (Pitch)' : 'Center-to-Center Distance (Pitch)';
           if (distEl) distEl.innerText = `Pitch: ${_formatDim(cDist)}`;
           if (deltasEl) deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.axisXCss}">ΔX:</span> ${_formatCoord(dx)} &nbsp;<span style="color:${MEASURE_COLORS.axisYCss}">ΔY:</span> ${_formatCoord(dy)} &nbsp;<span style="color:${MEASURE_COLORS.axisZCss}">ΔZ:</span> ${_formatCoord(dz)}`;
           if (extraEl) {
-            extraEl.innerHTML = `<strong>Min Gap:</strong> ${_formatDim(minDist)} &nbsp;|&nbsp; <strong>Max Gap:</strong> ${_formatDim(maxDist)}${parallelNote}<br><span style="color:${MEASURE_COLORS.mutedCss}">Hole 1: Ø ${_formatDim(h1.diameter)} &nbsp;|&nbsp; Hole 2: Ø ${_formatDim(h2.diameter)}</span>`;
+            extraEl.innerHTML = `<strong>Min Gap:</strong> ${_formatDim(minDist)} &nbsp;|&nbsp; <strong>Max Span:</strong> ${_formatDim(maxDist)}${extraNotes}<br><span style="color:${MEASURE_COLORS.mutedCss}">Entity 1: Ø ${_formatDim(h1.diameter)} &nbsp;|&nbsp; Entity 2: Ø ${_formatDim(h2.diameter)}</span>`;
             extraEl.style.display = 'block';
           }
           if (angleEl) angleEl.style.display = 'none';
@@ -3950,11 +4976,11 @@ export function createMeasureEngine(deps = {}) {
           pinCanonical = { kind: 'length', distanceMm: cDist, prefix: 'Pitch' };
         }
       }
-      // 2. Hole + Surface
-      else if ((isHoleEntity(e1) && isSurfaceTarget(e2)) || (isSurfaceTarget(e1) && isHoleEntity(e2))) {
-        const hEnt = isHoleEntity(e1) ? e1 : e2;
-        const sEnt = isHoleEntity(e1) ? e2 : e1;
-        const hInfo = getHoleInfo(hEnt);
+      // 2. Circular/Arc/Hole/Cone/Sphere + Planar Face / Chamfer
+      else if ((isCirc1 && isSurfaceTarget(e2)) || (isSurfaceTarget(e1) && isCirc2)) {
+        const hEnt = isCirc1 ? e1 : e2;
+        const sEnt = isCirc1 ? e2 : e1;
+        const hInfo = getCircularOrAxialInfo(hEnt);
         const c = hInfo.center;
         const sPt = sEnt.point;
         const n = sEnt.normal.clone().normalize();
@@ -3965,15 +4991,36 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(proj, MEASURE_COLORS.primaryHex);
         drawPointPin(c, MEASURE_COLORS.secondaryHex);
         if (hEnt.type === 'circle' && hEnt.feature) drawCircleRing(hEnt.feature, MEASURE_COLORS.secondaryHex);
-        else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
+        else if (hEnt.type === 'arc' || hEnt.type === 'arc_surface') drawArcCurve(hEnt.feature && hEnt.feature.points ? hEnt.feature : hEnt, MEASURE_COLORS.secondaryHex);
+        else if (!hInfo.isSphere && hInfo.axis) draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
 
-        drawCADDimensionLine(proj, c, perpDist, `Normal: ${_formatDim(perpDist)}`);
+        drawCADDimensionLine(proj, c, perpDist, `Center: ${_formatDim(perpDist)}`);
         drawAxisComponentTriad(proj, c);
-        if (titleEl) titleEl.innerText = 'Hole Center to Face';
-        if (distEl) distEl.innerText = `Distance: ${_formatDim(perpDist)}`;
-        if (deltasEl) deltasEl.innerHTML = `Perpendicular distance from Hole (Ø ${_formatDim(hInfo.diameter)}) to Face`;
+
+        const axisDotN = hInfo.axis && !hInfo.isSphere ? Math.min(1, Math.abs(hInfo.axis.dot(n))) : 0;
+        const showMinMax = hInfo.isSphere || axisDotN < 0.08;
+        const isPerp = !hInfo.isSphere && axisDotN > 0.98;
+        const minDist = Math.max(0, perpDist - hInfo.radius);
+        const maxDist = perpDist + hInfo.radius;
+
+        if (titleEl) titleEl.innerText = isPerp ? 'Hole Center to Face (Axial)' : 'Center to Face Distance';
+        if (distEl) {
+          distEl.innerText = showMinMax
+            ? `Center: ${_formatDim(perpDist)} | Min: ${_formatDim(minDist)}`
+            : `Distance: ${_formatDim(perpDist)}`;
+        }
+        if (deltasEl) {
+          deltasEl.innerHTML = showMinMax
+            ? `Center: <strong>${_formatDim(perpDist)}</strong> &nbsp;|&nbsp; Min: <strong>${_formatDim(minDist)}</strong> &nbsp;|&nbsp; Max: <strong>${_formatDim(maxDist)}</strong>`
+            : `Perpendicular distance from Ø ${_formatDim(hInfo.diameter)} to Face`;
+        }
         if (extraEl) {
-          extraEl.innerHTML = `Surface Normal: [${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]`;
+          if (!hInfo.isSphere && !showMinMax && !isPerp) {
+            const axisToFaceDeg = THREE.MathUtils.radToDeg(Math.asin(axisDotN));
+            extraEl.innerHTML = `Axis-to-Face Angle: <strong>∠ ${axisToFaceDeg.toFixed(1)}&deg;</strong> &nbsp;|&nbsp; Surface Normal: [${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]`;
+          } else {
+            extraEl.innerHTML = `Surface Normal: [${n.x.toFixed(2)}, ${n.y.toFixed(2)}, ${n.z.toFixed(2)}]`;
+          }
           extraEl.style.display = 'block';
         }
         if (angleEl) angleEl.style.display = 'none';
@@ -3982,11 +5029,11 @@ export function createMeasureEngine(deps = {}) {
         pinDistanceMm = perpDist;
         pinCanonical = { kind: 'length', distanceMm: perpDist, prefix: 'Normal' };
       }
-      // 3. Hole + Line
-      else if ((isHoleEntity(e1) && e2.type === 'line') || (e1.type === 'line' && isHoleEntity(e2))) {
-        const hEnt = isHoleEntity(e1) ? e1 : e2;
-        const lEnt = isHoleEntity(e1) ? e2 : e1;
-        const hInfo = getHoleInfo(hEnt);
+      // 3. Circular/Arc/Hole/Cone/Sphere + Straight Edge
+      else if ((isCirc1 && e2.type === 'line') || (e1.type === 'line' && isCirc2)) {
+        const hEnt = isCirc1 ? e1 : e2;
+        const lEnt = isCirc1 ? e2 : e1;
+        const hInfo = getCircularOrAxialInfo(hEnt);
         const c = hInfo.center;
         const s = _transformPointByItem(lEnt.feature.start, lEnt.feature);
         const end = _transformPointByItem(lEnt.feature.end, lEnt.feature);
@@ -3995,11 +5042,14 @@ export function createMeasureEngine(deps = {}) {
         const tClamped = segLenSq > 1e-12 ? Math.max(0, Math.min(1, c.clone().sub(s).dot(segVec) / segLenSq)) : 0;
         const proj = s.clone().addScaledVector(segVec, tClamped);
         const distToLine = c.distanceTo(proj);
+        const minDist = Math.max(0, distToLine - hInfo.radius);
+        const maxDist = distToLine + hInfo.radius;
 
         drawPointPin(proj, MEASURE_COLORS.primaryHex);
         drawPointPin(c, MEASURE_COLORS.secondaryHex);
         if (hEnt.type === 'circle' && hEnt.feature) drawCircleRing(hEnt.feature, MEASURE_COLORS.secondaryHex);
-        else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
+        else if (hEnt.type === 'arc' || hEnt.type === 'arc_surface') drawArcCurve(hEnt.feature && hEnt.feature.points ? hEnt.feature : hEnt, MEASURE_COLORS.secondaryHex);
+        else if (!hInfo.isSphere && hInfo.axis) draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
 
         if (mg) {
           const lineGeom = new THREE.BufferGeometry().setFromPoints([s, end]);
@@ -4010,23 +5060,26 @@ export function createMeasureEngine(deps = {}) {
           mg.add(lineMesh);
         }
 
-        drawCADDimensionLine(proj, c, distToLine, `Dist: ${_formatDim(distToLine)}`);
+        drawCADDimensionLine(proj, c, distToLine, `Center: ${_formatDim(distToLine)}`);
         drawAxisComponentTriad(proj, c);
-        if (titleEl) titleEl.innerText = 'Hole Center to Edge';
-        if (distEl) distEl.innerText = _formatDim(distToLine);
-        if (deltasEl) deltasEl.innerText = `Closest distance from Hole (Ø ${_formatDim(hInfo.diameter)}) to Edge segment`;
-        if (extraEl) extraEl.style.display = 'none';
+        if (titleEl) titleEl.innerText = 'Center to Edge Distance';
+        if (distEl) distEl.innerText = `Center: ${_formatDim(distToLine)}`;
+        if (deltasEl) deltasEl.innerHTML = `Min: <strong>${_formatDim(minDist)}</strong> &nbsp;|&nbsp; Max: <strong>${_formatDim(maxDist)}</strong>`;
+        if (extraEl) {
+          extraEl.innerHTML = `Entity Ø ${_formatDim(hInfo.diameter)} (R ${_formatDim(hInfo.radius)}) to Edge segment`;
+          extraEl.style.display = 'block';
+        }
         if (angleEl) angleEl.style.display = 'none';
         valTxt = _formatDim(distToLine);
         pinPoints = [proj.clone(), c.clone()];
         pinDistanceMm = distToLine;
         pinCanonical = { kind: 'length', distanceMm: distToLine, prefix: '' };
       }
-      // 4. Hole + Pure Point
-      else if ((isHoleEntity(e1) && isPurePointTarget(e2)) || (isPurePointTarget(e1) && isHoleEntity(e2))) {
-        const hEnt = isHoleEntity(e1) ? e1 : e2;
-        const pEnt = isHoleEntity(e1) ? e2 : e1;
-        const hInfo = getHoleInfo(hEnt);
+      // 4. Circular/Arc/Hole/Cone/Sphere + Pure Point
+      else if ((isCirc1 && isPurePointTarget(e2)) || (isPurePointTarget(e1) && isCirc2)) {
+        const hEnt = isCirc1 ? e1 : e2;
+        const pEnt = isCirc1 ? e2 : e1;
+        const hInfo = getCircularOrAxialInfo(hEnt);
         const c = hInfo.center;
         const pt = pEnt.point;
         const cDist = pt.distanceTo(c);
@@ -4036,15 +5089,15 @@ export function createMeasureEngine(deps = {}) {
         drawPointPin(pt, MEASURE_COLORS.primaryHex);
         drawPointPin(c, MEASURE_COLORS.secondaryHex);
         if (hEnt.type === 'circle' && hEnt.feature) drawCircleRing(hEnt.feature, MEASURE_COLORS.secondaryHex);
-        else draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
+        else if (!hInfo.isSphere && hInfo.axis) draw3DCircleRing(c, hInfo.axis, hInfo.radius, MEASURE_COLORS.secondaryHex);
 
         drawCADDimensionLine(pt, c, cDist, `Dist: ${_formatDim(cDist)}`);
         drawAxisComponentTriad(pt, c);
-        if (titleEl) titleEl.innerText = 'Point to Hole Distance';
+        if (titleEl) titleEl.innerText = 'Point to Center Distance';
         if (distEl) distEl.innerText = `${_formatDim(cDist)} (Center)`;
         if (deltasEl) deltasEl.innerHTML = `Min: <strong>${_formatDim(minDist)}</strong> &nbsp;|&nbsp; Max: <strong>${_formatDim(maxDist)}</strong>`;
         if (extraEl) {
-          extraEl.innerHTML = `Hole Diameter: Ø ${_formatDim(hInfo.diameter)} (R ${_formatDim(hInfo.radius)})`;
+          extraEl.innerHTML = `Diameter: Ø ${_formatDim(hInfo.diameter)} (R ${_formatDim(hInfo.radius)})`;
           extraEl.style.display = 'block';
         }
         if (angleEl) angleEl.style.display = 'none';
@@ -4053,7 +5106,7 @@ export function createMeasureEngine(deps = {}) {
         pinDistanceMm = cDist;
         pinCanonical = { kind: 'length', distanceMm: cDist, prefix: '' };
       }
-      // 5. Surface + Surface (Parallel Distance or Dihedral Angle)
+      // 5. Surface / Chamfer + Surface / Chamfer (Parallel Distance or Dihedral Angle)
       else if (isSurfaceTarget(e1) && isSurfaceTarget(e2)) {
         const n1 = e1.normal.clone().normalize();
         const n2 = e2.normal.clone().normalize();
@@ -4086,12 +5139,16 @@ export function createMeasureEngine(deps = {}) {
           drawPointPin(e2.point, MEASURE_COLORS.secondaryHex);
           const deg = THREE.MathUtils.radToDeg(Math.acos(absDot));
           const supplDeg = 180 - deg;
+          const directDist = e1.point.distanceTo(e2.point);
           drawCADDimensionLine(e1.point, e2.point, 0, `∠ ${deg.toFixed(1)}°`);
 
           if (titleEl) titleEl.innerText = 'Face-to-Face Dihedral Angle';
           if (distEl) distEl.innerText = `Angle: ${deg.toFixed(1)}° (${supplDeg.toFixed(1)}° suppl)`;
           if (deltasEl) deltasEl.innerHTML = `Normal 1: [${n1.x.toFixed(2)}, ${n1.y.toFixed(2)}, ${n1.z.toFixed(2)}]<br>Normal 2: [${n2.x.toFixed(2)}, ${n2.y.toFixed(2)}, ${n2.z.toFixed(2)}]`;
-          if (extraEl) extraEl.style.display = 'none';
+          if (extraEl) {
+            extraEl.innerHTML = `Direct Click Distance: <strong>${_formatDim(directDist)}</strong>`;
+            extraEl.style.display = 'block';
+          }
           if (angleEl) {
             angleEl.innerText = `Dihedral: ${deg.toFixed(1)}° / ${supplDeg.toFixed(1)}°`;
             angleEl.style.display = 'inline-flex';
@@ -4133,7 +5190,7 @@ export function createMeasureEngine(deps = {}) {
         pinDistanceMm = perpDist;
         pinCanonical = { kind: 'length', distanceMm: perpDist, prefix: 'Normal' };
       }
-      // 7. Surface + Line
+      // 7. Surface / Chamfer + Straight Edge (Parallel distance OR Angle + Min/Max)
       else if ((isSurfaceTarget(e1) && e2.type === 'line') || (e1.type === 'line' && isSurfaceTarget(e2))) {
         const sEnt = isSurfaceTarget(e1) ? e1 : e2;
         const lEnt = isSurfaceTarget(e1) ? e2 : e1;
@@ -4141,26 +5198,63 @@ export function createMeasureEngine(deps = {}) {
         const n = sEnt.normal.clone().normalize();
         const start = _transformPointByItem(lEnt.feature.start, lEnt.feature);
         const end = _transformPointByItem(lEnt.feature.end, lEnt.feature);
-        const midEdge = start.clone().add(end).multiplyScalar(0.5);
+        const edgeDir = end.clone().sub(start).normalize();
+        const sinAngle = Math.min(1, Math.abs(edgeDir.dot(n)));
+        const dStartSigned = start.clone().sub(sPt).dot(n);
+        const dEndSigned = end.clone().sub(sPt).dot(n);
+        const dStart = Math.abs(dStartSigned);
+        const dEnd = Math.abs(dEndSigned);
 
-        const diff = midEdge.clone().sub(sPt);
-        const perpDist = Math.abs(diff.dot(n));
-        const projEdgeMid = midEdge.clone().addScaledVector(n, -diff.dot(n));
+        if (sinAngle < 0.015) {
+          const midEdge = start.clone().add(end).multiplyScalar(0.5);
+          const diff = midEdge.clone().sub(sPt);
+          const perpDist = Math.abs(diff.dot(n));
+          const projEdgeMid = midEdge.clone().addScaledVector(n, -diff.dot(n));
+          const dx = Math.abs(midEdge.x - projEdgeMid.x);
+          const dy = Math.abs(midEdge.y - projEdgeMid.y);
+          const dz = Math.abs(midEdge.z - projEdgeMid.z);
 
-        drawPointPin(projEdgeMid, MEASURE_COLORS.primaryHex);
-        drawPointPin(midEdge, MEASURE_COLORS.secondaryHex);
-        drawCADDimensionLine(projEdgeMid, midEdge, perpDist, `Normal: ${_formatDim(perpDist)}`);
-        drawAxisComponentTriad(projEdgeMid, midEdge);
+          drawPointPin(projEdgeMid, MEASURE_COLORS.primaryHex);
+          drawPointPin(midEdge, MEASURE_COLORS.secondaryHex);
+          drawCADDimensionLine(projEdgeMid, midEdge, perpDist, `Normal: ${_formatDim(perpDist)}`);
+          drawAxisComponentTriad(projEdgeMid, midEdge);
 
-        if (titleEl) titleEl.innerText = 'Edge to Face Distance';
-        if (distEl) distEl.innerText = `Distance: ${_formatDim(perpDist)}`;
-        if (deltasEl) deltasEl.innerHTML = 'Perpendicular distance from Edge to Planar Face';
-        if (extraEl) extraEl.style.display = 'none';
-        if (angleEl) angleEl.style.display = 'none';
-        valTxt = `Normal: ${_formatDim(perpDist)}`;
-        pinPoints = [projEdgeMid.clone(), midEdge.clone()];
-        pinDistanceMm = perpDist;
-        pinCanonical = { kind: 'length', distanceMm: perpDist, prefix: 'Normal' };
+          if (titleEl) titleEl.innerText = 'Parallel Edge-to-Face Distance';
+          if (distEl) distEl.innerText = `Distance: ${_formatDim(perpDist)}`;
+          if (deltasEl) deltasEl.innerHTML = `<span style="color:${MEASURE_COLORS.axisXCss}">ΔX:</span> ${_formatCoord(dx)} &nbsp;<span style="color:${MEASURE_COLORS.axisYCss}">ΔY:</span> ${_formatCoord(dy)} &nbsp;<span style="color:${MEASURE_COLORS.axisZCss}">ΔZ:</span> ${_formatCoord(dz)}`;
+          if (extraEl) extraEl.style.display = 'none';
+          if (angleEl) angleEl.style.display = 'none';
+          valTxt = `Normal: ${_formatDim(perpDist)}`;
+          pinPoints = [projEdgeMid.clone(), midEdge.clone()];
+          pinDistanceMm = perpDist;
+          pinCanonical = { kind: 'length', distanceMm: perpDist, prefix: 'Normal' };
+        } else {
+          const angleDeg = THREE.MathUtils.radToDeg(Math.asin(sinAngle));
+          const minD = Math.min(dStart, dEnd);
+          const maxD = Math.max(dStart, dEnd);
+          const closestEnd = dStart <= dEnd ? start : end;
+          const closestSigned = dStart <= dEnd ? dStartSigned : dEndSigned;
+          const projClosest = closestEnd.clone().addScaledVector(n, -closestSigned);
+          const labelTxt = `∠ ${angleDeg.toFixed(1)}° | Min: ${_formatDim(minD)}`;
+
+          drawPointPin(projClosest, MEASURE_COLORS.primaryHex);
+          drawPointPin(closestEnd, MEASURE_COLORS.secondaryHex);
+          drawCADDimensionLine(projClosest, closestEnd, minD, labelTxt);
+          if (minD > 1e-2) drawAxisComponentTriad(projClosest, closestEnd);
+
+          if (titleEl) titleEl.innerText = 'Edge-to-Face Angle & Distance';
+          if (distEl) distEl.innerText = labelTxt;
+          if (deltasEl) deltasEl.innerHTML = `Min: <strong>${_formatDim(minD)}</strong> &nbsp;|&nbsp; Max: <strong>${_formatDim(maxD)}</strong>`;
+          if (extraEl) {
+            extraEl.innerHTML = `Angle to Plane: <strong>∠ ${angleDeg.toFixed(1)}&deg;</strong> &nbsp;|&nbsp; Supplement: ${(180 - angleDeg).toFixed(1)}&deg;`;
+            extraEl.style.display = 'block';
+          }
+          if (angleEl) angleEl.style.display = 'none';
+          valTxt = labelTxt;
+          pinPoints = [projClosest.clone(), closestEnd.clone()];
+          pinDistanceMm = minD;
+          pinCanonical = { kind: 'angle', angleDeg, distanceMm: minD };
+        }
       }
       // 8. Pure Point + Pure Point
       else if (isPurePointTarget(e1) && isPurePointTarget(e2)) {
@@ -4320,8 +5414,11 @@ export function createMeasureEngine(deps = {}) {
   // =========================================================================
   // Clear, Toggle & Complete Model/Reset Cleanup Lifecycle
   // =========================================================================
-  function _clearActiveMeasurementInternal(showNotification, keepActiveUi) {
+  function _clearActiveMeasurementInternal(showNotification, keepActiveUi, clearOpts = {}) {
     selectedCadEntities = [];
+    if (!clearOpts || !clearOpts.keepChain) {
+      chainEntities = [];
+    }
     clearanceSelectedMeshes = [];
     threePointBuffer = [];
     arcPointBuffer = [];
@@ -4508,6 +5605,40 @@ export function createMeasureEngine(deps = {}) {
       const dW = Number(snap.diameter) || rW * 2;
       return `${snap.isHole === false ? 'Cylinder' : 'Hole'} \u00d8 ${_formatDim(dW)}`;
     }
+    if (snap.type === 'arc' || snap.type === 'arc_surface') {
+      const info = getCircularOrAxialInfo(snap);
+      const rW = info ? info.radius : (Number(snap.radius) || 0);
+      const dW = rW * 2;
+      const sweep = info ? info.arcSpanDeg : (Number(snap.arcSpanDeg) || 0);
+      const isHoleArc = info ? info.isHole : Boolean(snap.isHole);
+      const isSlotEnd = info ? info.isSlotEnd : Boolean(snap.isSlotEnd || (isHoleArc && sweep >= 165 && sweep <= 195));
+      const pfx = isSlotEnd ? 'Slot Arc' : (isHoleArc ? 'Fillet Arc' : 'Round Arc');
+      return `${pfx} R ${_formatDim(rW)} (\u00d8 ${_formatDim(dW)} \u00b7 ${Math.round(sweep)}\u00b0)`;
+    }
+    if (snap.type === 'chamfer_surface' && snap.chamfer) {
+      const ch = snap.chamfer;
+      return ch.isSymmetric45
+        ? `Chamfer C ${_formatDim(ch.size)} x 45\u00b0`
+        : `Chamfer ${_formatDim(ch.leg1)} x ${_formatDim(ch.leg2)} (${Number(ch.angleDeg).toFixed(1)}\u00b0)`;
+    }
+    if (snap.type === 'cone_surface') {
+      const incDeg = Number(snap.includedAngleDeg) || (Number(snap.halfAngleDeg) || 45) * 2;
+      const dMax = Number(snap.diameterMax) || (Number(snap.radiusMax) || 0) * 2;
+      const dMin = Number(snap.diameterMin) || (Number(snap.radiusMin) || 0) * 2;
+      const cLeg = typeof snap.chamferLeg === 'number' ? snap.chamferLeg : Math.max(0, (dMax - dMin) * 0.5);
+      if (snap.isHole) {
+        if (snap.isChamfer45) return `Hole Chamfer C ${_formatDim(cLeg)} x 45\u00b0 (\u00d8 ${_formatDim(dMax)})`;
+        if (snap.isCountersink) return `Countersink ${incDeg.toFixed(1)}\u00b0 \u00d8${_formatDim(dMax)} / \u00d8${_formatDim(dMin)}`;
+        return `Internal Cone ${incDeg.toFixed(1)}\u00b0 (\u00d8${_formatDim(dMax)} / \u00d8${_formatDim(dMin)})`;
+      }
+      if (snap.isChamfer45) return `Shaft Chamfer C ${_formatDim(cLeg)} x 45\u00b0`;
+      return `Cone Taper ${incDeg.toFixed(1)}\u00b0 (\u00d8${_formatDim(dMax)} -> \u00d8${_formatDim(dMin)})`;
+    }
+    if (snap.type === 'sphere_surface') {
+      const rW = Number(snap.radius) || 0;
+      const dW = Number(snap.diameter) || rW * 2;
+      return `${snap.isConcave ? 'Spherical Fillet' : 'Sphere'} R ${_formatDim(rW)} (\u00d8 ${_formatDim(dW)})`;
+    }
     if (snap.subType === 'center') {
       if (snap.feature && (snap.feature.radius > 0 || snap.feature.cylinder)) {
         const mat = _getFeatureMatrixWorld(snap);
@@ -4518,19 +5649,23 @@ export function createMeasureEngine(deps = {}) {
       }
       return 'Hole Center';
     }
+    if (snap.subType === 'arc_center') {
+      return snap.label || 'Arc Center';
+    }
     if (snap.type === 'line' && snap.feature) {
       const s = _transformPointByItem(snap.feature.start, snap.feature);
       const e = _transformPointByItem(snap.feature.end, snap.feature);
       const len = (s && e) ? s.distanceTo(e) : (Number(snap.feature.length) || 0);
-      return `Edge: ${_formatDim(len)}`;
-    }
-    if (snap.type === 'arc' && snap.feature) {
-      const rW = Number(snap.feature.radius) || 0;
-      return `Arc R ${_formatDim(rW)}`;
+      return `Edge ${_formatDim(len)}`;
     }
     if (snap.subType === 'corner') return 'Corner';
     if (snap.subType === 'midpoint') return 'Midpoint';
-    if (snap.subType === 'surface' || snap.type === 'surface') return 'Planar Face';
+    if (snap.subType === 'surface' || snap.type === 'surface') {
+      if (snap.surfaceKind === 'freeform' || (snap.brepFace && snap.brepFace.surfaceType === 'freeform')) {
+        return 'Curved / Freeform Face';
+      }
+      return 'Planar Face';
+    }
     if (snap.label) return String(snap.label);
     return 'Snap Point';
   }
@@ -4593,9 +5728,17 @@ export function createMeasureEngine(deps = {}) {
     const s = Math.max(worldPerPx * 6, 1e-4);
     snapInd.scale.set(s, s, s);
 
-    const isHoleLike = snap.type === 'circle' || snap.type === 'cylinder' || snap.subType === 'center';
+    const isHoleLike =
+      snap.type === 'circle' ||
+      snap.type === 'cylinder' ||
+      snap.type === 'arc' ||
+      snap.type === 'arc_surface' ||
+      snap.type === 'cone_surface' ||
+      snap.type === 'sphere_surface' ||
+      snap.subType === 'center' ||
+      snap.subType === 'arc_center';
     const isMidpoint = snap.subType === 'midpoint';
-    const isSurface = snap.subType === 'surface' || snap.type === 'surface';
+    const isSurface = isSurfaceTarget(snap);
 
     const coreMesh = snapInd.userData?.coreMesh;
     const haloMesh = snapInd.userData?.haloMesh;
@@ -4709,7 +5852,19 @@ export function createMeasureEngine(deps = {}) {
         }
 
         let tooltipText = _formatHoverTooltipText(snap);
-        if (liveAnchor && snap.point) {
+        if (selectedCadEntities.length === 1 && isSurfaceTarget(selectedCadEntities[0]) && isSurfaceTarget(snap) && selectedCadEntities[0].normal && snap.normal) {
+          const n1 = selectedCadEntities[0].normal.clone().normalize();
+          const n2 = snap.normal.clone().normalize();
+          const absDot = Math.max(0, Math.min(1, Math.abs(n1.dot(n2))));
+          if (absDot > 0.999) {
+            const gap = Math.abs(snap.point.clone().sub(selectedCadEntities[0].point).dot(n1));
+            tooltipText = `${tooltipText} | || ${_formatDim(gap)}`;
+          } else {
+            const deg = THREE.MathUtils.radToDeg(Math.acos(absDot));
+            tooltipText = `${tooltipText} | \u2220 ${deg.toFixed(1)}\u00b0`;
+          }
+          if (liveAnchor && snap.point) updateRubberband(liveAnchor, _toVector3(snap.point), tooltipText);
+        } else if (liveAnchor && snap.point) {
           const curPt = _toVector3(snap.point);
           const dist = liveAnchor.distanceTo(curPt);
           const dx = Math.abs(curPt.x - liveAnchor.x);
@@ -4749,8 +5904,8 @@ export function createMeasureEngine(deps = {}) {
 
       const snap = findSnapTarget(e);
       if (snap) {
-        handleUnifiedClick(snap);
-      } else if (selectedCadEntities.length > 0 || threePointBuffer.length > 0 || arcPointBuffer.length > 0) {
+        handleUnifiedClick(snap, { shiftKey: Boolean(e.shiftKey) });
+      } else if (selectedCadEntities.length > 0 || chainEntities.length > 0 || threePointBuffer.length > 0 || arcPointBuffer.length > 0) {
         _clearActiveMeasurementInternal(false, true);
         _showToast('Selection cleared');
       }
@@ -4883,6 +6038,8 @@ export function createMeasureEngine(deps = {}) {
     removeRubberband,
     isHoleEntity,
     getHoleInfo,
+    isCircularOrAxialEntity,
+    getCircularOrAxialInfo,
     isSurfaceTarget,
     isPurePointTarget,
     isPointTarget,

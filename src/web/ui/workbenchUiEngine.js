@@ -3189,6 +3189,30 @@ export function createWorkbenchUI(deps = {}) {
       });
     }
 
+    const snapFilterButtons = /** @type {any[]} */ (Array.from(document.querySelectorAll?.('.measure-snap-pill[data-snap-filter]') || []));
+    const syncSnapFilterUi = (activeMode) => {
+      const normalized = ['auto', 'vertex', 'edge', 'face'].includes(activeMode) ? activeMode : 'auto';
+      snapFilterButtons.forEach((btn) => {
+        const mode = btn.dataset?.snapFilter || btn.getAttribute?.('data-snap-filter') || 'auto';
+        const isAct = mode === normalized;
+        btn.classList?.toggle('active', isAct);
+        btn.setAttribute?.('aria-pressed', isAct ? 'true' : 'false');
+      });
+    };
+    if (snapFilterButtons.length > 0) {
+      syncSnapFilterUi(String(store.get('measureSnapFilter') || 'auto'));
+      snapFilterButtons.forEach((btn) => {
+        if (btn._v466SnapBound) return;
+        btn._v466SnapBound = true;
+        btn.addEventListener('click', () => {
+          const mode = btn.dataset?.snapFilter || btn.getAttribute?.('data-snap-filter') || 'auto';
+          const normalized = ['auto', 'vertex', 'edge', 'face'].includes(mode) ? mode : 'auto';
+          store.set('measureSnapFilter', normalized);
+          syncSnapFilterUi(normalized);
+        });
+      });
+    }
+
     const btnSectionActiveToggle = /** @type {any} */ (document.getElementById('btn-section-active-toggle'));
     if (btnSectionActiveToggle && !btnSectionActiveToggle._v4Bound) {
       btnSectionActiveToggle._v4Bound = true;

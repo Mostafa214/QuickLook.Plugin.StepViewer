@@ -6813,6 +6813,112 @@ body.theme-light .sec-axis-caption {
   gap: 5px;
 }
 
+/* Measure Snap Filter (v4.6.6 T36: Auto | Pt | Edge | Face) */
+.measure-snap-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 2px 6px;
+}
+
+.measure-snap-filter-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--token-text-secondary);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.measure-snap-filter-pills {
+  display: inline-grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  flex: 1;
+  max-width: 248px;
+  background: var(--token-bg-elevated, #1C2028);
+  border: 1px solid var(--token-border-subtle, #262B35);
+  border-radius: 4px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.measure-snap-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--token-text-secondary);
+  font-family: var(--token-font-ui, inherit);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+  line-height: 1.25;
+  text-align: center;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.measure-snap-pill:hover {
+  color: var(--token-text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.measure-snap-pill.active {
+  background: rgba(234, 88, 12, 0.18);
+  color: #FDBA74;
+  border-color: #EA580C;
+  font-weight: 600;
+}
+
+.measure-snap-pill:focus-visible {
+  outline: 2px solid #F97316;
+  outline-offset: 1px;
+}
+
+.measure-chamfer-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(234, 88, 12, 0.14);
+  border: 1px solid rgba(234, 88, 12, 0.45);
+  color: #FDBA74;
+  font-family: var(--token-font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+[data-theme="light"] .measure-snap-filter-pills,
+body.theme-light .measure-snap-filter-pills {
+  background: #E2E8F0;
+  border-color: #CBD5E1;
+}
+
+[data-theme="light"] .measure-snap-pill,
+body.theme-light .measure-snap-pill {
+  color: #334155;
+}
+
+[data-theme="light"] .measure-snap-pill:hover,
+body.theme-light .measure-snap-pill:hover {
+  color: #0F172A;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+[data-theme="light"] .measure-snap-pill.active,
+body.theme-light .measure-snap-pill.active {
+  background: #FFFFFF;
+  color: #C2410C;
+  border-color: #EA580C;
+}
+
+[data-theme="light"] .measure-chamfer-badge,
+body.theme-light .measure-chamfer-badge {
+  background: rgba(234, 88, 12, 0.1);
+  border-color: rgba(234, 88, 12, 0.5);
+  color: #9A3412;
+}
+
 /* Categorized Keyboard Shortcuts Overlay Modal (?) */
 .shortcuts-modal-overlay {
   position: fixed;
