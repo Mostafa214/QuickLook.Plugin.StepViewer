@@ -4,7 +4,7 @@
  * Uses CSS theme tokens calibrated for Industrial Dark and Studio Light.
  */
 
-/** @typedef {'part'|'assembly'|'subassembly'|'solidBody'|'surfaceBody'|'sketch'|'extrudeBoss'|'extrudeCut'|'revolve'|'sweep'|'loft'|'fillet'|'chamfer'|'holeWizard'|'shell'|'pattern'|'mirror'|'rib'|'draft'|'plane'|'origin'|'mateCoincident'|'mateConcentric'|'mateDistance'|'config'|'suppressed'|'folder'|'holeFeature'|'cylinderFeature'} CadIconName */
+/** @typedef {'part'|'assembly'|'subassembly'|'solidBody'|'surfaceBody'|'sketch'|'extrudeBoss'|'extrudeCut'|'revolve'|'sweep'|'loft'|'fillet'|'chamfer'|'holeWizard'|'shell'|'pattern'|'mirror'|'rib'|'draft'|'plane'|'origin'|'mateCoincident'|'mateConcentric'|'mateDistance'|'config'|'suppressed'|'folder'|'holeFeature'|'cylinderFeature'|'material'} CadIconName */
 
 const SVG_ATTRS = 'width="16" height="16" viewBox="0 0 16 16" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"';
 
@@ -169,7 +169,12 @@ const RAW_ICON_BODIES = {
   cylinderFeature:
     '<ellipse cx="8" cy="4" rx="4.25" ry="1.75" fill="var(--token-cad-body, #60A5FA)" fill-opacity="0.24" stroke="var(--token-cad-body, #60A5FA)" stroke-width="1.2"/>' +
     '<path d="M3.75 4v8c0 .97 1.9 1.75 4.25 1.75s4.25-.78 4.25-1.75V4" fill="var(--token-cad-body, #60A5FA)" fill-opacity="0.12" stroke="var(--token-cad-body, #60A5FA)" stroke-width="1.2"/>' +
-    '<line x1="8" y1="2.25" x2="8" y2="14.5" stroke="var(--token-cad-plane, #93C5FD)" stroke-width="1" stroke-dasharray="1.6 1.4"/>'
+    '<line x1="8" y1="2.25" x2="8" y2="14.5" stroke="var(--token-cad-plane, #93C5FD)" stroke-width="1" stroke-dasharray="1.6 1.4"/>',
+
+  material:
+    '<circle cx="8" cy="8" r="5.5" fill="var(--token-cad-body, #60A5FA)" fill-opacity="0.22" stroke="var(--token-cad-body, #60A5FA)" stroke-width="1.25"/>' +
+    '<path d="M4.6 6.2a4 4 0 0 1 4.1-2.4" stroke="var(--token-text-primary, #F8FAFC)" stroke-width="1.2"/>' +
+    '<path d="M8 13.5a5.5 5.5 0 0 0 5.5-5.5c-1.8 1.2-3.7 1.8-5.5 1.8S4.3 9.2 2.5 8A5.5 5.5 0 0 0 8 13.5Z" fill="var(--token-accent, #EA580C)" fill-opacity="0.28"/>'
 };
 
 /** @type {Readonly<Record<CadIconName, string>>} */

@@ -121,14 +121,15 @@ const ROOT = path.resolve(__dirname, '..');
       'btn-reveal-file', 'btn-open-external', 'btn-collapse-badge',
       'badge-dim', 'dim-text', 'isolate-banner',
       'toolbar-dock', 'btn-reset', 'btn-view-iso', 'btn-view-top', 'btn-view-front', 'btn-view-right',
-      'btn-edges', 'btn-wireframe', 'btn-realview', 'btn-realview-menu', 'btn-autorotate',
+      'btn-edges', 'btn-wireframe', 'btn-realview', 'btn-autorotate',
       'btn-section', 'btn-explode', 'btn-measure', 'btn-props', 'btn-analysis', 'btn-snapshot', 'btn-tree', 'btn-blueprint-dock',
-      'realview-studio-popover', 'realview-scene-badge',
+      'realview-studio-popover', 'realview-scene-badge', 'btn-realview-master-toggle',
       'btn-rv-scene-light', 'btn-rv-scene-dark', 'btn-rv-scene-showroom', 'btn-rv-scene-workshop', 'btn-rv-scene-cove',
       'rv-env-rot-slider', 'rv-env-rot-val', 'rv-floor-blur-slider', 'rv-floor-blur-val', 'rv-floor-refl-slider', 'rv-floor-refl-val',
       'chk-ssao-toggle', 'btn-ssao-toggle',
       'view-menu-wrap', 'btn-view-menu', 'view-controls-popover', 'btn-clean-hud', 'btn-exit-clean-hud',
       'chk-view-grid', 'chk-view-shadow', 'chk-view-origin', 'chk-view-bbox', 'chk-view-cube', 'chk-view-triad',
+      'btn-input-mouse', 'btn-input-trackpad',
       'btn-orbit-free', 'btn-orbit-turntable',
       'btn-up-axis-auto', 'btn-up-axis-y', 'btn-up-axis-z', 'btn-up-axis-x', 'btn-up-axis-flip',
       'btn-edge-style-auto', 'btn-edge-style-dark', 'btn-edge-style-light', 'btn-edge-style-subtle',
@@ -191,6 +192,7 @@ const ROOT = path.resolve(__dirname, '..');
     const docListeners = new Map();
 
     const selectorMap = {
+      '[data-input-mode]': [byId.get('btn-input-mouse'), byId.get('btn-input-trackpad')],
       '[data-orbit-mode]': [byId.get('btn-orbit-free'), byId.get('btn-orbit-turntable')],
       '[data-up-axis]': [byId.get('btn-up-axis-auto'), byId.get('btn-up-axis-y'), byId.get('btn-up-axis-z'), byId.get('btn-up-axis-x')],
       '[data-edge-style]': [byId.get('btn-edge-style-auto'), byId.get('btn-edge-style-dark'), byId.get('btn-edge-style-light'), byId.get('btn-edge-style-subtle')],
@@ -201,6 +203,8 @@ const ROOT = path.resolve(__dirname, '..');
         byId.get('btn-rv-scene-showroom'), byId.get('btn-rv-scene-workshop'), byId.get('btn-rv-scene-cove')
       ]
     };
+    byId.get('btn-input-mouse').setAttribute('data-input-mode', 'mouse');
+    byId.get('btn-input-trackpad').setAttribute('data-input-mode', 'trackpad');
     byId.get('btn-orbit-free').setAttribute('data-orbit-mode', 'free');
     byId.get('btn-orbit-turntable').setAttribute('data-orbit-mode', 'turntable');
     byId.get('btn-up-axis-auto').setAttribute('data-up-axis', 'auto');

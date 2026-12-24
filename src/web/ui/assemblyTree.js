@@ -1276,6 +1276,315 @@ export function createAssemblyTree(deps = {}) {
   }
 
   /**
+   * Build an authentic recursive SolidWorks FeatureManager Design Tree DOM element.
+   * Shared by both the Info tab (`renderPropertiesTab`) and the Features subtab (`renderSwFeaturesTab`).
+   * @param {any} featureTree
+   * @param {any} swMetadata
+   * @param {any[]} bodies
+   * @param {{ isPrimary?: boolean }} [options]
+   */
+  function buildSwFeatureManagerDom(featureTree, swMetadata, bodies, options = {}) {
+    const isPrimary = Boolean(options.isPrimary);
+    const nodes = Array.isArray(featureTree)
+      ? featureTree
+      : (featureTree && Array.isArray(featureTree.nodes) ? featureTree.nodes : []);
+    const safeBodies = Array.isArray(bodies) ? bodies : [];
+
+    /** @param {any[]} list @returns {number} */
+    const countNodes = (list) => {
+      let c = 0;
+      for (const n of list) {
+        if (!n) continue;
+        c += 1;
+        if (Array.isArray(n.children) && n.children.length > 0) c += countNodes(n.children);
+      }
+      return c;
+    };
+    const totalCount = countNodes(nodes);
+
+    const root = document.createElement('div');
+    root.className = 'sw-tree-root';
+
+    /** @type {Array<{ kidsEl: HTMLElement, row: HTMLElement, defaultCollapsed: boolean }>} */
+    const folders = [];
+    /** @type {Array<{ wrap: HTMLElement, nameLower: string, parentWrap: HTMLElement | null, isFolder: boolean, kidsEl: HTMLElement | null, row: HTMLElement }>} */
+    const filterEntries = [];
+
+    const setFolderExpanded = (/** @type {HTMLElement} */ row, /** @type {HTMLElement} */ kidsEl, /** @type {boolean} */ expanded) => {
+      kidsEl.style.display = expanded ? 'flex' : 'none';
+      row.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      const chev = row.querySelector('.sw-feature-chevron');
+      if (chev) chev.innerHTML = expanded ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
+    };
+
+    // Toolbar: Expand All / Collapse All + inline filter when >= 6 nodes
+    const toolbar = document.createElement('div');
+    toolbar.className = 'sw-tree-toolbar';
+
+    let filterInput = null;
+    if (totalCount >= 6) {
+      filterInput = document.createElement('input');
+      filterInput.type = 'text';
+      if (isPrimary) filterInput.id = 'sw-tree-filter-input';
+      filterInput.className = 'sw-tree-filter-input';
+      filterInput.placeholder = 'Filter features...';
+      filterInput.setAttribute('aria-label', 'Filter SolidWorks features');
+      toolbar.appendChild(filterInput);
+    }
+
+    const btnExpandAll = document.createElement('button');
+    btnExpandAll.type = 'button';
+    if (isPrimary) btnExpandAll.id = 'btn-sw-tree-expand-all';
+    btnExpandAll.className = 'sw-tree-mini-btn';
+    btnExpandAll.textContent = 'Expand';
+    btnExpandAll.title = 'Expand all FeatureManager folders';
+    btnExpandAll.addEventListener('click', () => {
+      for (const f of folders) setFolderExpanded(f.row, f.kidsEl, true);
+    });
+    toolbar.appendChild(btnExpandAll);
+
+    const btnCollapseAll = document.createElement('button');
+    btnCollapseAll.type = 'button';
+    if (isPrimary) btnCollapseAll.id = 'btn-sw-tree-collapse-all';
+    btnCollapseAll.className = 'sw-tree-mini-btn';
+    btnCollapseAll.textContent = 'Collapse';
+    btnCollapseAll.title = 'Collapse all FeatureManager folders';
+    btnCollapseAll.addEventListener('click', () => {
+      for (const f of folders) setFolderExpanded(f.row, f.kidsEl, false);
+    });
+    toolbar.appendChild(btnCollapseAll);
+    root.appendChild(toolbar);
+
+    const treeList = document.createElement('div');
+    treeList.className = 'sw-tree-list';
+    root.appendChild(treeList);
+
+    // 1. Root Document Node
+    const fmtRaw = String(store.get('activeCadFormat') || '').toUpperCase();
+    const hasMatesFolder = nodes.some((n) => n && (String(n.id || '') === 'mates-folder' || String(n.name || '').toLowerCase() === 'mates'));
+    const isAsmDoc = fmtRaw === 'SLDASM' || hasMatesFolder || safeBodies.length > 1;
+    const docName = String(swMetadata?.fileName || store.get('modelName') || (isAsmDoc ? 'Assembly' : 'Part'));
+    const activeCfg = Array.isArray(swMetadata?.configurations)
+      ? swMetadata.configurations.find((/** @type {any} */ c) => c && c.isActive)
+      : null;
+    const cfgLabel = activeCfg?.name || 'Default';
+    const docRow = document.createElement('div');
+    docRow.className = 'sw-feature-row sw-tree-doc-row';
+    docRow.innerHTML =
+      `<span class="sw-feature-spacer"></span>` +
+      `<span class="sw-feature-icon">${renderCadIcon(isAsmDoc ? 'assembly' : 'part', { size: 15 })}</span>` +
+      `<span class="sw-feature-name" title="${escapeHtml(docName)}">${escapeHtml(docName)}</span>` +
+      `<span class="sw-tree-doc-config">(${escapeHtml(cfgLabel)})</span>`;
+    treeList.appendChild(docRow);
+
+    // 2. Material Node (when metadata specifies a material)
+    if (swMetadata?.material && String(swMetadata.material).trim()) {
+      const matName = String(swMetadata.material).trim();
+      const matRow = document.createElement('div');
+      matRow.className = 'sw-feature-row sw-tree-material-row';
+      matRow.innerHTML =
+        `<span class="sw-feature-spacer"></span>` +
+        `<span class="sw-feature-icon">${renderCadIcon('material', { size: 15, fallback: 'solidBody' })}</span>` +
+        `<span class="sw-feature-name" title="${escapeHtml(matName)}">Material &lt;${escapeHtml(matName)}&gt;</span>`;
+      treeList.appendChild(matRow);
+    }
+
+    // 3. Solid / Surface Bodies Folder (interactive: clicking selects & highlights body in 3D)
+    if (safeBodies.length > 0) {
+      const bodiesWrap = document.createElement('div');
+      bodiesWrap.className = 'sw-feature-node-wrap';
+      const bodiesRow = document.createElement('div');
+      bodiesRow.className = 'sw-feature-row sw-feature-folder sw-tree-folder-row';
+      bodiesRow.setAttribute('role', 'button');
+      bodiesRow.setAttribute('tabindex', '0');
+      bodiesRow.dataset.featureKind = 'bodiesFolder';
+      const startBodiesExpanded = safeBodies.length <= 6;
+      bodiesRow.setAttribute('aria-expanded', startBodiesExpanded ? 'true' : 'false');
+      bodiesRow.innerHTML =
+        `<span class="sw-feature-chevron">${startBodiesExpanded ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight}</span>` +
+        `<span class="sw-feature-icon">${renderCadIcon('folder', { size: 15 })}</span>` +
+        `<span class="sw-feature-name">Solid Bodies</span>` +
+        `<span class="sw-feature-count">(${safeBodies.length})</span>`;
+      bodiesWrap.appendChild(bodiesRow);
+
+      const bodiesKids = document.createElement('div');
+      bodiesKids.className = 'sw-feature-children sw-tree-children';
+      bodiesKids.style.display = startBodiesExpanded ? 'flex' : 'none';
+      for (const b of safeBodies) {
+        if (!b) continue;
+        const bWrap = document.createElement('div');
+        bWrap.className = 'sw-feature-node-wrap';
+        const bRow = document.createElement('div');
+        bRow.className = 'sw-feature-row sw-tree-body-row';
+        bRow.setAttribute('role', 'button');
+        bRow.setAttribute('tabindex', '0');
+        bRow.dataset.bodyId = String(b.id ?? '');
+        const bIcon = b.data?.isSurface ? 'surfaceBody' : 'solidBody';
+        const swatch = getBodySwatchHex(b);
+        const bName = String(b.name || `Body ${b.id ?? ''}`);
+        bRow.innerHTML =
+          `<span class="sw-feature-spacer"></span>` +
+          `<span class="sw-feature-icon">${renderCadIcon(bIcon, { size: 14 })}</span>` +
+          `<span class="sw-tree-body-swatch" style="background:${escapeHtml(swatch)};" aria-hidden="true"></span>` +
+          `<span class="sw-feature-name" title="${escapeHtml(bName)}">${escapeHtml(bName)}</span>`;
+        const onPickBody = () => selectAndFocusBody(b.id);
+        bRow.addEventListener('click', onPickBody);
+        bRow.addEventListener('keydown', (/** @type {any} */ e) => {
+          if (e?.key === 'Enter' || e?.key === ' ') {
+            e.preventDefault?.();
+            onPickBody();
+          }
+        });
+        bWrap.appendChild(bRow);
+        bodiesKids.appendChild(bWrap);
+        filterEntries.push({
+          wrap: bWrap,
+          nameLower: bName.toLowerCase(),
+          parentWrap: bodiesWrap,
+          isFolder: false,
+          kidsEl: null,
+          row: bRow
+        });
+      }
+      bodiesRow.addEventListener('click', () => setFolderExpanded(bodiesRow, bodiesKids, bodiesKids.style.display === 'none'));
+      bodiesRow.addEventListener('keydown', (/** @type {any} */ e) => {
+        if (e?.key === 'Enter' || e?.key === ' ') {
+          e.preventDefault?.();
+          setFolderExpanded(bodiesRow, bodiesKids, bodiesKids.style.display === 'none');
+        }
+      });
+      bodiesWrap.appendChild(bodiesKids);
+      treeList.appendChild(bodiesWrap);
+      folders.push({ kidsEl: bodiesKids, row: bodiesRow, defaultCollapsed: !startBodiesExpanded });
+      filterEntries.push({
+        wrap: bodiesWrap,
+        nameLower: 'solid bodies',
+        parentWrap: null,
+        isFolder: true,
+        kidsEl: bodiesKids,
+        row: bodiesRow
+      });
+    }
+
+    // 4. Recursive FeatureManager Nodes (Reference Geometry, Features, Absorbed Sketches, Mates)
+    const buildFeatureNodeEl = (/** @type {any} */ node, /** @type {HTMLElement | null} */ parentWrap) => {
+      const rowWrap = document.createElement('div');
+      rowWrap.className = 'sw-feature-node-wrap';
+
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const isSuppressed = Boolean(node.suppressed);
+      const isMatesFolder = String(node.id || '') === 'mates-folder' || String(node.name || '').toLowerCase() === 'mates';
+      const defaultCollapsed = Boolean(node.defaultCollapsed);
+
+      const row = document.createElement('div');
+      row.className =
+        'sw-feature-row' +
+        (isSuppressed ? ' sw-feature-suppressed' : '') +
+        (hasChildren ? ' sw-feature-folder' : '') +
+        (String(node.kind || '').startsWith('mate') ? ' sw-mate-row' : '');
+      row.dataset.featureKind = String(node.kind || '');
+      if (isMatesFolder) row.dataset.folderRole = 'mates';
+
+      const iconName = node.icon || node.kind || 'part';
+      const iconHtml = renderCadIcon(iconName, { size: 15, className: 'sw-feature-svg', fallback: 'part' });
+      const chevHtml = hasChildren
+        ? `<span class="sw-feature-chevron">${defaultCollapsed ? TREE_ICONS.chevronRight : TREE_ICONS.chevronDown}</span>`
+        : '<span class="sw-feature-spacer"></span>';
+      const suppressedHtml = isSuppressed
+        ? `<span class="sw-suppressed-badge" title="Suppressed">${renderCadIcon('suppressed', { size: 12 })} Suppressed</span>`
+        : '';
+      const nodeName = String(node.name || '');
+
+      row.innerHTML =
+        `${chevHtml}` +
+        `<span class="sw-feature-icon">${iconHtml}</span>` +
+        `<span class="sw-feature-name" title="${escapeHtml(nodeName)}">${escapeHtml(nodeName)}</span>` +
+        (hasChildren ? `<span class="sw-feature-count">(${node.children.length})</span>` : '') +
+        suppressedHtml;
+
+      rowWrap.appendChild(row);
+
+      let kidsEl = null;
+      if (hasChildren) {
+        row.setAttribute('role', 'button');
+        row.setAttribute('tabindex', '0');
+        row.setAttribute('aria-expanded', defaultCollapsed ? 'false' : 'true');
+        kidsEl = document.createElement('div');
+        kidsEl.className = 'sw-feature-children sw-tree-children';
+        kidsEl.style.display = defaultCollapsed ? 'none' : 'flex';
+        for (const ch of node.children) {
+          if (ch) kidsEl.appendChild(buildFeatureNodeEl(ch, rowWrap));
+        }
+        const toggleNode = () => setFolderExpanded(row, /** @type {HTMLElement} */ (kidsEl), /** @type {HTMLElement} */ (kidsEl).style.display === 'none');
+        row.addEventListener('click', toggleNode);
+        row.addEventListener('keydown', (/** @type {any} */ e) => {
+          if (e?.key === 'Enter' || e?.key === ' ') {
+            e.preventDefault?.();
+            toggleNode();
+          }
+        });
+        rowWrap.appendChild(kidsEl);
+        folders.push({ kidsEl, row, defaultCollapsed });
+      }
+
+      filterEntries.push({
+        wrap: rowWrap,
+        nameLower: nodeName.toLowerCase(),
+        parentWrap,
+        isFolder: hasChildren,
+        kidsEl,
+        row
+      });
+      return rowWrap;
+    };
+
+    for (const node of nodes) {
+      if (node) treeList.appendChild(buildFeatureNodeEl(node, null));
+    }
+
+    const emptyFilterNote = document.createElement('div');
+    emptyFilterNote.className = 'sw-tree-empty-filter';
+    emptyFilterNote.textContent = 'No matching features found.';
+    emptyFilterNote.style.display = 'none';
+    treeList.appendChild(emptyFilterNote);
+
+    if (filterInput) {
+      filterInput.addEventListener('input', () => {
+        const q = String(filterInput.value || '').trim().toLowerCase();
+        if (!q) {
+          for (const e of filterEntries) e.wrap.style.display = '';
+          for (const f of folders) setFolderExpanded(f.row, f.kidsEl, !f.defaultCollapsed);
+          emptyFilterNote.style.display = 'none';
+          return;
+        }
+        /** @type {Set<HTMLElement>} */
+        const visibleWraps = new Set();
+        const byWrap = new Map(filterEntries.map((e) => [e.wrap, e]));
+        let matches = 0;
+        for (const e of filterEntries) {
+          if (e.nameLower.includes(q)) {
+            matches++;
+            visibleWraps.add(e.wrap);
+            let p = e.parentWrap;
+            while (p) {
+              visibleWraps.add(p);
+              const pe = byWrap.get(p);
+              if (pe?.kidsEl) setFolderExpanded(pe.row, pe.kidsEl, true);
+              p = pe ? pe.parentWrap : null;
+            }
+          }
+        }
+        for (const e of filterEntries) {
+          e.wrap.style.display = visibleWraps.has(e.wrap) ? '' : 'none';
+        }
+        emptyFilterNote.style.display = matches === 0 ? 'block' : 'none';
+      });
+    }
+
+    return root;
+  }
+
+  /**
    * Render SolidWorks FeatureManager tree inside `#tree-sw-content`.
    * @param {any} [featureTreeArg]
    */
@@ -1311,56 +1620,8 @@ export function createAssemblyTree(deps = {}) {
       return;
     }
 
-    const renderFeatureNode = (/** @type {any} */ node, /** @type {number} */ depth) => {
-      const rowWrap = document.createElement('div');
-      rowWrap.className = 'sw-feature-node-wrap';
-      if (depth > 0 && rowWrap.style) rowWrap.style.paddingLeft = `${Math.min(depth * 14, 42)}px`;
-
-      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
-      const isSuppressed = Boolean(node.suppressed);
-      const row = document.createElement('div');
-      row.className = 'sw-feature-row' + (isSuppressed ? ' sw-feature-suppressed' : '') + (hasChildren ? ' sw-feature-folder' : '');
-      row.dataset.featureKind = String(node.kind || '');
-
-      const iconName = node.icon || node.kind || 'part';
-      const iconHtml = renderCadIcon(iconName, { size: 15, className: 'sw-feature-svg', fallback: 'part' });
-      const chevHtml = hasChildren
-        ? `<span class="sw-feature-chevron">${TREE_ICONS.chevronDown}</span>`
-        : '<span class="sw-feature-spacer"></span>';
-      const suppressedHtml = isSuppressed
-        ? `<span class="sw-suppressed-badge" title="Suppressed">${renderCadIcon('suppressed', { size: 12 })} Suppressed</span>`
-        : '';
-
-      row.innerHTML =
-        `${chevHtml}` +
-        `<span class="sw-feature-icon">${iconHtml}</span>` +
-        `<span class="sw-feature-name" title="${escapeHtml(node.name || '')}">${escapeHtml(node.name || '')}</span>` +
-        (hasChildren ? `<span class="sw-feature-count">(${node.children.length})</span>` : '') +
-        suppressedHtml;
-
-      rowWrap.appendChild(row);
-
-      if (hasChildren) {
-        const kidsEl = document.createElement('div');
-        kidsEl.className = 'sw-feature-children';
-        for (const ch of node.children) {
-          if (ch) kidsEl.appendChild(renderFeatureNode(ch, depth + 1));
-        }
-        row.addEventListener('click', () => {
-          const isHidden = kidsEl.style.display === 'none';
-          kidsEl.style.display = isHidden ? 'flex' : 'none';
-          const chev = row.querySelector('.sw-feature-chevron');
-          if (chev) chev.innerHTML = isHidden ? TREE_ICONS.chevronDown : TREE_ICONS.chevronRight;
-        });
-        rowWrap.appendChild(kidsEl);
-      }
-
-      return rowWrap;
-    };
-
-    for (const node of nodes) {
-      if (node) container.appendChild(renderFeatureNode(node, 0));
-    }
+    const meta = cachedSwMetadata || store.get('swMetadata') || null;
+    container.appendChild(buildSwFeatureManagerDom(ft, meta, getBodies(), { isPrimary: false }));
   }
 
   /**
@@ -2135,21 +2396,22 @@ export function createAssemblyTree(deps = {}) {
       container.appendChild(propsSection);
     }
 
-    // 2. Embedded Read-Only SolidWorks FeatureManager & Mates
+    // 2. Authentic Hierarchical SolidWorks FeatureManager Design Tree
     const ft = cachedFeatureTree || store.get('featureTree') || null;
     const ftNodes = Array.isArray(ft) ? ft : (ft && Array.isArray(ft.nodes) ? ft.nodes : []);
     if (fp.capabilities.showSwFeaturesInInfo && ftNodes.length > 0) {
+      const totalSwNodes = ftNodes.reduce((acc, n) => acc + 1 + (Array.isArray(n?.children) ? n.children.length : 0), 0);
       const ftSection = document.createElement('details');
       ftSection.className = 'sw-props-card info-sw-features-details';
-      const ftListHtml = ftNodes.map((n) =>
-        `<div class="sw-feature-row${n.suppressed ? ' sw-feature-suppressed' : ''}">` +
-        `<span class="sw-feature-name">${escapeHtml(n.name || '')}</span>` +
-        (n.suppressed ? '<span class="sw-suppressed-badge">Suppressed</span>' : '') +
-        `</div>`
-      ).join('');
-      ftSection.innerHTML =
-        `<summary class="sw-props-heading">FeatureManager & Mates (Read-Only) (${ftNodes.length})</summary>` +
-        `<div class="info-sw-features-list">${ftListHtml}</div>`;
+      ftSection.open = true;
+      ftSection.setAttribute('open', '');
+      const summary = document.createElement('summary');
+      summary.className = 'sw-props-heading';
+      summary.innerHTML =
+        `<span>FeatureManager Design Tree</span>` +
+        `<span class="sw-tree-summary-badge">${totalSwNodes}</span>`;
+      ftSection.appendChild(summary);
+      ftSection.appendChild(buildSwFeatureManagerDom(ft, meta, bodies, { isPrimary: true }));
       container.appendChild(ftSection);
     }
 

@@ -11,6 +11,11 @@
  * - Multi-vertex least-squares `detectFaceCylinder`, plus `'sphere'` and `'cone'` B-Rep classification
  */
 import { weldMeshVertices, buildEdgeTable } from '../core/meshTopology.js';
+import {
+  fitCircleTaubin2D,
+  decomposePolylineToLinesAndArcs,
+  detectPlanarChamfers
+} from '../core/arcFeatureFitter.js';
 
 /** @type {any} */
 let occt = null;
@@ -450,7 +455,14 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
   /** @type {any[]} */
   const features = [];
 
-  for (const startNode of adj.keys()) {
+  const startNodes = Array.from(adj.keys());
+  startNodes.sort((a, b) => {
+    const nbrA = adj.get(a);
+    const nbrB = adj.get(b);
+    return (nbrA && nbrA.length === 1 ? 0 : 1) - (nbrB && nbrB.length === 1 ? 0 : 1);
+  });
+
+  for (const startNode of startNodes) {
     if (visited.has(startNode)) continue;
     const loop = [startNode];
     visited.add(startNode);
@@ -593,75 +605,26 @@ export function extractEdgeFeatures(posArray, edgeIndices, modelRadius, normArra
       }
     }
 
-    // 2. Decompose into straight edges, properly including the closing edge (loop[last] -> loop[0]) when isClosed
-    const numSegs = isClosed ? loop.length : (loop.length - 1);
-    /** @type {number[][]} */
-    const runs = [];
-    let curRun = [loop[0], loop[1]];
-    const pA0 = nodes[loop[0]].pt;
-    const pB0 = nodes[loop[1]].pt;
-    let len0 = Math.hypot(pB0[0] - pA0[0], pB0[1] - pA0[1], pB0[2] - pA0[2]) || 1;
-    let dirX = (pB0[0] - pA0[0]) / len0;
-    let dirY = (pB0[1] - pA0[1]) / len0;
-    let dirZ = (pB0[2] - pA0[2]) / len0;
-
-    for (let i = 1; i < numSegs; i++) {
-      const a = loop[i];
-      const b = loop[(i + 1) % loop.length];
-      const ptA = nodes[a].pt;
-      const ptB = nodes[b].pt;
-      const dx = ptB[0] - ptA[0], dy = ptB[1] - ptA[1], dz = ptB[2] - ptA[2];
-      const len = Math.hypot(dx, dy, dz) || 1;
-      const ndx = dx / len, ndy = dy / len, ndz = dz / len;
-      const dot = dirX * ndx + dirY * ndy + dirZ * ndz;
-
-      if (dot >= 0.985) {
-        curRun.push(b);
-      } else {
-        runs.push(curRun);
-        curRun = [a, b];
-        dirX = ndx; dirY = ndy; dirZ = ndz;
-      }
+    // 2. Decompose open wires & closed mixed loops into straight lines and Taubin-fitted planar arcs
+    /** @type {Array<[number, number, number]>} */
+    const orderedPts = new Array(loop.length);
+    for (let k = 0; k < loop.length; k++) {
+      const pt = nodes[loop[k]].pt;
+      orderedPts[k] = [pt[0], pt[1], pt[2]];
     }
-    runs.push(curRun);
-
-    // If closed and last run is collinear with first run, merge them
-    if (isClosed && runs.length > 1) {
-      const firstRun = runs[0];
-      const lastRun = runs[runs.length - 1];
-      const fA = nodes[firstRun[0]].pt, fB = nodes[firstRun[1]].pt;
-      const lA = nodes[lastRun[0]].pt, lB = nodes[lastRun[lastRun.length - 1]].pt;
-      const fLen = Math.hypot(fB[0] - fA[0], fB[1] - fA[1], fB[2] - fA[2]) || 1;
-      const lLen = Math.hypot(lB[0] - lA[0], lB[1] - lA[1], lB[2] - lA[2]) || 1;
-      const wrapDot = ((fB[0] - fA[0]) * (lB[0] - lA[0]) + (fB[1] - fA[1]) * (lB[1] - lA[1]) + (fB[2] - fA[2]) * (lB[2] - lA[2])) / (fLen * lLen);
-      if (wrapDot >= 0.985) {
-        runs[0] = lastRun.slice(0, -1).concat(firstRun);
-        runs.pop();
+    const decomposed = decomposePolylineToLinesAndArcs(orderedPts, isClosed, {
+      minLineLength,
+      minRadius: minCircleRadius,
+      planarTol: Math.max(1e-3, radiusScale * 2e-3),
+      radialTol: Math.max(1e-3, radiusScale * 2e-3)
+    });
+    for (let d = 0; d < decomposed.length; d++) {
+      const feat = decomposed[d];
+      if (feat.type === 'arc') {
+        feat.isFullCircle = false;
+        feat.isHole = false;
       }
-    }
-
-    for (let r = 0; r < runs.length; r++) {
-      const run = runs[r];
-      const p1 = nodes[run[0]].pt;
-      const p2 = nodes[run[run.length - 1]].pt;
-      const totalLen = Math.hypot(p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]);
-      if (totalLen >= minLineLength) {
-        const pts = new Float32Array(run.length * 3);
-        for (let c = 0; c < run.length; c++) {
-          const pt = nodes[run[c]].pt;
-          pts[c * 3] = pt[0];
-          pts[c * 3 + 1] = pt[1];
-          pts[c * 3 + 2] = pt[2];
-        }
-        features.push({
-          type: 'line',
-          length: totalLen,
-          start: p1,
-          end: p2,
-          midpoint: [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5, (p1[2] + p2[2]) * 0.5],
-          points: pts
-        });
-      }
+      features.push(feat);
     }
   }
 
@@ -749,10 +712,9 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
   const vy = az * ux - ax * uz;
   const vz = ax * uy - ay * ux;
 
-  // 3. Project ALL face vertices onto (u, v) and run Centered Kåsa least-squares circle fit
+  // 3. Project ALL face vertices onto (u, v) and run centered Taubin 2D circle fit
   const pu = new Float64Array(vCount);
   const pv = new Float64Array(vCount);
-  let meanU = 0, meanV = 0;
   let minH = Infinity, maxH = -Infinity;
 
   for (let i = 0; i < vCount; i++) {
@@ -761,35 +723,15 @@ export function detectFaceCylinder(posArray, normArray, idxArray, first, last, m
     const v = p[0] * vx + p[1] * vy + p[2] * vz;
     const h = p[0] * ax + p[1] * ay + p[2] * az;
     pu[i] = u; pv[i] = v;
-    meanU += u; meanV += v;
     if (h < minH) minH = h;
     if (h > maxH) maxH = h;
   }
-  meanU /= vCount;
-  meanV /= vCount;
 
-  let Suu = 0, Svv = 0, Suv = 0, Suz = 0, Svz = 0;
-  for (let i = 0; i < vCount; i++) {
-    const du = pu[i] - meanU;
-    const dv = pv[i] - meanV;
-    const z2 = du * du + dv * dv;
-    Suu += du * du;
-    Svv += dv * dv;
-    Suv += du * dv;
-    Suz += du * z2;
-    Svz += dv * z2;
-  }
-  const det = Suu * Svv - Suv * Suv;
-  if (det < 1e-10) return null;
-
-  const cu = meanU + (Svv * Suz - Suv * Svz) / (2.0 * det);
-  const cv = meanV + (Suu * Svz - Suv * Suz) / (2.0 * det);
-
-  let sumR = 0;
-  for (let i = 0; i < vCount; i++) {
-    sumR += Math.hypot(pu[i] - cu, pv[i] - cv);
-  }
-  const R = sumR / vCount;
+  const fit = fitCircleTaubin2D(pu, pv);
+  if (!fit) return null;
+  const cu = fit.cU;
+  const cv = fit.cV;
+  const R = fit.radius;
   if (R < minRadius || R > maxRadius) return null;
 
   // 4. Verify radial fit, angular sweep, and determine isHole via radial normal alignment
@@ -1281,10 +1223,31 @@ export function processOcctResult(result, format, data, startTime) {
               surfaceType,
               cylinder: cylData
             };
+            if (surfaceType === 'plane') {
+              let avgNx = 0, avgNy = 0, avgNz = 0;
+              const startT = Math.max(0, bf.first | 0);
+              const endT = Math.min(numTriangles - 1, bf.last | 0);
+              for (let t = startT; t <= endT; t++) {
+                const tnx = triNormals[t * 3];
+                const tny = triNormals[t * 3 + 1];
+                const tnz = triNormals[t * 3 + 2];
+                if (tnx * tnx + tny * tny + tnz * tnz >= 0.25) {
+                  avgNx += tnx;
+                  avgNy += tny;
+                  avgNz += tnz;
+                }
+              }
+              const nLen = Math.hypot(avgNx, avgNy, avgNz);
+              if (nLen > 1e-6) {
+                summary.normal = [avgNx / nLen, avgNy / nLen, avgNz / nLen];
+              }
+            }
             if (sphData) summary.sphere = sphData;
             if (coneData) summary.cone = coneData;
             brepFaceSummaries.push(summary);
           }
+
+          detectPlanarChamfers(brepFaceSummaries, posArray, idxArray, triToFace, edgeTable, modelRadius);
         }
       }
 

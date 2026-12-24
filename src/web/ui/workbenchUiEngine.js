@@ -23,6 +23,7 @@ import { renderCadIcon } from './cadIcons.js';
 
 const PREFS_KEY = 'quicklook_cad_prefs_v1';
 const LEGACY_THEME_KEY = 'quicklook_stp_theme';
+const INPUT_MODE_STORAGE_KEY = 'stepviewer_input_mode';
 
 const DRAWER_MIN_WIDTH_PX = 320;
 const DRAWER_MAX_WIDTH_PX = 480;
@@ -48,6 +49,7 @@ const DISPLAY_MODE_LABELS = Object.freeze({
 
 const MATCAP_PRESET_IDS = ['industrial_clay', 'red_wax', 'chrome_inspect', 'studio_ceramic'];
 const ORBIT_MODES = ['free', 'turntable'];
+const INPUT_MODES = ['mouse', 'trackpad'];
 const UP_AXIS_MODES = ['auto', 'Y', 'Z', 'X'];
 const EDGE_STYLE_MODES = ['auto', 'dark', 'light', 'subtle'];
 
@@ -110,6 +112,9 @@ export function createWorkbenchUI(deps = {}) {
   let activeRealViewEnvRot = 0;
   let activeRealViewFloorBlur = 0.35;
   let activeRealViewFloorRefl = 0.40;
+  let isRealViewActiveState = false;
+  /** @type {'mouse'|'trackpad'} */
+  let activeInputMode = 'mouse';
   /** @type {THREE.Group | null} */
   let bboxHelperGroup = null;
   let isApplyingSavedPrefs = false;
@@ -289,6 +294,7 @@ export function createWorkbenchUI(deps = {}) {
       viewCubeVisible: true,
       triadVisible: true,
       orbitMode: 'free',
+      inputMode: 'mouse',
       upAxisMode: 'auto',
       edgeStyle: 'auto',
       drawerWidthPx: DRAWER_DEFAULT_WIDTH_PX,
@@ -306,9 +312,15 @@ export function createWorkbenchUI(deps = {}) {
       const raw = storage ? storage.getItem(PREFS_KEY) : null;
       const parsed = raw ? JSON.parse(raw) : {};
       let fallbackTheme = 'dark';
+      let persistedInputMode = defaults.inputMode;
       if (storage) {
         const legacyTheme = storage.getItem(LEGACY_THEME_KEY);
         if (legacyTheme === 'light' || legacyTheme === 'dark') fallbackTheme = legacyTheme;
+        const storedInput = String(storage.getItem(INPUT_MODE_STORAGE_KEY) || '').toLowerCase();
+        if (INPUT_MODES.includes(storedInput)) persistedInputMode = storedInput;
+        else if (INPUT_MODES.includes(parsed.inputMode)) persistedInputMode = parsed.inputMode;
+      } else if (INPUT_MODES.includes(parsed.inputMode)) {
+        persistedInputMode = parsed.inputMode;
       }
       const rvScene = typeof parsed.realViewScene === 'string' && Object.prototype.hasOwnProperty.call(REALVIEW_SCENE_LABELS, parsed.realViewScene)
         ? parsed.realViewScene
@@ -328,6 +340,7 @@ export function createWorkbenchUI(deps = {}) {
         viewCubeVisible: typeof parsed.viewCubeVisible === 'boolean' ? parsed.viewCubeVisible : defaults.viewCubeVisible,
         triadVisible: typeof parsed.triadVisible === 'boolean' ? parsed.triadVisible : defaults.triadVisible,
         orbitMode: ORBIT_MODES.includes(parsed.orbitMode) ? parsed.orbitMode : defaults.orbitMode,
+        inputMode: persistedInputMode,
         upAxisMode: UP_AXIS_MODES.includes(parsed.upAxisMode) ? parsed.upAxisMode : defaults.upAxisMode,
         edgeStyle: EDGE_STYLE_MODES.includes(parsed.edgeStyle) ? parsed.edgeStyle : defaults.edgeStyle,
         drawerWidthPx: parsed.drawerWidthPx !== undefined ? clampDrawerWidth(parsed.drawerWidthPx) : defaults.drawerWidthPx,
@@ -545,10 +558,8 @@ export function createWorkbenchUI(deps = {}) {
   function positionRealViewPopover() {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
     const popover = document.getElementById('realview-studio-popover');
-    const btnMenu = document.getElementById('btn-realview-menu');
-    const btnRv = document.getElementById('btn-realview');
+    const anchor = document.getElementById('btn-realview');
     if (!popover || !popover.classList?.contains('open')) return;
-    const anchor = (btnMenu && btnMenu.getBoundingClientRect?.().width > 0) ? btnMenu : btnRv;
     if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return;
     const rect = anchor.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
@@ -606,7 +617,7 @@ export function createWorkbenchUI(deps = {}) {
   function setRealViewPopoverOpen(isOpen) {
     if (typeof document === 'undefined') return false;
     const popover = document.getElementById('realview-studio-popover');
-    const btnMenu = document.getElementById('btn-realview-menu');
+    const btnRv = document.getElementById('btn-realview');
     if (!popover) return false;
     const next = Boolean(isOpen);
     if (next) {
@@ -616,8 +627,7 @@ export function createWorkbenchUI(deps = {}) {
     }
     popover.classList?.toggle('open', next);
     popover.setAttribute?.('aria-hidden', next ? 'false' : 'true');
-    btnMenu?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
-    btnMenu?.classList?.toggle('active', next);
+    btnRv?.setAttribute?.('aria-expanded', next ? 'true' : 'false');
     if (next) positionRealViewPopover();
     return next;
   }
@@ -641,8 +651,7 @@ export function createWorkbenchUI(deps = {}) {
       if (rvPop?.classList?.contains('open')) {
         rvPop.classList.remove('open');
         rvPop.setAttribute?.('aria-hidden', 'true');
-        document.getElementById('btn-realview-menu')?.setAttribute?.('aria-expanded', 'false');
-        document.getElementById('btn-realview-menu')?.classList?.remove('active');
+        document.getElementById('btn-realview')?.setAttribute?.('aria-expanded', 'false');
       }
     }
     popover.classList?.toggle('open', next);
@@ -668,7 +677,6 @@ export function createWorkbenchUI(deps = {}) {
     'btn-explode',
     'btn-section',
     'btn-autorotate',
-    'btn-realview-menu',
     'btn-realview',
     'btn-wireframe',
     'btn-edges',
@@ -1133,6 +1141,26 @@ export function createWorkbenchUI(deps = {}) {
     setChk('chk-view-cube', store.get('viewCubeVisible') !== false);
     setChk('chk-view-triad', store.get('triadVisible') !== false);
 
+    const inputMode = INPUT_MODES.includes(String(store.get('inputMode') || activeInputMode))
+      ? String(store.get('inputMode') || activeInputMode)
+      : 'mouse';
+    document.querySelectorAll?.('[data-input-mode]').forEach((b) => {
+      const el = /** @type {HTMLElement} */ (b);
+      const active = (el.dataset?.inputMode || el.getAttribute?.('data-input-mode')) === inputMode;
+      el.classList?.toggle('active', active);
+      el.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    });
+    const btnMouse = document.getElementById('btn-input-mouse');
+    const btnTrackpad = document.getElementById('btn-input-trackpad');
+    if (btnMouse) {
+      btnMouse.classList?.toggle('active', inputMode === 'mouse');
+      btnMouse.setAttribute?.('aria-pressed', inputMode === 'mouse' ? 'true' : 'false');
+    }
+    if (btnTrackpad) {
+      btnTrackpad.classList?.toggle('active', inputMode === 'trackpad');
+      btnTrackpad.setAttribute?.('aria-pressed', inputMode === 'trackpad' ? 'true' : 'false');
+    }
+
     const orbitMode = String(store.get('orbitMode') || 'free');
     document.querySelectorAll?.('[data-orbit-mode]').forEach((b) => {
       const el = /** @type {HTMLElement} */ (b);
@@ -1267,6 +1295,120 @@ export function createWorkbenchUI(deps = {}) {
     syncViewControlsUi();
     if (!(options && options.silent)) toast(`Axis Triad: ${next ? 'ON' : 'OFF'}`);
     return next;
+  }
+
+  /** @param {'mouse'|'trackpad'} mode */
+  function syncInputModeHintsUi(mode) {
+    if (typeof document === 'undefined') return;
+    const itemsEl = document.getElementById('hints-bar-items');
+    if (!itemsEl) return;
+    const prevClear = document.getElementById('hint-measure-clear');
+    const clearDisplay = prevClear?.style?.display || 'none';
+    const isTrackpad = mode === 'trackpad';
+    const baseText = isTrackpad
+      ? '<span>2-Finger: Rotate</span><span class="hint-sep">|</span>' +
+        '<span>Left-Drag: Pan</span><span class="hint-sep">|</span>' +
+        '<span>Pinch: Zoom</span><span class="hint-sep">|</span>' +
+        '<span class="hint-drawer-compact">Right: Menu</span>'
+      : '<span>Left: Pan</span><span class="hint-sep">|</span>' +
+        '<span>Middle / Alt+Drag: Rotate</span><span class="hint-sep">|</span>' +
+        '<span class="hint-drawer-compact">Right: Menu</span><span class="hint-sep hint-drawer-compact">|</span>' +
+        '<span>Pinch / Wheel: Zoom</span>';
+    itemsEl.innerHTML =
+      baseText +
+      `<span id="hint-measure-clear" class="hint-measure-active" style="display: ${clearDisplay};">` +
+      `<span class="hint-sep">|</span><span class="hint-key-accent">[C] Clear Measure</span></span>`;
+  }
+
+  /** @param {'mouse'|'trackpad'|string} mode @param {{ silent?: boolean }} [options] */
+  function setInputModeState(mode, options) {
+    const next = /** @type {'mouse'|'trackpad'} */ (String(mode || '').toLowerCase() === 'trackpad' ? 'trackpad' : 'mouse');
+    activeInputMode = next;
+    if (typeof deps.setInputMode === 'function') {
+      deps.setInputMode(next);
+    } else {
+      getRendererCore()?.orbitController?.setInputMode?.(next);
+    }
+    if (store.get('inputMode') !== next) store.set('inputMode', next);
+    if (!isApplyingSavedPrefs) {
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage) {
+          localStorage.setItem(INPUT_MODE_STORAGE_KEY, next);
+        }
+      } catch (_) {
+        // ignore restricted storage
+      }
+      savePreferences({ inputMode: next });
+    }
+    syncInputModeHintsUi(next);
+    syncViewControlsUi();
+    if (!(options && options.silent)) {
+      toast(next === 'trackpad'
+        ? 'Input Mode: Trackpad (2-Finger Rotate, Pinch Zoom)'
+        : 'Input Mode: Mouse (Middle/Alt+Drag Rotate, Left Pan)');
+    }
+    return next;
+  }
+
+  function getRealViewActiveState() {
+    const rv = getRealView();
+    if (rv && typeof rv.isActive === 'function') {
+      return Boolean(rv.isActive());
+    }
+    return isRealViewActiveState;
+  }
+
+  /** @param {boolean} [forceState] */
+  function syncRealViewStateUi(forceState) {
+    const active = typeof forceState === 'boolean' ? forceState : getRealViewActiveState();
+    isRealViewActiveState = active;
+    if (typeof document === 'undefined') return active;
+    const btnRv = document.getElementById('btn-realview');
+    if (btnRv) {
+      btnRv.classList?.toggle('active', active);
+      btnRv.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+    }
+    const masterBtn = document.getElementById('btn-realview-master-toggle');
+    if (masterBtn) {
+      masterBtn.classList?.toggle('active', active);
+      masterBtn.setAttribute?.('aria-checked', active ? 'true' : 'false');
+      masterBtn.textContent = active ? 'ON' : 'OFF';
+    }
+    return active;
+  }
+
+  /** @param {string} sceneId */
+  function syncRealViewSlidersFromEngine(sceneId) {
+    const rv = /** @type {any} */ (getRealView());
+    const preset = rv?.REALVIEW_SCENE_PRESETS?.[sceneId] || null;
+    const blur = typeof rv?.getFloorBlur === 'function'
+      ? Number(rv.getFloorBlur())
+      : (preset && isFinite(Number(preset.floorBlur)) ? Number(preset.floorBlur) : NaN);
+    const refl = typeof rv?.getFloorReflectivity === 'function'
+      ? Number(rv.getFloorReflectivity())
+      : (preset && isFinite(Number(preset.reflectivity)) ? Number(preset.reflectivity) : NaN);
+    if (isFinite(blur)) {
+      const clampedBlur = Math.max(0, Math.min(1, blur));
+      activeRealViewFloorBlur = clampedBlur;
+      if (typeof document !== 'undefined') {
+        const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('rv-floor-blur-slider'));
+        if (slider) slider.value = String(clampedBlur);
+        const out = document.getElementById('rv-floor-blur-val');
+        if (out) out.textContent = `${Math.round(clampedBlur * 100)}%`;
+      }
+      savePreferences({ realViewFloorBlur: clampedBlur });
+    }
+    if (isFinite(refl)) {
+      const clampedRefl = Math.max(0, Math.min(1, refl));
+      activeRealViewFloorRefl = clampedRefl;
+      if (typeof document !== 'undefined') {
+        const slider = /** @type {HTMLInputElement | null} */ (document.getElementById('rv-floor-refl-slider'));
+        if (slider) slider.value = String(clampedRefl);
+        const out = document.getElementById('rv-floor-refl-val');
+        if (out) out.textContent = `${Math.round(clampedRefl * 100)}%`;
+      }
+      savePreferences({ realViewFloorReflectivity: clampedRefl });
+    }
   }
 
   /** @param {'free'|'turntable'} mode @param {{ silent?: boolean }} [options] */
@@ -1627,6 +1769,8 @@ export function createWorkbenchUI(deps = {}) {
       { id: 'scene-clean-hud', category: 'Scene & View Controls', label: 'Toggle Clean Presentation Mode', shortcut: 'H', action: () => toggleCleanHudMode() },
       { id: 'scene-orbit-free', category: 'Scene & View Controls', label: 'Orbit Mode: Free CAD', shortcut: '', action: () => setOrbitModeState('free') },
       { id: 'scene-orbit-turntable', category: 'Scene & View Controls', label: 'Orbit Mode: Turntable', shortcut: '', action: () => setOrbitModeState('turntable') },
+      { id: 'input-mode-mouse', category: 'Scene & View Controls', label: 'Input Mode: Mouse (Default)', shortcut: '', action: () => setInputModeState('mouse') },
+      { id: 'input-mode-trackpad', category: 'Scene & View Controls', label: 'Input Mode: Trackpad (2-Finger Orbit)', shortcut: '', action: () => setInputModeState('trackpad') },
 
       { id: 'tool-drawer', category: 'Workbench Tools', label: 'Toggle Inspector Drawer', shortcut: 'Tab', action: () => toggleDrawer(activeTab || 'tree') },
       { id: 'tool-tree', category: 'Workbench Tools', label: 'Open Model & Assembly Tree', shortcut: 'T', action: () => openDrawer('tree') },
@@ -2312,6 +2456,10 @@ export function createWorkbenchUI(deps = {}) {
       btnMeasPill.setAttribute?.('aria-pressed', isMeasOn ? 'true' : 'false');
       btnMeasPill.textContent = isMeasOn ? 'Measure: ON' : 'Measure: OFF';
     }
+    const chkMeas = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-measure-active'));
+    if (chkMeas) chkMeas.checked = isMeasOn;
+    const chkSec = /** @type {HTMLInputElement | null} */ (document.getElementById('chk-section-active'));
+    if (chkSec) chkSec.checked = isSecOn;
 
     const dotStates = {
       tree: isExplodeOn || isIsolated,
@@ -2766,6 +2914,43 @@ export function createWorkbenchUI(deps = {}) {
     syncToolActiveStateUi();
   }
 
+  /** @param {'measure'|'section'} tabName */
+  function triggerShortcutTabAndTool(tabName) {
+    if (tabName === 'measure') {
+      const isOn = Boolean(store.get('isMeasureActive'));
+      if (!isOn) {
+        openDrawer('measure');
+        userPausedMeasure = false;
+        getMeasureEngine()?.toggleMeasureMode?.(true);
+        if (!store.get('isMeasureActive')) store.set('isMeasureActive', true);
+      } else if (!isDrawerOpen || activeTab !== 'measure') {
+        openDrawer('measure');
+      } else {
+        getMeasureEngine()?.toggleMeasureMode?.(false);
+        if (store.get('isMeasureActive')) store.set('isMeasureActive', false);
+        userPausedMeasure = true;
+      }
+      syncToolActiveStateUi();
+      return;
+    }
+    if (tabName === 'section') {
+      const isOn = Boolean(store.get('isSectionActive'));
+      if (!isOn) {
+        openDrawer('section');
+        userPausedSection = false;
+        getSectionEngine()?.toggleSectionView?.(true);
+        if (!store.get('isSectionActive')) store.set('isSectionActive', true);
+      } else if (!isDrawerOpen || activeTab !== 'section') {
+        openDrawer('section');
+      } else {
+        getSectionEngine()?.toggleSectionView?.(false);
+        if (store.get('isSectionActive')) store.set('isSectionActive', false);
+        userPausedSection = true;
+      }
+      syncToolActiveStateUi();
+    }
+  }
+
   function toggleDrawer(tabName = 'tree') {
     if (isDrawerOpen && activeTab === tabName) closeDrawer();
     else openDrawer(tabName);
@@ -2891,10 +3076,14 @@ export function createWorkbenchUI(deps = {}) {
   /** @param {string} sceneId @param {{ silent?: boolean }} [options] */
   function selectRealViewScene(sceneId, options) {
     const normalized = String(sceneId || 'industrial_dark').trim().toLowerCase();
-    getRealView()?.setRealViewScene?.(normalized, { enableRealView: !(options && options.silent) });
+    const enable = !(options && options.silent);
+    const rv = getRealView();
+    rv?.setRealViewScene?.(normalized, { enableRealView: enable });
     syncRealViewSceneUi(normalized);
-    if (!(options && options.silent)) {
-      document.getElementById('btn-realview')?.classList?.add('active');
+    if (enable) {
+      isRealViewActiveState = true;
+      syncRealViewStateUi(true);
+      syncRealViewSlidersFromEngine(normalized);
       toast(`RealView Studio: ${(/** @type {Record<string, string>} */ (REALVIEW_SCENE_LABELS))[normalized] || normalized}`);
     }
     savePreferences({ realViewScene: normalized });
@@ -3218,29 +3407,57 @@ export function createWorkbenchUI(deps = {}) {
   function setupRealViewAndUnitPopovers() {
     if (typeof document === 'undefined') return;
 
-    // RealView button & popover
+    const toggleRealViewQuick = () => {
+      const rv = getRealView();
+      const targetNext = !getRealViewActiveState();
+      const res = rv && typeof rv.toggleRealViewMode === 'function'
+        ? rv.toggleRealViewMode(targetNext)
+        : targetNext;
+      const active = typeof res === 'boolean' ? res : targetNext;
+      syncRealViewStateUi(active);
+      toast(active ? 'RealView Studio: ON (PBR Reflections & Shadows)' : 'RealView Studio: OFF');
+      return active;
+    };
+
+    // Unified single RealView button (Option A: OFF -> ON + open popover; ON -> toggle popover; Shift/Right-Click -> quick toggle)
     const btnRealView = /** @type {any} */ (document.getElementById('btn-realview'));
     if (btnRealView && !btnRealView._v4Bound) {
       btnRealView._v4Bound = true;
-      btnRealView.addEventListener('click', () => {
-        const rv = getRealView();
-        if (rv && typeof rv.toggleRealViewMode === 'function') {
-          const active = rv.toggleRealViewMode();
-          btnRealView.classList?.toggle('active', Boolean(active));
-          btnRealView.setAttribute?.('aria-pressed', active ? 'true' : 'false');
-          toast(active ? 'RealView Studio: ON (PBR Reflections & Shadows)' : 'RealView Studio: OFF');
+      btnRealView.addEventListener('click', (/** @type {any} */ e) => {
+        e?.stopPropagation?.();
+        if (e?.shiftKey) {
+          e?.preventDefault?.();
+          setRealViewPopoverOpen(false);
+          toggleRealViewQuick();
+          return;
         }
+        const pop = document.getElementById('realview-studio-popover');
+        const isPopOpen = Boolean(pop?.classList?.contains('open'));
+        if (!getRealViewActiveState()) {
+          const rv = getRealView();
+          const res = rv && typeof rv.toggleRealViewMode === 'function' ? rv.toggleRealViewMode(true) : true;
+          const active = typeof res === 'boolean' ? res : true;
+          syncRealViewStateUi(active);
+          setRealViewPopoverOpen(true);
+          if (active) toast('RealView Studio: ON (PBR Reflections & Shadows)');
+        } else {
+          setRealViewPopoverOpen(!isPopOpen);
+        }
+      });
+      btnRealView.addEventListener('contextmenu', (/** @type {any} */ e) => {
+        e?.preventDefault?.();
+        e?.stopPropagation?.();
+        setRealViewPopoverOpen(false);
+        toggleRealViewQuick();
       });
     }
 
-    const btnRvMenu = /** @type {any} */ (document.getElementById('btn-realview-menu'));
-    if (btnRvMenu && !btnRvMenu._v4Bound) {
-      btnRvMenu._v4Bound = true;
-      btnRvMenu.addEventListener('click', (/** @type {any} */ e) => {
+    const btnRvMaster = /** @type {any} */ (document.getElementById('btn-realview-master-toggle'));
+    if (btnRvMaster && !btnRvMaster._v4Bound) {
+      btnRvMaster._v4Bound = true;
+      btnRvMaster.addEventListener('click', (/** @type {any} */ e) => {
         e?.stopPropagation?.();
-        const pop = document.getElementById('realview-studio-popover');
-        const isOpen = pop?.classList?.contains('open') || false;
-        setRealViewPopoverOpen(!isOpen);
+        toggleRealViewQuick();
       });
     }
 
@@ -3332,9 +3549,9 @@ export function createWorkbenchUI(deps = {}) {
         rvPop?.classList?.contains('open') &&
         target &&
         target !== rvPop &&
-        target !== btnRvMenu &&
+        target !== btnRealView &&
         !rvPop.contains?.(target) &&
-        !btnRvMenu?.contains?.(target)
+        !btnRealView?.contains?.(target)
       ) {
         setRealViewPopoverOpen(false);
       }
@@ -3406,6 +3623,8 @@ export function createWorkbenchUI(deps = {}) {
     };
 
     bindIdList([
+      ['btn-input-mouse', () => setInputModeState('mouse')],
+      ['btn-input-trackpad', () => setInputModeState('trackpad')],
       ['btn-orbit-free', () => setOrbitModeState('free')],
       ['btn-orbit-turntable', () => setOrbitModeState('turntable')],
       ['btn-up-axis-auto', () => setUpAxisModeState('auto')],
@@ -4000,10 +4219,10 @@ export function createWorkbenchUI(deps = {}) {
           toggleDrawer('tree');
           return;
         case 'KeyM':
-          toggleDrawer('measure');
+          triggerShortcutTabAndTool('measure');
           return;
         case 'KeyS':
-          toggleDrawer('section');
+          triggerShortcutTabAndTool('section');
           return;
         case 'KeyP':
           toggleDrawer('mass');
@@ -4080,10 +4299,10 @@ export function createWorkbenchUI(deps = {}) {
           toggleDrawer('tree');
           break;
         case 'm':
-          toggleDrawer('measure');
+          triggerShortcutTabAndTool('measure');
           break;
         case 's':
-          toggleDrawer('section');
+          triggerShortcutTabAndTool('section');
           break;
         case 'p':
           toggleDrawer('mass');
@@ -4239,6 +4458,7 @@ export function createWorkbenchUI(deps = {}) {
       setViewCubeVisibleState(prefs.viewCubeVisible, { silent: true });
       setTriadVisibleState(prefs.triadVisible, { silent: true });
       setOrbitModeState(/** @type {'free'|'turntable'} */ (prefs.orbitMode), { silent: true });
+      setInputModeState(/** @type {'mouse'|'trackpad'} */ (prefs.inputMode), { silent: true });
       setUpAxisModeState(/** @type {'auto'|'Y'|'Z'|'X'} */ (prefs.upAxisMode), { silent: true });
       setEdgeStyleState(/** @type {'auto'|'dark'|'light'|'subtle'} */ (prefs.edgeStyle), { silent: true });
       setMatcapPresetState(prefs.matcapPreset, { silent: true, keepDisplayMode: true });
@@ -4377,6 +4597,9 @@ export function createWorkbenchUI(deps = {}) {
     setViewCubeVisibleState,
     setTriadVisibleState,
     setOrbitModeState,
+    setInputModeState,
+    syncRealViewStateUi,
+    triggerShortcutTabAndTool,
     setUpAxisModeState,
     toggleUpAxisFlipState,
     setEdgeStyleState,

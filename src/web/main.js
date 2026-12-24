@@ -552,7 +552,11 @@ export function bootstrapCadStudio() {
       }
       return rendererCore.setGridVisible(next);
     },
-    toggleRealView: () => rendererCore.realViewEngine.toggleRealViewMode(),
+    toggleRealView: () => {
+      const next = rendererCore.realViewEngine.toggleRealViewMode();
+      workbenchUi?.syncRealViewStateUi?.(Boolean(next));
+      return next;
+    },
     switchUpAxisCycle: () => {
       const cur = String(rendererCore.upAxisController.getEffectiveAxisId() || cadStore.get('effectiveUpAxis') || 'Y');
       const next = cur.endsWith('Z') ? 'Y' : 'Z';
@@ -617,6 +621,7 @@ export function bootstrapCadStudio() {
     setOriginAxesVisible: (v) => rendererCore.setOriginAxesVisible(v),
     setEdgeStyle: (s) => rendererCore.setEdgeStyle(s),
     setOrbitMode: (m) => rendererCore.orbitController?.setOrbitMode?.(m),
+    setInputMode: (m) => rendererCore.orbitController?.setInputMode?.(m),
     setUpAxisMode: (m) => rendererCore.upAxisController.setMode(m),
     toggleUpAxisFlip: () => rendererCore.upAxisController.toggleFlip(),
     setMatcapPreset: (p) => rendererCore.displayModes.setMatcapPreset(p),

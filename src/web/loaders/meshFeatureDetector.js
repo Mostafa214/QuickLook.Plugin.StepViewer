@@ -11,11 +11,17 @@
  * - Scales geometric tolerances proportionally to the mesh bounding radius
  */
 import { weldMeshVertices, buildEdgeTable } from '../core/meshTopology.js';
+import {
+  fitCircleTaubin2D,
+  decomposePolylineToLinesAndArcs,
+  detectPlanarChamfers
+} from '../core/arcFeatureFitter.js';
 
 const DEFAULT_INV_TOL = 1000;
 const CREASE_COS_THRESHOLD = 0.9063077870366499; // cos(25 deg)
+const SMOOTH_PATCH_COS_THRESHOLD = CREASE_COS_THRESHOLD;
+const PLANAR_FIRST_COS_THRESHOLD = 0.9992; // cos(2.29 deg) for planar-first pre-segmentation
 const COPLANAR_COS_THRESHOLD = 0.999; // cos(2.5 deg)
-const COLLINEAR_COS_THRESHOLD = 0.999; // cos(2.5 deg) for merging straight crease chains
 const MAX_RADIAL_RESIDUAL_RATIO = 0.035;
 const MIN_LOOP_VERTICES = 12;
 const MAX_CHORD_TURN_COS = 0.766044443118978; // cos(40 deg)
@@ -554,7 +560,7 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
       const vz = ax * uy - ay * ux;
 
       const cx0 = centroid[0], cy0 = centroid[1], cz0 = centroid[2];
-      let meanU = 0, meanV = 0, minAx = Infinity, maxAx = -Infinity;
+      let minAx = Infinity, maxAx = -Infinity;
       let vCount = 0;
       const uSamples = [];
       const vSamples = [];
@@ -577,96 +583,67 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
           if (pa > maxAx) maxAx = pa;
           uSamples.push(pu);
           vSamples.push(pv);
-          meanU += pu;
-          meanV += pv;
           vCount++;
         }
       }
 
       if (vCount >= 6) {
-        meanU /= vCount;
-        meanV /= vCount;
-        let Suu = 0, Svv = 0, Suv = 0, Suz = 0, Svz = 0;
-        for (let i = 0; i < vCount; i++) {
-          const du = uSamples[i] - meanU;
-          const dv = vSamples[i] - meanV;
-          const z2 = du * du + dv * dv;
-          Suu += du * du;
-          Svv += dv * dv;
-          Suv += du * dv;
-          Suz += du * z2;
-          Svz += dv * z2;
-        }
-        const det = Suu * Svv - Suv * Suv;
-        if (det > 1e-10) {
-          const uOff = (Svv * Suz - Suv * Svz) / (2.0 * det);
-          const vOff = (Suu * Svz - Suv * Suz) / (2.0 * det);
-          const cU = meanU + uOff;
-          const cV = meanV + vOff;
-
-          let sumR = 0;
-          for (let i = 0; i < vCount; i++) {
-            sumR += Math.hypot(uSamples[i] - cU, vSamples[i] - cV);
-          }
-          const R = sumR / vCount;
+        const fit = fitCircleTaubin2D(uSamples, vSamples);
+        if (fit) {
+          const cU = fit.cU;
+          const cV = fit.cV;
+          const R = fit.radius;
           const depth = maxAx - minAx;
+          const maxResTol = Math.min(0.04 * R, Math.max(0.4, 0.015 * R));
 
-          if (R >= minCircleRadius && depth > 1e-3) {
-            let maxRes = 0;
-            for (let i = 0; i < vCount; i++) {
-              const rr = Math.abs(Math.hypot(uSamples[i] - cU, vSamples[i] - cV) - R);
-              if (rr > maxRes) maxRes = rr;
+          if (R >= minCircleRadius && depth > 1e-3 && fit.maxError <= maxResTol) {
+            const midAx = 0.5 * (minAx + maxAx);
+            const cylCenter = [
+              cx0 + cU * ux + cV * vx + midAx * ax,
+              cy0 + cU * uy + cV * vy + midAx * ay,
+              cz0 + cU * uz + cV * vz + midAx * az
+            ];
+
+            let radAlignSum = 0;
+            let badNorms = 0;
+            let checkedFaces = 0;
+            for (let i = 0; i < compLen; i += stride) {
+              const t = comp[i];
+              const iv0 = triIndices[t * 3] * 3;
+              const iv1 = triIndices[t * 3 + 1] * 3;
+              const iv2 = triIndices[t * 3 + 2] * 3;
+              const tx = (uniquePositions[iv0] + uniquePositions[iv1] + uniquePositions[iv2]) / 3.0 - cylCenter[0];
+              const ty = (uniquePositions[iv0 + 1] + uniquePositions[iv1 + 1] + uniquePositions[iv2 + 1]) / 3.0 - cylCenter[1];
+              const tz = (uniquePositions[iv0 + 2] + uniquePositions[iv1 + 2] + uniquePositions[iv2 + 2]) / 3.0 - cylCenter[2];
+              const tp = tx * ax + ty * ay + tz * az;
+              const rvx = tx - tp * ax, rvy = ty - tp * ay, rvz = tz - tp * az;
+              const rvLen = Math.hypot(rvx, rvy, rvz);
+              if (rvLen < 1e-9) continue;
+              const align = (faceNormals[t * 3] * rvx + faceNormals[t * 3 + 1] * rvy + faceNormals[t * 3 + 2] * rvz) / rvLen;
+              if (Math.abs(align) < 0.92) badNorms++;
+              radAlignSum += align * faceAreas[t];
+              checkedFaces++;
             }
-            const maxResTol = Math.min(0.04 * R, Math.max(0.4, 0.015 * R));
-            if (maxRes <= maxResTol) {
-              const midAx = 0.5 * (minAx + maxAx);
-              const cylCenter = [
-                cx0 + cU * ux + cV * vx + midAx * ax,
-                cy0 + cU * uy + cV * vy + midAx * ay,
-                cz0 + cU * uz + cV * vz + midAx * az
-              ];
 
-              let radAlignSum = 0;
-              let badNorms = 0;
-              let checkedFaces = 0;
-              for (let i = 0; i < compLen; i += stride) {
-                const t = comp[i];
-                const iv0 = triIndices[t * 3] * 3;
-                const iv1 = triIndices[t * 3 + 1] * 3;
-                const iv2 = triIndices[t * 3 + 2] * 3;
-                const tx = (uniquePositions[iv0] + uniquePositions[iv1] + uniquePositions[iv2]) / 3.0 - cylCenter[0];
-                const ty = (uniquePositions[iv0 + 1] + uniquePositions[iv1 + 1] + uniquePositions[iv2 + 1]) / 3.0 - cylCenter[1];
-                const tz = (uniquePositions[iv0 + 2] + uniquePositions[iv1 + 2] + uniquePositions[iv2 + 2]) / 3.0 - cylCenter[2];
-                const tp = tx * ax + ty * ay + tz * az;
-                const rvx = tx - tp * ax, rvy = ty - tp * ay, rvz = tz - tp * az;
-                const rvLen = Math.hypot(rvx, rvy, rvz);
-                if (rvLen < 1e-9) continue;
-                const align = (faceNormals[t * 3] * rvx + faceNormals[t * 3 + 1] * rvy + faceNormals[t * 3 + 2] * rvz) / rvLen;
-                if (Math.abs(align) < 0.92) badNorms++;
-                radAlignSum += align * faceAreas[t];
-                checkedFaces++;
-              }
-
-              if (checkedFaces > 0 && badNorms <= checkedFaces * 0.05) {
-                const arcSpanDeg = computeAngularSweepDeg(uSamples, vSamples, cU, cV);
-                const isHole = radAlignSum < 0;
-                const isFullCircle = arcSpanDeg >= FULL_CIRCLE_MIN_SWEEP_DEG;
-                const featureKind = isFullCircle ? (isHole ? 'hole' : 'cylinder') : (isHole ? 'concave_arc' : 'convex_arc');
-                return {
-                  surfaceType: 'cylinder',
-                  cylinder: {
-                    center: cylCenter,
-                    axis: [ax, ay, az],
-                    radius: R,
-                    diameter: R * 2.0,
-                    depth,
-                    isHole,
-                    arcSpanDeg,
-                    isFullCircle,
-                    featureKind
-                  }
-                };
-              }
+            if (checkedFaces > 0 && badNorms <= checkedFaces * 0.05) {
+              const arcSpanDeg = computeAngularSweepDeg(uSamples, vSamples, cU, cV);
+              const isHole = radAlignSum < 0;
+              const isFullCircle = arcSpanDeg >= FULL_CIRCLE_MIN_SWEEP_DEG;
+              const featureKind = isFullCircle ? (isHole ? 'hole' : 'cylinder') : (isHole ? 'concave_arc' : 'convex_arc');
+              return {
+                surfaceType: 'cylinder',
+                cylinder: {
+                  center: cylCenter,
+                  axis: [ax, ay, az],
+                  radius: R,
+                  diameter: R * 2.0,
+                  depth,
+                  isHole,
+                  arcSpanDeg,
+                  isFullCircle,
+                  featureKind
+                }
+              };
             }
           }
         }
@@ -1185,93 +1162,354 @@ export function detectFeatures(input, preWelded) {
     }
   }
 
-  // 4.3 Merge collinear straight crease segments into single CAD line features
+  // 4.3 Trace maximal degree-2 crease chains (open wires and closed mixed loops)
+  // and decompose into lines and Taubin-fitted planar arcs.
   const mergedEdgeUsed = new Uint8Array(edgeCount);
-
-  /** @param {number} a @param {number} b */
-  function edgeDir(a, b) {
-    const dx = uniquePositions[b * 3] - uniquePositions[a * 3];
-    const dy = uniquePositions[b * 3 + 1] - uniquePositions[a * 3 + 1];
-    const dz = uniquePositions[b * 3 + 2] - uniquePositions[a * 3 + 2];
-    const len = Math.hypot(dx, dy, dz);
-    if (len < 1e-12) return null;
-    return [dx / len, dy / len, dz / len];
-  }
+  const arcFitOpts = {
+    minLineLength: tols.minLineLength,
+    minRadius: tols.minCircleRadius,
+    planarTol: tols.holePlanarTol,
+    radialTol: tols.holePlanarTol
+  };
 
   /**
-   * Extend a straight collinear chain from `tip` along `dir` through degree-2 crease vertices.
-   * @param {number} prevNode @param {number} tipNode @param {number[]} dir
+   * Determine arc concavity from adjacent wall triangle normals around the arc rim.
+   * @param {any} arc
+   * @param {number[]} chainEdges
    */
-  function extendCollinear(prevNode, tipNode, dir) {
-    const added = [];
-    let prev = prevNode;
-    let curr = tipNode;
-    while (cDeg[curr] === 2) {
-      const off = cOffset[curr];
-      const slot = (cNbr[off] === prev) ? (off + 1) : off;
-      const nextNode = cNbr[slot];
-      const nextEdge = cEdge[slot];
-      if (isCircleEdge[nextEdge] || mergedEdgeUsed[nextEdge]) break;
-      const d = edgeDir(curr, nextNode);
-      if (!d) break;
-      const dot = d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2];
-      if (dot < COLLINEAR_COS_THRESHOLD) break;
-      mergedEdgeUsed[nextEdge] = 1;
-      added.push(nextNode);
-      prev = curr;
-      curr = nextNode;
+  const classifyArcIsConcave = (arc, chainEdges) => {
+    const cx = arc.center[0], cy = arc.center[1], cz = arc.center[2];
+    const nx = arc.normal[0], ny = arc.normal[1], nz = arc.normal[2];
+    const arcPts = arc.points;
+    const numArcPts = arcPts ? Math.floor(arcPts.length / 3) : 0;
+    const matchTol = Math.max(1e-3, tols.holePlanarTol * 0.5);
+    const matchTolSq = matchTol * matchTol;
+
+    /** @param {number} vId */
+    const vertOnArc = (vId) => {
+      const p3 = vId * 3;
+      const vx = uniquePositions[p3], vy = uniquePositions[p3 + 1], vz = uniquePositions[p3 + 2];
+      for (let i = 0; i < numArcPts; i++) {
+        const dx = vx - arcPts[i * 3];
+        const dy = vy - arcPts[i * 3 + 1];
+        const dz = vz - arcPts[i * 3 + 2];
+        if (dx * dx + dy * dy + dz * dz <= matchTolSq) return true;
+      }
+      return false;
+    };
+
+    let radialDotSum = 0;
+    let wallSamples = 0;
+    for (let i = 0; i < chainEdges.length; i++) {
+      const e = chainEdges[i];
+      const u = eU[e], v = eV[e];
+      if (!vertOnArc(u) || !vertOnArc(v)) continue;
+
+      const u3 = u * 3, v3 = v * 3;
+      const mx = 0.5 * (uniquePositions[u3] + uniquePositions[v3]);
+      const my = 0.5 * (uniquePositions[u3 + 1] + uniquePositions[v3 + 1]);
+      const mz = 0.5 * (uniquePositions[u3 + 2] + uniquePositions[v3 + 2]);
+      const dx = mx - cx, dy = my - cy, dz = mz - cz;
+      const axComp = dx * nx + dy * ny + dz * nz;
+      const rx = dx - axComp * nx;
+      const ry = dy - axComp * ny;
+      const rz = dz - axComp * nz;
+      const rLen = Math.hypot(rx, ry, rz);
+      if (rLen < 1e-9) continue;
+
+      const t1 = eTri1[e];
+      const t2 = eTriCount[e] >= 2 ? eTri2[e] : -1;
+      for (let s = 0; s < 2; s++) {
+        const t = s === 0 ? t1 : t2;
+        if (t < 0 || isDegenerateTri[t]) continue;
+        const t3 = t * 3;
+        const fnx = faceNormals[t3], fny = faceNormals[t3 + 1], fnz = faceNormals[t3 + 2];
+        if (Math.abs(fnx * nx + fny * ny + fnz * nz) >= 0.7) continue;
+        radialDotSum += (fnx * rx + fny * ry + fnz * rz) / rLen;
+        wallSamples++;
+      }
     }
-    return added;
+    return wallSamples > 0 ? radialDotSum < 0 : false;
+  };
+
+  /** @param {number[]} chainNodes @param {number[]} chainEdges @param {boolean} isClosedChain */
+  const emitDecomposedChain = (chainNodes, chainEdges, isClosedChain) => {
+    if (chainNodes.length < 2) return;
+    /** @type {Array<[number, number, number]>} */
+    const pts3D = new Array(chainNodes.length);
+    for (let k = 0; k < chainNodes.length; k++) {
+      const v3 = chainNodes[k] * 3;
+      pts3D[k] = [uniquePositions[v3], uniquePositions[v3 + 1], uniquePositions[v3 + 2]];
+    }
+    const decomposed = decomposePolylineToLinesAndArcs(pts3D, isClosedChain, arcFitOpts);
+    for (let d = 0; d < decomposed.length; d++) {
+      const feat = decomposed[d];
+      if (feat.type === 'arc') {
+        feat.isConcave = classifyArcIsConcave(feat, chainEdges);
+        feat.isFullCircle = false;
+        feat.isHole = false;
+      }
+      edgeFeatures.push(feat);
+    }
+  };
+
+  // Pass 1: open chains and lasso loops anchored at degree != 2 junctions
+  for (let u = 0; u < uniqueCount; u++) {
+    if (cDeg[u] === 0 || cDeg[u] === 2) continue;
+    const offStart = cOffset[u];
+    const offEnd = cOffset[u + 1];
+    for (let slot = offStart; slot < offEnd; slot++) {
+      const startEdge = cEdge[slot];
+      if (isCircleEdge[startEdge] || mergedEdgeUsed[startEdge]) continue;
+      mergedEdgeUsed[startEdge] = 1;
+      let prev = u;
+      let curr = cNbr[slot];
+      const chainNodes = [u, curr];
+      const chainEdges = [startEdge];
+      let isClosedChain = false;
+
+      while (cDeg[curr] === 2) {
+        const offC = cOffset[curr];
+        const nextSlot = (cNbr[offC] === prev) ? (offC + 1) : offC;
+        const nextNode = cNbr[nextSlot];
+        const nextEdge = cEdge[nextSlot];
+        if (isCircleEdge[nextEdge] || mergedEdgeUsed[nextEdge]) break;
+        mergedEdgeUsed[nextEdge] = 1;
+        chainEdges.push(nextEdge);
+        if (nextNode === u) {
+          isClosedChain = chainNodes.length >= 3;
+          break;
+        }
+        prev = curr;
+        curr = nextNode;
+        chainNodes.push(curr);
+      }
+      emitDecomposedChain(chainNodes, chainEdges, isClosedChain);
+    }
   }
 
+  // Pass 2: pure degree-2 closed mixed loops (slot racetracks, rounded rectangles)
   for (let ci = 0; ci < creaseCount; ci++) {
     const ce = creaseEdges[ci];
     if (isCircleEdge[ce] || mergedEdgeUsed[ce]) continue;
-
-    const cu = eU[ce];
-    const cv = eV[ce];
-    const fwdDir = edgeDir(cu, cv);
-    if (!fwdDir) continue;
     mergedEdgeUsed[ce] = 1;
+    const start = eU[ce];
+    let prev = start;
+    let curr = eV[ce];
+    const chainNodes = [start, curr];
+    const chainEdges = [ce];
+    let isClosedChain = false;
 
-    const fwdNodes = extendCollinear(cu, cv, fwdDir);
-    const bwdDir = [-fwdDir[0], -fwdDir[1], -fwdDir[2]];
-    const bwdNodes = extendCollinear(cv, cu, bwdDir);
-    bwdNodes.reverse();
-
-    const chain = bwdNodes.concat([cu, cv], fwdNodes);
-    const firstV = chain[0];
-    const lastV = chain[chain.length - 1];
-    const cxA = uniquePositions[firstV * 3], cyA = uniquePositions[firstV * 3 + 1], czA = uniquePositions[firstV * 3 + 2];
-    const cxB = uniquePositions[lastV * 3], cyB = uniquePositions[lastV * 3 + 1], czB = uniquePositions[lastV * 3 + 2];
-    const clen = Math.hypot(cxB - cxA, cyB - cyA, czB - czA);
-    if (clen < tols.minLineLength) continue;
-
-    const linePts = new Float32Array(chain.length * 3);
-    for (let k = 0; k < chain.length; k++) {
-      const v3 = chain[k] * 3;
-      linePts[k * 3] = uniquePositions[v3];
-      linePts[k * 3 + 1] = uniquePositions[v3 + 1];
-      linePts[k * 3 + 2] = uniquePositions[v3 + 2];
+    while (cDeg[curr] === 2) {
+      const offC = cOffset[curr];
+      const nextSlot = (cNbr[offC] === prev) ? (offC + 1) : offC;
+      const nextNode = cNbr[nextSlot];
+      const nextEdge = cEdge[nextSlot];
+      if (nextNode === start) {
+        if (!isCircleEdge[nextEdge] && !mergedEdgeUsed[nextEdge]) {
+          mergedEdgeUsed[nextEdge] = 1;
+          chainEdges.push(nextEdge);
+          isClosedChain = chainNodes.length >= 3;
+        }
+        break;
+      }
+      if (isCircleEdge[nextEdge] || mergedEdgeUsed[nextEdge]) break;
+      mergedEdgeUsed[nextEdge] = 1;
+      prev = curr;
+      curr = nextNode;
+      chainNodes.push(curr);
+      chainEdges.push(nextEdge);
     }
-
-    edgeFeatures.push({
-      type: 'line',
-      length: clen,
-      start: [cxA, cyA, czA],
-      end: [cxB, cyB, czB],
-      midpoint: [(cxA + cxB) * 0.5, (cyA + cyB) * 0.5, (czA + czB) * 0.5],
-      points: linePts
-    });
+    emitDecomposedChain(chainNodes, chainEdges, isClosedChain);
   }
 
-  // Stage 5: Smooth Patch Extraction & Analytic Surface Classification
-  // Unclassified curved freeform patches stay as a single 'freeform' entry (no 1-tri plane explosion)
+  // Stage 5: Planar-First Pre-Segmentation, Analytic Surface Classification & Chamfers
+  // Pass 5A peels off strictly coplanar faces first so tangent slot sidewalls do not absorb
+  // adjacent 180 deg semicircles or 90 deg fillets in Pass 5B.
   const visitedPatch = new Uint8Array(numTriangles);
+  const checkedPlanar = new Uint8Array(numTriangles);
+  const triToFace = new Int32Array(numTriangles).fill(-1);
   const patchQueue = new Int32Array(numTriangles);
   /** @type {any[]} */
   const brepFaces = [];
 
+  /**
+   * Distinguish substantial flat walls tangent to curved faces from single cylinder quad strips.
+   * @param {Int32Array} queue
+   * @param {number} count
+   * @param {number} seedNx
+   * @param {number} seedNy
+   * @param {number} seedNz
+   * @param {Array<{ edge: number, nbr: number }>} smoothEdges
+   */
+  const isSubstantialCoplanarPatch = (queue, count, seedNx, seedNy, seedNz, smoothEdges) => {
+    if (smoothEdges.length === 0) return true;
+
+    let maxEdgeLen = 0;
+    const edgeLens = new Float64Array(smoothEdges.length);
+    for (let i = 0; i < smoothEdges.length; i++) {
+      const e = smoothEdges[i].edge;
+      const u3 = eU[e] * 3, v3 = eV[e] * 3;
+      const len = Math.hypot(
+        uniquePositions[v3] - uniquePositions[u3],
+        uniquePositions[v3 + 1] - uniquePositions[u3 + 1],
+        uniquePositions[v3 + 2] - uniquePositions[u3 + 2]
+      );
+      edgeLens[i] = len;
+      if (len > maxEdgeLen) maxEdgeLen = len;
+    }
+    if (maxEdgeLen <= 1e-9) return true;
+
+    let minNbrWidth = Infinity;
+    let refEx = 0, refEy = 0, refEz = 0;
+    for (let i = 0; i < smoothEdges.length; i++) {
+      const len = edgeLens[i];
+      if (len < 0.2 * maxEdgeLen) continue;
+      const nbr = smoothEdges[i].nbr;
+      const hNbr = (2.0 * faceAreas[nbr]) / len;
+      if (hNbr > 0 && hNbr < minNbrWidth) {
+        minNbrWidth = hNbr;
+        const e = smoothEdges[i].edge;
+        const u3 = eU[e] * 3, v3 = eV[e] * 3;
+        refEx = (uniquePositions[v3] - uniquePositions[u3]) / len;
+        refEy = (uniquePositions[v3 + 1] - uniquePositions[u3 + 1]) / len;
+        refEz = (uniquePositions[v3 + 2] - uniquePositions[u3 + 2]) / len;
+      }
+    }
+    if (!isFinite(minNbrWidth) || minNbrWidth <= 1e-9) return true;
+
+    const px = seedNy * refEz - seedNz * refEy;
+    const py = seedNz * refEx - seedNx * refEz;
+    const pz = seedNx * refEy - seedNy * refEx;
+    const pLen = Math.hypot(px, py, pz);
+    if (pLen <= 1e-9) return true;
+    const ux = px / pLen, uy = py / pLen, uz = pz / pLen;
+
+    let pMin = Infinity, pMax = -Infinity;
+    const stride = count > 600 ? Math.floor(count / 600) : 1;
+    for (let i = 0; i < count; i += stride) {
+      const t3 = queue[i] * 3;
+      for (let c = 0; c < 3; c++) {
+        const v3 = triIndices[t3 + c] * 3;
+        const proj = uniquePositions[v3] * ux + uniquePositions[v3 + 1] * uy + uniquePositions[v3 + 2] * uz;
+        if (proj < pMin) pMin = proj;
+        if (proj > pMax) pMax = proj;
+      }
+    }
+    return (pMax - pMin) >= 2.2 * minNbrWidth;
+  };
+
+  // Pass 5A: strictly coplanar faces
+  for (let t = 0; t < numTriangles; t++) {
+    if (visitedPatch[t] || checkedPlanar[t] || isDegenerateTri[t]) continue;
+
+    const seedNx = faceNormals[t * 3];
+    const seedNy = faceNormals[t * 3 + 1];
+    const seedNz = faceNormals[t * 3 + 2];
+    const seedV0 = triIndices[t * 3] * 3;
+    const p0x = uniquePositions[seedV0];
+    const p0y = uniquePositions[seedV0 + 1];
+    const p0z = uniquePositions[seedV0 + 2];
+    const D_seed = -(seedNx * p0x + seedNy * p0y + seedNz * p0z);
+
+    checkedPlanar[t] = 1;
+    patchQueue[0] = t;
+    let pHead = 0;
+    let pTail = 1;
+    let patchArea = 0;
+    let sumCx = 0, sumCy = 0, sumCz = 0;
+    let sumNx = 0, sumNy = 0, sumNz = 0;
+    let minTri = t, maxTri = t;
+    /** @type {Array<{ edge: number, nbr: number }>} */
+    const smoothEdges = [];
+
+    while (pHead < pTail) {
+      const curTri = patchQueue[pHead++];
+      if (curTri < minTri) minTri = curTri;
+      if (curTri > maxTri) maxTri = curTri;
+
+      const curArea = faceAreas[curTri];
+      patchArea += curArea;
+
+      const curTri3 = curTri * 3;
+      const cv0 = triIndices[curTri3] * 3;
+      const cv1 = triIndices[curTri3 + 1] * 3;
+      const cv2 = triIndices[curTri3 + 2] * 3;
+      const cNx = faceNormals[curTri3];
+      const cNy = faceNormals[curTri3 + 1];
+      const cNz = faceNormals[curTri3 + 2];
+
+      sumCx += curArea * (uniquePositions[cv0] + uniquePositions[cv1] + uniquePositions[cv2]) / 3.0;
+      sumCy += curArea * (uniquePositions[cv0 + 1] + uniquePositions[cv1 + 1] + uniquePositions[cv2 + 1]) / 3.0;
+      sumCz += curArea * (uniquePositions[cv0 + 2] + uniquePositions[cv1 + 2] + uniquePositions[cv2 + 2]) / 3.0;
+      sumNx += curArea * cNx;
+      sumNy += curArea * cNy;
+      sumNz += curArea * cNz;
+
+      for (let edgeSlot = 0; edgeSlot < 3; edgeSlot++) {
+        const triEdge = triEdges[curTri3 + edgeSlot];
+        if (triEdge === -1 || isCrease[triEdge]) continue;
+        const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
+        if (nbr === -1 || isDegenerateTri[nbr]) continue;
+        if (visitedPatch[nbr]) {
+          smoothEdges.push({ edge: triEdge, nbr });
+          continue;
+        }
+        const nbr3 = nbr * 3;
+        const nDot = faceNormals[nbr3] * seedNx + faceNormals[nbr3 + 1] * seedNy + faceNormals[nbr3 + 2] * seedNz;
+        if (checkedPlanar[nbr]) {
+          if (nDot < PLANAR_FIRST_COS_THRESHOLD) smoothEdges.push({ edge: triEdge, nbr });
+          continue;
+        }
+
+        if (nDot >= PLANAR_FIRST_COS_THRESHOLD) {
+          const nv0 = triIndices[nbr3] * 3;
+          const nv1 = triIndices[nbr3 + 1] * 3;
+          const nv2 = triIndices[nbr3 + 2] * 3;
+          const d0 = seedNx * uniquePositions[nv0] + seedNy * uniquePositions[nv0 + 1] + seedNz * uniquePositions[nv0 + 2] + D_seed;
+          const d1 = seedNx * uniquePositions[nv1] + seedNy * uniquePositions[nv1 + 1] + seedNz * uniquePositions[nv1 + 2] + D_seed;
+          const d2 = seedNx * uniquePositions[nv2] + seedNy * uniquePositions[nv2 + 1] + seedNz * uniquePositions[nv2 + 2] + D_seed;
+          if (Math.abs(d0) < tols.planeDistTol && Math.abs(d1) < tols.planeDistTol && Math.abs(d2) < tols.planeDistTol) {
+            checkedPlanar[nbr] = 1;
+            patchQueue[pTail++] = nbr;
+            continue;
+          }
+        }
+        smoothEdges.push({ edge: triEdge, nbr });
+      }
+    }
+
+    if (pTail < 2 && smoothEdges.length > 0) continue;
+    if (pTail < 2 && patchArea < tols.planeDistTol * tols.planeDistTol * 1e-2) continue;
+    if (!isSubstantialCoplanarPatch(patchQueue, pTail, seedNx, seedNy, seedNz, smoothEdges)) continue;
+
+    const faceIdx = brepFaces.length;
+    for (let k = 0; k < pTail; k++) {
+      const triId = patchQueue[k];
+      visitedPatch[triId] = 1;
+      triToFace[triId] = faceIdx;
+    }
+
+    const normMag = Math.hypot(sumNx, sumNy, sumNz);
+    const finalNormal = normMag > 1e-12 ? [sumNx / normMag, sumNy / normMag, sumNz / normMag] : [seedNx, seedNy, seedNz];
+    const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
+    const trisCopy = new Uint32Array(pTail);
+    trisCopy.set(patchQueue.subarray(0, pTail));
+
+    brepFaces.push({
+      id: faceIdx + 1,
+      surfaceType: 'plane',
+      areaMm2: patchArea,
+      centroid: finalCentroid,
+      normal: finalNormal,
+      triangles: trisCopy,
+      triangleCount: pTail,
+      first: minTri,
+      last: maxTri
+    });
+  }
+
+  // Pass 5B: curved smooth-patch extraction on remaining unvisited triangles
   for (let t = 0; t < numTriangles; t++) {
     if (visitedPatch[t] || isDegenerateTri[t]) continue;
 
@@ -1336,6 +1574,9 @@ export function detectFeatures(input, preWelded) {
         if (triEdge === -1 || isCrease[triEdge]) continue;
         const nbr = (eTri1[triEdge] === curTri) ? eTri2[triEdge] : eTri1[triEdge];
         if (nbr === -1 || visitedPatch[nbr] || isDegenerateTri[nbr]) continue;
+        const nbr3 = nbr * 3;
+        const adjDot = cNx * faceNormals[nbr3] + cNy * faceNormals[nbr3 + 1] + cNz * faceNormals[nbr3 + 2];
+        if (adjDot < SMOOTH_PATCH_COS_THRESHOLD) continue;
         visitedPatch[nbr] = 1;
         patchQueue[pTail++] = nbr;
       }
@@ -1346,10 +1587,14 @@ export function detectFeatures(input, preWelded) {
     const finalCentroid = patchArea > 0 ? [sumCx / patchArea, sumCy / patchArea, sumCz / patchArea] : [p0x, p0y, p0z];
     const trisCopy = new Uint32Array(pTail);
     trisCopy.set(patchQueue.subarray(0, pTail));
+    const faceIdx = brepFaces.length;
+    for (let k = 0; k < pTail; k++) {
+      triToFace[patchQueue[k]] = faceIdx;
+    }
 
     if (isEntirePatchPlanar) {
       brepFaces.push({
-        id: brepFaces.length + 1,
+        id: faceIdx + 1,
         surfaceType: 'plane',
         areaMm2: patchArea,
         centroid: finalCentroid,
@@ -1369,7 +1614,7 @@ export function detectFeatures(input, preWelded) {
     if (analytic) {
       /** @type {Record<string, any>} */
       const faceObj = {
-        id: brepFaces.length + 1,
+        id: faceIdx + 1,
         surfaceType: analytic.surfaceType,
         areaMm2: patchArea,
         centroid: finalCentroid,
@@ -1388,7 +1633,7 @@ export function detectFeatures(input, preWelded) {
 
     // Freeform curved patch: preserve as a single 'freeform' B-Rep face instead of exploding into 1-tri planes
     brepFaces.push({
-      id: brepFaces.length + 1,
+      id: faceIdx + 1,
       surfaceType: 'freeform',
       areaMm2: patchArea,
       centroid: finalCentroid,
@@ -1399,6 +1644,8 @@ export function detectFeatures(input, preWelded) {
       last: maxTri
     });
   }
+
+  detectPlanarChamfers(brepFaces, uniquePositions, triIndices, triToFace, edgeTable, modelRadius);
 
   // Stage 6: Edge Line Indices Packing for THREE.LineSegments
   const edgeIndices = new Uint32Array(creaseCount * 2);

@@ -313,18 +313,13 @@
         </svg>
         <span>Wire</span>
       </button>
-      <button class="btn" id="btn-realview" title="RealView Studio PBR Reflections &amp; Floor Shadows">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <button type="button" class="btn btn-realview-unified" id="btn-realview" title="RealView Studio PBR (Click: Enable &amp; Scenes | Shift/Right-Click: Quick Toggle)" aria-pressed="false" aria-haspopup="true" aria-expanded="false" aria-controls="realview-studio-popover">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="8"/>
           <path d="M8.5 9.5a4 4 0 0 1 5-1.5"/>
           <circle cx="9.5" cy="9.5" r="1" fill="currentColor"/>
         </svg>
-        <span>RealView</span>
-      </button>
-      <button class="btn btn-realview-caret" id="btn-realview-menu" title="RealView Studio Scenes &amp; GTAO" aria-label="RealView Studio Scene Options" aria-haspopup="true" aria-expanded="false" aria-controls="realview-studio-popover">
-        <svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="3 7.5 6 4.5 9 7.5"/>
-        </svg>
+        <span class="rv-unified-label">RealView<svg class="rv-unified-chevron" viewBox="0 0 12 12" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="2.5 7.5 6 4 9.5 7.5"/></svg></span>
       </button>
       <button class="btn" id="btn-autorotate" title="Toggle Auto-Rotation">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -425,7 +420,10 @@
   <div id="realview-studio-popover" class="realview-studio-popover" role="region" aria-label="RealView Studio Controls" aria-hidden="true">
     <div class="realview-pop-header">
       <span class="realview-pop-title">REALVIEW STUDIO</span>
-      <span id="realview-scene-badge" class="realview-pop-badge">Dark Studio</span>
+      <div class="realview-pop-header-actions">
+        <span id="realview-scene-badge" class="realview-pop-badge">Dark Studio</span>
+        <button type="button" id="btn-realview-master-toggle" class="realview-master-toggle" role="switch" aria-checked="false" aria-label="Toggle RealView Studio On or Off" title="Toggle RealView Studio (Shift+Click or Right-Click dock button)">OFF</button>
+      </div>
     </div>
     <div class="realview-scene-grid" role="group" aria-label="RealView Studio Scene Presets">
       <button type="button" class="realview-scene-btn" id="btn-rv-scene-light" data-realview-scene="sw_studio_light" title="3-Point Light Studio">
@@ -558,6 +556,14 @@
     </div>
 
     <div class="view-pop-section">
+      <div class="view-pop-row-header">
+        <span class="view-pop-section-label">INPUT DEVICE</span>
+      </div>
+      <div class="view-seg-group" role="group" aria-label="Input Device Mode">
+        <button type="button" id="btn-input-mouse" class="view-seg-btn active" data-input-mode="mouse" aria-pressed="true" title="Mouse: Middle-Drag Rotate, Left-Drag Pan, Wheel Zoom (Alt+Drag Rotate)">Mouse</button>
+        <button type="button" id="btn-input-trackpad" class="view-seg-btn" data-input-mode="trackpad" aria-pressed="false" title="Trackpad: 2-Finger Rotate, Left-Drag or Shift+2-Finger Pan, Pinch Zoom">Trackpad</button>
+      </div>
+
       <div class="view-pop-row-header">
         <span class="view-pop-section-label">ORBIT MODE</span>
       </div>

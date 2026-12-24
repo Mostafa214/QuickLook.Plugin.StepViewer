@@ -2126,30 +2126,158 @@ body.drawer-resizing .hints {
   background: var(--token-border-subtle);
 }
 
-/* Tab 1B: SolidWorks FeatureManager Tree */
+/* Tab 1B: Authentic SolidWorks FeatureManager Design Tree */
 .sw-feature-node-wrap,
-.sw-feature-children {
+.sw-feature-children,
+.sw-tree-root,
+.sw-tree-children,
+.sw-tree-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
-.sw-feature-children {
+.sw-tree-root {
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--token-text-primary);
+}
+
+.sw-tree-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0 4px;
+}
+
+.sw-tree-filter-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--token-border-medium);
+  border-radius: var(--token-radius-sm, 3px);
+  background: var(--token-bg-input);
+  color: var(--token-text-primary);
+  font-size: 11px;
+  font-family: var(--token-font-sans);
+}
+
+.sw-tree-filter-input:focus-visible {
+  outline: none;
+  border-color: var(--token-border-focus);
+  box-shadow: var(--token-focus-ring);
+}
+
+.sw-tree-mini-btn {
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--token-border-subtle);
+  border-radius: var(--token-radius-sm, 3px);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sw-tree-mini-btn:hover {
+  border-color: var(--token-border-strong);
+  color: var(--token-text-primary);
+}
+
+.sw-tree-mini-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
+}
+
+.sw-tree-doc-row {
+  font-weight: 600;
+}
+
+.sw-tree-doc-config {
+  font-family: var(--token-font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--token-text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sw-tree-body-row {
+  cursor: pointer;
+}
+
+.sw-tree-body-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  border: 1px solid var(--token-border-medium);
+  flex-shrink: 0;
+}
+
+.sw-feature-children,
+.sw-tree-children {
+  position: relative;
   padding-left: 14px;
   border-left: 1px solid var(--token-border-subtle);
-  margin-left: 7px;
+  margin-left: 9px;
+}
+
+.sw-tree-children > .sw-feature-node-wrap,
+.sw-tree-children > .sw-feature-row {
+  position: relative;
+}
+
+.sw-tree-children > .sw-feature-node-wrap::before,
+.sw-tree-children > .sw-feature-row::before {
+  content: "";
+  position: absolute;
+  left: -14px;
+  top: 11px;
+  width: 10px;
+  height: 1px;
+  background: var(--token-border-subtle);
+  pointer-events: none;
+}
+
+.info-sw-features-details > summary.sw-props-heading {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sw-tree-summary-badge {
+  font-family: var(--token-font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 5px;
+  border-radius: var(--token-radius-sm, 3px);
+  border: 1px solid var(--token-border-subtle);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-secondary);
+}
+
+.sw-tree-empty-filter {
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--token-text-muted);
 }
 
 .sw-feature-row {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 6px;
-  border-radius: var(--token-radius-sm, 4px);
+  padding: 3px 6px;
+  border-radius: var(--token-radius-sm, 3px);
   font-size: 11.5px;
   color: var(--token-text-primary);
   border: 1px solid transparent;
   cursor: default;
+  min-height: 22px;
 }
 
 .sw-feature-folder {
@@ -2158,6 +2286,11 @@ body.drawer-resizing .hints {
 
 .sw-feature-row:hover {
   background: var(--token-bg-item-hover);
+}
+
+.sw-feature-row:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
 }
 
 .sw-feature-chevron,
@@ -2180,12 +2313,13 @@ body.drawer-resizing .hints {
 }
 
 .sw-feature-row.sw-feature-suppressed {
-  opacity: 0.58;
+  opacity: 0.55;
   color: var(--token-text-muted, var(--token-text-secondary));
 }
 
 .sw-feature-row.sw-feature-suppressed .sw-feature-name {
   text-decoration: line-through;
+  color: var(--token-text-muted);
 }
 
 .sw-feature-name {
@@ -6059,11 +6193,67 @@ body.theme-light #sec-drag-hud-pill {
   border-color: var(--token-accent) !important;
 }
 
-/* RealView v3 Studio Quick Controls Popover & Top-Right View Controls Popover */
-.btn-realview-caret {
-  min-width: 20px !important;
-  padding: 5px 3px !important;
-  margin-left: -2px;
+/* RealView v4 Unified Dock Control & Studio Popover */
+.btn-realview-unified .rv-unified-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.rv-unified-chevron {
+  opacity: 0.72;
+  transition: transform var(--token-transition-fast), opacity var(--token-transition-fast);
+  flex-shrink: 0;
+}
+
+.btn-realview-unified[aria-expanded="true"] .rv-unified-chevron {
+  transform: rotate(180deg);
+  opacity: 1;
+}
+
+.realview-pop-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.realview-master-toggle {
+  min-width: 34px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--token-radius-sm);
+  border: 1px solid var(--token-border-medium);
+  background: var(--token-bg-panel-elevated);
+  color: var(--token-text-muted);
+  font-family: var(--token-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.realview-master-toggle:hover {
+  border-color: var(--token-border-strong);
+  color: var(--token-text-primary);
+}
+
+.realview-master-toggle.active,
+.realview-master-toggle[aria-checked="true"] {
+  background: var(--token-accent);
+  border-color: var(--token-accent);
+  color: #FFFFFF;
+}
+
+.realview-master-toggle.active:hover,
+.realview-master-toggle[aria-checked="true"]:hover {
+  background: var(--token-accent-hover);
+  border-color: var(--token-accent-hover);
+}
+
+.realview-master-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--token-focus-ring);
 }
 
 .realview-studio-popover {
