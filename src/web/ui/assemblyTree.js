@@ -1365,9 +1365,9 @@ export function createAssemblyTree(deps = {}) {
     const isAsmDoc = fmtRaw === 'SLDASM' || hasMatesFolder || safeBodies.length > 1;
     const docName = String(swMetadata?.fileName || store.get('modelName') || (isAsmDoc ? 'Assembly' : 'Part'));
     const activeCfg = Array.isArray(swMetadata?.configurations)
-      ? swMetadata.configurations.find((/** @type {any} */ c) => c && c.isActive)
+      ? swMetadata.configurations.find((/** @type {any} */ c) => c && (c.isActive || c.active))
       : null;
-    const cfgLabel = activeCfg?.name || 'Default';
+    const cfgLabel = activeCfg?.name || swMetadata?.activeConfiguration || 'Default';
     const docRow = document.createElement('div');
     docRow.className = 'sw-feature-row sw-tree-doc-row';
     docRow.innerHTML =

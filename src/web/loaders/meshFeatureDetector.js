@@ -651,93 +651,10 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
     }
   }
 
-  // 2. Sphere test
-  if (eigM[1].val > 0.015 * traceM && eigM[2].val > 0.015 * traceM) {
-    const scx = centroid[0], scy = centroid[1], scz = centroid[2];
-    const S = [
-      [0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0]
-    ];
-    for (let i = 0; i < compLen; i += stride) {
-      const t = comp[i];
-      for (let sc = 0; sc < 3; sc++) {
-        const sp = triIndices[t * 3 + sc] * 3;
-        const sx = uniquePositions[sp] - scx;
-        const sy = uniquePositions[sp + 1] - scy;
-        const sz = uniquePositions[sp + 2] - scz;
-        const bVal = sx * sx + sy * sy + sz * sz;
-        const rowVec = [2 * sx, 2 * sy, 2 * sz, 1];
-        for (let r1 = 0; r1 < 4; r1++) {
-          for (let c1 = r1; c1 < 4; c1++) {
-            S[r1][c1] += rowVec[r1] * rowVec[c1];
-          }
-          S[r1][4] += rowVec[r1] * bVal;
-        }
-      }
-    }
-    for (let r2 = 1; r2 < 4; r2++) {
-      for (let c2 = 0; c2 < r2; c2++) S[r2][c2] = S[c2][r2];
-    }
-
-    const sol = solveLinear4x4(S);
-    if (sol) {
-      const rSq = sol[0] * sol[0] + sol[1] * sol[1] + sol[2] * sol[2] + sol[3];
-      if (rSq > minCircleRadius * minCircleRadius) {
-        const sphR = Math.sqrt(rSq);
-        const sphCenter = [scx + sol[0], scy + sol[1], scz + sol[2]];
-        let maxSphRes = 0;
-        for (let i = 0; i < compLen; i += stride) {
-          const t = comp[i];
-          for (let vc = 0; vc < 3; vc++) {
-            const vp = triIndices[t * 3 + vc] * 3;
-            const dR = Math.abs(Math.hypot(
-              uniquePositions[vp] - sphCenter[0],
-              uniquePositions[vp + 1] - sphCenter[1],
-              uniquePositions[vp + 2] - sphCenter[2]
-            ) - sphR);
-            if (dR > maxSphRes) maxSphRes = dR;
-          }
-        }
-
-        if (maxSphRes <= 0.03 * sphR) {
-          let sphAlignSum = 0;
-          let sphBad = 0;
-          let sphChecked = 0;
-          for (let i = 0; i < compLen; i += stride) {
-            const t = comp[i];
-            const sv0 = triIndices[t * 3] * 3;
-            const sv1 = triIndices[t * 3 + 1] * 3;
-            const sv2 = triIndices[t * 3 + 2] * 3;
-            const stx = (uniquePositions[sv0] + uniquePositions[sv1] + uniquePositions[sv2]) / 3.0 - sphCenter[0];
-            const sty = (uniquePositions[sv0 + 1] + uniquePositions[sv1 + 1] + uniquePositions[sv2 + 1]) / 3.0 - sphCenter[1];
-            const stz = (uniquePositions[sv0 + 2] + uniquePositions[sv1 + 2] + uniquePositions[sv2 + 2]) / 3.0 - sphCenter[2];
-            const stLen = Math.hypot(stx, sty, stz);
-            if (stLen < 1e-9) continue;
-            const sAlign = (faceNormals[t * 3] * stx + faceNormals[t * 3 + 1] * sty + faceNormals[t * 3 + 2] * stz) / stLen;
-            if (Math.abs(sAlign) < 0.94) sphBad++;
-            sphAlignSum += sAlign * faceAreas[t];
-            sphChecked++;
-          }
-
-          if (sphChecked > 0 && sphBad <= sphChecked * 0.05) {
-            return {
-              surfaceType: 'sphere',
-              sphere: {
-                center: sphCenter,
-                radius: sphR,
-                diameter: sphR * 2.0,
-                isConcave: sphAlignSum < 0
-              }
-            };
-          }
-        }
-      }
-    }
-  }
-
-  // 3. Cone test
+  // 2. Cone test BEFORE Sphere test:
+  // A 2-ring conical frustum (45 deg shaft chamfer or 82/90/100 deg hole countersink) lies on a
+  // phantom sphere with matching normals within ~5 deg, whereas a true multi-ring sphere has
+  // varying latitude angles (rejected immediately by maxDotDev < 0.05).
   const c00 = m00 - nBarX * nBarX;
   const c01 = m01 - nBarX * nBarY;
   const c02 = m02 - nBarX * nBarZ;
@@ -852,6 +769,92 @@ function classifyCurvedPatch(comp, compLen, totalArea, centroid, triIndices, uni
                 }
               };
             }
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Sphere test
+  if (eigM[1].val > 0.015 * traceM && eigM[2].val > 0.015 * traceM) {
+    const scx = centroid[0], scy = centroid[1], scz = centroid[2];
+    const S = [
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0]
+    ];
+    for (let i = 0; i < compLen; i += stride) {
+      const t = comp[i];
+      for (let sc = 0; sc < 3; sc++) {
+        const sp = triIndices[t * 3 + sc] * 3;
+        const sx = uniquePositions[sp] - scx;
+        const sy = uniquePositions[sp + 1] - scy;
+        const sz = uniquePositions[sp + 2] - scz;
+        const bVal = sx * sx + sy * sy + sz * sz;
+        const rowVec = [2 * sx, 2 * sy, 2 * sz, 1];
+        for (let r1 = 0; r1 < 4; r1++) {
+          for (let c1 = r1; c1 < 4; c1++) {
+            S[r1][c1] += rowVec[r1] * rowVec[c1];
+          }
+          S[r1][4] += rowVec[r1] * bVal;
+        }
+      }
+    }
+    for (let r2 = 1; r2 < 4; r2++) {
+      for (let c2 = 0; c2 < r2; c2++) S[r2][c2] = S[c2][r2];
+    }
+
+    const sol = solveLinear4x4(S);
+    if (sol) {
+      const rSq = sol[0] * sol[0] + sol[1] * sol[1] + sol[2] * sol[2] + sol[3];
+      if (rSq > minCircleRadius * minCircleRadius) {
+        const sphR = Math.sqrt(rSq);
+        const sphCenter = [scx + sol[0], scy + sol[1], scz + sol[2]];
+        let maxSphRes = 0;
+        for (let i = 0; i < compLen; i += stride) {
+          const t = comp[i];
+          for (let vc = 0; vc < 3; vc++) {
+            const vp = triIndices[t * 3 + vc] * 3;
+            const dR = Math.abs(Math.hypot(
+              uniquePositions[vp] - sphCenter[0],
+              uniquePositions[vp + 1] - sphCenter[1],
+              uniquePositions[vp + 2] - sphCenter[2]
+            ) - sphR);
+            if (dR > maxSphRes) maxSphRes = dR;
+          }
+        }
+
+        if (maxSphRes <= 0.03 * sphR) {
+          let sphAlignSum = 0;
+          let sphBad = 0;
+          let sphChecked = 0;
+          for (let i = 0; i < compLen; i += stride) {
+            const t = comp[i];
+            const sv0 = triIndices[t * 3] * 3;
+            const sv1 = triIndices[t * 3 + 1] * 3;
+            const sv2 = triIndices[t * 3 + 2] * 3;
+            const stx = (uniquePositions[sv0] + uniquePositions[sv1] + uniquePositions[sv2]) / 3.0 - sphCenter[0];
+            const sty = (uniquePositions[sv0 + 1] + uniquePositions[sv1 + 1] + uniquePositions[sv2 + 1]) / 3.0 - sphCenter[1];
+            const stz = (uniquePositions[sv0 + 2] + uniquePositions[sv1 + 2] + uniquePositions[sv2 + 2]) / 3.0 - sphCenter[2];
+            const stLen = Math.hypot(stx, sty, stz);
+            if (stLen < 1e-9) continue;
+            const sAlign = (faceNormals[t * 3] * stx + faceNormals[t * 3 + 1] * sty + faceNormals[t * 3 + 2] * stz) / stLen;
+            if (Math.abs(sAlign) < 0.94) sphBad++;
+            sphAlignSum += sAlign * faceAreas[t];
+            sphChecked++;
+          }
+
+          if (sphChecked > 0 && sphBad <= sphChecked * 0.05) {
+            return {
+              surfaceType: 'sphere',
+              sphere: {
+                center: sphCenter,
+                radius: sphR,
+                diameter: sphR * 2.0,
+                isConcave: sphAlignSum < 0
+              }
+            };
           }
         }
       }

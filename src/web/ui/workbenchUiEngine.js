@@ -564,12 +564,27 @@ export function createWorkbenchUI(deps = {}) {
     const rect = anchor.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
     const popW = popover.offsetWidth || 292;
     const rightBound = (isDrawerOpen ? vw - getDrawerWidthPx() : vw) - 12;
     const idealLeft = rect.left + rect.width * 0.5 - popW * 0.5;
     const clampedLeft = Math.max(12, Math.min(idealLeft, Math.max(12, rightBound - popW)));
+    let bottomPx = 66;
+    const hintsEl = document.getElementById('hints-bar');
+    if (
+      hintsEl &&
+      !hintsEl.classList?.contains('hints-collapsed') &&
+      !hintsEl.classList?.contains('hints-hidden') &&
+      typeof hintsEl.getBoundingClientRect === 'function'
+    ) {
+      const hRect = hintsEl.getBoundingClientRect();
+      const overlapsX = hRect.width > 0 && clampedLeft < hRect.right && (clampedLeft + popW) > hRect.left;
+      if (overlapsX && hRect.height > 0 && hRect.top > 0) {
+        bottomPx = Math.max(66, Math.round(vh - hRect.top + 8));
+      }
+    }
     popover.style.left = `${Math.round(clampedLeft)}px`;
-    popover.style.bottom = '66px';
+    popover.style.bottom = `${bottomPx}px`;
   }
 
   function positionViewPopover() {

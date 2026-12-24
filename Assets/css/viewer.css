@@ -5073,6 +5073,14 @@ body.drawer-open .toast-notification {
   transition: opacity var(--token-transition-fast), transform var(--token-transition-fast);
 }
 
+body.drawer-open .hints {
+  max-width: calc(100vw - var(--token-drawer-width, 360px) - 170px);
+}
+
+body.drawer-open .hints .hint-drawer-compact {
+  display: none;
+}
+
 .hints-bar-items {
   display: flex;
   align-items: center;

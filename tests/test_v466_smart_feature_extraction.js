@@ -450,4 +450,60 @@ test('stepWorker.extractEdgeFeatures emits open 90 deg arc (0 circles) and proce
   assert.ok(Math.abs(chamfers[0].chamfer.angleDeg - 45.0) <= 0.5);
 });
 
-console.log(`\nPASSED: ${passed}/6 tests\n`);
+test('2-ring 45 deg conical chamfer classifies as cone (not phantom sphere) while true hemisphere stays sphere', () => {
+  // 1) 45 deg conical shaft chamfer frustum (rMax=10, rMin=8.5, h=1.5, 36 segs) + cylindrical shaft below + caps
+  const segs = 36;
+  const rMax = 10, rMin = 8.5, yBot = 0, yMid = 10, yTop = 11.5;
+  /** @type {number[]} */
+  const cPos = [];
+  const pushTri = (a, b, c) => { cPos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]); };
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const p0b = [Math.cos(a0) * rMax, yBot, Math.sin(a0) * rMax];
+    const p1b = [Math.cos(a1) * rMax, yBot, Math.sin(a1) * rMax];
+    const p0m = [Math.cos(a0) * rMax, yMid, Math.sin(a0) * rMax];
+    const p1m = [Math.cos(a1) * rMax, yMid, Math.sin(a1) * rMax];
+    const p0t = [Math.cos(a0) * rMin, yTop, Math.sin(a0) * rMin];
+    const p1t = [Math.cos(a1) * rMin, yTop, Math.sin(a1) * rMin];
+    pushTri(p0b, p0m, p1m); pushTri(p0b, p1m, p1b);
+    pushTri(p0m, p0t, p1t); pushTri(p0m, p1t, p1m);
+    pushTri([0, yTop, 0], p1t, p0t);
+    pushTri([0, yBot, 0], p0b, p1b);
+  }
+  const coneRes = MeshFeatureDetector.detectFeatures({ position: new Float32Array(cPos), index: null });
+  const coneFaces = coneRes.brepFaces.filter((f) => f.surfaceType === 'cone' && f.cone);
+  const falseSpheres = coneRes.brepFaces.filter((f) => f.surfaceType === 'sphere');
+  assert.equal(coneFaces.length, 1, `Expected 1 conical chamfer face, got ${coneFaces.length} (spheres=${falseSpheres.length})`);
+  assert.equal(falseSpheres.length, 0, '2-ring 45 deg conical chamfer must not be misclassified as sphere');
+  assert.ok(Math.abs(coneFaces[0].cone.halfAngleDeg - 45) <= 1.0, `Expected 45 deg halfAngle, got ${coneFaces[0].cone.halfAngleDeg}`);
+  assert.ok(Math.abs(coneFaces[0].cone.radiusMax - 10) <= 0.1);
+  assert.ok(Math.abs(coneFaces[0].cone.radiusMin - 8.5) <= 0.1);
+  assert.ok(Math.abs(coneFaces[0].cone.height - 1.5) <= 0.1);
+
+  // 2) True multi-ring UV sphere (R=10, 10 lat x 24 lon) MUST still classify as sphere
+  const sphPos = [];
+  const R = 10, latN = 10, lonN = 24;
+  const spPt = (lat, lon) => {
+    const phi = (lat / latN) * Math.PI;
+    const theta = (lon / lonN) * Math.PI * 2;
+    return [R * Math.sin(phi) * Math.cos(theta), R * Math.cos(phi), R * Math.sin(phi) * Math.sin(theta)];
+  };
+  const pushSphTri = (a, b, c) => { sphPos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]); };
+  for (let lat = 0; lat < latN; lat++) {
+    for (let lon = 0; lon < lonN; lon++) {
+      const p00 = spPt(lat, lon);
+      const p10 = spPt(lat + 1, lon);
+      const p11 = spPt(lat + 1, lon + 1);
+      const p01 = spPt(lat, lon + 1);
+      if (lat > 0) pushSphTri(p00, p10, p01);
+      if (lat < latN - 1) pushSphTri(p10, p11, p01);
+    }
+  }
+  const sphRes = MeshFeatureDetector.detectFeatures({ position: new Float32Array(sphPos), index: null });
+  const sphFaces = sphRes.brepFaces.filter((f) => f.surfaceType === 'sphere' && f.sphere);
+  assert.equal(sphFaces.length, 1, `Expected 1 true sphere face, got ${sphFaces.length}`);
+  assert.ok(Math.abs(sphFaces[0].sphere.radius - R) <= 0.15, `Expected sphere R=10, got ${sphFaces[0].sphere.radius}`);
+});
+
+console.log(`\nPASSED: ${passed}/7 tests\n`);

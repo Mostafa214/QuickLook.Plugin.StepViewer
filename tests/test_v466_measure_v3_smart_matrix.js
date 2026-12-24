@@ -576,4 +576,41 @@ test('Snap Filter restricts tiers & Auto mode yields to chamfer_surface when >5.
   quadMesh.material.dispose();
 });
 
+test('6. Concave internal fillet arc (isConcave=true, isHole=false) displays Internal Fillet Radius', () => {
+  withMockDom((els) => {
+    const store = createCadStore();
+    store.set('isMeasureActive', true, { silent: true });
+    const eng = createMeasureEngine({ store, getModelGroup: () => new THREE.Group() });
+    const filletArc = {
+      type: 'arc',
+      feature: {
+        type: 'arc',
+        center: [0, 0, 0],
+        normal: [0, 0, 1],
+        radius: 3,
+        diameter: 6,
+        arcSpanDeg: 90,
+        arcLength: 3 * Math.PI * 0.5,
+        midpoint: [3 * Math.SQRT1_2, 3 * Math.SQRT1_2, 0],
+        isHole: false,
+        isConcave: true,
+        isFullCircle: false
+      },
+      point: new THREE.Vector3(3 * Math.SQRT1_2, 3 * Math.SQRT1_2, 0),
+      center: new THREE.Vector3(0, 0, 0),
+      normal: new THREE.Vector3(0, 0, 1),
+      radius: 3,
+      diameter: 6,
+      arcSpanDeg: 90,
+      arcLength: 3 * Math.PI * 0.5,
+      isHole: false,
+      isConcave: true
+    };
+    eng.handleUnifiedClick(filletArc);
+    assert.equal(document.getElementById('measure-card-title').innerText, 'Internal Fillet Radius');
+    assert.ok(document.getElementById('measure-dist').innerText.includes('R 3.00 mm'));
+    eng.dispose();
+  });
+});
+
 console.log(`\nALL ${passed} T36 MEASURE V3 SMART MATRIX TESTS PASSED\n`);

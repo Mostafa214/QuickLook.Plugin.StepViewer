@@ -1196,13 +1196,14 @@ export function processOcctResult(result, format, data, startTime) {
               if (cylData) {
                 surfaceType = 'cylinder';
               } else {
-                sphData = detectFaceSphere(posArray, normArray, idxArray, bf.first, bf.last, modelRadius);
-                if (sphData) {
-                  surfaceType = 'sphere';
+                // Test cone BEFORE sphere so 2-ring conical chamfers/countersinks are never stolen by a phantom sphere
+                coneData = detectFaceCone(posArray, normArray, idxArray, bf.first, bf.last, modelRadius);
+                if (coneData) {
+                  surfaceType = 'cone';
                 } else {
-                  coneData = detectFaceCone(posArray, normArray, idxArray, bf.first, bf.last, modelRadius);
-                  if (coneData) {
-                    surfaceType = 'cone';
+                  sphData = detectFaceSphere(posArray, normArray, idxArray, bf.first, bf.last, modelRadius);
+                  if (sphData) {
+                    surfaceType = 'sphere';
                   }
                 }
               }

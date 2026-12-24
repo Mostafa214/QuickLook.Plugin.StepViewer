@@ -1778,7 +1778,7 @@ export function createMeasureEngine(deps = {}) {
           const scaleW = _getUniformScaleFromMatrix(featMat);
           const rW = (Number(bestFeature.radius) || 0) * scaleW;
           const spanDeg = Number(bestFeature.arcSpanDeg) || 0;
-          const isHoleArc = Boolean(bestFeature.isHole);
+          const isHoleArc = Boolean(bestFeature.isConcave || bestFeature.isHole);
           const isSlotEnd = Boolean(bestFeature.isSlotEnd || (isHoleArc && spanDeg >= 165 && spanDeg <= 195));
           return {
             type: 'arc',
@@ -1791,6 +1791,7 @@ export function createMeasureEngine(deps = {}) {
             arcSpanDeg: spanDeg,
             arcLength: (Number(bestFeature.arcLength) || (rW * spanDeg * Math.PI / 180)) * (bestFeature.arcLength ? scaleW : 1),
             isHole: isHoleArc,
+            isConcave: Boolean(bestFeature.isConcave),
             isSlotEnd,
             mesh: bestFeatureMesh
           };
@@ -2675,7 +2676,7 @@ export function createMeasureEngine(deps = {}) {
       const radius = typeof ent.radius === 'number' ? ent.radius : (Number(feat.radius) || 0) * scale;
       const diameter = typeof ent.diameter === 'number' ? ent.diameter : radius * 2;
       const arcSpanDeg = typeof ent.arcSpanDeg === 'number' ? ent.arcSpanDeg : (Number(feat.arcSpanDeg) || 0);
-      const isHole = ent.isHole !== undefined ? Boolean(ent.isHole) : Boolean(feat.isHole);
+      const isHole = Boolean(ent.isConcave || feat.isConcave || (ent.isHole !== undefined ? ent.isHole : feat.isHole));
       const isSlotEnd = Boolean(ent.isSlotEnd || feat.isSlotEnd || (isHole && arcSpanDeg >= 165 && arcSpanDeg <= 195));
       const arcLength = typeof ent.arcLength === 'number'
         ? ent.arcLength
