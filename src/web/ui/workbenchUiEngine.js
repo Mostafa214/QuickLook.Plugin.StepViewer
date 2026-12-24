@@ -1232,6 +1232,43 @@ export function createWorkbenchUI(deps = {}) {
     syncReferenceGeometryUi();
   }
 
+  function positionActiveToolsStrip() {
+    if (typeof document === 'undefined') return;
+    const strip = document.getElementById('active-tools-strip');
+    if (!strip || strip.style?.display === 'none') return;
+    let topPx = 76;
+    const badge = document.getElementById('info-badge');
+    if (badge && typeof badge.getBoundingClientRect === 'function') {
+      const bRect = badge.getBoundingClientRect();
+      if (bRect && bRect.height > 0 && bRect.bottom > 0) {
+        topPx = Math.max(topPx, Math.ceil(bRect.bottom + 8));
+      }
+    }
+    strip.style.top = `${topPx}px`;
+  }
+
+  function positionRefPlaneActionBar() {
+    if (typeof document === 'undefined') return;
+    const bar = document.getElementById('ref-plane-action-bar');
+    if (!bar || bar.style?.display === 'none') return;
+    let topPx = 76;
+    const badge = document.getElementById('info-badge');
+    if (badge && typeof badge.getBoundingClientRect === 'function') {
+      const bRect = badge.getBoundingClientRect();
+      if (bRect && bRect.height > 0 && bRect.bottom > 0) {
+        topPx = Math.max(topPx, Math.ceil(bRect.bottom + 8));
+      }
+    }
+    const strip = document.getElementById('active-tools-strip');
+    if (strip && strip.style?.display && strip.style.display !== 'none' && typeof strip.getBoundingClientRect === 'function') {
+      const sRect = strip.getBoundingClientRect();
+      if (sRect && sRect.height > 0 && sRect.bottom > 0) {
+        topPx = Math.max(topPx, Math.ceil(sRect.bottom + 8));
+      }
+    }
+    bar.style.top = `${topPx}px`;
+  }
+
   /** @param {any} [stateArg] */
   function syncReferenceGeometryUi(stateArg) {
     if (typeof document === 'undefined') return;
@@ -1288,10 +1325,12 @@ export function createWorkbenchUI(deps = {}) {
       }
       if (btnNormal) btnNormal.style.display = 'none';
       if (btnSection) btnSection.style.display = 'none';
+      positionRefPlaneActionBar();
     } else {
       bar.style.display = 'none';
       if (bar.dataset) delete bar.dataset.activeRef;
     }
+    if (bar.style.display === 'flex') positionRefPlaneActionBar();
   }
 
   /** @param {boolean} visible @param {{ silent?: boolean }} [options] */
@@ -2799,6 +2838,8 @@ export function createWorkbenchUI(deps = {}) {
       return;
     }
     document.body?.classList?.add('has-active-tools-strip');
+    positionActiveToolsStrip();
+    positionRefPlaneActionBar();
 
     for (const c of chips) {
       const chipEl = document.createElement('span');
@@ -4743,6 +4784,8 @@ export function createWorkbenchUI(deps = {}) {
       const onResizeLayout = () => {
         reflowToolbarDock();
         repositionOpenPopovers();
+        positionActiveToolsStrip();
+        positionRefPlaneActionBar();
       };
       window.addEventListener('resize', onResizeLayout);
       unsubscribers.push(() => window.removeEventListener('resize', onResizeLayout));
